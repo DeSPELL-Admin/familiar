@@ -7,9 +7,11 @@
     "dev": "node --env-file-if-exists=../.env.local --watch src/index.ts",
     "start": "node src/index.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test \"src/**/*.test.ts\""
+    "test": "node --test \"src/**/*.test.ts\"",
+    "council:demo": "node src/agents/demo.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.16.0",
     "@familiar/shared": "workspace:*",
     "viem": "2.58.8"
   },

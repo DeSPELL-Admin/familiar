@@ -53,3 +53,109 @@ acceptable here: it is test tokens and the vaults' own positions are unaffected.
 amount again around the current price when it falls under half, so removed (or out-of-range) background liquidity comes
 back within one step. Refills are at least 10 minutes apart and at most 3 per run; past that the replayer pauses with
 the reason, so someone removing the position on repeat cannot pull the wallet's tokens out one refill at a time. A product would hold it through PositionManager or its own contract.
+
+## Agent council (`src/agents/`)
+
+Three agents meet when a vault is woken: **Lumen** (analysis) proposes ranges, **Nyx** (risk) checks them, **Kit**
+(decision) picks one and acts. Every number in a meeting comes from a tool; the model (Claude) only reads, objects and
+chooses, and its sentences cite numbers as `{F3}` placeholders that are filled from tool results. A sentence with a raw
+number or an unknown placeholder is rejected, retried once, then replaced by a sentence written in code.
+
+```sh
+pnpm --filter @familiar/server council:demo [out-dir]   # scripted model, fake chain; writes one HTML page per scenario
+```
+
+| File | What it holds |
+|---|---|
+| `council.ts` | `Council.meet()` (one meeting → one decision), `Council.handleMessage()` (chat routing), shared analysis cache |
+| `tools.ts` | The 16 tools; each runs through an agent's `Hand`, which refuses tools outside that agent's set and records every call |
+| `math.ts` | Position math, LVR, exit time, backtest and the move score |
+| `facts.ts` | Fact book (`A#` analysis, `F#` meeting, `Q#` chat), placeholder checks and rendering |
+| `revert.ts` | Decodes `eth_call` revert data (every FamiliarVault, FamiliarHook and factory error, v4 `WrappedError`) into the sentence on the signature card |
+| `simulate.ts` | `simulate_move` and `preview_move` against a real chain: the same move transaction (and its `previewRebalance` twin), sent with `eth_call` from the agent wallet |
+| `chat.ts` | Routes a chat line: question (Kit answers), act now (opens a meeting), lower / raise tier |
+| `model.ts`, `prompts.ts` | Claude client (structured JSON output), a scripted model for tests, system prompts and output schemas |
+| `ports.ts` | What the council needs from other parts (collector, replayer, vault reader, executor, HCS, store) |
+| `fake.ts`, `scenarios.ts`, `demo.ts`, `render.ts` | Fake chain and scripted answers for tests and the demo, plus an HTML view of a meeting |
+
+Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
+
+| Agent | Tools | Kind |
+|---|---|---|
+| Lumen | `pool_state`, `price_history`, `market_stats`, `backtest_range`, `move_economics` | read |
+| Nyx | `reference_price`, `track_record`, `check_limits` | read |
+| Nyx | `quote_slippage`, `preview_move`, `simulate_move` | simulate (`eth_call`, no state change) |
+| Kit | `execute_move`, `request_signature`, `log_decision`, `lower_tier`, `reply` | act |
+
+### How a meeting decides
+
+1. **Analysis, once per pool and snapshot.** Lumen reads the pool, 7 days of hourly prices and the market stats, and
+   proposes range centers (spot, 24 h TWAP, reference). Vaults on the same pool and snapshot share this analysis.
+2. **Candidates.** Hold, plus one range per proposed center at the vault's width (preset or user width; the width is
+   kept when moving).
+3. **Score per candidate** over the scoring horizon H (24 pool hours):
+   `score = expected fees − expected LVR − move cost`, where fees = volume/h × fee rate × (our L / active L) × in-range
+   ratio × H, LVR = σ²/4 × L√P × in-range ratio × H, and move cost = gas + swap fee + slippage of the rebalancing swap
+   (hold costs 0; a V4Quoter quote, when there is one, replaces the slippage estimate in the cost and the score). The
+   vault swaps an exact input, so the slippage is the input's value minus the output's at the pool price.
+   The vault value counts idle balances too, as the vault contract does. Price history ends at the snapshot's block.
+   The in-range ratio comes from a rolling backtest over the price history.
+4. **Nyx's gates.** A failed gate either forces **hold** or sends the move to the owner's **signature**:
+
+   | Gate | Fails when | Effect |
+   |---|---|---|
+   | `reference-deviation` | pool price is more than 2% from the reference (possible manipulation) | hold |
+   | `reference-missing` | no reference, unreadable, from the wrong source for the chain, or a Pyth price older than 60 s | signature |
+   | `cooldown` | the vault moved within its tier's cooldown | hold |
+   | `economics` | gain over hold ≤ threshold, threshold = max(2 × move cost, 0.1% of vault value) | hold (that candidate) |
+   | `limits` | the move breaks the tier's width or shift limit (FamiliarLimits order) | signature |
+   | `limits` (share) | our estimate of the swap's share of the vault is over the tier's share | signature, or a note only when the vault's own check passes in simulation |
+   | `simulation` | the same move reverts in `eth_call`; the decoded revert is shown verbatim on the signature card | signature |
+
+   The share is an estimate from the snapshot price; the vault values the swap at the pool price when the move runs,
+   in integers rounded against the swap. Before quoting and simulating, Nyx asks the vault itself (`preview_move`, the
+   vault's `previewRebalance` on the prepared move bytes) for each move whose estimated gain clears the threshold.
+   When the vault refuses a swap right at the tier share, the swap is trimmed to the amount the vault's own numbers
+   allow (its valuation and the limit named in its `TierShareExceeded`, which is the vault's limit now even when the
+   tier changed since the state was read), one unit less, and previewed again: at most 4 previews, at most 1% trimmed,
+   and the last preview left tries that 1% floor. Each try is encoded with its raw amount and USD value together. A
+   trimmed swap is priced again and its limits checked again, so the quote, the gates, the candidate table and the
+   decision describe the swap that is sent. A limit the vault names in any candidate's preview that differs from the
+   state read is the vault's limit for the whole meeting: every candidate's limits are checked again against it. A swap further over
+   the share, or blocked by another limit, is not shrunk: the simulation shows the vault's revert and the owner
+   decides.
+
+   When a later tool replaces a number (an estimate by a quote, a planned swap by the trimmed one, a limit by the
+   vault's own), the record keeps both and lists the replaced ones in `superseded`. Nyx and Kit only see and may only
+   cite the final numbers; a statement citing a replaced one is asked again and then written by code.
+
+   Being out of range is not a reason to move on its own: with no candidate clearing the threshold, the vault holds.
+5. **Kit chooses** among the moves within one threshold of the best gain (and hold, when Nyx objects and the best gain
+   is under twice the threshold). The model's output schema only offers those options; a choice outside them holds.
+   If the model is unavailable, the formula decides (the first option).
+6. **Last checks.** Right before a move could go out alone, Nyx reads the reference again (the models take time; a
+   Pyth price fresh at the start can be stale by now), and a move without a passing simulation never goes out alone.
+7. **Kit acts, then logs.** Kit hands the move to the executor or files a signature request with the reasons, and
+   only then logs the meeting to HCS through `log_decision`, so the public log says what happened (`outcome`: held,
+   handed-over, handoff-unknown, not-sent, signature-requested, signature-failed). The move transaction is prepared
+   once per candidate: the vault previews those bytes, Nyx simulates them and the executor gets the same bytes, with
+   a deadline (`notAfter`) at the re-checked Pyth price's expiry. Before each of the three, the calldata is decoded
+   with the vault's ABI and must be `rebalance` with the decision's range, swap direction and amount, and no value.
+   If the deadline has passed when Kit hands the move over, or the executor refuses it because it passed before
+   sending, nothing is sent and the move goes to the owner's signature instead. When the executor's answer is lost,
+   Kit asks it about the meeting (`handoffStatus`: accepted, refused as expired, or never seen) rather than assume
+   either way; with no answer the outcome is `handoff-unknown`. The
+   record keeps the reference the decision rests on (the re-check, when there was one). The HCS copy is public, so it
+   never carries the owner's chat text; when Nyx and Kit read a chat message, the public copy holds code-written
+   statements from the same facts and their own words stay in the private meeting store.
+
+Chat: only Kit answers questions, from the latest meeting's final facts (the decision's numbers first) and what
+actually happened after it (sent, waiting for a signature, failed). Only a whole message that is a plain instruction acts: "Move now" / "지금 옮겨" opens a
+meeting, "I might move now" or "maybe move it later" does not. Anything that reads as a question ("Why did my tier
+go down?", "왜 옮겨"), a negation ("Don't move now", "옮기지 마") or a quote is answered and never changes the tier or
+the range.
+A failed `simulate_move` or `quote_slippage` call (RPC error, not a revert) sends the move to the owner's signature;
+a failed `preview_move` leaves the swap as planned and the simulation decides.
+
+Prices: the pool price is token1 per token0; the replayer's reference is quote per base (`ReferencePrice`), so a pool
+with the dollar token as currency0 compares 1 / pool price with the reference. USD values use the quote token.

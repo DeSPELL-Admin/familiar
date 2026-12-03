@@ -9,7 +9,11 @@ export type Hex = `0x${string}`;
  */
 export type BigIntString = string;
 
-/** The price a pool is steered towards (decision dec-2026-12-03-020), in the same unit as PoolSnapshot.price. */
+/**
+ * The price a pool is steered towards (decision dec-2026-12-03-020), as quote per base (USD per ETH, USD per HBAR), the
+ * way the replayer reports it. That is PoolSnapshot.price when the base asset is currency0, and 1 / PoolSnapshot.price
+ * when it is currency1 (the address order decides).
+ */
 export interface ReferencePrice {
   source: ReferencePriceSource;
   price: number;
@@ -65,7 +69,7 @@ export interface PoolSnapshot {
   liquidity: BigIntString;
   /** Human price of token1 per token0, derived from sqrtPriceX96. */
   price: number;
-  /** Price the pool is steered towards: Pyth on Hedera, mainnet history replay on Unichain. */
+  /** Price the pool is steered towards: Pyth on Hedera, mainnet history replay on Unichain. Quote per base. */
   reference: ReferencePrice;
   /** Last-hour volume divided by the usual hourly volume (1 = normal). */
   volume1hRatio: number;
