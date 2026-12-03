@@ -1,6 +1,7 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { CHAIN_KEYS, type ReplayerChainStatus } from "@familiar/shared";
+import { CHAIN_KEYS, type ChainKey, hashscanTopicUrl, type ReplayerChainStatus } from "@familiar/shared";
 import type { CollectorView } from "./collector/index.ts";
+import type { TopicReaderStatus, VaultLog } from "./hcs/index.ts";
 import type { ReferenceHistory } from "./replayer/index.ts";
 
 const startedAt = Date.now();
@@ -16,9 +17,16 @@ export interface ReplayerView {
   unichainHistory(minutes?: number): ReferenceHistory;
 }
 
+/** What the HTTP layer needs from the HCS topic reader (DES-820). */
+export interface HcsView {
+  status(): TopicReaderStatus & { lastError: string | null };
+  vault(chain: ChainKey, vault: string): VaultLog;
+}
+
 export interface HttpDeps {
   replayer?: ReplayerView;
   collector?: CollectorView;
+  hcs?: HcsView;
 }
 
 const MAX_HISTORY_MINUTES = 7 * 24 * 60;
@@ -61,6 +69,28 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
       // Pool snapshots, the meeting queue and the wake log (why each vault woke, which signals a cooldown ignored).
       const c = deps.collector;
       sendJson(res, 200, c ? { ...c.status(), queue: c.queue(), wakeLog: c.wakeLog() } : { chains: [], off: {} });
+      return;
+    }
+    if (req.method === "GET" && path === "/hcs") {
+      // The decision log as read back from the Mirror Node: topic, how far it has read, what it skipped.
+      const status = deps.hcs?.status();
+      sendJson(res, 200, status ? { ...status, hashscan: hashscanTopicUrl(status.topicId) } : { off: true });
+      return;
+    }
+    if (req.method === "GET" && path === "/hcs/vault") {
+      // A vault's decisions and tier changes from the topic: what its scorecard is computed from.
+      if (!deps.hcs) {
+        sendJson(res, 503, { error: "hcs_off", reason: "HEDERA_TOPIC_ID is not set" });
+        return;
+      }
+      const params = new URLSearchParams(query);
+      const chain = params.get("chain") as ChainKey | null;
+      const vault = params.get("vault") ?? "";
+      if (!chain || !CHAIN_KEYS.includes(chain) || !/^0x[0-9a-fA-F]{40}$/.test(vault)) {
+        sendJson(res, 400, { error: `chain must be one of ${CHAIN_KEYS.join(", ")} and vault a 0x address` });
+        return;
+      }
+      sendJson(res, 200, { chain, vault, ...deps.hcs.vault(chain, vault) });
       return;
     }
     sendJson(res, 404, { error: "not_found" });

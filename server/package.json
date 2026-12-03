@@ -8,11 +8,14 @@
     "start": "node src/index.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"src/**/*.test.ts\"",
-    "council:demo": "node src/agents/demo.ts"
+    "council:demo": "node src/agents/demo.ts",
+    "hcs:demo": "node src/hcs/demo.ts",
+    "hcs:read": "node src/hcs/read.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.16.0",
     "@familiar/shared": "workspace:*",
+    "@hiero-ledger/sdk": "2.91.0",
     "viem": "2.58.8"
   },
   "devDependencies": {

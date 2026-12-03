@@ -14,6 +14,7 @@ import type {
   SignatureRequestDraft,
   TickRange,
   Tier,
+  TierChange,
 } from "@familiar/shared";
 
 export interface PoolInfo {
@@ -194,9 +195,21 @@ export interface Actuators {
    */
   handoffStatus(chain: ChainKey, meetingId: string): Promise<"accepted" | "expired" | "not-found">;
   requestSignature(draft: SignatureRequestDraft): Promise<{ requestId: string }>;
+  /**
+   * Writes the meeting's public copy to the HCS topic (T9, `server/src/hcs` `HcsLog`). Over 1024 bytes it goes out in
+   * chunks under one first transaction id. The ref is `<topicId>@<first sequence>[-<last>]`.
+   */
   logDecision(record: MeetingRecord): Promise<{ ref: string | null }>;
   lowerTier(chain: ChainKey, vault: Hex, toTier: Tier, reason: string): Promise<void>;
   reply(chain: ChainKey, vault: Hex, text: string): Promise<void>;
+}
+
+/**
+ * Tier changes on the same HCS topic (T9), with who made them: the scorer (T10) when it lowers or proposes a tier from
+ * scored decisions, the signature flow (T11) or the chat when the owner changes it. `HcsLog` implements it.
+ */
+export interface TierChangeLog {
+  logTierChange(change: TierChange): Promise<{ ref: string | null }>;
 }
 
 export interface MeetingStore {

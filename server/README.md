@@ -19,7 +19,7 @@ rather than reaching into each other.
 | `src/collector/` | Swap log subscription per chain, pool snapshots, wake checks, queue. See below | T6 |
 | `src/agents/` | Agent council: analysis, risk, decision (Claude) | T7 |
 | `src/executor/` | Permission check, per-user agent wallets | T8 |
-| `src/hcs/` | HCS decision and ledger topic | T9 |
+| `src/hcs/` | HCS decision log: one topic for decisions and tier changes, read back from the Mirror Node. See below | T9 |
 | `src/scorer/` | Scoring against "hold" and the Tier ladder | T10 |
 
 Existing files: `src/index.ts` (entry), `src/config.ts` (env), `src/http.ts` (HTTP routes; add yours here).
@@ -196,3 +196,32 @@ a failed `preview_move` leaves the swap as planned and the simulation decides.
 
 Prices: the pool price is token1 per token0; the replayer's reference is quote per base (`ReferencePrice`), so a pool
 with the dollar token as currency0 compares 1 / pool price with the reference. USD values use the quote token.
+
+## HCS decision log (`src/hcs/`)
+
+Every council decision and every tier change goes to one Hedera Consensus Service topic on Hedera testnet, for both
+chains. Anyone can read the topic from the Mirror Node and recompute the scores that moved a vault's tier.
+
+- **Entry format** (`@familiar/shared` `hcs.ts`, tag `familiar/1`): one JSON document per entry, header first
+  (`p`, `kind`, `id`, `chain`, `vault`) so the first chunk on HashScan says what it is.
+  - `decision`: the council's public meeting record in full: the snapshot hash it was decided on, the three agents'
+    statements and reasons, every tool call and fact, the decision (action, route, tier, wake) and the outcome. The
+    owner's chat text is never in it (`userMessage` is null).
+  - `tier-change`: from, to, `by` (`scorer` or `owner`), a reason written by code, the meeting ids the scorer based it
+    on, and the transaction hash when there is one.
+- **Chunks:** HCS takes 1024 bytes per message. A longer entry goes out with the Hedera SDK's own chunking
+  (`TopicMessageSubmitTransaction.setMaxChunks`, one transaction per chunk, each with the first transaction id, its
+  number and the total). A meeting record is about 32 KB, so 30-odd chunks; the cap is 64. Hedera Agent Kit's
+  `submit_topic_message_tool` keeps the SDK default of 20 chunks and returns only the first chunk's receipt, so the log
+  uses the SDK directly.
+- **Writing** (`log.ts`, `sdk.ts`): `HcsLog` implements the council's `logDecision` and the `TierChangeLog` port. Entries
+  go out one at a time; the ref is `<topicId>@<first sequence>-<last>`. The topic's submit key is our account's key and
+  it has no admin key, so only we can write and nobody can delete it.
+- **Reading** (`mirror.ts`): `MirrorTopicReader` pages through `GET /api/v1/topics/{id}/messages`, keeps only messages
+  our account paid for, joins chunks that share a first transaction id in number order, and skips anything that is not
+  a Familiar entry. A chunk set still missing a part waits for the next read. `vault(chain, vault)` returns a vault's
+  decisions and tier changes: the scorecard's data. The server reads the topic every `HCS_POLL_SECONDS` and serves
+  `GET /hcs` (status) and `GET /hcs/vault?chain=&vault=`.
+- **Scripts:** `create-topic.ts` (once, with the key through `scripts/with-key.mjs`), `pnpm hcs:demo` (council demo
+  meetings written to an in-memory topic and read back; `--live` writes to the real topic), `pnpm hcs:read` (prints the
+  joined entries).

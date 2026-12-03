@@ -146,3 +146,51 @@ test("GET /collector serves snapshots, the queue and the wake log", async () => 
     withCollector.close();
   }
 });
+
+test("GET /hcs and /hcs/vault serve the topic reader's status and a vault's log", async () => {
+  const { HcsLog, MemoryTopic, MirrorTopicReader } = await import("./hcs/index.ts");
+  const topic = new MemoryTopic();
+  const log = new HcsLog({ topicId: "0.0.7001", submitter: topic, log: () => {} });
+  const vault = "0x000000000000000000000000000000000000fa01";
+  await log.logTierChange({
+    chain: "hedera-testnet",
+    vault,
+    from: 2,
+    to: 1,
+    by: "owner",
+    reason: "The owner lowered the tier",
+    meetings: [],
+    txHash: null,
+    at: "2026-12-05T04:00:00.000Z",
+  });
+  const reader = new MirrorTopicReader({
+    mirrorUrl: "https://m.test",
+    topicId: "0.0.7001",
+    payer: topic.payer,
+    fetch: topic.fetch,
+  });
+  await reader.poll();
+  const hcsServer = createHttpServer({
+    hcs: { status: () => ({ ...reader.status(), lastError: null }), vault: (c, v) => reader.vault(c, v) },
+  });
+  await new Promise<void>((resolve) => hcsServer.listen(0, "127.0.0.1", resolve));
+  const { port } = hcsServer.address() as AddressInfo;
+  try {
+    const status = (await (await fetch(`http://127.0.0.1:${port}/hcs`)).json()) as {
+      entries: number;
+      hashscan: string;
+    };
+    assert.equal(status.entries, 1);
+    assert.equal(status.hashscan, "https://hashscan.io/testnet/topic/0.0.7001");
+    const res = await fetch(`http://127.0.0.1:${port}/hcs/vault?chain=hedera-testnet&vault=${vault}`);
+    const body = (await res.json()) as { tierChanges: { entry: { change: { by: string } } }[] };
+    assert.deepEqual(
+      body.tierChanges.map((t) => t.entry.change.by),
+      ["owner"],
+    );
+    assert.equal((await fetch(`http://127.0.0.1:${port}/hcs/vault?chain=nope&vault=${vault}`)).status, 400);
+  } finally {
+    hcsServer.close();
+  }
+  assert.equal((await fetch(`${baseUrl}/hcs/vault?chain=hedera-testnet&vault=${vault}`)).status, 503);
+});
