@@ -278,9 +278,10 @@ async function harness(tier: Tier, ceiling: Tier) {
     logLine: () => {},
   });
   let n = 0;
-  /** One executed move of the trend scenario, scored on `prices`. */
-  const scoredMove = async (prices: number[], over: { costShare?: number } = {}) => {
+  /** One executed move of the trend scenario (changed by `edit`, if given), scored on `prices`. */
+  const scoredMove = async (prices: number[], over: { costShare?: number; edit?: (m: MeetingRecord) => void } = {}) => {
     const m = copy(base, `move-${++n}`);
+    over.edit?.(m);
     const at = clock.now;
     const txHash = chain.move(d.vault, m.decision.from, m.decision.to as TickRange, at, over.costShare);
     executions.set(m.decision.meetingId, { status: "confirmed", txHash });
@@ -696,6 +697,48 @@ test("Nyx's objection to a hold is scored against the move it opposed; the hold 
   assert.ok((record.agents[0]?.value ?? 0) > 0, "holding beat the higher range on the fall");
   assert.equal(h.reputation.given.length, 1);
   assert.equal(h.chain.writes.length, 0, "a hold never moves the tier");
+});
+
+test("Nyx's objection to a move is scored against the move it opposed: made anyway, or made smaller", async () => {
+  const h = await harness(1, 3);
+  const original = originalProposal(h.base);
+  assert.ok(original && original.id === h.base.decision.candidate, "the trend meeting moves to its best candidate");
+  const value = (r: { agents: { agent: string; value: number }[] }, agent: string) =>
+    r.agents.find((a) => a.agent === agent)?.value ?? Number.NaN;
+
+  // Nyx objected and the council made the move anyway (the owner signed it): Nyx's result is holding against it.
+  const anyway = await h.scoredMove(UP, {
+    edit: (m) => {
+      m.nyx.verdict = "oppose";
+    },
+  });
+  assert.equal(anyway.status, "scored");
+  assert.ok(value(anyway, "kit") > 0);
+  assert.equal(value(anyway, "nyx"), -value(anyway, "kit"));
+
+  // Nyx objected and the council moved half as far: the move made against the one Nyx opposed, on the same prices.
+  const from = h.base.decision.from;
+  const shift = (original.range.tickLower - from.tickLower) / 2;
+  const half = { tickLower: from.tickLower + shift, tickUpper: from.tickUpper + shift };
+  // The trend meeting scores no reference candidate: it stands in for the smaller move, below its threshold.
+  assert.ok(!h.base.candidates.some((c) => c.id === "reference"));
+  const smaller = (m: MeetingRecord) => {
+    m.nyx.verdict = "oppose";
+    const gainOverHold = { ...original.gainOverHold, value: 0 };
+    m.candidates.push({ ...structuredClone(original), id: "reference", range: half, gainOverHold });
+    m.decision = { ...m.decision, candidate: "reference", to: half };
+  };
+  const up = await h.scoredMove(UP, { edit: smaller });
+  const down = await h.scoredMove(DOWN, { edit: smaller });
+  for (const r of [up, down]) {
+    assert.equal(r.status, "scored");
+    assert.match(r.agents.find((a) => a.agent === "nyx")?.basis ?? "", new RegExp(`^opposed ${original.id}:`));
+    assert.notEqual(value(r, "nyx"), value(r, "kit"), "not the vault's result against holding");
+  }
+  // The opposed range sat higher: it would have done better on the rise and worse on the fall.
+  assert.ok(value(up, "nyx") < 0, `on the rise ${value(up, "nyx")}`);
+  assert.ok(value(down, "nyx") > 0, `on the fall ${value(down, "nyx")}`);
+  for (const r of [anyway, up, down]) assert.ok(r.agents.find((a) => a.agent === "nyx")?.feedback, "sent to ERC-8004");
 });
 
 test("a move that never executed is not scored; a window without prices waits, then a pruned one is unscorable", async () => {
