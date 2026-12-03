@@ -11,7 +11,8 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 /** HTTP surface of the server. Only /health for now; later issues add their routes here. */
 export function createHttpServer(): Server {
   return createServer((req, res) => {
-    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    // Split instead of `new URL()`: a malformed request target must not throw inside the handler.
+    const path = (req.url ?? "/").split("?", 1)[0];
     if (req.method === "GET" && path === "/health") {
       sendJson(res, 200, {
         status: "ok",

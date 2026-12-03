@@ -7,9 +7,9 @@
 # Host installs and build output; the image installs its own dependencies
 **/node_modules
 **/.next
-**/out
-**/cache
 **/coverage
+contracts/out
+contracts/cache
 **/*.log
 **/.DS_Store
 

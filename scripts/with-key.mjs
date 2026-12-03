@@ -13,6 +13,10 @@ import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 let from = "CAPTURE_PRIVATE_KEY";
 if (args[0] === "--from") {
+  if (!args[1] || args[1].startsWith("-")) {
+    console.error("with-key: --from needs a variable name, e.g. --from CAPTURE_PRIVATE_KEY");
+    process.exit(2);
+  }
   from = args[1];
   args.splice(0, 2);
 }
@@ -57,4 +61,5 @@ const exited = new Promise((resolve) => {
   child.on("exit", (code, signal) => resolve(signal ? 1 : (code ?? 1)));
 });
 const [code] = await Promise.all([exited, relayed]);
-process.exit(code);
+// exitCode instead of process.exit(): lets buffered stdout/stderr (e.g. deployed addresses) flush to a pipe.
+process.exitCode = code;
