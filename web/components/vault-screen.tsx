@@ -5,7 +5,7 @@ import Link from "next/link";
 import { depositValue } from "../lib/deposit.ts";
 import { fmt, pct, usd } from "../lib/format.ts";
 import { poolById, presetById } from "../lib/pools.ts";
-import { useVaults } from "../lib/vault-store.ts";
+import { useVaults, useVaultsReady } from "../lib/vault-store.ts";
 import { shortAddress } from "../lib/wallet.tsx";
 import { rangeLabel } from "./cards.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
@@ -18,8 +18,18 @@ import { ChainLogo, PairIcon } from "./tokens.tsx";
  * is screen ② (DES-830); this shows the vault that was just made and the council's first words.
  */
 export function VaultScreen({ id }: { id: string }) {
+  const ready = useVaultsReady();
   const vault = useVaults(null).find((v) => v.id === id);
   const pool = vault ? poolById(vault.poolId) : undefined;
+
+  if (!ready) {
+    return (
+      <div className="app no-right">
+        <Side active={id} />
+        <main className="main" />
+      </div>
+    );
+  }
 
   if (!vault || !pool) {
     return (

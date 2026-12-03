@@ -5,7 +5,7 @@ import { Fragment, type ReactNode, useState } from "react";
 import { type Amounts, balanceFrom, depositValue, exceedsBalance, token0Share } from "../lib/deposit.ts";
 import { compactUsd, fmt, pct, usd } from "../lib/format.ts";
 import { type AutonomyPreset, type PoolOption, PRESETS, type PresetId, presetById } from "../lib/pools.ts";
-import type { PriceRange } from "../lib/range.ts";
+import { amountsPerLiquidity, type PriceRange } from "../lib/range.ts";
 import type { CreatedVault, SignStep } from "../lib/vault-client.ts";
 import { shortAddress } from "../lib/wallet.tsx";
 import { AGENTS, type AgentKey, Avatar } from "./characters.tsx";
@@ -102,6 +102,9 @@ export function DepositCard({
   const over = exceedsBalance(amounts, balances);
   const decimals: [number, number] = [pool.amountDecimals, 2];
   const symbols = [pool.token0, pool.token1] as const;
+  // A range entirely above or below the price takes only one token; the other box can't hold an amount.
+  const per = amountsPerLiquidity(pool.price, range);
+  const unused: [boolean, boolean] = [per.x === 0, per.y === 0];
 
   return (
     <div className={`card cardpad${locked ? " locked" : ""}`} data-card="deposit">
@@ -122,7 +125,8 @@ export function DepositCard({
           decimals={decimals[i]}
           usdValue={i === 0 ? amounts[0] * pool.price : amounts[1]}
           balance={balances[i]}
-          locked={locked}
+          locked={locked || unused[i]}
+          {...(unused[i] ? { note: `Not needed: the range is ${i === 0 ? "below" : "above"} the price` } : {})}
           onAmount={(n) => onChange(balanceFrom(i, n, pool.price, range))}
         />
       ))}
@@ -171,6 +175,7 @@ function AmountInput({
   usdValue,
   balance,
   locked,
+  note,
   onAmount,
 }: {
   symbol: PoolOption["token0"];
@@ -179,6 +184,7 @@ function AmountInput({
   usdValue: number;
   balance: number;
   locked: boolean;
+  note?: string;
   onAmount(n: number): void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
@@ -203,7 +209,7 @@ function AmountInput({
         </span>
       </div>
       <div className="r2">
-        <span className="num">{usd(usdValue)}</span>
+        <span className="num">{note ?? usd(usdValue)}</span>
         <span className="num">
           Balance {fmt(balance, symbol === "USDC" ? 0 : Math.min(decimals, 4))}
           <button

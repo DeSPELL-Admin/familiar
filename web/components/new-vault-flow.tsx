@@ -79,6 +79,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const [text, setText] = useState("");
   const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
   const results = useRef<StepResult[]>([]);
+  const signedBy = useRef<string | null>(null);
   const started = useRef(false);
   const talking = useRef(false);
 
@@ -131,13 +132,19 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     if (step !== STEP.pool || talking.current) return;
     const p = POOLS.find((x) => x.id === id);
     if (!p) return;
+    talking.current = true; // hold chat input until the range card is in the thread
     setPoolId(id);
     const r = rangeAround(p.price, RANGE_PRESETS.balanced.halfWidth, p.priceDecimals);
     setRange(r);
     setMode("balanced");
-    setStep(STEP.range);
-    const history = await sampleHistorySource.last7Days(p);
+    let history: number[];
+    try {
+      history = await sampleHistorySource.last7Days(p);
+    } finally {
+      talking.current = false;
+    }
     setPrices(history);
+    setStep(STEP.range);
     const s = rangeStats(history, p.price, r, p.priceDecimals);
     await run([
       { kind: "user", text: `${p.token0} / ${p.token1} on ${CHAINS[p.chain].name}` },
@@ -269,39 +276,53 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         return;
       }
     }
-    const steps = client.steps(draft);
+    // Signatures given earlier only count for the same account on the same network.
+    const signer = `${owner.toLowerCase()}@${pool.chain}`;
     let done = signDone;
-    while (done < steps.length) {
-      const s = steps[done];
-      if (!s) break;
-      setBusy("Confirm in MetaMask…");
-      try {
-        const r = await client.runStep(draft, s);
-        results.current[done] = r;
-        done += 1;
-        setSignDone(done);
-      } catch (e) {
-        setBusy(null);
-        setConfirming(null);
-        if (e instanceof WalletRejectedError) {
-          await run([
-            {
-              kind: "agent",
-              agent: "kit",
-              text: done
-                ? "Rejected in MetaMask. The earlier steps are kept. Press continue when you’re ready."
-                : "Rejected in MetaMask. Nothing was sent.",
-            },
-          ]);
+    if (signedBy.current !== signer) {
+      signedBy.current = signer;
+      results.current = [];
+      done = 0;
+      setSignDone(0);
+    }
+    const steps = client.steps(draft);
+    const say = (text: string) => run([{ kind: "agent", agent: "kit", text }]);
+    let v: CreatedVault;
+    try {
+      while (done < steps.length) {
+        const s = steps[done];
+        if (!s) break;
+        if ((await wallet.readChainId()) !== CHAINS[pool.chain].chainId) {
+          setBusy(null);
+          await say(`MetaMask moved to another network. Switch back to ${CHAINS[pool.chain].name} and press continue.`);
           return;
         }
-        throw e;
-      } finally {
-        setConfirming(null);
+        setBusy("Confirm in MetaMask…");
+        try {
+          results.current[done] = await client.runStep(draft, s);
+        } finally {
+          setConfirming(null);
+        }
+        done += 1;
+        setSignDone(done);
       }
+      setBusy("Opening vault…");
+      v = await client.finish(draft, results.current);
+    } catch (e) {
+      setBusy(null);
+      setConfirming(null);
+      if (e instanceof WalletRejectedError) {
+        await say(
+          done
+            ? "Rejected in MetaMask. The earlier steps are kept. Press continue when you’re ready."
+            : "Rejected in MetaMask. Nothing was sent.",
+        );
+      } else {
+        console.error(e);
+        await say("Something went wrong opening the vault. Nothing more was sent. Press sign to try again.");
+      }
+      return;
     }
-    setBusy("Opening vault…");
-    const v = await client.finish(draft, results.current);
     saveVault({
       ...v,
       poolId: pool.id,

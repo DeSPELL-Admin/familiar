@@ -6,5 +6,5 @@ export const metadata: Metadata = { title: "New vault · Familiar" };
 /** `?fast=1` plays the council's typing quickly (screenshots and tests). */
 export default async function NewVaultPage({ searchParams }: { searchParams: Promise<{ fast?: string }> }) {
   const { fast } = await searchParams;
-  return <NewVaultFlow speed={fast ? 8 : 1} />;
+  return <NewVaultFlow speed={fast === "1" ? 8 : 1} />;
 }

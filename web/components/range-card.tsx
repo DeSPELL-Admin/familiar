@@ -4,7 +4,7 @@ import { type PointerEvent, useMemo, useRef, useState } from "react";
 import { fmt, pct } from "../lib/format.ts";
 import type { PoolOption } from "../lib/pools.ts";
 import {
-  clampHalfWidth,
+  MAX_HALF_WIDTH,
   MIN_HALF_WIDTH,
   type PriceRange,
   priceHistogram,
@@ -57,10 +57,11 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
   const stats = prices ? rangeStats(prices, price, range, dp) : null;
   const unit = `${pool.token1} per ${pool.token0}`;
   const minGap = price * MIN_HALF_WIDTH * 2;
+  const maxGap = price * MAX_HALF_WIDTH * 2;
 
   const setEdges = (lo: number, hi: number) => {
     const r = { lo: roundTo(Math.max(0, lo), dp), hi: roundTo(hi, dp) };
-    if (r.hi - r.lo < minGap) return;
+    if (r.hi - r.lo < minGap || r.hi - r.lo > maxGap) return;
     onChange(r, "custom");
   };
 
@@ -211,7 +212,7 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
         <div className="stat">
           <div className="l">Width</div>
           <div className="n" data-testid="range-width">
-            ±{(clampHalfWidth(halfWidth) * 100).toFixed(1)}%
+            ±{(halfWidth * 100).toFixed(1)}%
           </div>
         </div>
         <div className="stat">

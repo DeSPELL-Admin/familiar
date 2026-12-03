@@ -1,6 +1,6 @@
 import type { ChainKey, Hex } from "@familiar/shared";
 import type { Amounts } from "./deposit.ts";
-import type { PoolOption, PresetId } from "./pools.ts";
+import { type PoolOption, type PresetId, presetById } from "./pools.ts";
 import type { PriceRange } from "./range.ts";
 
 /** Everything the user chose in the new-vault chat. */
@@ -97,7 +97,7 @@ export function signSteps(draft: VaultDraft): SignStep[] {
       [pool.token0, fmt(amounts[0], pool.amountDecimals)],
       [pool.token1, fmt(amounts[1], 2)],
       ["Max slippage", `${draft.slippage * 100}%`],
-      ["Agent tier", `Tier 0, cap ${draft.preset}`],
+      ["Autonomy", `${presetById(draft.preset).name} · starts at Tier 0`],
     ],
   });
   return steps;
