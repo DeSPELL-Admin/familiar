@@ -10,8 +10,8 @@
  *   with the vault's current nonce and a deadline. With the owner's signature the agent wallet sends
  *   `rebalanceWithSignature`.
  * - The signature card (DES-829): the owner may instead reject the request, or take "Shrink to fit": the largest move in
- *   the same direction the agent may make alone, checked and sent like an in-limit move. A tier raise is the owner's own
- *   `setTier` transaction from the same card; the executor checks it on chain and logs the change.
+ *   the same direction the agent may make alone, checked and sent like an in-limit move. (A tier raise is the owner's
+ *   own `setTier`, which the scorer builds and checks: DES-828's /scorer/raise and /scorer/owner-tier.)
  * - ERC-8004: registers the agent wallet as the agent's identity (gas from the agent wallet).
  *
  * It acts only for vaults the chain's FamiliarVaultFactory created (`isVault`), and only through the agent wallet of the
@@ -31,11 +31,9 @@ import {
   type CouncilDecision,
   type DecodedRevert,
   type Hex,
-  isTier,
   type SignatureRequestDraft,
   type TickRange,
   type Tier,
-  type TierChange,
 } from "@familiar/shared";
 import {
   BaseError,
@@ -53,7 +51,6 @@ import {
   RpcError,
   RpcRequestError,
   recoverTypedDataAddress,
-  type Transaction,
   TransactionNotFoundError,
   type TransactionReceipt,
   type Transport,
@@ -61,7 +58,7 @@ import {
   WaitForTransactionReceiptTimeoutError,
 } from "viem";
 import type { LocalAccount } from "viem/accounts";
-import type { HandoffResult, HandoffTerms, MoveIntent, PreparedMove, TierChangeLog } from "../agents/ports.ts";
+import type { HandoffResult, HandoffTerms, MoveIntent, PreparedMove } from "../agents/ports.ts";
 import { decodeRevert, revertDataFromError } from "../agents/revert.ts";
 import type { MoveCall } from "../agents/simulate.ts";
 import { preparedMismatch } from "../agents/tools.ts";
@@ -110,8 +107,6 @@ export interface ExecutorOptions {
   receiptTimeoutMs?: number;
   /** Pause before waiting again after an RPC error in that wait (default 5 s). */
   receiptRetryMs?: number;
-  /** Where an owner's tier raise is logged once the chain shows it (the HCS log); none: not logged. */
-  tierLog?: TierChangeLog | null;
   log?: (line: string) => void;
 }
 
@@ -169,14 +164,11 @@ export interface SignatureRequestRecord {
   /** The agent wallet that sends the signed move. */
   agent: Hex;
   createdAt: string;
-  /**
-   * ISO time after which the request is over: for a move, the vault refuses the signature after it (block time); for a
-   * tier raise, the card stops offering it (the chain itself has no deadline for the owner's `setTier`).
-   */
+  /** ISO time after which the request is over; for a move, the vault refuses the signature after it (block time). */
   deadline: string;
   reasons: string[];
   revert: DecodedRevert | null;
-  /** The vault's tier when the request was made, and the tier a raise asks for. */
+  /** The vault's tier when the request was made, and the tier a raise-tier draft asks for. */
   fromTier: Tier;
   toTier: Tier | null;
   /** The move, for kind "move": the exact request and the EIP-712 typed data for `eth_signTypedData_v4`. */
@@ -190,21 +182,16 @@ export interface SignatureRequestRecord {
     /** The card's numbers for it, from the executor's limit check at the block the request was made. */
     view: MoveView;
   } | null;
-  /** The owner's transaction, for kind "raise-tier": `setTier(toTier)` on the vault, from the owner's wallet. */
-  tierCall: { to: Hex; data: Hex } | null;
   /**
    * How it went: "signature" (the agent wallet sent the owner's signed move), "alone" (the owner took Shrink to fit
-   * and the agent sent that smaller move within the tier, `fit`), "owner" (the owner's own tier transaction). Null
-   * while nothing was sent.
+   * and the agent sent that smaller move within the tier, `fit`). Null while nothing was sent.
    */
-  via: "signature" | "alone" | "owner" | null;
+  via: "signature" | "alone" | null;
   fit: FitPlan | null;
   status: SignatureStatus;
   detail: string | null;
   txHash: Hex | null;
   explorerUrl: string | null;
-  /** Where the tier raise was logged (HCS `<topic>@<sequence>`), once the chain showed it. */
-  logRef: string | null;
 }
 
 /** An owner's agent wallet on each chain: the gas it holds and its ERC-8004 identity. */
@@ -249,11 +236,6 @@ const AGENT_ID_WINDOW = 1_000n;
 const AGENT_ID_WINDOWS = 50;
 /** Gas limit headroom over the estimate. Hedera charges at least 80% of the limit, so it stays small. */
 const GAS_HEADROOM = (gas: bigint) => (gas * 12n) / 10n;
-/** The owner's own tier call and its event (`TierSource.Owner` is 0). */
-const TIER_ABI = parseAbi([
-  "function setTier(uint8 newTier)",
-  "event TierChanged(uint8 from, uint8 to, uint8 indexed source)",
-]);
 const TOKEN_ABI = parseAbi(["function symbol() view returns (string)", "function decimals() view returns (uint8)"]);
 const ZERO_ADDRESS: Hex = "0x0000000000000000000000000000000000000000";
 
@@ -281,11 +263,6 @@ export class Executor {
   readonly #registering = new Map<string, Hex>();
   /** Each pool's tokens (`chain:poolId`), for the card's prices. */
   readonly #tokens = new Map<string, Promise<PoolTokens>>();
-  readonly #tierLog: TierChangeLog | null;
-  /** The block each tier raise was read at: only a transaction in a later block can answer it. */
-  readonly #raiseBlocks = new Map<string, bigint>();
-  /** Tier transactions that answered a raise: one transaction answers one request. */
-  readonly #tierTxs = new Set<string>();
 
   constructor(options: ExecutorOptions) {
     this.#wallets = options.wallets;
@@ -297,7 +274,6 @@ export class Executor {
     this.#lookupDelays = options.sendLookupDelaysMs ?? [1000, 2000, 4000, 8000];
     this.#receiptTimeout = options.receiptTimeoutMs ?? 300_000;
     this.#receiptRetry = options.receiptRetryMs ?? 5_000;
-    this.#tierLog = options.tierLog ?? null;
     this.#log = options.log ?? ((line) => console.log(`[executor] ${line}`));
   }
 
@@ -594,21 +570,12 @@ export class Executor {
 
   // ------------------------------------------------------------------------------------------- the owner's signature
 
-  /**
-   * Kit's signature request (`Actuators.requestSignature`), and the owner's tier raise from the card. Idempotent per
-   * meeting; a vault has at most one pending tier raise (the same tier again gets that request, another tier replaces
-   * it).
-   */
+  /** Kit's signature request (`Actuators.requestSignature`). Idempotent per meeting. */
   async requestSignature(draft: SignatureRequestDraft): Promise<{ requestId: string }> {
     const meetingKey = draft.meetingId ? `${draft.chain}:${draft.meetingId}:${draft.kind}` : null;
-    // One at a time per meeting (per vault for a tier raise), so a second call while the first reads the chain gets the
-    // same request.
-    const key =
-      draft.kind === "raise-tier"
-        ? `request:raise:${draft.chain}:${draft.vault.toLowerCase()}`
-        : `request:${meetingKey}`;
-    if (draft.kind !== "raise-tier" && !meetingKey) return this.#requestSignature(draft, null);
-    return this.#serial(key, () => this.#requestSignature(draft, meetingKey));
+    if (!meetingKey) return this.#requestSignature(draft, null);
+    // One at a time per meeting, so a second call while the first reads the chain gets the same request.
+    return this.#serial(`request:${meetingKey}`, () => this.#requestSignature(draft, meetingKey));
   }
 
   async #requestSignature(draft: SignatureRequestDraft, meetingKey: string | null): Promise<{ requestId: string }> {
@@ -620,22 +587,6 @@ export class Executor {
     // A move is sent by the agent wallet, so it must be the vault's agent; a tier raise the owner sends themselves.
     const agent = draft.kind === "move" ? await this.#agentFor(vault) : this.#wallets.of(vault.owner);
     if (draft.kind !== "move") await this.#genuine(vault);
-    if (draft.kind === "raise-tier") {
-      if (draft.toTier === null || !isTier(draft.toTier)) throw new Error("a tier raise needs the tier, 0 to 3");
-      if (draft.toTier <= vault.tier)
-        throw new Error(`the vault is at Tier ${vault.tier}; Tier ${draft.toTier} is no raise`);
-      const pending = this.signatureRequests({ chain: draft.chain, vault: draft.vault }).find(
-        (r) => r.kind === "raise-tier" && r.status === "pending",
-      );
-      if (pending?.toTier === draft.toTier && pending.fromTier === vault.tier) {
-        if (meetingKey) this.#signatureByMeeting.set(meetingKey, pending.id);
-        return { requestId: pending.id };
-      }
-      if (pending) {
-        pending.status = "superseded";
-        pending.detail = "a newer tier request replaced this one";
-      }
-    }
     // The vault checks the deadline against block time: count the owner's time from whichever clock is later, so a
     // chain running ahead of this server's clock does not cut it short.
     const nowSec = BigInt(Math.floor(this.#now() / 1000));
@@ -656,21 +607,13 @@ export class Executor {
       fromTier: vault.tier as Tier,
       toTier: draft.toTier,
       move: null,
-      tierCall: null,
       via: null,
       fit: null,
       status: "pending",
       detail: null,
       txHash: null,
       explorerUrl: null,
-      logRef: null,
     };
-    if (draft.kind === "raise-tier" && draft.toTier !== null) {
-      record.tierCall = {
-        to: draft.vault,
-        data: encodeFunctionData({ abi: TIER_ABI, functionName: "setTier", args: [draft.toTier] }),
-      };
-    }
     if (draft.kind === "move") {
       if (!draft.to) throw new Error("a move signature request needs the new range");
       const swap = draft.swap ?? { zeroForOne: false, amountIn: "0", amountUsd: 0 };
@@ -705,7 +648,6 @@ export class Executor {
       };
     }
     this.#signatures.set(record.id, record);
-    if (record.kind === "raise-tier") this.#raiseBlocks.set(record.id, vault.blockNumber);
     if (meetingKey) this.#signatureByMeeting.set(meetingKey, record.id);
     this.#log(`signature request ${record.id} (${draft.kind}) for ${draft.chain}:${draft.vault}`);
     return { requestId: record.id };
@@ -876,57 +818,6 @@ export class Executor {
     });
   }
 
-  /**
-   * The owner sent the tier raise from their wallet (`tierCall`): checks the transaction is exactly that call from the
-   * owner to the vault, then follows it; once the chain shows the vault's TierChanged, the request is confirmed and the
-   * change is logged. A request past its deadline still takes a transaction the owner sent: the chain has no deadline
-   * for `setTier`, so the tier changed either way. Throws when the transaction is another one or the chain does not show
-   * it.
-   */
-  confirmTier(id: string, txHash: Hex): Promise<SignatureRequestRecord> {
-    return this.#serial(`signature:${id}`, async () => {
-      const record = this.signatureRequest(id);
-      if (!record) throw new Error(`no signature request ${id}`);
-      if (record.kind !== "raise-tier" || !record.tierCall)
-        throw new Error("only a tier raise is the owner's transaction");
-      if (record.status !== "pending" && record.status !== "expired")
-        throw new Error(`the request is ${record.status}`);
-      const client = this.client(record.chain);
-      const used = txHash.toLowerCase();
-      if (this.#tierTxs.has(used)) throw new Error(`the transaction ${txHash} already answered a request`);
-      // Taken before the first await, so two requests checked at the same moment cannot both take it.
-      this.#tierTxs.add(used);
-      try {
-        const tx = await this.#transaction(client, txHash);
-        if (!tx) throw new Error(`the chain does not show the transaction ${txHash}`);
-        if (
-          !isAddressEqual(tx.from, record.owner) ||
-          !tx.to ||
-          !isAddressEqual(tx.to, record.tierCall.to) ||
-          tx.input.toLowerCase() !== record.tierCall.data.toLowerCase()
-        ) {
-          throw new Error(`the transaction is not the owner's setTier(${record.toTier}) on this vault`);
-        }
-        // An older setTier to the same tier (before a later change) is not this request's answer.
-        const readAt = this.#raiseBlocks.get(record.id) ?? 0n;
-        if (tx.blockNumber !== null && tx.blockNumber <= readAt) {
-          throw new Error(`the transaction is from block ${tx.blockNumber}, before this request (block ${readAt})`);
-        }
-      } catch (error) {
-        this.#tierTxs.delete(used);
-        throw error;
-      }
-      record.status = "sent";
-      record.via = "owner";
-      record.txHash = txHash;
-      record.explorerUrl = txUrl(record.chain, txHash);
-      record.detail = null;
-      this.#log(`owner's tier raise ${record.id}: ${record.explorerUrl}`);
-      void this.#settleTier(record, txHash);
-      return record;
-    });
-  }
-
   /** A request that still takes an answer (pending and not past its deadline). */
   #pending(id: string): SignatureRequestRecord {
     const record = this.signatureRequest(id);
@@ -946,82 +837,6 @@ export class Executor {
       view: moveView(vault, await this.#poolTokens(client, vault), m, judged),
       blockNumber: vault.blockNumber.toString(),
     };
-  }
-
-  /** A transaction by hash, looked up again after each lookup delay while the node does not show it yet. */
-  async #transaction(client: PublicClient, hash: Hex): Promise<Transaction | null> {
-    for (let attempt = 0; ; attempt++) {
-      const tx = await client.getTransaction({ hash }).catch((error: unknown) => {
-        if (error instanceof TransactionNotFoundError) return null;
-        throw error;
-      });
-      const wait = this.#lookupDelays[attempt];
-      if (tx || wait === undefined) return tx;
-      await new Promise((resolve) => setTimeout(resolve, wait));
-    }
-  }
-
-  /** Follows the owner's tier transaction to its receipt; logs the change the vault's TierChanged shows. */
-  async #settleTier(record: SignatureRequestRecord, hash: Hex): Promise<void> {
-    for (;;) {
-      try {
-        const receipt = await this.#landing(record.chain, hash, this.#receiptTimeout);
-        if (!receipt) {
-          this.#tierTxs.delete(hash.toLowerCase());
-          record.status = "pending";
-          record.via = null;
-          record.txHash = null;
-          record.explorerUrl = null;
-          record.detail = "the tier transaction never reached the chain; the tier did not change";
-          this.#expire(record);
-          return;
-        }
-        if (receipt.blockNumber <= (this.#raiseBlocks.get(record.id) ?? 0n)) {
-          record.status = "reverted";
-          record.detail = `the transaction landed in block ${receipt.blockNumber}, before this request`;
-          return;
-        }
-        if (receipt.status !== "success") {
-          record.status = "reverted";
-          record.detail = "the tier transaction reverted on chain";
-          return;
-        }
-        const changed = parseEventLogs({ abi: TIER_ABI, logs: receipt.logs, eventName: "TierChanged" }).find(
-          (e) => isAddressEqual(e.address, record.vault) && e.args.to === record.toTier,
-        );
-        if (!changed || !isTier(changed.args.from) || !isTier(changed.args.to)) {
-          record.status = "reverted";
-          record.detail = `the transaction did not set the vault to Tier ${record.toTier}`;
-          return;
-        }
-        record.status = "confirmed";
-        record.detail = null;
-        this.#log(`tier ${changed.args.from} -> ${changed.args.to} by the owner: ${txUrl(record.chain, hash)}`);
-        if (this.#tierLog) {
-          const block = await this.client(record.chain).getBlock({ blockNumber: receipt.blockNumber });
-          const change: TierChange = {
-            chain: record.chain,
-            vault: record.vault,
-            from: changed.args.from,
-            to: changed.args.to,
-            by: "owner",
-            reason: `The owner raised the tier from ${changed.args.from} to ${changed.args.to} from the signature card.`,
-            meetings: [],
-            txHash: hash,
-            at: iso(Number(block.timestamp) * 1000),
-          };
-          const logged = await this.#tierLog.logTierChange(change).catch((error: unknown) => {
-            record.detail = `the tier changed on chain; logging it failed: ${errorText(error)}`;
-            return null;
-          });
-          record.logRef = logged?.ref ?? null;
-        }
-        return;
-      } catch (error) {
-        record.detail = `no receipt yet: ${errorText(error)}`;
-        await new Promise((resolve) => setTimeout(resolve, this.#receiptRetry));
-      }
-    }
   }
 
   /** The pool's two tokens, their symbols and decimals (a native currency is the chain's own, 18 decimals). */

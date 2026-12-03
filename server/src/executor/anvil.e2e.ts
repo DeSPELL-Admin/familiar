@@ -42,9 +42,8 @@ import { english, generateMnemonic, generatePrivateKey, type LocalAccount, priva
 import type { MoveIntent } from "../agents/ports.ts";
 import { decodeRevert, FAMILIAR_ERRORS } from "../agents/revert.ts";
 import { chainSimulator } from "../agents/simulate.ts";
-import { HcsLog } from "../hcs/log.ts";
-import { MemoryTopic } from "../hcs/memory.ts";
 import { createHttpServer } from "../http.ts";
+import { ViemScorerChain } from "../scorer/chain.ts";
 import { AGENT_WINDOW, buildMoveRequest, encodeRebalance, judgeMove, SIGNATURE_WINDOW } from "./encode.ts";
 import { type AgentStatus, Executor, type FitPlan, type SignatureRequestRecord } from "./executor.ts";
 import { type AgentIdentity, IDENTITY_ABI } from "./identity.ts";
@@ -674,107 +673,6 @@ test("a signed move passes the hook as approved", async () => {
   say(`signed ${request.id}: tx ${sent.txHash}, hook VaultRangeRecorded approved=true`);
 });
 
-test("the owner raises the tier from the card: their own setTier, checked on chain, then logged as the owner's", async () => {
-  const topic = new MemoryTopic();
-  const raiser = new Executor({
-    wallets,
-    chains: link(),
-    tierLog: new HcsLog({ topicId: "0.0.4242", submitter: topic, log: () => {} }),
-    log: () => {},
-  });
-  const server = createHttpServer({ executor: raiser });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  try {
-    const from = (await read()).tier;
-    const ask = (toTier: number) =>
-      fetch(`${base}/signatures`, {
-        method: "POST",
-        body: JSON.stringify({ kind: "raise-tier", chain: CHAIN, vault, toTier }),
-      });
-    assert.equal((await ask(from)).status, 409, "the same tier is no raise");
-    const made = await ask(from + 1);
-    assert.equal(made.status, 201);
-    const request = (await made.json()) as SignatureRequestRecord;
-    assert.equal(request.fromTier, from);
-    assert.equal(request.chainId, CHAIN_ID);
-    assert.ok(request.tierCall);
-    const again = (await (await ask(from + 1)).json()) as SignatureRequestRecord;
-    assert.equal(again.id, request.id, "one pending raise per vault");
-
-    // Another transaction from the owner (a different tier) is not this request's answer.
-    const other = await ownerWallet().sendTransaction({
-      to: vault,
-      data: encodeFunctionData({ abi: OWNER_ABI, functionName: "setTier", args: [from] }),
-    } as never);
-    await client.waitForTransactionReceipt({ hash: other });
-    const refused = await fetch(`${base}/signatures/${request.id}/tier`, {
-      method: "POST",
-      body: JSON.stringify({ txHash: other }),
-    });
-    assert.equal(refused.status, 409);
-
-    // What the card does: MetaMask sends the request's call from the owner's wallet.
-    const hash = await ownerWallet().sendTransaction({ to: request.tierCall.to, data: request.tierCall.data } as never);
-    const answer = await fetch(`${base}/signatures/${request.id}/tier`, {
-      method: "POST",
-      body: JSON.stringify({ txHash: hash }),
-    });
-    assert.equal(answer.status, 200);
-    assert.equal(((await answer.json()) as SignatureRequestRecord).via, "owner");
-    await until("the raise is confirmed", () => raiser.signatureRequest(request.id)?.status === "confirmed");
-    await until("the raise is logged", () => raiser.signatureRequest(request.id)?.logRef !== null);
-    assert.equal((await read()).tier, from + 1);
-    const entry = JSON.parse(Buffer.from(topic.messages.at(-1)?.message ?? "", "base64").toString("utf8")) as {
-      kind: string;
-      change: { by: string; from: number; to: number; txHash: string; meetings: string[] };
-    };
-    assert.equal(entry.kind, "tier-change");
-    assert.deepEqual(
-      {
-        by: entry.change.by,
-        from: entry.change.from,
-        to: entry.change.to,
-        txHash: entry.change.txHash,
-        meetings: entry.change.meetings,
-      },
-      { by: "owner", from, to: from + 1, txHash: hash, meetings: [] },
-    );
-    say(
-      `tier raise ${request.id}: Tier ${from} -> ${from + 1} by the owner, tx ${hash}, logged ${raiser.signatureRequest(request.id)?.logRef}`,
-    );
-
-    // The owner drops back and asks again: the earlier raise's transaction does not answer the new request, neither for
-    // this executor (it already answered one) nor for one that never saw it (it is older than the request).
-    await ownerSends("setTier", [from]);
-    const retry = (await (await ask(from + 1)).json()) as SignatureRequestRecord;
-    assert.notEqual(retry.id, request.id);
-    const replay = await fetch(`${base}/signatures/${retry.id}/tier`, {
-      method: "POST",
-      body: JSON.stringify({ txHash: hash }),
-    });
-    assert.equal(replay.status, 409);
-    assert.match(((await replay.json()) as { error: string }).error, /already answered/);
-    const fresh = new Executor({ wallets, chains: link(), log: () => {} });
-    const { requestId: freshId } = await fresh.requestSignature({
-      kind: "raise-tier",
-      meetingId: null,
-      chain: CHAIN,
-      vault,
-      to: null,
-      toTier: (from + 1) as 1,
-      swap: null,
-      reasons: [],
-      revert: null,
-    });
-    await assert.rejects(fresh.confirmTier(freshId, hash), /before this request/);
-    say("tier raise replay: the earlier transaction answers no new request");
-  } finally {
-    server.close();
-    await ownerSends("setTier", [1]);
-  }
-});
-
 test("past the limit only the owner's own signature or transaction counts: not a stranger's, the agent's, or the no-signature routes", async () => {
   await recentre();
   await passCooldown();
@@ -806,31 +704,23 @@ test("past the limit only the owner's own signature or transaction counts: not a
   assert.deepEqual((await read()).range, range, "the vault did not move");
   assert.equal((await post("/reject", {})).status, 200);
 
-  // A tier raise is answered only by the owner's own setTier: a stranger's call of it (the vault reverts it) is not one.
+  // A tier raise is the owner's own setTier (DES-828 builds it, /scorer/raise): a stranger's call of it reverts, and
+  // the scorer's check of a reported transaction (/scorer/owner-tier) refuses it.
   const from = (await read()).tier;
-  const { requestId } = await executor.requestSignature({
-    kind: "raise-tier",
-    meetingId: null,
-    chain: CHAIN,
-    vault,
-    to: null,
-    toTier: (from + 1) as 1,
-    swap: null,
-    reasons: [],
-    revert: null,
+  const scorerChain = new ViemScorerChain({
+    account: stranger,
+    chains: { [CHAIN]: { chain: anvilChain, transport: http(RPC), factory, base: "currency0" } },
   });
-  const raise = executor.signatureRequest(requestId);
-  assert.ok(raise?.tierCall);
+  const raise = await scorerChain.raiseTransaction(CHAIN, vault, (from + 1) as 1);
+  assert.equal(raise.from, owner.address, "the raise is the owner's transaction");
   await rpc("anvil_setBalance", [stranger.address, `0x${parseEther("1").toString(16)}`]);
   const strangers = createWalletClient({ account: stranger, chain: anvilChain, transport: http(RPC) });
-  const hash = await strangers.sendTransaction({ to: raise.tierCall.to, data: raise.tierCall.data, gas: 200_000n });
+  const hash = await strangers.sendTransaction({ to: raise.to, data: raise.data, gas: 200_000n });
   assert.equal((await client.waitForTransactionReceipt({ hash })).status, "reverted", "setTier is the owner's only");
-  await assert.rejects(executor.confirmTier(requestId, hash), /not the owner's setTier/);
-  assert.equal(executor.signatureRequest(requestId)?.status, "pending");
+  await assert.rejects(scorerChain.ownerTierTx(CHAIN, vault, hash), /reverted/);
   assert.equal((await read()).tier, from);
-  await executor.rejectSignature(requestId);
   say(
-    `owner only: ${request.id} refused a stranger's and the agent's signature and the plan through the no-signature route; ${requestId} refused a stranger's setTier (tx ${hash}, reverted)`,
+    `owner only: ${request.id} refused a stranger's and the agent's signature and the plan through the no-signature route; a stranger's setTier reverted (tx ${hash}) and the scorer refused it`,
   );
 });
 

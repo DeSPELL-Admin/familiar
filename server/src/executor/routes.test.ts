@@ -23,10 +23,9 @@ const request = {
   agent: AGENT,
   status: "pending",
 } as SignatureRequestRecord;
-/** A second move request (reject, fit) and a tier raise the routes create. */
+/** A second move request, for reject and fit. */
 const other = { ...request, id: "sig_2" } as SignatureRequestRecord;
-const raises: SignatureRequestRecord[] = [];
-const requests = () => [request, other, ...raises];
+const requests = () => [request, other];
 const answer = (id: string, then: (r: SignatureRequestRecord) => void) => {
   const r = requests().find((x) => x.id === id);
   if (!r) throw new Error(`no signature request ${id}`);
@@ -53,13 +52,6 @@ const view: ExecutorView = {
     return [request];
   },
   signatureRequest: (id) => requests().find((r) => r.id === id) ?? null,
-  requestSignature: async (draft) => {
-    calls.push(`request ${draft.kind} ${draft.chain} ${draft.vault} ${draft.toTier}`);
-    if (draft.toTier === 0) throw new Error("the vault is at Tier 1; Tier 0 is no raise");
-    const id = `sig_raise_${raises.length + 1}`;
-    raises.push({ ...request, id, kind: "raise-tier", toTier: draft.toTier, status: "pending" });
-    return { requestId: id };
-  },
   submitSignature: async (id, signature) => {
     calls.push(`submit ${id} ${signature.slice(0, 6)}`);
     return answer(id, (r) => {
@@ -82,13 +74,6 @@ const view: ExecutorView = {
     return answer(id, (r) => {
       r.status = "sent";
       r.via = "alone";
-    });
-  },
-  confirmTier: async (id, txHash) => {
-    calls.push(`tier ${id} ${txHash.slice(0, 6)}`);
-    return answer(id, (r) => {
-      r.status = "sent";
-      r.via = "owner";
     });
   },
 };
@@ -176,46 +161,12 @@ test("the owner rejects a request or takes the shrunk move; each answers once", 
   assert.deepEqual(calls, ["fit? sig_2", "fit sig_2 -60..60", "reject sig_2"]);
 });
 
-test("a tier raise is created for a vault and answered with the owner's transaction", async () => {
-  calls.length = 0;
-  for (const body of [
-    { kind: "move", chain: "unichain-sepolia", vault: VAULT, toTier: 2 },
-    { kind: "raise-tier", chain: "mainnet", vault: VAULT, toTier: 2 },
-    { kind: "raise-tier", chain: "unichain-sepolia", vault: "0x12", toTier: 2 },
-    { kind: "raise-tier", chain: "unichain-sepolia", vault: VAULT, toTier: 4 },
-  ]) {
-    assert.equal((await post(`${onUrl}/signatures`, body)).status, 400, JSON.stringify(body));
-  }
-  const lower = await post(`${onUrl}/signatures`, {
-    kind: "raise-tier",
-    chain: "unichain-sepolia",
-    vault: VAULT,
-    toTier: 0,
-  });
-  assert.equal(lower.status, 409);
-  const made = await post(`${onUrl}/signatures`, {
-    kind: "raise-tier",
-    chain: "unichain-sepolia",
-    vault: VAULT.toLowerCase(),
-    toTier: 2,
-  });
-  assert.equal(made.status, 201);
-  const raise = (await made.json()) as SignatureRequestRecord;
-  assert.equal(raise.kind, "raise-tier");
-  assert.equal((await post(`${onUrl}/signatures/${raise.id}/tier`, { txHash: "0x12" })).status, 400);
-  const sent = await post(`${onUrl}/signatures/${raise.id}/tier`, { txHash: `0x${"cd".repeat(32)}` });
-  assert.equal(sent.status, 200);
-  assert.equal(((await sent.json()) as SignatureRequestRecord).via, "owner");
-  assert.deepEqual(calls, [
-    `request raise-tier unichain-sepolia ${VAULT} 0`,
-    `request raise-tier unichain-sepolia ${VAULT} 2`,
-    `tier ${raise.id} 0xcdcd`,
-  ]);
-});
-
 test("executions are listed; other paths under the executor's roots are 404", async () => {
   assert.equal((await fetch(`${onUrl}/executions?vault=${VAULT}`)).status, 200);
   assert.equal((await fetch(`${onUrl}/executions/x`)).status, 404);
+  // Requests come from the council only; a tier raise is the scorer's (/scorer/raise).
+  assert.equal((await post(`${onUrl}/signatures`, { kind: "raise-tier" })).status, 404);
+  assert.equal((await post(`${onUrl}/signatures/sig_1/tier`, { txHash: `0x${"cd".repeat(32)}` })).status, 404);
   assert.equal((await fetch(`${onUrl}/agents/${OWNER}/keys`)).status, 404);
   // A malformed escape is the caller's mistake (400), not a server error.
   for (const path of ["/agents/%ZZ", "/signatures/%ZZ"]) {

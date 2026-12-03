@@ -5,27 +5,18 @@
  *   POST /agents/:owner/identity    registers the agent wallet in the ERC-8004 registry; body {"chain"?}: one chain, or
  *                                   every chain when left out (after the owner created a vault and sent gas)
  *   GET  /signatures?chain&vault    the owner's signature requests, newest first
- *   POST /signatures                body {"kind":"raise-tier","chain","vault","toTier"}: the owner raises the tier from
- *                                   the card; the request carries the `setTier` call the owner's wallet sends
  *   GET  /signatures/:id            one request, with the EIP-712 typed data for eth_signTypedData_v4
  *   POST /signatures/:id            body {"signature"}: the owner's signature; the agent wallet sends the move
  *   POST /signatures/:id/reject     the owner rejects the request; nothing is sent
  *   GET  /signatures/:id/fit        "Shrink to fit": the largest move the agent may make alone instead (nothing sent)
  *   POST /signatures/:id/fit        body {"to":{"tickLower","tickUpper"}}: the owner takes that move; the agent sends it
- *   POST /signatures/:id/tier       body {"txHash"}: the owner's setTier transaction, checked and followed on chain
  *   GET  /executions?chain&vault    the agent's hand-offs and what became of them
  *
+ * A tier raise from the card is the scorer's (DES-828): GET /scorer/raise, then POST /scorer/owner-tier.
  * No key ever leaves the executor; these routes return addresses, records and transaction links.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import {
-  CHAIN_KEYS,
-  type ChainKey,
-  type Hex,
-  isTier,
-  type SignatureRequestDraft,
-  type TickRange,
-} from "@familiar/shared";
+import { CHAIN_KEYS, type ChainKey, type Hex, type TickRange } from "@familiar/shared";
 import { getAddress, isAddress, isHex } from "viem";
 import {
   type AgentStatus,
@@ -44,12 +35,10 @@ export interface ExecutorView {
   executions(filter?: { chain?: ChainKey; vault?: Hex }): ExecutionRecord[];
   signatureRequests(filter?: { chain?: ChainKey; vault?: Hex }): SignatureRequestRecord[];
   signatureRequest(id: string): SignatureRequestRecord | null;
-  requestSignature(draft: SignatureRequestDraft): Promise<{ requestId: string }>;
   submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord>;
   rejectSignature(id: string): Promise<SignatureRequestRecord>;
   fitPreview(id: string): Promise<{ fit: FitPlan | null; reason: string | null }>;
   sendFit(id: string, to: TickRange): Promise<SignatureRequestRecord>;
-  confirmTier(id: string, txHash: Hex): Promise<SignatureRequestRecord>;
 }
 
 class HttpError extends Error {
@@ -174,29 +163,6 @@ async function route(
     send(res, 200, { requests: view.signatureRequests(filterParams(query)) });
     return;
   }
-  if (root === "signatures" && !id && method === "POST") {
-    const body = await readJson(req);
-    if (body.kind !== "raise-tier") throw new HttpError(400, 'kind must be "raise-tier" (moves come from the council)');
-    const chain = chainParam(body.chain);
-    if (typeof body.vault !== "string" || !isAddress(body.vault, { strict: false })) {
-      throw new HttpError(400, "vault is not an address");
-    }
-    if (!isTier(body.toTier)) throw new HttpError(400, "toTier must be 0, 1, 2 or 3");
-    const draft: SignatureRequestDraft = {
-      kind: "raise-tier",
-      meetingId: null,
-      chain,
-      vault: getAddress(body.vault),
-      to: null,
-      toTier: body.toTier,
-      swap: null,
-      reasons: [`The owner asked for Tier ${body.toTier}`],
-      revert: null,
-    };
-    const { requestId } = await conflict(() => view.requestSignature(draft));
-    send(res, 201, view.signatureRequest(requestId));
-    return;
-  }
   if (root === "signatures" && id && !sub && (method === "GET" || method === "POST")) {
     const requestId = known(view, id);
     if (method === "GET") {
@@ -234,15 +200,6 @@ async function route(
     }
     const target = { tickLower: range.tickLower as number, tickUpper: range.tickUpper as number };
     send(res, 200, await conflict(() => view.sendFit(requestId, target)));
-    return;
-  }
-  if (root === "signatures" && id && sub === "tier" && parts.length === 3 && method === "POST") {
-    const requestId = known(view, id);
-    const { txHash } = await readJson(req);
-    if (typeof txHash !== "string" || !isHex(txHash) || txHash.length !== 66) {
-      throw new HttpError(400, "txHash must be the 32-byte 0x hex transaction hash");
-    }
-    send(res, 200, await conflict(() => view.confirmTier(requestId, txHash)));
     return;
   }
   if (root === "executions" && !id && method === "GET") {
