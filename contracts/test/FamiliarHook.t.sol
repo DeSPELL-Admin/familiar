@@ -252,6 +252,21 @@ contract FamiliarVaultFactoryTest is FamiliarFixture {
         factory.createVault(plainKey, LOWER, UPPER, agent, 1, 0, 0);
     }
 
+    /// A dynamic-fee key, with our hook or none, names a pool v4 can never initialize; the factory refuses it instead
+    /// of registering an empty vault.
+    function test_RejectsDynamicFeeKeys() public {
+        PoolKey[2] memory keys = [hookedKey, plainKey];
+        for (uint256 i; i < keys.length; ++i) {
+            PoolKey memory key = keys[i];
+            key.fee = LPFeeLibrary.DYNAMIC_FEE_FLAG;
+            vm.expectRevert(); // Hooks.HookAddressNotValid or the hook's DynamicFeeNotAllowed, wrapped
+            manager.initialize(key, PRICE_ONE);
+            vm.expectRevert(FamiliarVaultFactory.DynamicFeeNotAllowed.selector);
+            factory.createVault(key, LOWER, UPPER, agent, 1, 0, 0);
+            assertEq(factory.vaultOf(address(this), key.toId()), address(0));
+        }
+    }
+
     /// The factory deploys its hook once; a salt without the right address bits fails in the hook's constructor.
     function test_HookIsDeployedOnceByFactory() public {
         assertEq(factory.hook(), address(hook));

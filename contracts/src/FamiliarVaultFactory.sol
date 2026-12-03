@@ -4,6 +4,7 @@ pragma solidity 0.8.26;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {LPFeeLibrary} from "@uniswap/v4-core/src/libraries/LPFeeLibrary.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
 
@@ -19,9 +20,12 @@ import {IFamiliarVaultFactory} from "./interfaces/IFamiliarVaultFactory.sol";
 /// functions: the scorer and the cooldowns are fixed at deployment.
 contract FamiliarVaultFactory is IFamiliarVaultFactory {
     using SafeERC20 for IERC20;
+    using LPFeeLibrary for uint24;
 
     /// @notice The pool's hook is neither absent nor this factory's FamiliarHook.
     error UnsupportedHook(address hooks);
+    /// @notice The key has a dynamic fee: no such pool can exist with no hook or with FamiliarHook.
+    error DynamicFeeNotAllowed();
     /// @notice `deployHook` already ran.
     error HookAlreadyDeployed(address hook);
     /// @notice The caller already has `vault` on this pool; deposit into it instead.
@@ -77,9 +81,11 @@ contract FamiliarVaultFactory is IFamiliarVaultFactory {
         uint256 amount1
     ) external returns (FamiliarVault vault) {
         // v4 lets only a hook make a pool's fee dynamic, and FamiliarHook refuses dynamic-fee pools, so every pool
-        // accepted here has a fixed fee.
+        // accepted here has a fixed fee. A dynamic-fee key names a pool that can never be initialized: refuse it
+        // rather than register an empty vault for it.
         address hooks = address(key.hooks);
         if (hooks != address(0) && hooks != hook) revert UnsupportedHook(hooks);
+        if (key.fee.isDynamicFee()) revert DynamicFeeNotAllowed();
         PoolId id = key.toId();
         address existing = vaultOf[msg.sender][id];
         if (existing != address(0)) revert VaultExists(existing);

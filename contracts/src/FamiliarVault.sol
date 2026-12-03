@@ -378,7 +378,9 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
     }
 
     /// @dev Swap input value and vault value at the current pool price, in token1 times 2^64. Rounded so the share is
-    /// never understated (the swap up, the vault down), by less than 2^-64 token1 each.
+    /// never understated (the swap up, the vault down), by less than 2^-64 token1 each. Known limit: a swap sized
+    /// exactly at the tier share, to the wei, can read a hair above it and be refused (one wei less passes); the
+    /// error never runs the other way.
     function _valuation(SwapIntent calldata swap) private view returns (uint256 swapX64, uint256 vaultX64) {
         uint160 sqrtPriceX96 = _sqrtPriceX96();
         (uint256 amount0, uint256 amount1) = _holdings(sqrtPriceX96);
