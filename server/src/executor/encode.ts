@@ -77,7 +77,7 @@ export function minAmountOut(
 export function buildMoveRequest(
   vault: Pick<VaultSnapshot, "range" | "pool">,
   to: TickRange,
-  swap: Pick<SwapPlan, "zeroForOne" | "amountIn">,
+  swap: { zeroForOne: SwapPlan["zeroForOne"]; amountIn: SwapPlan["amountIn"] | bigint },
   rule: WindowRule,
 ): MoveRequest {
   const width = vault.range.tickUpper - vault.range.tickLower;

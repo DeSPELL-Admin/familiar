@@ -188,6 +188,8 @@ export class FakeWorld {
   statusFails = false;
   /** Runs inside `execute` before anything else (for example to move the clock). */
   onExecute: (() => void) | null = null;
+  /** The executor's own limit check refuses the move with this reason (the vault changed since the meeting read it). */
+  executorLimit: string | null = null;
   readonly signatures: SignatureRequestDraft[] = [];
   readonly logged: MeetingRecord[] = [];
   readonly lowered: { vault: Hex; toTier: Tier; reason: string }[] = [];
@@ -428,6 +430,9 @@ export class FakeWorld {
             this.refused.set(decision.meetingId, "expired");
             if (this.executeFails === "after") throw new Error("connection reset");
             return { status: "refused" as const, reason: "expired" as const, detail: `past ${terms.notAfter}` };
+          }
+          if (this.executorLimit !== null) {
+            return { status: "refused" as const, reason: "limit" as const, detail: this.executorLimit };
           }
           this.executed.push({ decision, intent: move.intent, move, terms });
           if (this.executeFails === "after") throw new Error("connection reset");

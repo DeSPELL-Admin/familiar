@@ -11,6 +11,10 @@
  *   `rebalanceWithSignature`.
  * - ERC-8004: registers the agent wallet as the agent's identity (gas from the agent wallet).
  *
+ * It acts only for vaults the chain's FamiliarVaultFactory created (`isVault`), and only through the agent wallet of the
+ * vault's owner as that factory-made vault reports it. Any contract can claim an owner and an agent, so without that
+ * check a contract posing as a vault could make another owner's agent wallet spend its gas.
+ *
  * Each meeting id is handed over at most once: the same meeting gets the first answer again, never a second send.
  * Records live in memory; a restart forgets them, and the vault's nonce, cooldown and the owner's deadline keep a
  * forgotten hand-off or approval from being replayed into a second move.
@@ -58,12 +62,14 @@ import {
 } from "./encode.ts";
 import { type AgentIdentity, agentRegistrationUri, IDENTITY_ABI, REGISTERED_EVENT } from "./identity.ts";
 import { rebalanceDigest, typedDataJson } from "./signature.ts";
-import { readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
+import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
 import type { AgentWallet, AgentWallets } from "./wallets.ts";
 
 export interface ExecutorChain {
   chain: Chain;
   transport: Transport;
+  /** The FamiliarVaultFactory whose vaults this executor serves on this chain. */
+  factory: Hex;
   /** ERC-8004 Identity registry on this chain, or null when there is none yet. */
   identityRegistry: Hex | null;
 }
@@ -297,7 +303,7 @@ export class Executor {
 
     const client = this.client(intent.chain);
     const vault = await readVault(client, intent.chain, intent.vault);
-    const agent = this.#agentFor(vault);
+    const agent = await this.#agentFor(vault);
     if (!isAddressEqual(intent.from, agent.address)) {
       throw new Refusal("other", `the move would be sent from ${intent.from}, not the owner's agent wallet`);
     }
@@ -369,8 +375,9 @@ export class Executor {
     }
   }
 
-  /** The owner's agent wallet, which must be the vault's agent. */
-  #agentFor(vault: VaultSnapshot): AgentWallet {
+  /** The owner's agent wallet, for a vault the factory made whose agent is that wallet. */
+  async #agentFor(vault: VaultSnapshot): Promise<AgentWallet> {
+    await this.#genuine(vault);
     const agent = this.#wallets.of(vault.owner);
     if (!isAddressEqual(vault.agent, agent.address)) {
       throw new Refusal(
@@ -379,6 +386,20 @@ export class Executor {
       );
     }
     return agent;
+  }
+
+  /** Refuses a vault the chain's factory did not create (checked at the block the vault was read). */
+  async #genuine(vault: VaultSnapshot): Promise<void> {
+    const factory = this.#chains[vault.chain]?.factory;
+    if (!factory) throw new Refusal("other", `the executor has no vault factory for ${vault.chain}`);
+    const made = await this.client(vault.chain).readContract({
+      address: factory,
+      abi: FACTORY_ABI,
+      functionName: "isVault",
+      args: [vault.vault],
+      blockNumber: vault.blockNumber,
+    });
+    if (!made) throw new Refusal("other", `${vault.vault} is not a vault of the Familiar factory ${factory}`);
   }
 
   /** `previewRebalance` at the block the vault was read. */
@@ -419,9 +440,13 @@ export class Executor {
 
     const client = this.client(draft.chain);
     const vault = await readVault(client, draft.chain, draft.vault);
-    const agent = this.#wallets.of(vault.owner);
+    // A move is sent by the agent wallet, so it must be the vault's agent; a tier raise the owner sends themselves.
+    const agent = draft.kind === "move" ? await this.#agentFor(vault) : this.#wallets.of(vault.owner);
+    if (draft.kind !== "move") await this.#genuine(vault);
+    // The vault checks the deadline against block time: count the owner's time from whichever clock is later, so a
+    // chain running ahead of this server's clock does not cut it short.
     const nowSec = BigInt(Math.floor(this.#now() / 1000));
-    const deadline = nowSec + this.#ttl;
+    const deadline = (vault.timestamp > nowSec ? vault.timestamp : nowSec) + this.#ttl;
     const record: SignatureRequestRecord = {
       id: `sig_${randomUUID()}`,
       kind: draft.kind,
@@ -543,7 +568,7 @@ export class Executor {
       record.detail = "the vault moved after the request, so this approval no longer holds";
       throw new Error(record.detail);
     }
-    const agent = this.#agentFor(vault);
+    const agent = await this.#agentFor(vault);
     const data = encodeFunctionData({
       abi: VAULT_ABI,
       functionName: "rebalanceWithSignature",
@@ -564,11 +589,13 @@ export class Executor {
 
   /**
    * Registers the owner's agent wallet in the chain's ERC-8004 Identity registry, paid from the agent wallet's gas.
-   * Idempotent: a wallet that already holds an identity is not registered again.
+   * Only for an owner with a vault from the factory on one of the executor's chains (registration comes with the vault,
+   * on every chain). Idempotent: a wallet that already holds an identity is not registered again.
    */
   async registerIdentity(chain: ChainKey, owner: Hex): Promise<AgentIdentity> {
     const registry = this.#chains[chain]?.identityRegistry;
     if (!registry) throw new Error(`no ERC-8004 Identity registry is configured for ${chain}`);
+    if (!(await this.#ownsVault(owner))) throw new Error(`${owner} has no Familiar vault yet`);
     const agent = this.#wallets.of(owner);
     const key = `${chain}:${agent.address.toLowerCase()}`;
     return this.#serial(`identity:${key}`, async () => {
@@ -613,6 +640,21 @@ export class Executor {
       this.#log(`registered ${agent.address} on ${chain} as agent ${identity.agentId}: ${txUrl(chain, hash)}`);
       return identity;
     });
+  }
+
+  /** Whether the owner has a vault from the factory on any of the executor's chains. */
+  async #ownsVault(owner: Hex): Promise<boolean> {
+    for (const chain of this.chains()) {
+      const factory = this.#chains[chain]?.factory as Hex;
+      const vaults = await this.client(chain).readContract({
+        address: factory,
+        abi: FACTORY_ABI,
+        functionName: "vaultsOf",
+        args: [owner],
+      });
+      if (vaults.length > 0) return true;
+    }
+    return false;
   }
 
   /** The registered identity's agent id from the registry's `Registered` log, or null when the RPC cannot say. */

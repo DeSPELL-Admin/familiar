@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { inspect } from "node:util";
 import type { Hex } from "@familiar/shared";
 import { english, generateMnemonic, mnemonicToAccount } from "viem/accounts";
-import { AgentWallets, agentWalletsFromEnv, isValidMnemonic, ownerNumber } from "./wallets.ts";
+import { AgentWallets, agentWalletsFromEnv, isValidMnemonic } from "./wallets.ts";
 
 // A fresh mnemonic per run: no seed phrase is ever written into the repository.
 const MNEMONIC = generateMnemonic(english);
@@ -13,7 +13,7 @@ const BOB: Hex = "0x2222222222222222222222222222222222222222";
 test("each owner gets the wallet at m/44'/60'/0'/0/<owner number>, the same one every time", () => {
   const wallets = new AgentWallets(MNEMONIC);
   const alice = wallets.of(ALICE);
-  assert.equal(alice.index, ownerNumber(ALICE));
+  assert.equal(alice.index, wallets.numberOf(ALICE));
   assert.equal(alice.address, mnemonicToAccount(MNEMONIC, { addressIndex: alice.index }).address);
   assert.equal(wallets.signer(ALICE).address, alice.address);
   // Same owner, any address casing, another instance: same wallet.
@@ -22,15 +22,23 @@ test("each owner gets the wallet at m/44'/60'/0'/0/<owner number>, the same one 
   assert.notEqual(wallets.of(BOB).address, alice.address);
 });
 
-test("owner numbers are non-hardened (31 bits) and spread", () => {
+test("owner numbers are non-hardened (31 bits), spread, and keyed by the seed", () => {
+  const wallets = new AgentWallets(MNEMONIC);
+  const other = new AgentWallets(generateMnemonic(english));
   const numbers = new Set<number>();
+  let same = 0;
   for (let i = 1; i <= 200; i++) {
-    const n = ownerNumber(`0x${i.toString(16).padStart(40, "0")}` as Hex);
+    const owner = `0x${i.toString(16).padStart(40, "0")}` as Hex;
+    const n = wallets.numberOf(owner);
     assert.ok(Number.isInteger(n) && n >= 0 && n < 2 ** 31);
+    assert.equal(wallets.numberOf(owner.toUpperCase().replace("0X", "0x") as Hex), n, "any casing");
     numbers.add(n);
+    if (other.numberOf(owner) === n) same++;
   }
   assert.equal(numbers.size, 200);
-  assert.throws(() => ownerNumber("0x1234" as Hex), /not an address/);
+  // Another seed numbers the same owners differently: the number cannot be computed (or ground) without the seed.
+  assert.equal(same, 0);
+  assert.throws(() => wallets.numberOf("0x1234" as Hex), /not an address/);
 });
 
 test("a mnemonic with a bad word or checksum is refused without echoing it", () => {

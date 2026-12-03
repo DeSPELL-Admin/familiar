@@ -9,6 +9,8 @@ node_modules/
 contracts/out/
 contracts/cache/
 contracts/broadcast/*/31337/
+# Local anvil deploy record (the server executor's anvil test writes it)
+contracts/deployments/31337.json
 
 # Next.js
 .next/

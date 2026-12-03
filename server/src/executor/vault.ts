@@ -35,12 +35,18 @@ export const VAULT_ABI = [
   ]),
 ] as const;
 
+/** FamiliarVaultFactory: the vaults it created, which are the only vaults the executor acts for. */
+export const FACTORY_ABI = parseAbi([
+  "function isVault(address account) view returns (bool)",
+  "function vaultsOf(address owner) view returns (address[])",
+]);
+
 /** The part of a viem PublicClient the reads use. */
 export interface ReadClient {
   // biome-ignore lint/suspicious/noExplicitAny: viem's readContract generics are not needed at this boundary.
   readContract(args: any): Promise<unknown>;
   getBlock(args: { blockNumber: bigint }): Promise<{ number: bigint | null; timestamp: bigint }>;
-  getBlockNumber(): Promise<bigint>;
+  getBlockNumber(args?: { cacheTime?: number }): Promise<bigint>;
 }
 
 /** One vault and its pool at one block. */
@@ -84,7 +90,9 @@ export async function readVault(
   vault: Hex,
   blockNumber?: bigint,
 ): Promise<VaultSnapshot> {
-  const block = blockNumber ?? (await client.getBlockNumber());
+  // The newest block, never viem's cached number (up to its polling interval old): a check on a block from before the
+  // last move would judge a cooldown, nonce or range that is already gone.
+  const block = blockNumber ?? (await client.getBlockNumber({ cacheTime: 0 }));
   const read = <T>(functionName: string): Promise<T> =>
     client.readContract({ address: vault, abi: VAULT_ABI, functionName, blockNumber: block }) as Promise<T>;
   const [header, owner, agent, tier, cooldowns, lastMoveAt, nonce, hasRange, tickLower, tickUpper, liquidity] =

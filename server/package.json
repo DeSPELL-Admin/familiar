@@ -8,6 +8,7 @@
     "start": "node src/index.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"src/**/*.test.ts\"",
+    "test:anvil": "node --test src/executor/anvil.e2e.ts",
     "council:demo": "node src/agents/demo.ts"
   },
   "dependencies": {
