@@ -12,7 +12,7 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { childEnv, envFilePaths, envNames } from "./lib/key-env.mjs";
+import { childEnv, envFiles, keyFileNames } from "./lib/key-env.mjs";
 
 const args = process.argv.slice(2);
 let from = "CAPTURE_PRIVATE_KEY";
@@ -48,19 +48,16 @@ const scrub = (line) => line.replace(hexPattern, "[redacted]").split(decimal).jo
 
 // Names only: env files are read here just to learn which variables they define. Only a file that defines
 // the key variable counts as a key file; other env files (e.g. ../.env.local with RPC URLs) pass through.
-const keyFileNames = new Set([from]);
-for (const path of envFilePaths(process.execArgv)) {
-  let names;
-  try {
-    names = envNames(readFileSync(path, "utf8"));
-  } catch {
-    continue; // --env-file-if-exists with a missing file
-  }
-  if (names.has(from)) for (const name of names) keyFileNames.add(name);
+let dropNames;
+try {
+  dropNames = keyFileNames(envFiles(process.execArgv), from, (path) => readFileSync(path, "utf8"));
+} catch (error) {
+  console.error(`with-key: ${error.message}; not running the command`);
+  process.exit(2);
 }
 
 const child = spawn(args[0], args.slice(1), {
-  env: childEnv(process.env, keyFileNames, `0x${hex}`),
+  env: childEnv(process.env, dropNames, `0x${hex}`),
   stdio: ["inherit", "pipe", "pipe"],
 });
 const relay = (stream, sink) =>

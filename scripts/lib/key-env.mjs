@@ -1,33 +1,56 @@
 // Helpers for with-key.mjs: build the child command's environment so that it receives the deploy key
 // as DEPLOYER_PRIVATE_KEY and nothing else that came from the key file (decision dec-2026-12-03-027).
+import { parseEnv } from "node:util";
 
-const ENV_FILE_FLAGS = ["--env-file", "--env-file-if-exists"];
+const ENV_FILE_FLAGS = [
+  { flag: "--env-file", optional: false },
+  { flag: "--env-file-if-exists", optional: true },
+];
 
-/** Paths given to Node with --env-file / --env-file-if-exists, in either `--flag=path` or `--flag path` form. */
-export function envFilePaths(execArgv) {
-  const paths = [];
+/**
+ * Files given to Node with --env-file / --env-file-if-exists, in either `--flag=path` or `--flag path` form.
+ * `optional` is true for --env-file-if-exists, where Node silently skips a missing file.
+ */
+export function envFiles(execArgv) {
+  const files = [];
   for (let i = 0; i < execArgv.length; i++) {
     const arg = execArgv[i];
-    for (const flag of ENV_FILE_FLAGS) {
-      if (arg.startsWith(`${flag}=`)) paths.push(arg.slice(flag.length + 1));
-      else if (arg === flag && i + 1 < execArgv.length) paths.push(execArgv[++i]);
+    for (const { flag, optional } of ENV_FILE_FLAGS) {
+      if (arg.startsWith(`${flag}=`)) files.push({ path: arg.slice(flag.length + 1), optional });
+      else if (arg === flag && i + 1 < execArgv.length) files.push({ path: execArgv[++i], optional });
     }
   }
-  return paths;
+  return files;
 }
 
-/** Variable names defined in dotenv text. Values are never returned. */
+/** Variable names defined in dotenv text, parsed exactly as Node's --env-file does. Values are never returned. */
 export function envNames(text) {
-  const names = new Set();
-  for (const line of text.split(/\r?\n/)) {
-    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
-    if (match) names.add(match[1]);
+  return new Set(Object.keys(parseEnv(text)));
+}
+
+/**
+ * Names to remove from the child: every variable of each env file that defines `keyVar` (the key file).
+ * Other env files, e.g. the project's .env.local with RPC URLs, pass through.
+ * Throws if a file Node loaded cannot be read again, because then its variables cannot be accounted for.
+ */
+export function keyFileNames(files, keyVar, readFile) {
+  const names = new Set([keyVar]);
+  for (const { path, optional } of files) {
+    let text;
+    try {
+      text = readFile(path);
+    } catch (error) {
+      if (optional && error?.code === "ENOENT") continue; // Node skipped it too
+      throw new Error(`cannot re-read env file ${path}: ${error?.code ?? error}`);
+    }
+    const fileNames = envNames(text);
+    if (fileNames.has(keyVar)) for (const name of fileNames) names.add(name);
   }
   return names;
 }
 
 /**
- * The child's environment: the parent's, minus every name from the key file(s) and every CAPTURE_* variable,
+ * The child's environment: the parent's, minus the key-file names and every CAPTURE_* variable,
  * plus DEPLOYER_PRIVATE_KEY.
  */
 export function childEnv(parentEnv, dropNames, deployerKey) {
