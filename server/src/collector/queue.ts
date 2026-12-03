@@ -1,0 +1,134 @@
+/**
+ * The meeting queue (docs/plan.md "Burst control"): when one price move wakes many vaults they wait here and at most
+ * `concurrency` meetings run at once. Out-of-range vaults go first, then near edge, sudden change and routine; ties go
+ * in arrival order. Each vault has at most one meeting at a time: a wake for a vault already queued merges into its
+ * entry, and a wake for a vault in a meeting waits as that vault's next meeting.
+ */
+import type { ChainKey, Hex, WakeReason } from "@familiar/shared";
+import { sortReasons, wakeRank } from "./wake.ts";
+
+export interface MeetingJob {
+  chain: ChainKey;
+  vault: Hex;
+  poolId: Hex;
+  /** Highest priority first. */
+  reasons: WakeReason[];
+  /** Wall ms of the first wake that put this job in the queue. */
+  enqueuedAt: number;
+}
+
+export type EnqueueResult = "queued" | "merged" | "next";
+
+export interface MeetingQueueOptions {
+  /** Runs one meeting. A rejection is logged; the vault is free again either way. */
+  run: (job: MeetingJob) => Promise<void>;
+  concurrency?: number;
+  now?: () => number;
+  log?: (message: string) => void;
+}
+
+const keyOf = (chain: ChainKey, vault: Hex) => `${chain}:${vault.toLowerCase()}`;
+const short = (vault: Hex) => `${vault.slice(0, 6)}…${vault.slice(-4)}`;
+
+export function compareJobs(a: MeetingJob, b: MeetingJob): number {
+  const rank = wakeRank(a.reasons[0] ?? "routine") - wakeRank(b.reasons[0] ?? "routine");
+  return rank !== 0 ? rank : a.enqueuedAt - b.enqueuedAt;
+}
+
+export class MeetingQueue {
+  readonly #run: (job: MeetingJob) => Promise<void>;
+  readonly #concurrency: number;
+  readonly #now: () => number;
+  readonly #log: (message: string) => void;
+  readonly #waiting = new Map<string, MeetingJob>();
+  readonly #running = new Map<string, MeetingJob>();
+  /** Wakes that arrived while their vault was in a meeting. */
+  readonly #next = new Map<string, MeetingJob>();
+  readonly #inflight = new Set<Promise<void>>();
+
+  constructor(options: MeetingQueueOptions) {
+    this.#run = options.run;
+    this.#concurrency = Math.max(1, options.concurrency ?? 2);
+    this.#now = options.now ?? Date.now;
+    this.#log = options.log ?? ((message) => console.log(`[queue] ${message}`));
+  }
+
+  enqueue(job: Omit<MeetingJob, "enqueuedAt">): EnqueueResult {
+    const key = keyOf(job.chain, job.vault);
+    const full: MeetingJob = { ...job, reasons: sortReasons(job.reasons), enqueuedAt: this.#now() };
+    let result: EnqueueResult;
+    if (this.#running.has(key)) {
+      this.#next.set(key, merge(this.#next.get(key), full));
+      result = "next";
+    } else if (this.#waiting.has(key)) {
+      this.#waiting.set(key, merge(this.#waiting.get(key), full));
+      result = "merged";
+    } else {
+      this.#waiting.set(key, full);
+      result = "queued";
+    }
+    this.#pump();
+    return result;
+  }
+
+  /** Waiting jobs in the order they will start. */
+  order(): MeetingJob[] {
+    return [...this.#waiting.values()].sort(compareJobs);
+  }
+
+  running(): MeetingJob[] {
+    return [...this.#running.values()];
+  }
+
+  /** Jobs held back because their vault is in a meeting. */
+  deferred(): MeetingJob[] {
+    return [...this.#next.values()];
+  }
+
+  /** Resolves when nothing is running or waiting (tests, shutdown). */
+  async idle(): Promise<void> {
+    while (this.#inflight.size > 0) await Promise.allSettled([...this.#inflight]);
+  }
+
+  #pump(): void {
+    while (this.#running.size < this.#concurrency) {
+      const job = this.order()[0];
+      if (!job) return;
+      const key = keyOf(job.chain, job.vault);
+      this.#waiting.delete(key);
+      this.#running.set(key, job);
+      const rest = this.order();
+      this.#log(
+        `start ${job.chain} ${short(job.vault)} (${job.reasons.join(", ")})` +
+          (rest.length ? `; waiting: ${rest.map((j) => `${short(j.vault)} ${j.reasons[0]}`).join(", ")}` : ""),
+      );
+      const p = this.#run(job)
+        .catch((error: unknown) => {
+          this.#log(
+            `meeting for ${short(job.vault)} failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        })
+        .finally(() => {
+          this.#running.delete(key);
+          this.#inflight.delete(p);
+          const next = this.#next.get(key);
+          if (next) {
+            this.#next.delete(key);
+            this.#waiting.set(key, merge(this.#waiting.get(key), next));
+          }
+          this.#pump();
+        });
+      this.#inflight.add(p);
+    }
+  }
+}
+
+function merge(existing: MeetingJob | undefined, incoming: MeetingJob): MeetingJob {
+  if (!existing) return incoming;
+  return {
+    ...existing,
+    poolId: incoming.poolId,
+    reasons: sortReasons([...existing.reasons, ...incoming.reasons]),
+    enqueuedAt: Math.min(existing.enqueuedAt, incoming.enqueuedAt),
+  };
+}

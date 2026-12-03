@@ -1,0 +1,303 @@
+/**
+ * Collector, pool snapshots, wake check and meeting queue (DES-825): the always-on deterministic pipeline in front of
+ * the agent council. Read-only: it holds no keys and sends no transactions.
+ *
+ *   one log feed per chain -> pool state + swap history -> PoolSnapshot (hash) -> wake check every minute -> queue
+ *
+ * The pools are our two pools from the deploy records (the same *_REPLAY_POOL lines the replayer uses), so the
+ * hackathon allow-list is exactly them.
+ */
+import type { ChainKey, Hex, PoolSnapshot, ReferencePrice } from "@familiar/shared";
+import { type Address, type Chain, createPublicClient, defineChain, http, isAddress } from "viem";
+import { hederaTestnet, unichainSepolia } from "viem/chains";
+import { DEFAULT_SPEED, type ReplayClock } from "../replayer/clock.ts";
+import { runEvery, shortError } from "../replayer/followers.ts";
+import { type PoolSpec, parsePoolSpec } from "../replayer/index.ts";
+import { erc20Abi, poolIdOf } from "../replayer/v4.ts";
+import { ChainCollector, type CollectorStatus, type ReferenceSource, type WatchedPool } from "./collector.ts";
+import { HOUR_MS } from "./history.ts";
+import { type LogSource, MirrorLogSource, RpcLogSource } from "./logs.ts";
+import { type MeetingJob, MeetingQueue } from "./queue.ts";
+import { type WakeLogRecord, WakeLoop, type WatchedChain } from "./watcher.ts";
+
+export const DEFAULT_MIRROR_NODE_URL = "https://testnet.mirrornode.hedera.com";
+
+export interface CollectorChainSettings {
+  chain: ChainKey;
+  rpcUrl: string;
+  spec: PoolSpec;
+  factory?: Address;
+  vaults: Address[];
+  /** Hedera only. */
+  mirrorUrl?: string;
+  pollMs: number;
+  /** Pool time per wall-clock time (replay speed on Unichain, 1 on Hedera). */
+  timeScale: number;
+}
+
+export interface CollectorSettings {
+  /** Chains with a configured pool. */
+  chains: CollectorChainSettings[];
+  /** Chains left off and why. */
+  off: Partial<Record<ChainKey, string>>;
+  wakeIntervalMs: number;
+  concurrency: number;
+  /** Swap history the first log read backfills, in pool hours (24: enough for volatility24h at once). */
+  lookbackPoolHours: number;
+}
+
+function positive(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) throw new Error(`${name} must be a positive number, got "${raw}"`);
+  return value;
+}
+
+function addressList(env: NodeJS.ProcessEnv, name: string): Address[] {
+  const raw = env[name]?.trim();
+  if (!raw) return [];
+  return raw.split(",").map((part) => {
+    const value = part.trim();
+    if (!isAddress(value)) throw new Error(`${name} must be comma-separated addresses, got "${value}"`);
+    return value;
+  });
+}
+
+/** factory and demoVault from a deploy record line (contracts/deployments/<chainId>.json). */
+function recordExtras(raw: string | undefined, name: string): { factory?: Address; demoVault?: Address } {
+  if (!raw?.trim()) return {};
+  const value = JSON.parse(raw) as Record<string, unknown>;
+  const out: { factory?: Address; demoVault?: Address } = {};
+  for (const key of ["factory", "demoVault"] as const) {
+    const v = value[key];
+    if (v === undefined) continue;
+    if (typeof v !== "string" || !isAddress(v)) throw new Error(`${name}.${key} must be an address`);
+    out[key] = v;
+  }
+  return out;
+}
+
+/**
+ * Reads collector settings. A chain whose pool line is missing or invalid is off with the reason; the server still
+ * starts.
+ */
+export function loadCollectorSettings(env: NodeJS.ProcessEnv = process.env): CollectorSettings {
+  const settings: CollectorSettings = {
+    chains: [],
+    off: {},
+    wakeIntervalMs: positive(env, "WAKE_INTERVAL_SECONDS", 60) * 1000,
+    concurrency: Math.floor(positive(env, "MEETING_CONCURRENCY", 2)),
+    lookbackPoolHours: positive(env, "COLLECTOR_LOOKBACK_POOL_HOURS", 24),
+  };
+  const speed = positive(env, "REPLAY_SPEED", DEFAULT_SPEED);
+  const chains = [
+    {
+      chain: "unichain-sepolia" as const,
+      poolVar: "UNICHAIN_REPLAY_POOL",
+      vaultsVar: "UNICHAIN_VAULTS",
+      rpcUrl: env.UNICHAIN_SEPOLIA_RPC_URL?.trim() || unichainSepolia.rpcUrls.default.http[0],
+      pollMs: positive(env, "UNICHAIN_COLLECTOR_POLL_SECONDS", 2) * 1000,
+      timeScale: speed,
+    },
+    {
+      chain: "hedera-testnet" as const,
+      poolVar: "HEDERA_REPLAY_POOL",
+      vaultsVar: "HEDERA_VAULTS",
+      rpcUrl: env.HEDERA_RPC_URL?.trim() || hederaTestnet.rpcUrls.default.http[0],
+      mirrorUrl: env.HEDERA_MIRROR_NODE_URL?.trim() || DEFAULT_MIRROR_NODE_URL,
+      pollMs: positive(env, "HEDERA_COLLECTOR_POLL_SECONDS", 5) * 1000,
+      timeScale: 1,
+    },
+  ];
+  if (env.COLLECTOR_ENABLED?.trim() === "false") {
+    for (const c of chains) settings.off[c.chain] = "COLLECTOR_ENABLED is false";
+    return settings;
+  }
+  for (const c of chains) {
+    try {
+      const spec = parsePoolSpec(c.chain, env[c.poolVar], c.poolVar);
+      if (!spec) {
+        settings.off[c.chain] = `${c.poolVar} is not set`;
+        continue;
+      }
+      const extras = recordExtras(env[c.poolVar], c.poolVar);
+      const vaults = addressList(env, c.vaultsVar);
+      if (extras.demoVault) vaults.push(extras.demoVault);
+      const entry: CollectorChainSettings = {
+        chain: c.chain,
+        rpcUrl: c.rpcUrl ?? "",
+        spec,
+        vaults,
+        pollMs: c.pollMs,
+        timeScale: c.timeScale,
+      };
+      if (extras.factory) entry.factory = extras.factory;
+      if ("mirrorUrl" in c) entry.mirrorUrl = c.mirrorUrl;
+      settings.chains.push(entry);
+    } catch (error) {
+      settings.off[c.chain] = `invalid settings: ${(error as Error).message}`;
+    }
+  }
+  return settings;
+}
+
+/**
+ * Reference prices for snapshots. Unichain: the replay clock's mainnet price, available whether or not the replayer is
+ * swapping. Hedera: the live Pyth price the replayer follows. Which Hedera source to use is still open (Pyth kept,
+ * Chainlink, or Pyth on-chain record); whatever is chosen plugs in here.
+ */
+export function replayerReference(replayer: {
+  clock: ReplayClock;
+  status(): { chain: ChainKey; reference?: ReferencePrice }[];
+}): ReferenceSource {
+  return {
+    read(chain) {
+      if (chain === "unichain-sepolia") {
+        const point = replayer.clock.pointAt(Date.now());
+        return { source: "mainnet-replay", price: point.price, at: new Date(point.sourceMinute * 1000).toISOString() };
+      }
+      return replayer.status().find((s) => s.chain === chain)?.reference ?? null;
+    },
+  };
+}
+
+function plainChain(chain: Chain): Chain {
+  return defineChain({ id: chain.id, name: chain.name, nativeCurrency: chain.nativeCurrency, rpcUrls: chain.rpcUrls });
+}
+
+export interface CollectorServiceOptions {
+  settings: CollectorSettings;
+  reference: ReferenceSource;
+  /** Runs one meeting for a queued vault. The snapshot is the pool's latest at the start of the meeting. */
+  runMeeting: (job: MeetingJob, snapshot: PoolSnapshot | null) => Promise<void>;
+  log?: (scope: string, message: string) => void;
+}
+
+export interface CollectorView {
+  status(): { chains: CollectorStatus[]; off: Partial<Record<ChainKey, string>> };
+  queue(): { running: MeetingJob[]; waiting: MeetingJob[]; next: MeetingJob[] };
+  wakeLog(): WakeLogRecord[];
+}
+
+/** Builds and runs the collectors, the wake loop and the queue. */
+export class CollectorService implements CollectorView {
+  readonly #settings: CollectorSettings;
+  readonly #collectors: ChainCollector[] = [];
+  readonly #clients = new Map<ChainKey, ReturnType<typeof createPublicClient>>();
+  readonly #queue: MeetingQueue;
+  readonly #wake: WakeLoop;
+  readonly #controller = new AbortController();
+  readonly #loops: Promise<void>[] = [];
+  readonly #log: (scope: string, message: string) => void;
+  readonly #reference: ReferenceSource;
+  readonly #watched: WatchedChain[] = [];
+
+  constructor(options: CollectorServiceOptions) {
+    this.#settings = options.settings;
+    this.#reference = options.reference;
+    this.#log = options.log ?? ((scope, message) => console.log(`[${scope}] ${message}`));
+    let wake: WakeLoop | undefined;
+    this.#queue = new MeetingQueue({
+      concurrency: options.settings.concurrency,
+      log: (m) => this.#log("queue", m),
+      run: async (job) => {
+        wake?.meetingStarted(job);
+        const collector = this.#collectors.find((c) => c.chain === job.chain);
+        await options.runMeeting(job, collector?.snapshot(job.poolId) ?? null);
+      },
+    });
+    for (const c of options.settings.chains) {
+      const viemChain = c.chain === "unichain-sepolia" ? unichainSepolia : hederaTestnet;
+      this.#clients.set(c.chain, createPublicClient({ chain: plainChain(viemChain), transport: http(c.rpcUrl) }));
+    }
+    wake = new WakeLoop({ chains: this.#watched, queue: this.#queue, log: (m) => this.#log("wake", m) });
+    this.#wake = wake;
+  }
+
+  start(): void {
+    const s = this.#settings;
+    for (const c of s.chains) {
+      const client = this.#clients.get(c.chain);
+      if (!client) continue;
+      const lookbackMs = (s.lookbackPoolHours * HOUR_MS) / c.timeScale;
+      const addresses = [c.spec.poolManager, ...(c.factory ? [c.factory] : [])];
+      const source: LogSource = c.mirrorUrl
+        ? new MirrorLogSource({ baseUrl: c.mirrorUrl, addresses, lookbackMs, label: `mirror ${c.mirrorUrl}` })
+        : new RpcLogSource({
+            client,
+            addresses,
+            // Unichain blocks are 1 s.
+            lookbackBlocks: Math.ceil(lookbackMs / 1000),
+            maxRange: 2000,
+            label: `eth_getLogs ${new URL(c.rpcUrl).host}`,
+          });
+      const collector = new ChainCollector({
+        chain: c.chain,
+        poolManager: c.spec.poolManager,
+        ...(c.factory ? { factory: c.factory } : {}),
+        vaults: c.vaults,
+        source,
+        client,
+        reference: this.#reference,
+        timeScale: c.timeScale,
+        lookbackMs,
+        log: (m) => this.#log(`collector:${c.chain}`, m),
+      });
+      this.#collectors.push(collector);
+      this.#watched.push({ collector, client });
+      let started = false;
+      this.#loops.push(
+        runEvery(
+          c.pollMs,
+          async () => {
+            try {
+              if (!started) {
+                await collector.start([await watchedPool(client, c.spec)]);
+                started = true;
+                return;
+              }
+              await collector.poll();
+            } catch (error) {
+              const reason = `${started ? "poll failed" : "could not start"}: ${shortError(error)}`;
+              collector.fail(reason);
+              this.#log(`collector:${c.chain}`, reason);
+            }
+          },
+          this.#controller.signal,
+        ),
+      );
+    }
+    for (const [chain, reason] of Object.entries(s.off)) this.#log(`collector:${chain}`, `off: ${reason}`);
+    this.#loops.push(runEvery(s.wakeIntervalMs, () => this.#wake.tick(), this.#controller.signal));
+  }
+
+  async stop(): Promise<void> {
+    this.#controller.abort();
+    await Promise.all(this.#loops);
+    await this.#queue.idle();
+  }
+
+  status(): { chains: CollectorStatus[]; off: Partial<Record<ChainKey, string>> } {
+    return { chains: this.#collectors.map((c) => c.status()), off: { ...this.#settings.off } };
+  }
+
+  queue(): { running: MeetingJob[]; waiting: MeetingJob[]; next: MeetingJob[] } {
+    return { running: this.#queue.running(), waiting: this.#queue.order(), next: this.#queue.deferred() };
+  }
+
+  wakeLog(): WakeLogRecord[] {
+    return this.#wake.records();
+  }
+}
+
+/** Token decimals for the pool's two currencies, and the PoolId from its key. */
+async function watchedPool(client: ReturnType<typeof createPublicClient>, spec: PoolSpec): Promise<WatchedPool> {
+  const decimals = (token: Address) =>
+    client.readContract({ address: token, abi: erc20Abi, functionName: "decimals" }) as Promise<number>;
+  const [decimals0, decimals1] = await Promise.all([
+    spec.decimals0 ?? decimals(spec.key.currency0),
+    spec.decimals1 ?? decimals(spec.key.currency1),
+  ]);
+  return { poolId: (spec.poolId ?? poolIdOf(spec.key)).toLowerCase() as Hex, decimals0, decimals1, base: spec.base };
+}

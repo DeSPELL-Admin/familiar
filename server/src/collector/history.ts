@@ -1,0 +1,171 @@
+/**
+ * Per-pool swap history and the market numbers a snapshot carries (volume1hRatio, volatility1hRatio, volatility24h).
+ *
+ * Times here are pool time in ms. On Hedera pool time is wall-clock time. On Unichain the pool replays mainnet at 30x
+ * (DES-821), so one pool hour passes in two wall-clock minutes; the collector multiplies wall-clock time by the replay
+ * speed before it gets here, and "the last hour" means the last pool hour on both chains.
+ */
+import { realizedVolatility } from "../replayer/clock.ts";
+
+export const MINUTE_MS = 60_000;
+export const HOUR_MS = 60 * MINUTE_MS;
+export const DAY_MS = 24 * HOUR_MS;
+
+/** Full prior hours needed before "usual" means anything; until then both ratios report 1 (normal). */
+export const MIN_BASELINE_HOURS = 3;
+/** Ratios are capped so a first trade after a silent day stays a finite JSON number. */
+export const MAX_RATIO = 100;
+
+export interface SwapPoint {
+  /** Pool time, ms. */
+  t: number;
+  /** Pool price after the swap (token1 per token0). */
+  price: number;
+  /** Swap size in USD (the quote token side). */
+  volumeUsd: number;
+  block: number;
+}
+
+export interface MarketStats {
+  volume1hRatio: number;
+  volatility1hRatio: number;
+  volatility24h: number;
+}
+
+function ratio(last: number, usual: number): number {
+  if (usual > 0) return Math.min(MAX_RATIO, last / usual);
+  return last > 0 ? MAX_RATIO : 1;
+}
+
+export class PoolHistory {
+  #points: SwapPoint[] = [];
+  /** Every swap after this pool time is known. Before it there is only `#anchor`. */
+  #coveredFrom: number;
+  /** Price at `#coveredFrom`. */
+  #anchor: number;
+
+  /**
+   * @param coveredFrom pool time from which the collector has every swap (the start of its log backfill)
+   * @param startPrice pool price at that time (or the price read when the pool was registered)
+   */
+  constructor(coveredFrom: number, startPrice: number) {
+    this.#coveredFrom = coveredFrom;
+    this.#anchor = startPrice;
+  }
+
+  get coveredFrom(): number {
+    return this.#coveredFrom;
+  }
+
+  get size(): number {
+    return this.#points.length;
+  }
+
+  /** Adds a swap. Swaps arrive in log order, which is time order; an older one is inserted in place. */
+  add(point: SwapPoint): void {
+    const last = this.#points.at(-1);
+    if (!last || last.t <= point.t) {
+      this.#points.push(point);
+      return;
+    }
+    const at = this.#points.findIndex((p) => p.t > point.t);
+    this.#points.splice(at, 0, point);
+  }
+
+  /**
+   * Sets the price at the start of coverage when the first swaps were backfilled: the pool price before the earliest
+   * backfilled swap is not known from the logs, so the earliest swap's price stands in for it.
+   */
+  setAnchor(price: number): void {
+    this.#anchor = price;
+  }
+
+  /** Drops swaps older than `keepMs` before `now`, keeping the price they left as the anchor. */
+  prune(now: number, keepMs = DAY_MS + 2 * HOUR_MS): void {
+    const cutoff = now - keepMs;
+    if (cutoff <= this.#coveredFrom) return;
+    let drop = 0;
+    while (drop < this.#points.length && (this.#points[drop]?.t ?? Infinity) <= cutoff) drop++;
+    if (drop > 0) this.#anchor = this.#points[drop - 1]?.price ?? this.#anchor;
+    this.#points.splice(0, drop);
+    this.#coveredFrom = cutoff;
+  }
+
+  /** Swap volume in (from, to]. */
+  volume(from: number, to: number): number {
+    let sum = 0;
+    for (const p of this.#points) if (p.t > from && p.t <= to) sum += p.volumeUsd;
+    return sum;
+  }
+
+  /** Pool price at `t`: the last swap at or before it, else the anchor. */
+  priceAt(t: number): number {
+    let price = this.#anchor;
+    for (const p of this.#points) {
+      if (p.t > t) break;
+      price = p.price;
+    }
+    return price;
+  }
+
+  /**
+   * One close per minute ending at `now` and going back `minutes` minutes (minutes + 1 prices, oldest first), forward
+   * filled from the last swap before each minute mark.
+   */
+  minuteCloses(now: number, minutes: number): number[] {
+    const closes: number[] = [];
+    let price = this.#anchor;
+    let i = 0;
+    const points = this.#points;
+    for (let k = minutes; k >= 0; k--) {
+      const mark = now - k * MINUTE_MS;
+      while (i < points.length && (points[i]?.t ?? Infinity) <= mark) {
+        price = points[i]?.price ?? price;
+        i++;
+      }
+      closes.push(price);
+    }
+    return closes;
+  }
+
+  /**
+   * The snapshot's market numbers at pool time `now`.
+   *   - volume1hRatio: volume in the last hour / mean volume of the fully covered hours among the 23 before it.
+   *   - volatility1hRatio: realized volatility of the last hour's minute closes / the same mean over those hours.
+   *   - volatility24h: realized volatility of the last 24 hours' minute closes. With less than 24 hours covered it is
+   *     scaled up by sqrt(24 h / covered span), the square-root-of-time rule, so a fresh collector does not report a
+   *     calm market just because it has seen little.
+   * Fewer than MIN_BASELINE_HOURS covered hours: both ratios are 1 (no baseline to call the hour unusual against).
+   */
+  stats(now: number): MarketStats {
+    const closes = this.minuteCloses(now, 24 * 60);
+    const hourCloses = (k: number) => closes.slice(closes.length - 1 - 60 * (k + 1), closes.length - 60 * k);
+
+    const lastVolume = this.volume(now - HOUR_MS, now);
+    const lastVol = realizedVolatility(hourCloses(0));
+    const volumes: number[] = [];
+    const vols: number[] = [];
+    for (let k = 1; k < 24; k++) {
+      const start = now - (k + 1) * HOUR_MS;
+      if (start < this.#coveredFrom) break;
+      volumes.push(this.volume(start, start + HOUR_MS));
+      vols.push(realizedVolatility(hourCloses(k)));
+    }
+    const mean = (xs: number[]) => xs.reduce((s, x) => s + x, 0) / xs.length;
+    const baseline = volumes.length >= MIN_BASELINE_HOURS;
+
+    const span = Math.min(DAY_MS, now - this.#coveredFrom);
+    const coveredMinutes = Math.floor(span / MINUTE_MS);
+    let volatility24h = 0;
+    if (coveredMinutes >= 10) {
+      const covered = closes.slice(closes.length - 1 - coveredMinutes);
+      volatility24h = realizedVolatility(covered) * Math.sqrt(DAY_MS / (coveredMinutes * MINUTE_MS));
+    }
+
+    return {
+      volume1hRatio: baseline ? ratio(lastVolume, mean(volumes)) : 1,
+      volatility1hRatio: baseline ? ratio(lastVol, mean(vols)) : 1,
+      volatility24h,
+    };
+  }
+}

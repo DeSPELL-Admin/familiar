@@ -1,5 +1,6 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { CHAIN_KEYS, type ReplayerChainStatus } from "@familiar/shared";
+import type { CollectorView } from "./collector/index.ts";
 import type { ReferenceHistory } from "./replayer/index.ts";
 
 const startedAt = Date.now();
@@ -17,6 +18,7 @@ export interface ReplayerView {
 
 export interface HttpDeps {
   replayer?: ReplayerView;
+  collector?: CollectorView;
 }
 
 const MAX_HISTORY_MINUTES = 7 * 24 * 60;
@@ -53,6 +55,12 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
         return;
       }
       sendJson(res, 200, { chain: "unichain-sepolia", ...deps.replayer.unichainHistory(minutes) });
+      return;
+    }
+    if (req.method === "GET" && path === "/collector") {
+      // Pool snapshots, the meeting queue and the wake log (why each vault woke, which signals a cooldown ignored).
+      const c = deps.collector;
+      sendJson(res, 200, c ? { ...c.status(), queue: c.queue(), wakeLog: c.wakeLog() } : { chains: [], off: {} });
       return;
     }
     sendJson(res, 404, { error: "not_found" });
