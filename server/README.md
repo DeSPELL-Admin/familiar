@@ -16,7 +16,7 @@ rather than reaching into each other.
 | Folder (planned) | Part | Issue |
 |---|---|---|
 | `src/replayer/` | Price replayer (Unichain mainnet replay, Hedera Pyth). See below | T5 |
-| `src/collector/` | Swap log subscription per chain, pool snapshots, wake checks, queue | T6 |
+| `src/collector/` | Swap log subscription per chain, pool snapshots, wake checks, queue. See below | T6 |
 | `src/agents/` | Agent council: analysis, risk, decision (Claude) | T7 |
 | `src/executor/` | Permission check, executor, per-user agent wallets. See below | T8 |
 | `src/hcs/` | HCS decision and ledger topic | T9 |
@@ -53,6 +53,43 @@ acceptable here: it is test tokens and the vaults' own positions are unaffected.
 amount again around the current price when it falls under half, so removed (or out-of-range) background liquidity comes
 back within one step. Refills are at least 10 minutes apart and at most 3 per run; past that the replayer pauses with
 the reason, so someone removing the position on repeat cannot pull the wallet's tokens out one refill at a time. A product would hold it through PositionManager or its own contract.
+
+## Collector and wake check (`src/collector/`)
+
+Turns pool swaps into snapshots and decides, with plain numbers and no LLM, when a vault's agents meet.
+
+| File | Does |
+|---|---|
+| `logs.ts` | One log feed per chain for PoolManager `Swap` and factory `VaultCreated`: `eth_getLogs` on Unichain, Mirror Node contract logs on Hedera |
+| `history.ts` | Swap history per pool in pool time: last-hour volume and volatility against the usual hour, 24-hour volatility |
+| `snapshot.ts` | Builds the shared `PoolSnapshot` (same shape on both chains) and its hash (keccak256 of canonical JSON) |
+| `collector.ts` | `ChainCollector`: reads the pool once (`extsload`), backfills, then rebuilds the snapshot on every swap of our pools |
+| `chain.ts` | Contract reads: pool state, and each vault's range, tier, preset, `lastMoveAt` and `limit().cooldown` |
+| `wake.ts` | The wake check: out of range, near the preset's wake distance, volume or volatility at 2x, routine; cooldown |
+| `queue.ts` | Meeting queue: out of range first, one meeting per vault, at most `MEETING_CONCURRENCY` at once |
+| `watcher.ts` | The wake loop (every `WAKE_INTERVAL_SECONDS`): reads every vault, checks it, queues meetings, keeps the wake log |
+| `index.ts` | Settings from env and `CollectorService`, which runs all of the above |
+
+Only our pools are watched: the pool in each chain's `*_REPLAY_POOL` line. The log filters ask the node for that pool's
+`Swap` events only (topic1 = pool id), so other pools on a shared PoolManager cost nothing. `eth_getLogs` ranges are
+1,000 blocks (the public Unichain Sepolia RPC limit); a range that fails is retried on the next poll without losing the
+ranges read before it. Vaults come from that line's `demoVault`, `*_VAULTS`, and the factory's `VaultCreated` log (at
+most `COLLECTOR_MAX_VAULTS` of those). After a start the factory's older `VaultCreated` logs, back
+`COLLECTOR_VAULT_LOOKBACK_HOURS`, are scanned a few ranges per poll, so vaults created before a restart are watched again.
+
+A snapshot needs a reference price. Unichain's is the replay record's; Hedera's comes from the running replayer's Pyth
+feed for now (which source to use is still open), so with the replayer off Hedera pools wait and say why.
+
+The cooldown is the vault's own: `lastMoveAt + limit().cooldown`, read from the contract on every check; the server
+keeps none. Market signals and routine checks inside it are not acted on, and each is written once to the wake log with
+the time the vault is ready. A routine check with no swap and no range or tier change since the last meeting records
+"hold" without a meeting. Pool time runs at `REPLAY_SPEED` on Unichain (one pool hour every 2 minutes at 30x), so the
+volume and volatility windows are pool hours; wake distance and routine interval are the preset's, in wall minutes.
+
+HTTP: `GET /collector` returns each chain's pools (latest snapshot, or why there is none, and how far behind the last
+swap it is), the queue (running, waiting in order, next) and the latest wake log entries.
+
+Meetings are not connected to the agent council yet; the server logs each one it would start.
 
 ## Agent council (`src/agents/`)
 

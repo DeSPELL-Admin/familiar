@@ -1,5 +1,6 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { CHAIN_KEYS, type ReplayerChainStatus } from "@familiar/shared";
+import type { CollectorView } from "./collector/index.ts";
 import { type ExecutorView, handleExecutorRoute } from "./executor/routes.ts";
 import type { ReferenceHistory } from "./replayer/index.ts";
 
@@ -18,6 +19,7 @@ export interface ReplayerView {
 
 export interface HttpDeps {
   replayer?: ReplayerView;
+  collector?: CollectorView;
   /** The executor (DES-826); its routes answer 503 with `executorOff` when it is not running. */
   executor?: ExecutorView | null;
   executorOff?: string;
@@ -57,6 +59,12 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
         return;
       }
       sendJson(res, 200, { chain: "unichain-sepolia", ...deps.replayer.unichainHistory(minutes) });
+      return;
+    }
+    if (req.method === "GET" && path === "/collector") {
+      // Pool snapshots, the meeting queue and the wake log (why each vault woke, which signals a cooldown ignored).
+      const c = deps.collector;
+      sendJson(res, 200, c ? { ...c.status(), queue: c.queue(), wakeLog: c.wakeLog() } : { chains: [], off: {} });
       return;
     }
     if (

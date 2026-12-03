@@ -125,3 +125,24 @@ test("replay history is 503 while the Unichain replayer is off", async () => {
     offServer.close();
   }
 });
+
+test("GET /collector serves snapshots, the queue and the wake log", async () => {
+  const withCollector = createHttpServer({
+    collector: {
+      status: () => ({ chains: [], off: { "hedera-testnet": "HEDERA_REPLAY_POOL is not set" } }),
+      queue: () => ({ running: [], waiting: [], next: [] }),
+      wakeLog: () => [],
+    },
+  });
+  await new Promise<void>((resolve) => withCollector.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = withCollector.address() as AddressInfo;
+    const res = await fetch(`http://127.0.0.1:${port}/collector`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { off: Record<string, string>; queue: unknown; wakeLog: unknown[] };
+    assert.equal(body.off["hedera-testnet"], "HEDERA_REPLAY_POOL is not set");
+    assert.deepEqual(body.wakeLog, []);
+  } finally {
+    withCollector.close();
+  }
+});

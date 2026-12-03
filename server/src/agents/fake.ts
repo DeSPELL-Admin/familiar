@@ -55,6 +55,18 @@ export const DEMO_POOL: PoolInfo = {
   base: "currency0",
 };
 
+/** Last step's absolute log return divided by the average one over the series (1 when flat or too short). */
+function hourlyMoveRatio(prices: readonly number[]): number {
+  const moves: number[] = [];
+  for (let i = 1; i < prices.length; i++) {
+    const [a, b] = [prices[i - 1], prices[i]];
+    if (a && b && a > 0 && b > 0) moves.push(Math.abs(Math.log(b / a)));
+  }
+  const usual = moves.reduce((s, m) => s + m, 0) / Math.max(1, moves.length);
+  const last = moves.at(-1);
+  return last === undefined || usual === 0 ? 1 : last / usual;
+}
+
 /** The vault's valuation and share (DES-816), shared with the executor's limit check. */
 export { vaultShareBps, vaultValuation } from "../executor/limits.ts";
 
@@ -286,6 +298,8 @@ export class FakeWorld {
       },
       volume1hRatio: usual > 0 ? (pool.bars.at(-1)?.volumeUsd ?? 0) / usual : 0,
       volatility24h: realizedVolatility(prices.slice(-25)) * Math.sqrt(24),
+      // Hourly bars only: last hour's absolute log return against the day's average one.
+      volatility1hRatio: hourlyMoveRatio(prices.slice(-25)),
     };
     return { ...body, hash: hash ?? keccak256(toHex(JSON.stringify(body))) };
   }
