@@ -15,6 +15,13 @@ remappings = [
   "@uniswap/v4-core/=node_modules/@uniswap/v4-core/",
   "@uniswap/v4-periphery/=node_modules/@uniswap/v4-periphery/",
   "solmate/=node_modules/@uniswap/v4-core/lib/solmate/",
+  # ERC-8004 registry bootstrap (DES-831) needs the full OpenZeppelin 5.0.2 (v4-core ships only part of it) and its
+  # upgradeable twin. Scoped by context so the v4 contracts keep compiling against v4-core's copy; listed before the
+  # catch-all @openzeppelin/ line because the first match wins.
+  "@openzeppelin/contracts-upgradeable/=node_modules/@openzeppelin/contracts-upgradeable/",
+  "src/erc8004/:@openzeppelin/contracts/=node_modules/@openzeppelin/contracts/",
+  "node_modules/@openzeppelin/contracts-upgradeable/:@openzeppelin/contracts/=node_modules/@openzeppelin/contracts/",
+  "@openzeppelin/contracts/=node_modules/@uniswap/v4-core/lib/openzeppelin-contracts/contracts/",
   "@openzeppelin/=node_modules/@uniswap/v4-core/lib/openzeppelin-contracts/",
 ]
 # Deploy scripts read the official PoolManager build artifact shipped in the v4-core npm package and record
@@ -22,6 +29,8 @@ remappings = [
 fs_permissions = [
   { access = "read", path = "./node_modules/@uniswap/v4-core/out" },
   { access = "read-write", path = "./deployments" },
+  # Official ERC-8004 implementation creation code (DES-831).
+  { access = "read", path = "./script/erc8004" },
 ]
 
 [fmt]
