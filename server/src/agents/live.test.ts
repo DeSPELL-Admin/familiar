@@ -6,6 +6,7 @@ import { poolIdOf } from "../replayer/v4.ts";
 import { Council } from "./council.ts";
 import { demoModel, type FakeWorld } from "./fake.ts";
 import {
+  chatHandler,
   decisionRef,
   type LivePool,
   liveActuators,
@@ -224,9 +225,14 @@ test("meeting runner: a woken vault meets at its tier ceiling and width; the sco
     log: (l) => lines.push(l),
   });
   assert.equal(await noRange(job(s.request.snapshot.poolId), s.request.snapshot), null);
+  // A vault on a chain the council is not on (no executor there) is passed over, not failed on every wake.
+  const executed = world.executed.length;
+  assert.equal(await run({ ...job(s.request.snapshot.poolId), chain: "hedera-testnet" }, s.request.snapshot), null);
+  assert.equal(world.executed.length, executed);
   assert.equal(scorer.observed.length, 1);
   assert.match(lines.join("\n"), /no pool snapshot yet, not met/);
   assert.match(lines.join("\n"), /no position yet, not met/);
+  assert.match(lines.join("\n"), /hedera-testnet .*: the council is not on for hedera-testnet, not met/);
 });
 
 test("meeting runner: with the HCS log off the decision is scored with no ref; a scorer error does not fail the meeting", async () => {
@@ -292,4 +298,37 @@ test("chat: 'lower my tier' goes from Kit's lower_tier through the live actuator
     offCouncil.handleMessage({ chain: CHAIN, vault: VAULT, text: "Lower my tier to 1.", context }),
     /the scorer is off/,
   );
+});
+
+test("chat: a meeting the chat opens ('Move now.') is scored like a woken vault's; other messages hand nothing over", async () => {
+  const s = trendMove();
+  const { world } = s;
+  const scorer = scorerFake();
+  const lines: string[] = [];
+  const ports = world.ports();
+  const act = liveActuators({
+    executor: ports.act,
+    hcs: { logDecision: ports.act.logDecision as (r: MeetingRecord) => Promise<{ ref: string }> },
+    scorer,
+    reply: async () => {},
+  });
+  const council = new Council({ ports: { ...ports, act }, model: demoModel(), now: () => world.now });
+  const chat = chatHandler({ council, scorer, log: (l) => lines.push(l) });
+  const context = { snapshot: s.request.snapshot, preset: s.request.preset, widthTicks: s.request.widthTicks };
+
+  const moved = await chat({ chain: CHAIN, vault: VAULT, text: "Move now.", context });
+  assert.ok(moved.kind === "action", moved.kind);
+  assert.equal(moved.meeting.wake, "user-request");
+  const ref = decisionRef(moved.meeting);
+  assert.ok(ref);
+  assert.deepEqual(
+    scorer.observed.map((o) => [o.meeting.id, o.ref]),
+    [[moved.meeting.id, ref]],
+  );
+  assert.match(lines.join("\n"), new RegExp(`\\(user-request\\): ${moved.meeting.id} `));
+
+  const lowered = await chat({ chain: CHAIN, vault: VAULT, text: "Lower my tier to 1.", context });
+  assert.equal(lowered.kind, "lower-tier");
+  assert.equal(scorer.observed.length, 1, "no meeting, nothing to score");
+  assert.equal(scorer.lowered.length, 1);
 });

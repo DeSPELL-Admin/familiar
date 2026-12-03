@@ -206,7 +206,7 @@ as the preset and its own range width, on these ports:
 
 | Port | From |
 |---|---|
-| `pools` | Decimals and symbols read once per pool, fee and tick spacing from the pool line; hourly bars from the collector's swap history (about a day of pool time, only swaps up to the snapshot's block) |
+| `pools` | Decimals and symbols read once per pool, fee and tick spacing from the pool line; hourly bars from the collector's swap history (about a day of pool time, only swaps up to the snapshot's block, ending when that snapshot was taken) |
 | `vaults`, `simulator` | The vault contract (`chainVaultReader`), `eth_call` of the executor's `rebalance` bytes |
 | `reference` | The replayer's price (`replayerReference`) |
 | `costs` | 600,000 gas at the node's gas price, valued at the reference (the pools' base is the gas token) |
@@ -214,7 +214,9 @@ as the preset and its own range width, on these ports:
 | `act` | The executor (moves and signature requests), `HcsLog.logDecision`, `Scorer.lowerTier` for "lower my tier", replies logged until the chat exists |
 | `meetings` | The last meeting per vault, in memory |
 
-After each meeting the runner hands the record, with the HCS ref Kit's `log_decision` got, to `scorer.observe`.
+After each meeting the runner hands the record, with the HCS ref Kit's `log_decision` got, to `scorer.observe`. A
+vault on a chain the executor does not send on is passed over (logged, not met). The owner's chat goes through
+`chat` (not `council.handleMessage`), so a meeting the chat opens ("move now") is scored too.
 
 ## Executor and agent wallets (`src/executor/`)
 

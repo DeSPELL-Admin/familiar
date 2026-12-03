@@ -820,7 +820,7 @@ test("a woken vault meets on the live council: Kit moves through the executor, l
   assert.ok(before > 0);
   const snapshot = collector.snapshot(poolId);
   assert.ok(snapshot);
-  const chat = await live.council.handleMessage({
+  const chat = await live.chat({
     chain: CHAIN,
     vault,
     text: "Lower my tier to 0.",

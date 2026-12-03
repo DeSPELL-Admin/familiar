@@ -573,7 +573,7 @@ test("collector: a swap updates the pool snapshot on the next poll, with a new h
 test("collector: the council's hourly bars end at the snapshot of that block and never use a later swap", async () => {
   const source = new FakeSource();
   const now = { t: T0 };
-  const { collector } = makeCollector(source, now);
+  const { collector, state } = makeCollector(source, now);
   // Replay at 30x: one pool hour is two wall minutes.
   source.queue.push([
     swapLog({ price: 1980, block: 80, at: T0 - 30 * MINUTE_MS }),
@@ -598,10 +598,22 @@ test("collector: the council's hourly bars end at the snapshot of that block and
   // The pool moved on; a meeting on the first snapshot still sees nothing after its block.
   const late = collector.hourly(POOL_ID, 48, first.blockNumber);
   assert.ok(late.every((b) => b.block <= first.blockNumber && Math.abs(b.price / 2050 - 1) > 1e-3));
-  assert.equal(late.at(-1)?.t, new Date(now.t).toISOString(), "past its snapshot, the bars end now");
+  assert.equal(late.at(-1)?.t, first.observedAt, "a newer snapshot does not move the end of an older one's bars");
   const fresh = collector.hourly(POOL_ID, 48, 104);
   assert.ok(Math.abs((fresh.at(-1)?.price ?? 0) / 2050 - 1) < 1e-8);
+  assert.equal(fresh.at(-1)?.t, new Date(now.t).toISOString());
+  assert.equal(collector.hourly(POOL_ID, 48, 95).at(-1)?.t, new Date(now.t).toISOString(), "no snapshot at 95: now");
   assert.throws(() => collector.hourly(OTHER_POOL, 24, 104), /not watched/);
+
+  // 511 snapshots later the last 512 blocks are remembered: 104 still is, the first one's (100) is not.
+  for (let i = 1; i <= 511; i++) {
+    now.t += 2_000;
+    state.block = 104 + i;
+    await collector.refresh(POOL_ID);
+  }
+  assert.equal(collector.snapshot(POOL_ID)?.blockNumber, 615);
+  assert.equal(collector.hourly(POOL_ID, 48, 104).at(-1)?.t, new Date(T0 + 30_000).toISOString(), "still remembered");
+  assert.equal(collector.hourly(POOL_ID, 48, first.blockNumber).at(-1)?.t, new Date(now.t).toISOString());
 });
 
 test("collector: swaps on other pools or contracts, and vaults from other factories, are ignored", async () => {

@@ -29,7 +29,7 @@ import type { MeetingJob } from "../collector/queue.ts";
 import { chainVaultReader } from "../executor/vault.ts";
 import type { BaseCurrency } from "../replayer/pool-math.ts";
 import { erc20Abi, type PoolKey, poolIdOf } from "../replayer/v4.ts";
-import { Council } from "./council.ts";
+import { type ChatRequest, type ChatResult, Council } from "./council.ts";
 import { demoModel } from "./fake.ts";
 import { type AgentModel, ClaudeModel } from "./model.ts";
 import type {
@@ -278,11 +278,37 @@ export interface MeetingRunnerOptions {
   log?: (line: string) => void;
 }
 
+type DecisionTaker = MeetingRunnerOptions["scorer"];
+
+/**
+ * Logs a meeting's outcome and hands the decision, with the HCS ref Kit got, to the scorer. A failed observe is logged,
+ * not thrown: the move was already handed to the executor.
+ */
+async function handOver(
+  meeting: MeetingRecord,
+  label: string,
+  scorer: DecisionTaker,
+  log: (line: string) => void,
+): Promise<void> {
+  const ref = decisionRef(meeting);
+  const d = meeting.decision;
+  log(
+    `[meeting] ${label}: ${meeting.id} ${d.action}${d.action === "move" ? ` ${d.candidate} -> ${d.route}` : ""}, ` +
+      `${meeting.outcome}, HCS ${ref ?? "not logged"}`,
+  );
+  if (!scorer) return;
+  try {
+    await scorer.observe(meeting, ref);
+  } catch (error) {
+    log(`[meeting] ${meeting.id}: the scorer could not take it: ${error instanceof Error ? error.message : error}`);
+  }
+}
+
 /**
  * Runs one queued vault's meeting (`CollectorService` `runMeeting`) and hands the decision, with the HCS ref Kit got,
  * to the scorer. The preset is the vault's tier ceiling and every move keeps the owner's range width, as the wake
- * check reads them. A meeting that fails rejects (the queue logs it); a failed observe is logged here, since the move
- * was already handed to the executor.
+ * check reads them. A vault on a chain without a client (the executor does not send there) does not meet. A meeting
+ * that fails rejects (the queue logs it).
  */
 export function meetingRunner(
   options: MeetingRunnerOptions,
@@ -295,7 +321,10 @@ export function meetingRunner(
       return null;
     }
     const client = options.clients[job.chain];
-    if (!client) throw new Error(`no RPC client for ${job.chain}`);
+    if (!client) {
+      log(`[meeting] ${label}: the council is not on for ${job.chain}, not met`);
+      return null;
+    }
     const view = await readVaultView(client, job.vault);
     if (!view.hasRange) {
       log(`[meeting] ${label}: no position yet, not met`);
@@ -309,20 +338,27 @@ export function meetingRunner(
       preset: isTier(view.tierCeiling) ? view.tierCeiling : 0,
       widthTicks: view.tickUpper - view.tickLower,
     });
-    const ref = decisionRef(meeting);
-    const d = meeting.decision;
-    log(
-      `[meeting] ${label}: ${meeting.id} ${d.action}${d.action === "move" ? ` ${d.candidate} -> ${d.route}` : ""}, ` +
-        `${meeting.outcome}, HCS ${ref ?? "not logged"}`,
-    );
-    if (options.scorer) {
-      try {
-        await options.scorer.observe(meeting, ref);
-      } catch (error) {
-        log(`[meeting] ${meeting.id}: the scorer could not take it: ${error instanceof Error ? error.message : error}`);
-      }
-    }
+    await handOver(meeting, label, options.scorer, log);
     return meeting;
+  };
+}
+
+/**
+ * The owner's chat (`Council.handleMessage`). A meeting the chat opens ("move now") goes to the scorer like a woken
+ * vault's, so chat-made moves are scored too.
+ */
+export function chatHandler(options: {
+  council: Pick<Council, "handleMessage">;
+  scorer: DecisionTaker;
+  log?: (line: string) => void;
+}): (request: ChatRequest) => Promise<ChatResult> {
+  const log = options.log ?? ((line: string) => console.log(line));
+  return async (request) => {
+    const result = await options.council.handleMessage(request);
+    if (result.kind === "action") {
+      await handOver(result.meeting, `${request.chain} ${request.vault} (user-request)`, options.scorer, log);
+    }
+    return result;
   };
 }
 
@@ -353,6 +389,8 @@ export interface LiveCouncil {
   meetings: MemoryMeetingStore;
   /** For `CollectorService` `runMeeting`. */
   run: (job: MeetingJob, snapshot: PoolSnapshot | null) => Promise<MeetingRecord | null>;
+  /** The owner's chat: use this, not `council.handleMessage`, so a meeting the chat opens is scored. */
+  chat: (request: ChatRequest) => Promise<ChatResult>;
   chains: ChainKey[];
 }
 
@@ -387,5 +425,6 @@ export function liveCouncil(options: LiveCouncilOptions): LiveCouncil {
   };
   const council = new Council({ ports, model: options.model, ...(options.now ? { now: options.now } : {}) });
   const run = meetingRunner({ council, clients, scorer: options.scorer, log });
-  return { council, meetings, run, chains: Object.keys(clients) as ChainKey[] };
+  const chat = chatHandler({ council, scorer: options.scorer, log });
+  return { council, meetings, run, chat, chains: Object.keys(clients) as ChainKey[] };
 }
