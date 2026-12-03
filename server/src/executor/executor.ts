@@ -892,24 +892,30 @@ export class Executor {
       if (record.status !== "pending" && record.status !== "expired")
         throw new Error(`the request is ${record.status}`);
       const client = this.client(record.chain);
-      if (this.#tierTxs.has(txHash.toLowerCase()))
-        throw new Error(`the transaction ${txHash} already answered a request`);
-      const tx = await this.#transaction(client, txHash);
-      if (!tx) throw new Error(`the chain does not show the transaction ${txHash}`);
-      if (
-        !isAddressEqual(tx.from, record.owner) ||
-        !tx.to ||
-        !isAddressEqual(tx.to, record.tierCall.to) ||
-        tx.input.toLowerCase() !== record.tierCall.data.toLowerCase()
-      ) {
-        throw new Error(`the transaction is not the owner's setTier(${record.toTier}) on this vault`);
+      const used = txHash.toLowerCase();
+      if (this.#tierTxs.has(used)) throw new Error(`the transaction ${txHash} already answered a request`);
+      // Taken before the first await, so two requests checked at the same moment cannot both take it.
+      this.#tierTxs.add(used);
+      try {
+        const tx = await this.#transaction(client, txHash);
+        if (!tx) throw new Error(`the chain does not show the transaction ${txHash}`);
+        if (
+          !isAddressEqual(tx.from, record.owner) ||
+          !tx.to ||
+          !isAddressEqual(tx.to, record.tierCall.to) ||
+          tx.input.toLowerCase() !== record.tierCall.data.toLowerCase()
+        ) {
+          throw new Error(`the transaction is not the owner's setTier(${record.toTier}) on this vault`);
+        }
+        // An older setTier to the same tier (before a later change) is not this request's answer.
+        const readAt = this.#raiseBlocks.get(record.id) ?? 0n;
+        if (tx.blockNumber !== null && tx.blockNumber <= readAt) {
+          throw new Error(`the transaction is from block ${tx.blockNumber}, before this request (block ${readAt})`);
+        }
+      } catch (error) {
+        this.#tierTxs.delete(used);
+        throw error;
       }
-      // An older setTier to the same tier (before a later change) is not this request's answer.
-      const readAt = this.#raiseBlocks.get(record.id) ?? 0n;
-      if (tx.blockNumber !== null && tx.blockNumber <= readAt) {
-        throw new Error(`the transaction is from block ${tx.blockNumber}, before this request (block ${readAt})`);
-      }
-      this.#tierTxs.add(txHash.toLowerCase());
       record.status = "sent";
       record.via = "owner";
       record.txHash = txHash;

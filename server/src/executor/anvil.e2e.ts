@@ -740,6 +740,32 @@ test("the owner raises the tier from the card: their own setTier, checked on cha
     say(
       `tier raise ${request.id}: Tier ${from} -> ${from + 1} by the owner, tx ${hash}, logged ${raiser.signatureRequest(request.id)?.logRef}`,
     );
+
+    // The owner drops back and asks again: the earlier raise's transaction does not answer the new request, neither for
+    // this executor (it already answered one) nor for one that never saw it (it is older than the request).
+    await ownerSends("setTier", [from]);
+    const retry = (await (await ask(from + 1)).json()) as SignatureRequestRecord;
+    assert.notEqual(retry.id, request.id);
+    const replay = await fetch(`${base}/signatures/${retry.id}/tier`, {
+      method: "POST",
+      body: JSON.stringify({ txHash: hash }),
+    });
+    assert.equal(replay.status, 409);
+    assert.match(((await replay.json()) as { error: string }).error, /already answered/);
+    const fresh = new Executor({ wallets, chains: link(), log: () => {} });
+    const { requestId: freshId } = await fresh.requestSignature({
+      kind: "raise-tier",
+      meetingId: null,
+      chain: CHAIN,
+      vault,
+      to: null,
+      toTier: (from + 1) as 1,
+      swap: null,
+      reasons: [],
+      revert: null,
+    });
+    await assert.rejects(fresh.confirmTier(freshId, hash), /before this request/);
+    say("tier raise replay: the earlier transaction answers no new request");
   } finally {
     server.close();
     await ownerSends("setTier", [1]);
