@@ -70,8 +70,15 @@ Turns pool swaps into snapshots and decides, with plain numbers and no LLM, when
 | `watcher.ts` | The wake loop (every `WAKE_INTERVAL_SECONDS`): reads every vault, checks it, queues meetings, keeps the wake log |
 | `index.ts` | Settings from env and `CollectorService`, which runs all of the above |
 
-Only our pools are watched: the pool in each chain's `*_REPLAY_POOL` line. Vaults come from that line's `demoVault`,
-`*_VAULTS`, and the factory's `VaultCreated` log (at most `COLLECTOR_MAX_VAULTS` of those).
+Only our pools are watched: the pool in each chain's `*_REPLAY_POOL` line. The log filters ask the node for that pool's
+`Swap` events only (topic1 = pool id), so other pools on a shared PoolManager cost nothing. `eth_getLogs` ranges are
+1,000 blocks (the public Unichain Sepolia RPC limit); a range that fails is retried on the next poll without losing the
+ranges read before it. Vaults come from that line's `demoVault`, `*_VAULTS`, and the factory's `VaultCreated` log (at
+most `COLLECTOR_MAX_VAULTS` of those). After a start the factory's older `VaultCreated` logs, back
+`COLLECTOR_VAULT_LOOKBACK_HOURS`, are scanned a few ranges per poll, so vaults created before a restart are watched again.
+
+A snapshot needs a reference price. Unichain's is the replay record's; Hedera's comes from the running replayer's Pyth
+feed for now (which source to use is still open), so with the replayer off Hedera pools wait and say why.
 
 The cooldown is the vault's own: `lastMoveAt + limit().cooldown`, read from the contract on every check; the server
 keeps none. Market signals and routine checks inside it are not acted on, and each is written once to the wake log with

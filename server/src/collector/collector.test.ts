@@ -13,11 +13,13 @@ import {
   decodeCollectorLog,
   type LogSource,
   MirrorLogSource,
+  poolSwapFilter,
   RpcLogSource,
   SWAP_TOPIC,
   swapTopics,
   VAULT_CREATED_TOPIC,
   vaultCreatedEvent,
+  vaultCreatedFilter,
 } from "./logs.ts";
 import { MeetingQueue } from "./queue.ts";
 import { buildSnapshot, canonicalJson, snapshotHash } from "./snapshot.ts";
@@ -93,7 +95,18 @@ function vaultCreatedLog(vault: Address, poolId: Hex, block: number, address: Ad
 class FakeSource implements LogSource {
   readonly label = "fake";
   queue: ChainLog[][] = [];
+  /** Calls still to come before the source reports it has caught up. */
+  behind = 0;
+  failNext = false;
+  get caughtUp(): boolean {
+    return this.behind === 0;
+  }
   async next(): Promise<ChainLog[]> {
+    if (this.failNext) {
+      this.failNext = false;
+      throw new Error("feed down");
+    }
+    if (this.behind > 0) this.behind--;
     return this.queue.shift() ?? [];
   }
 }
@@ -224,65 +237,133 @@ test("decode: Swap and VaultCreated logs", () => {
   );
 });
 
-test("RpcLogSource: one eth_getLogs per range over PoolManager and factory, oldest first, block times", async () => {
-  const calls: { address: Address[]; fromBlock: bigint; toBlock: bigint }[] = [];
-  let head = 1000n;
+type GetLogsArgs = { address: Address; topics: (Hex | Hex[] | null)[]; fromBlock: bigint; toBlock: bigint };
+
+function rpcClient(head: { n: bigint }, calls: GetLogsArgs[], fail?: (args: GetLogsArgs) => boolean) {
+  return {
+    getBlockNumber: async () => head.n,
+    getBlock: async ({ blockNumber }: { blockNumber: bigint }) => ({ timestamp: 1_800_000_000n + blockNumber }),
+    getLogs: async (args: GetLogsArgs) => {
+      calls.push(args);
+      if (fail?.(args)) throw new Error("429 too many requests");
+      if (args.address === PM && args.fromBlock <= 950n && args.toBlock >= 950n) {
+        return [
+          {
+            address: PM,
+            topics: swapTopics(POOL_ID, SENDER),
+            data: "0x",
+            blockNumber: 950n,
+            logIndex: 3,
+            transactionHash: `0x${"11".repeat(32)}`,
+          },
+        ] as never;
+      }
+      if (args.address === FACTORY && args.fromBlock <= 950n && args.toBlock >= 950n) {
+        return [
+          {
+            address: FACTORY,
+            topics: vaultCreatedLog(VAULT_B, POOL_ID, 950).topics,
+            data: "0x",
+            blockNumber: 950n,
+            logIndex: 1,
+            transactionHash: `0x${"12".repeat(32)}`,
+          },
+        ] as never;
+      }
+      return [];
+    },
+  };
+}
+
+test("RpcLogSource: per range one topic-filtered eth_getLogs per filter, merged oldest first, block times", async () => {
+  const calls: GetLogsArgs[] = [];
+  const head = { n: 1000n };
   const source = new RpcLogSource({
     label: "rpc",
-    addresses: [PM, FACTORY],
+    filters: [poolSwapFilter(PM, [POOL_ID]), vaultCreatedFilter(FACTORY)],
     lookbackBlocks: 250,
     maxRange: 100,
-    client: {
-      getBlockNumber: async () => head,
-      getBlock: async ({ blockNumber }) => ({ timestamp: 1_800_000_000n + blockNumber }),
-      getLogs: async (args) => {
-        calls.push(args);
-        if (args.fromBlock <= 950n && args.toBlock >= 950n) {
-          return [
-            {
-              address: PM,
-              topics: swapTopics(POOL_ID, SENDER),
-              data: "0x",
-              blockNumber: 950n,
-              logIndex: 3,
-              transactionHash: `0x${"11".repeat(32)}`,
-            },
-            {
-              address: PM,
-              topics: [`0x${"99".repeat(32)}`],
-              data: "0x",
-              blockNumber: 950n,
-              logIndex: 4,
-              transactionHash: `0x${"11".repeat(32)}`,
-            },
-          ] as never;
-        }
-        return [];
-      },
-    },
+    client: rpcClient(head, calls),
   });
   const first = await source.next();
   assert.deepEqual(
-    calls.map((c) => [Number(c.fromBlock), Number(c.toBlock)]),
+    calls.filter((c) => c.address === PM).map((c) => [Number(c.fromBlock), Number(c.toBlock)]),
     [
       [751, 850],
       [851, 950],
       [951, 1000],
     ],
   );
-  assert.ok(calls.every((c) => c.address.length === 2));
-  assert.equal(first.length, 1, "only Swap / VaultCreated topics");
-  assert.equal(first[0]?.timestampMs, (1_800_000_000 + 950) * 1000);
-  head = 1003n;
+  assert.deepEqual(calls[0]?.topics, [SWAP_TOPIC, [POOL_ID]], "only our pool's swaps");
+  assert.deepEqual(calls[1]?.topics, [VAULT_CREATED_TOPIC]);
+  assert.deepEqual(
+    first.map((l) => [l.address, l.logIndex]),
+    [
+      [FACTORY, 1],
+      [PM, 3],
+    ],
+    "merged in block and log order",
+  );
+  assert.equal(first[1]?.timestampMs, (1_800_000_000 + 950) * 1000);
+  assert.equal(source.caughtUp, true);
+  head.n = 1003n;
   calls.length = 0;
   await source.next();
   assert.deepEqual(
-    calls.map((c) => [Number(c.fromBlock), Number(c.toBlock)]),
+    calls.filter((c) => c.address === PM).map((c) => [Number(c.fromBlock), Number(c.toBlock)]),
     [[1001, 1003]],
   );
 });
 
-test("MirrorLogSource: topic0 Swap|VaultCreated, follows next links, filters addresses, resumes after the last log", async () => {
+test("RpcLogSource: a failed range keeps what was read before it and is retried; long backfills come in parts", async () => {
+  const calls: GetLogsArgs[] = [];
+  const head = { n: 1000n };
+  let failing = true;
+  const source = new RpcLogSource({
+    label: "rpc",
+    filters: [poolSwapFilter(PM, [POOL_ID])],
+    lookbackBlocks: 250,
+    maxRange: 100,
+    client: rpcClient(head, calls, (args) => failing && args.fromBlock === 951n),
+  });
+  const first = await source.next();
+  assert.equal(first.length, 1, "the swap at 950 is handed out although the next range failed");
+  assert.equal(source.caughtUp, false);
+  failing = false;
+  calls.length = 0;
+  await source.next();
+  assert.deepEqual(
+    calls.map((c) => [Number(c.fromBlock), Number(c.toBlock)]),
+    [[951, 1000]],
+    "resumes at the failed range",
+  );
+  assert.equal(source.caughtUp, true);
+
+  // The first range failing is an error for the caller.
+  const broken = new RpcLogSource({
+    label: "rpc",
+    filters: [poolSwapFilter(PM, [POOL_ID])],
+    lookbackBlocks: 50,
+    maxRange: 100,
+    client: rpcClient({ n: 1000n }, [], () => true),
+  });
+  await assert.rejects(broken.next(), /429/);
+
+  const parts = new RpcLogSource({
+    label: "rpc",
+    filters: [poolSwapFilter(PM, [POOL_ID])],
+    lookbackBlocks: 250,
+    maxRange: 100,
+    maxRangesPerCall: 2,
+    client: rpcClient({ n: 1000n }, []),
+  });
+  await parts.next();
+  assert.equal(parts.caughtUp, false);
+  await parts.next();
+  assert.equal(parts.caughtUp, true);
+});
+
+test("MirrorLogSource: one query per filter (topic0, topic1), follows next links, keeps the emitter, resumes after the last log", async () => {
   const urls: string[] = [];
   const now = 1_800_000_000_000;
   const log = (address: string, ts: string, index: number) => ({
@@ -299,37 +380,54 @@ test("MirrorLogSource: topic0 Swap|VaultCreated, follows next links, filters add
       logs: [log(PM, "1799999990.000000001", 0), log("0x0000000000000000000000000000000000000999", "1799999991.5", 0)],
       links: { next: "/api/v1/contracts/results/logs?page=2" },
     },
-    "page=2": { logs: [log(FACTORY.toUpperCase().replace("0X", "0x"), "1799999992.25", 1)], links: { next: null } },
+    "page=2": { logs: [log(PM.toUpperCase().replace("0X", "0x"), "1799999992.25", 1)], links: { next: null } },
+    factory: { logs: [log(FACTORY, "1799999991.0", 0)], links: { next: null } },
     again: { logs: [], links: { next: null } },
   };
   const source = new MirrorLogSource({
     baseUrl: "https://mirror.test/",
-    addresses: [PM, FACTORY],
+    filters: [poolSwapFilter(PM, [POOL_ID]), vaultCreatedFilter(FACTORY)],
     lookbackMs: 60_000,
     now: () => now,
     label: "mirror",
     fetch: (async (url: string) => {
       urls.push(url);
-      const key = url.includes("page=2") ? "page=2" : urls.length === 1 ? "first" : "again";
+      const key = url.includes("page=2")
+        ? "page=2"
+        : urls.length === 1
+          ? "first"
+          : url.includes(VAULT_CREATED_TOPIC) && urls.length === 3
+            ? "factory"
+            : "again";
       return new Response(JSON.stringify(pages[key]), { status: 200 });
     }) as typeof fetch,
   });
   const logs = await source.next();
-  assert.equal(logs.length, 2);
-  assert.equal(logs[0]?.timestampMs, 1_799_999_990_000);
+  assert.deepEqual(
+    logs.map((l) => [l.address.toLowerCase(), l.timestampMs]),
+    [
+      [PM, 1_799_999_990_000],
+      [FACTORY, 1_799_999_991_000],
+      [PM, 1_799_999_992_250],
+    ],
+    "other emitters dropped, filters merged in time order",
+  );
   const first = new URL(urls[0] ?? "");
-  assert.deepEqual(first.searchParams.getAll("topic0"), [SWAP_TOPIC, VAULT_CREATED_TOPIC]);
+  assert.deepEqual(first.searchParams.getAll("topic0"), [SWAP_TOPIC]);
+  assert.deepEqual(first.searchParams.getAll("topic1"), [POOL_ID]);
+  assert.deepEqual(new URL(urls[2] ?? "").searchParams.getAll("topic0"), [VAULT_CREATED_TOPIC]);
   assert.deepEqual(first.searchParams.getAll("timestamp"), ["gt:1799999940.000000000", "lte:1800000000.000000000"]);
   assert.equal(first.searchParams.get("order"), "asc");
+  assert.equal(source.caughtUp, true);
   await source.next();
-  assert.equal(new URL(urls[2] ?? "").searchParams.getAll("timestamp")[0], "gt:1799999992.250000000");
+  assert.equal(new URL(urls[3] ?? "").searchParams.getAll("timestamp")[0], "gt:1799999992.250000000");
 });
 
 test("MirrorLogSource: at the page cap the last timestamp is left for the next call", async () => {
   let call = 0;
   const source = new MirrorLogSource({
     baseUrl: "https://mirror.test",
-    addresses: [PM],
+    filters: [poolSwapFilter(PM, [POOL_ID])],
     lookbackMs: 60_000,
     maxPages: 1,
     now: () => 1_800_000_000_000,
@@ -365,6 +463,7 @@ test("MirrorLogSource: at the page cap the last timestamp is left for the next c
     logs.map((l) => l.blockNumber),
     [1],
   );
+  assert.equal(source.caughtUp, false);
 });
 
 // --- collector ---------------------------------------------------------------------------------------------------
@@ -469,6 +568,64 @@ test("collector: no reference price, no snapshot, and the status says why", asyn
   await collector.start([WATCH]);
   assert.equal(await collector.refresh(POOL_ID), null);
   assert.match(collector.status().pools[0]?.waiting ?? "", /no reference price/);
+});
+
+test("collector: a long backfill is read to the end before the first snapshot", async () => {
+  const source = new FakeSource();
+  const { collector } = makeCollector(source, { t: T0 });
+  source.behind = 2;
+  source.queue.push(
+    [swapLog({ price: 1990, block: 80, at: T0 - 30 * MINUTE_MS })],
+    [swapLog({ price: 1995, block: 85, at: T0 - 20 * MINUTE_MS })],
+  );
+  await collector.start([WATCH]);
+  assert.equal(collector.status().pools[0]?.swapsInHistory, 2);
+  assert.equal(collector.lastSwapBlock(POOL_ID), 85);
+});
+
+test("collector: a successful poll after a failure clears the error", async () => {
+  const source = new FakeSource();
+  const { collector } = makeCollector(source, { t: T0 });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  collector.fail("poll failed: mirror node 503");
+  assert.equal(collector.status().state, "error");
+  await collector.poll();
+  assert.equal(collector.status().state, "running");
+  assert.equal(collector.status().reason, undefined);
+});
+
+test("collector: older vaults come back from the factory scan after a restart, a part per poll", async () => {
+  const source = new FakeSource();
+  const discovery = new FakeSource();
+  const logs: string[] = [];
+  const collector = new ChainCollector({
+    chain: "unichain-sepolia",
+    poolManager: PM,
+    factory: FACTORY,
+    source,
+    discovery,
+    client: poolClient({ price: 2000, block: 100 }),
+    reference: REFERENCE,
+    timeScale: 30,
+    lookbackMs: HOUR_MS,
+    now: () => T0,
+    log: (m) => logs.push(m),
+  });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  discovery.behind = 2;
+  discovery.queue.push([vaultCreatedLog(VAULT_B, POOL_ID, 3)], [vaultCreatedLog(VAULT_C, OTHER_POOL, 4)]);
+  discovery.failNext = true;
+  await collector.poll(); // scan error: logged, live feed fine
+  assert.equal(collector.status().state, "running");
+  await collector.poll();
+  assert.deepEqual(collector.vaults(), [VAULT_B]);
+  await collector.poll();
+  assert.ok(logs.some((l) => l.startsWith("older vaults scanned")));
+  discovery.queue.push([vaultCreatedLog(VAULT_C, POOL_ID, 5)]);
+  await collector.poll();
+  assert.deepEqual(collector.vaults(), [VAULT_B], "the scan stops once caught up");
 });
 
 // --- wake check --------------------------------------------------------------------------------------------------
@@ -771,6 +928,11 @@ test("wake loop: reads vaults, logs wakes and ignored signals, queues out-of-ran
       [VAULT_B, "near-edge"],
     ],
   );
+  assert.equal(
+    loop.records().filter((r) => r.vault === VAULT_B).length,
+    1,
+    "B is already lined up for near-edge: not woken and logged again every pass",
+  );
   release();
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(started, [VAULT_A, VAULT_C]);
@@ -804,6 +966,16 @@ test("settings: pools from the deploy record lines, factory and demo vault inclu
     loadCollectorSettings({ COLLECTOR_ENABLED: "false", UNICHAIN_REPLAY_POOL: JSON.stringify(record) }).chains.length,
     0,
   );
+  // A bad tuning value or URL turns the collector (or that chain) off with the reason instead of throwing.
+  const bad = loadCollectorSettings({ REPLAY_SPEED: "fast", UNICHAIN_REPLAY_POOL: JSON.stringify(record) });
+  assert.equal(bad.chains.length, 0);
+  assert.match(bad.off["unichain-sepolia"] ?? "", /REPLAY_SPEED must be a positive number/);
+  const badUrl = loadCollectorSettings({
+    UNICHAIN_REPLAY_POOL: JSON.stringify(record),
+    UNICHAIN_SEPOLIA_RPC_URL: "not a url",
+  });
+  assert.match(badUrl.off["unichain-sepolia"] ?? "", /UNICHAIN_SEPOLIA_RPC_URL is not a URL/);
+  assert.equal(s.vaultLookbackHours, 72);
 });
 
 test("wake loop: vaults woken in one pass start in priority order, not check order", async () => {

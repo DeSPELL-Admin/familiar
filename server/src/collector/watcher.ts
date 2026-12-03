@@ -115,6 +115,9 @@ export class WakeLoop {
         snapshotHash: snapshot.hash,
       };
       if (entry.kind === "wake") {
+        // Already lined up for these reasons: the signal stays fresh until the meeting starts, so say it only once.
+        const pending = this.#o.queue.pending(collector.chain, vault);
+        if (pending && result.reasons.every((r) => pending.reasons.includes(r))) continue;
         this.#lastView.set(key, { view, snapshot, swapBlock });
         record.queued = this.#o.queue.enqueue({
           chain: collector.chain,
@@ -139,15 +142,16 @@ export class WakeLoop {
     const seen = this.#lastView.get(key);
     // The meeting reads the pool's latest snapshot, so it has seen every swap up to now.
     const collector = this.#o.chains.find((c) => c.collector.chain === job.chain)?.collector;
-    memory.lastMeeting = seen
-      ? {
-          at: now,
-          swapBlock: collector?.lastSwapBlock(job.poolId) ?? seen.swapBlock,
-          tickLower: seen.view.tickLower,
-          tickUpper: seen.view.tickUpper,
-          tier: seen.view.tier,
-        }
-      : null;
+    // A meeting the check did not call (chat, signature result) still handles the signals that are on. Without a
+    // vault reading of our own the range and tier are unknown, so the next routine check counts them as changed.
+    const last = seen?.view ?? memory.lastMeeting;
+    memory.lastMeeting = {
+      at: now,
+      swapBlock: collector?.lastSwapBlock(job.poolId) ?? seen?.swapBlock ?? 0,
+      tickLower: last?.tickLower ?? Number.NaN,
+      tickUpper: last?.tickUpper ?? Number.NaN,
+      tier: last?.tier ?? Number.NaN,
+    };
     memory.routineFrom = now;
   }
 

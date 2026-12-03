@@ -85,6 +85,12 @@ export class MeetingQueue {
     this.#pump();
   }
 
+  /** The job a vault already has lined up (waiting, or next after its running meeting), if any. */
+  pending(chain: ChainKey, vault: Hex): MeetingJob | undefined {
+    const key = keyOf(chain, vault);
+    return this.#waiting.get(key) ?? this.#next.get(key);
+  }
+
   /** Waiting jobs in the order they will start. */
   order(): MeetingJob[] {
     return [...this.#waiting.values()].sort(compareJobs);

@@ -8,7 +8,7 @@
  * hackathon allow-list is exactly them.
  */
 import type { ChainKey, Hex, PoolSnapshot, ReferencePrice } from "@familiar/shared";
-import { type Address, type Chain, createPublicClient, defineChain, http, isAddress } from "viem";
+import { type Address, type Chain, createPublicClient, defineChain, formatLog, http, isAddress, toHex } from "viem";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import { DEFAULT_SPEED, type ReplayClock } from "../replayer/clock.ts";
 import { runEvery, shortError } from "../replayer/followers.ts";
@@ -16,7 +16,15 @@ import { type PoolSpec, parsePoolSpec } from "../replayer/index.ts";
 import { erc20Abi, poolIdOf } from "../replayer/v4.ts";
 import { ChainCollector, type CollectorStatus, type ReferenceSource, type WatchedPool } from "./collector.ts";
 import { HOUR_MS } from "./history.ts";
-import { type LogSource, MirrorLogSource, RpcLogSource } from "./logs.ts";
+import {
+  type LogClient,
+  type LogFilter,
+  type LogSource,
+  MirrorLogSource,
+  poolSwapFilter,
+  RpcLogSource,
+  vaultCreatedFilter,
+} from "./logs.ts";
 import { type MeetingJob, MeetingQueue } from "./queue.ts";
 import { type WakeLogRecord, WakeLoop, type WatchedChain } from "./watcher.ts";
 
@@ -50,6 +58,8 @@ export interface CollectorSettings {
    * the deploy record's demoVault) are always watched.
    */
   maxVaults: number;
+  /** How far back, in wall hours, the factory's VaultCreated logs are scanned after a start (default 72). */
+  vaultLookbackHours: number;
 }
 
 function positive(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -89,6 +99,32 @@ function recordExtras(raw: string | undefined, name: string): { factory?: Addres
  * starts.
  */
 export function loadCollectorSettings(env: NodeJS.ProcessEnv = process.env): CollectorSettings {
+  try {
+    return readCollectorSettings(env);
+  } catch (error) {
+    // A bad tuning value turns the collector off with the reason; the rest of the server keeps running.
+    const reason = `invalid settings: ${(error as Error).message}`;
+    return {
+      chains: [],
+      off: { "unichain-sepolia": reason, "hedera-testnet": reason },
+      wakeIntervalMs: 60_000,
+      concurrency: 1,
+      lookbackPoolHours: 24,
+      maxVaults: 0,
+      vaultLookbackHours: 0,
+    };
+  }
+}
+
+function url(raw: string, name: string): string {
+  try {
+    return new URL(raw).toString();
+  } catch {
+    throw new Error(`${name} is not a URL`);
+  }
+}
+
+function readCollectorSettings(env: NodeJS.ProcessEnv): CollectorSettings {
   const settings: CollectorSettings = {
     chains: [],
     off: {},
@@ -96,6 +132,7 @@ export function loadCollectorSettings(env: NodeJS.ProcessEnv = process.env): Col
     concurrency: Math.floor(positive(env, "MEETING_CONCURRENCY", 2)),
     lookbackPoolHours: positive(env, "COLLECTOR_LOOKBACK_POOL_HOURS", 24),
     maxVaults: Math.floor(positive(env, "COLLECTOR_MAX_VAULTS", 50)),
+    vaultLookbackHours: positive(env, "COLLECTOR_VAULT_LOOKBACK_HOURS", 72),
   };
   const speed = positive(env, "REPLAY_SPEED", DEFAULT_SPEED);
   const chains = [
@@ -133,14 +170,14 @@ export function loadCollectorSettings(env: NodeJS.ProcessEnv = process.env): Col
       if (extras.demoVault) vaults.push(extras.demoVault);
       const entry: CollectorChainSettings = {
         chain: c.chain,
-        rpcUrl: c.rpcUrl ?? "",
+        rpcUrl: url(c.rpcUrl ?? "", c.chain === "unichain-sepolia" ? "UNICHAIN_SEPOLIA_RPC_URL" : "HEDERA_RPC_URL"),
         spec,
         vaults,
         pollMs: c.pollMs,
         timeScale: c.timeScale,
       };
       if (extras.factory) entry.factory = extras.factory;
-      if ("mirrorUrl" in c) entry.mirrorUrl = c.mirrorUrl;
+      if ("mirrorUrl" in c && c.mirrorUrl) entry.mirrorUrl = url(c.mirrorUrl, "HEDERA_MIRROR_NODE_URL");
       settings.chains.push(entry);
     } catch (error) {
       settings.off[c.chain] = `invalid settings: ${(error as Error).message}`;
@@ -165,6 +202,24 @@ export function replayerReference(replayer: {
         return { source: "mainnet-replay", price: point.price, at: new Date(point.sourceMinute * 1000).toISOString() };
       }
       return replayer.status().find((s) => s.chain === chain)?.reference ?? null;
+    },
+  };
+}
+
+/** Largest eth_getLogs block range: the public Unichain Sepolia RPC refuses more than 1,000. */
+const RPC_LOG_RANGE = 1000;
+
+/** eth_getLogs with raw topic filters (viem's getLogs only takes event ABIs). */
+function logClient(client: ReturnType<typeof createPublicClient>): LogClient {
+  return {
+    getBlockNumber: () => client.getBlockNumber(),
+    getBlock: ({ blockNumber }) => client.getBlock({ blockNumber }),
+    getLogs: async ({ address, topics, fromBlock, toBlock }) => {
+      const logs = await client.request({
+        method: "eth_getLogs",
+        params: [{ address, topics, fromBlock: toHex(fromBlock), toBlock: toHex(toBlock) }],
+      });
+      return (logs as Parameters<typeof formatLog>[0][]).map((log) => formatLog(log));
     },
   };
 }
@@ -228,22 +283,36 @@ export class CollectorService implements CollectorView {
       const client = this.#clients.get(c.chain);
       if (!client) continue;
       const lookbackMs = (s.lookbackPoolHours * HOUR_MS) / c.timeScale;
-      const addresses = [c.spec.poolManager, ...(c.factory ? [c.factory] : [])];
-      const source: LogSource = c.mirrorUrl
-        ? new MirrorLogSource({
-            baseUrl: c.mirrorUrl,
-            addresses,
-            lookbackMs,
-            label: `mirror ${new URL(c.mirrorUrl).host}`,
-          })
-        : new RpcLogSource({
-            client,
-            addresses,
-            // Unichain blocks are 1 s.
-            lookbackBlocks: Math.ceil(lookbackMs / 1000),
-            maxRange: 2000,
-            label: `eth_getLogs ${new URL(c.rpcUrl).host}`,
-          });
+      const vaultLookbackMs = s.vaultLookbackHours * HOUR_MS;
+      const poolId = (c.spec.poolId ?? poolIdOf(c.spec.key)).toLowerCase() as Hex;
+      const filters: LogFilter[] = [
+        poolSwapFilter(c.spec.poolManager, [poolId]),
+        ...(c.factory ? [vaultCreatedFilter(c.factory)] : []),
+      ];
+      const sourceFor = (filters: LogFilter[], lookback: number, perCall: number): LogSource =>
+        c.mirrorUrl
+          ? new MirrorLogSource({
+              baseUrl: c.mirrorUrl,
+              filters,
+              lookbackMs: lookback,
+              maxPages: perCall,
+              label: `mirror ${new URL(c.mirrorUrl).host}`,
+            })
+          : new RpcLogSource({
+              client: logClient(client),
+              filters,
+              // Unichain blocks are 1 s.
+              lookbackBlocks: Math.ceil(lookback / 1000),
+              maxRange: RPC_LOG_RANGE,
+              maxRangesPerCall: perCall,
+              label: `eth_getLogs ${new URL(c.rpcUrl).host}`,
+            });
+      const source = sourceFor(filters, lookbackMs, 50);
+      // Older vaults, a few ranges or pages per poll so the scan does not crowd the live feed.
+      const discovery =
+        c.factory && vaultLookbackMs > lookbackMs
+          ? sourceFor([vaultCreatedFilter(c.factory)], vaultLookbackMs, 5)
+          : undefined;
       const collector = new ChainCollector({
         chain: c.chain,
         poolManager: c.spec.poolManager,
@@ -251,6 +320,7 @@ export class CollectorService implements CollectorView {
         vaults: c.vaults,
         maxVaults: s.maxVaults,
         source,
+        ...(discovery ? { discovery } : {}),
         client,
         reference: this.#reference,
         timeScale: c.timeScale,

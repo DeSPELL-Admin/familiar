@@ -38,6 +38,11 @@ export interface ChainCollectorOptions {
    */
   maxVaults?: number;
   source: LogSource;
+  /**
+   * Reads the factory's older VaultCreated logs (further back than `source`'s look-back), a little per poll, so vaults
+   * created before a restart are watched again. Done once it has caught up.
+   */
+  discovery?: LogSource;
   client: ReadClient;
   reference: ReferenceSource;
   /**
@@ -87,6 +92,9 @@ export interface CollectorStatus {
   vaults: Address[];
 }
 
+/** Calls `start` makes to read a long backfill before it gives up and lets `poll` read the rest. */
+const MAX_BACKFILL_PARTS = 20;
+
 export class ChainCollector {
   readonly chain: ChainKey;
   readonly #o: ChainCollectorOptions;
@@ -95,6 +103,7 @@ export class ChainCollector {
   readonly #pools = new Map<string, PoolState>();
   readonly #vaults = new Set<string>();
   #discovered = 0;
+  #discoveryDone = false;
   #state: CollectorStatus["state"] = "starting";
   #reason: string | undefined;
   #lastSwapLagSec = new Map<string, number>();
@@ -142,8 +151,12 @@ export class ChainCollector {
       });
       this.#log(`watching pool ${key} from block ${state.blockNumber}, price ${price.toPrecision(6)}`);
     }
-    // First poll: the look-back backfill. The earliest backfilled swap's price stands in for the price at its start.
+    // The look-back backfill, read to the head (a long one comes in parts). The earliest backfilled swap's price stands
+    // in for the price at its start.
     const logs = await this.#o.source.next();
+    for (let part = 1; !this.#o.source.caughtUp && part < MAX_BACKFILL_PARTS; part++) {
+      logs.push(...(await this.#o.source.next()));
+    }
     const firstSwap = new Map<string, number>();
     for (const log of logs) {
       const event = decodeCollectorLog(log);
@@ -161,11 +174,33 @@ export class ChainCollector {
     this.#reason = undefined;
   }
 
-  /** Reads new logs and updates snapshots of pools that swapped. */
+  /** Reads new logs and updates snapshots of pools that swapped; then a part of the older vault scan, if any is left. */
   async poll(): Promise<number> {
     const logs = await this.#o.source.next();
+    this.#state = "running";
+    this.#reason = undefined;
     this.#apply(logs, { backfill: false });
+    await this.#discover();
     return logs.length;
+  }
+
+  async #discover(): Promise<void> {
+    const discovery = this.#o.discovery;
+    if (!discovery || this.#discoveryDone) return;
+    try {
+      const logs = await discovery.next();
+      this.#apply(
+        logs.filter((log) => decodeCollectorLog(log)?.kind === "vault-created"),
+        { backfill: true },
+      );
+      if (discovery.caughtUp) {
+        this.#discoveryDone = true;
+        this.#log(`older vaults scanned (${discovery.label}); watching ${this.#vaults.size} vaults`);
+      }
+    } catch (error) {
+      // Retried next poll; the live feed is unaffected.
+      this.#log(`older vault scan: ${(error as Error).message.split("\n")[0]}`);
+    }
   }
 
   fail(reason: string): void {
