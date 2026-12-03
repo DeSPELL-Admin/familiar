@@ -26,6 +26,7 @@ import {
   type LocalAccount,
   type PublicClient,
   parseEventLogs,
+  TransactionNotFoundError,
   type Transport,
 } from "viem";
 import { txUrl } from "../executor/executor.ts";
@@ -210,14 +211,27 @@ export class ReputationWriter {
     return next;
   }
 
+  /** Whether the node knows a sent transaction; throws on any error other than "not found". */
+  async #known(client: PublicClient, hash: Hex): Promise<boolean> {
+    try {
+      await client.getTransaction({ hash });
+      return true;
+    } catch (error) {
+      if (error instanceof TransactionNotFoundError) return false;
+      throw error;
+    }
+  }
+
   async #give(score: ScoreFeedback, args: ReturnType<typeof feedbackArgs>, key: string): Promise<FeedbackReceipt> {
     const link = this.#chains[score.chain];
     if (!link) throw new Error(`reputation is off on ${score.chain}`);
     const client = this.client(score.chain);
     const registry = link.registries.reputation;
     let txHash = this.#sent.get(key);
-    // Sent before but never seen landing: wait for that one while the node knows it, else send again.
-    if (txHash && (await client.getTransaction({ hash: txHash }).catch(() => null)) === null) {
+    // Sent before but never seen landing: wait for that one while the node knows it, else send again. Only the node
+    // saying it does not know the transaction counts; any other error (rate limit, gateway, timeout) keeps it and
+    // rejects, so a flaky RPC never leads to a second feedback.
+    if (txHash && !(await this.#known(client, txHash))) {
       this.#sent.delete(key);
       txHash = undefined;
     }
@@ -254,11 +268,16 @@ export class ReputationWriter {
       this.#sent.delete(key);
       throw new Error(`the feedback ${txUrl(score.chain, txHash)} reverted`);
     }
-    const [event] = parseEventLogs({ abi: [NEW_FEEDBACK_EVENT], logs: receipt.logs, eventName: "NewFeedback" });
+    this.#sent.delete(key); // on chain; #written answers any later ask
+    const [event] = parseEventLogs({
+      abi: [NEW_FEEDBACK_EVENT],
+      logs: receipt.logs.filter((log) => getAddress(log.address) === getAddress(registry)),
+      eventName: "NewFeedback",
+    });
     if (!event) throw new Error(`the feedback ${txUrl(score.chain, txHash)} emitted no NewFeedback event`);
     return {
       chain: score.chain,
-      agentId: score.agentId,
+      agentId: args[0].toString(),
       agent: score.agent,
       vault: args[4] as Hex,
       scorer: this.scorer,

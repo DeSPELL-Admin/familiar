@@ -20,6 +20,7 @@ import type { Hex } from "@familiar/shared";
 import {
   createPublicClient,
   createWalletClient,
+  custom,
   defineChain,
   encodeFunctionData,
   http,
@@ -232,4 +233,51 @@ test("a receipt not seen in time: the retry waits for the same transaction inste
     args: [BigInt(agentId), scorer.address],
   });
   assert.equal(receipt.feedbackIndex, last.toString());
+});
+
+test("an RPC error while checking a sent transaction keeps it: no second feedback, the retry waits for the first", async () => {
+  let flaky = false;
+  const transport = custom(
+    {
+      async request({ method, params }) {
+        if (flaky && method === "eth_getTransactionByHash") {
+          flaky = false;
+          throw new Error("502 Bad Gateway");
+        }
+        return rpc(method, params as unknown[]);
+      },
+    },
+    { retryCount: 0 },
+  );
+  const writer = new ReputationWriter({
+    scorer,
+    chains: { [CHAIN]: { chain: anvilChain, transport, registries } },
+    receiptTimeoutMs: 1_000,
+    log: () => {},
+  });
+  const score: ScoreFeedback = {
+    chain: CHAIN,
+    agentId,
+    agent: "lumen",
+    vault: "0x000000000000000000000000000000000000fa02",
+    value: "7",
+    decimals: 0,
+    record: { topicId: "0.0.11718992", sequenceNumber: 65 },
+    snapshotHash: `0x${"cd".repeat(32)}`,
+  };
+  const before = await client.getTransactionCount({ address: scorer.address });
+  await rpc("evm_setAutomine", [false]);
+  try {
+    await assert.rejects(writer.give(score), /Timed out|timeout/i);
+    flaky = true;
+    await assert.rejects(writer.give(score), /502 Bad Gateway/);
+    const pending = await client.getTransactionCount({ address: scorer.address, blockTag: "pending" });
+    assert.equal(pending, before + 1, "the RPC error sent nothing new");
+  } finally {
+    await rpc("evm_setAutomine", [true]);
+  }
+  await rpc("evm_mine", []);
+  const receipt = await writer.give(score);
+  assert.equal(await client.getTransactionCount({ address: scorer.address }), before + 1, "one transaction in all");
+  assert.equal(receipt.vault, "0x000000000000000000000000000000000000fA02");
 });

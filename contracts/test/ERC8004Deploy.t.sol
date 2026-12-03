@@ -18,6 +18,10 @@ contract ERC8004Harness is ERC8004Steps {
     function load() external view returns (Registries memory) {
         return _loadERC8004();
     }
+
+    function path() external view returns (string memory) {
+        return _erc8004Path();
+    }
 }
 
 interface IIdentity {
@@ -165,6 +169,7 @@ contract ERC8004DeployTest is Test {
         again = steps.deploy(again);
         assertEq(again.identity, first.identity, "recorded pair kept");
         assertEq(again.reputation, first.reputation);
+        vm.removeFile(steps.path());
     }
 
     function test_usesTheOfficialRegistriesWhenTheyWork() public {
