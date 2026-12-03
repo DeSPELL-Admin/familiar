@@ -53,3 +53,65 @@ acceptable here: it is test tokens and the vaults' own positions are unaffected.
 amount again around the current price when it falls under half, so removed (or out-of-range) background liquidity comes
 back within one step. Refills are at least 10 minutes apart and at most 3 per run; past that the replayer pauses with
 the reason, so someone removing the position on repeat cannot pull the wallet's tokens out one refill at a time. A product would hold it through PositionManager or its own contract.
+
+## Agent council (`src/agents/`)
+
+Three agents meet when a vault is woken: **Lumen** (analysis) proposes ranges, **Nyx** (risk) checks them, **Kit**
+(decision) picks one and acts. Every number in a meeting comes from a tool; the model (Claude) only reads, objects and
+chooses, and its sentences cite numbers as `{F3}` placeholders that are filled from tool results. A sentence with a raw
+number or an unknown placeholder is rejected, retried once, then replaced by a sentence written in code.
+
+```sh
+pnpm --filter @familiar/server council:demo [out-dir]   # scripted model, fake chain; writes one HTML page per scenario
+```
+
+| File | What it holds |
+|---|---|
+| `council.ts` | `Council.meet()` (one meeting → one decision), `Council.handleMessage()` (chat routing), shared analysis cache |
+| `tools.ts` | The 15 tools; each runs through an agent's `Hand`, which refuses tools outside that agent's set and records every call |
+| `math.ts` | Position math, LVR, exit time, backtest and the move score |
+| `facts.ts` | Fact book (`A#` analysis, `F#` meeting, `Q#` chat), placeholder checks and rendering |
+| `revert.ts` | Decodes `eth_call` revert data (FamiliarLimits errors, v4 `WrappedError`) into the sentence on the signature card |
+| `simulate.ts` | `simulate_move` against a real chain: the same move transaction, sent with `eth_call` from the agent wallet |
+| `chat.ts` | Routes a chat line: question (Kit answers), act now (opens a meeting), lower / raise tier |
+| `model.ts`, `prompts.ts` | Claude client (structured JSON output), a scripted model for tests, system prompts and output schemas |
+| `ports.ts` | What the council needs from other parts (collector, replayer, vault reader, executor, HCS, store) |
+| `fake.ts`, `scenarios.ts`, `demo.ts`, `render.ts` | Fake chain and scripted answers for tests and the demo, plus an HTML view of a meeting |
+
+Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
+
+| Agent | Tools | Kind |
+|---|---|---|
+| Lumen | `pool_state`, `price_history`, `market_stats`, `backtest_range`, `move_economics` | read |
+| Nyx | `reference_price`, `track_record`, `check_limits` | read |
+| Nyx | `quote_slippage`, `simulate_move` | simulate (`eth_call`, no state change) |
+| Kit | `execute_move`, `request_signature`, `log_decision`, `lower_tier`, `reply` | act |
+
+### How a meeting decides
+
+1. **Analysis, once per pool and snapshot.** Lumen reads the pool, 7 days of hourly prices and the market stats, and
+   proposes range centers (spot, 24 h TWAP, reference). Vaults on the same pool and snapshot share this analysis.
+2. **Candidates.** Hold, plus one range per proposed center at the vault's width (preset or user width; the width is
+   kept when moving).
+3. **Score per candidate** over the scoring horizon H (24 pool hours):
+   `score = expected fees − expected LVR − move cost`, where fees = volume/h × fee rate × (our L / active L) × in-range
+   ratio × H, LVR = σ²/4 × L√P × in-range ratio × H, and move cost = gas + swap fee + slippage of the rebalancing swap (hold costs 0).
+   The in-range ratio comes from a rolling backtest over the price history.
+4. **Nyx's gates.** A failed gate either forces **hold** or sends the move to the owner's **signature**:
+
+   | Gate | Fails when | Effect |
+   |---|---|---|
+   | `reference-deviation` | pool price is more than 2% from the reference (possible manipulation) | hold |
+   | `reference-missing` | no reference, or the Pyth price is older than 60 s | signature |
+   | `cooldown` | the vault moved within its tier's cooldown | hold |
+   | `economics` | gain over hold ≤ threshold, threshold = max(2 × move cost, 0.1% of vault value) | hold (that candidate) |
+   | `limits` | the move breaks the tier's share or width limit (FamiliarLimits order) | signature |
+   | `simulation` | the same move reverts in `eth_call`; the decoded revert is shown verbatim on the signature card | signature |
+
+   Being out of range is not a reason to move on its own: with no candidate clearing the threshold, the vault holds.
+5. **Kit chooses** among the moves within one threshold of the best gain (and hold, when Nyx objects and the best gain
+   is under twice the threshold). A choice outside that list is replaced by the first option.
+6. **Kit acts.** The meeting is logged (to HCS through `log_decision`, without the chat text), then Kit either executes
+   (the move is within limits and simulated cleanly) or files a signature request with the reasons.
+
+Chat: only Kit answers questions, from the latest meeting's facts. "Move now" / "지금 옮겨" opens a meeting.

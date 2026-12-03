@@ -65,14 +65,17 @@ test("revert data is found inside a viem eth_call error", async () => {
   const inner = encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "TierShareExceeded", args: [3120n, 1000n] });
   const data = wrapped(inner);
   const client = createPublicClient({
-    transport: custom({
-      async request({ method }) {
-        if (method === "eth_call") {
-          throw Object.assign(new Error("execution reverted"), { code: 3, data });
-        }
-        throw new Error(`unexpected ${method}`);
+    transport: custom(
+      {
+        async request({ method }) {
+          if (method === "eth_call") {
+            throw Object.assign(new Error("execution reverted"), { code: 3, data });
+          }
+          throw new Error(`unexpected ${method}`);
+        },
       },
-    }),
+      { retryCount: 0 },
+    ),
   });
   const error = await client.call({ to: "0x0000000000000000000000000000000000000001", data: "0x" }).then(
     () => null,

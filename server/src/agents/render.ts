@@ -130,6 +130,8 @@ td{padding:7px 6px;border-bottom:1px solid var(--line);vertical-align:top}tr.cho
 .gates{list-style:none;margin:0;padding:0}.gates li{padding:6px 0;border-bottom:1px solid var(--line)}.gates li.ok b{color:var(--kit)}.gates li.bad b{color:var(--nyx)}.gates li div{color:#3a3a3c}
 dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:0}dt{color:var(--mute)}dd{margin:0}
 .calls td.lumen{color:var(--lumen)}.calls td.nyx{color:var(--nyx)}.calls td.kit{color:var(--kit)}.calls tr.bad td{color:var(--nyx)}
+.cands td{padding:8px 5px}.cands .v{display:inline-flex;flex-direction:column;line-height:1.25;padding:2px 5px}.cands .v i{margin:0}
+.cands .sub .v{display:inline;padding:0 3px}.cands .sub .v i{display:none}
 .fb{color:var(--warn);font-size:12px}code{font-family:ui-monospace,Menlo,monospace;font-size:12px}
 .index{list-style:none;padding:0;margin:0}.index li{padding:10px 0;border-bottom:1px solid var(--line)}.index a{font-weight:600;color:var(--lumen)}
 `;
