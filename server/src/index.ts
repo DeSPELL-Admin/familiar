@@ -1,4 +1,6 @@
 import { loadConfig } from "./config.ts";
+import { loadExecutorSettings } from "./executor/config.ts";
+import { Executor } from "./executor/executor.ts";
 import { createHttpServer } from "./http.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
 
@@ -8,7 +10,18 @@ replayer.start();
 for (const status of replayer.status()) {
   if (status.state === "off") console.log(`[replayer:${status.chain}] off: ${status.reason}`);
 }
-const server = createHttpServer({ replayer });
+const executorSettings = loadExecutorSettings();
+const executor =
+  executorSettings.state === "on"
+    ? new Executor({ wallets: executorSettings.wallets, chains: executorSettings.chains })
+    : null;
+if (executorSettings.state === "off") console.log(`[executor] off: ${executorSettings.reason}`);
+else for (const off of executorSettings.off) console.log(`[executor:${off.chain}] off: ${off.reason}`);
+const server = createHttpServer({
+  replayer,
+  executor,
+  executorOff: executorSettings.state === "off" ? executorSettings.reason : "",
+});
 
 server.listen(config.port, config.host, () => {
   console.log(`familiar-server listening on http://${config.host}:${config.port}`);

@@ -11,6 +11,8 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -32,8 +34,9 @@ import { english, generateMnemonic, generatePrivateKey, privateKeyToAccount } fr
 import type { MoveIntent } from "../agents/ports.ts";
 import { FAMILIAR_ERRORS } from "../agents/revert.ts";
 import { chainSimulator } from "../agents/simulate.ts";
+import { createHttpServer } from "../http.ts";
 import { AGENT_WINDOW, buildMoveRequest, judgeMove } from "./encode.ts";
-import { Executor, type SignatureRequestRecord } from "./executor.ts";
+import { type AgentStatus, Executor, type SignatureRequestRecord } from "./executor.ts";
 import { IDENTITY_ABI } from "./identity.ts";
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
 import { AgentWallets } from "./wallets.ts";
@@ -67,6 +70,9 @@ let vault: Hex;
 let factory: Hex;
 let registry: Hex;
 let executor: Executor;
+/** The server's HTTP routes over the same executor, as the web calls them. */
+let http_: Server;
+let api = "";
 
 const ownerWallet = () => createWalletClient({ account: owner, chain: anvilChain, transport: http(RPC) });
 const link = () => ({ [CHAIN]: { chain: anvilChain, transport: http(RPC), factory, identityRegistry: registry } });
@@ -135,10 +141,14 @@ before(async () => {
   registry = (await client.waitForTransactionReceipt({ hash: deploy })).contractAddress as Hex;
 
   executor = new Executor({ wallets, chains: link(), log: (line) => say(`[executor] ${line}`) });
+  http_ = createHttpServer({ executor });
+  await new Promise<void>((resolve) => http_.listen(0, "127.0.0.1", resolve));
+  api = `http://127.0.0.1:${(http_.address() as AddressInfo).port}`;
   say(`vault ${vault} (factory ${factory}) owner ${owner.address} agent wallet ${agent}`);
 });
 
 after(() => {
+  http_?.close();
   anvil?.kill();
   rmSync(RECORD, { force: true });
 });
@@ -327,9 +337,22 @@ test("over the limit, the owner signs the exact move and the agent wallet sends 
   say(
     `signature request ${requestId}: Rebalance ${typed.message.fromLower}..${typed.message.fromUpper} -> ${typed.message.tickLower}..${typed.message.tickUpper}, amountIn ${typed.message.amountIn}, nonce ${typed.message.nonce}, deadline ${request?.deadline}, digest ${request?.move?.digest} (= vault.rebalanceDigest)`,
   );
+  // The web reads the request and posts the owner's signature back.
+  const listed = (await (await fetch(`${api}/signatures?chain=${CHAIN}&vault=${vault}`)).json()) as {
+    requests: SignatureRequestRecord[];
+  };
+  assert.equal(listed.requests[0]?.id, requestId);
+  const shown = (await (await fetch(`${api}/signatures/${requestId}`)).json()) as SignatureRequestRecord;
+  assert.deepEqual(shown.move?.typedData, JSON.parse(JSON.stringify(typed)));
   const signature = await signApproval(typed);
-  await assert.rejects(executor.submitSignature(requestId, `0x${"11".repeat(65)}`), /not the vault owner's/);
-  const sent = await executor.submitSignature(requestId, signature);
+  const post = (body: unknown) =>
+    fetch(`${api}/signatures/${requestId}`, { method: "POST", body: JSON.stringify(body) });
+  const forged = await post({ signature: `0x${"11".repeat(65)}` });
+  assert.equal(forged.status, 409);
+  assert.match(((await forged.json()) as { error: string }).error, /not the vault owner's/);
+  const answer = await post({ signature });
+  assert.equal(answer.status, 200);
+  const sent = (await answer.json()) as SignatureRequestRecord;
   assert.equal(sent.status, "sent");
   const receipt = await client.waitForTransactionReceipt({ hash: sent.txHash as Hex });
   assert.equal(receipt.status, "success");
@@ -340,7 +363,9 @@ test("over the limit, the owner signs the exact move and the agent wallet sends 
   say(
     `signed move sent by the agent wallet: tx ${sent.txHash}, mover Signature, share ${event?.args.swapValue}/${event?.args.vaultValue}`,
   );
-  await assert.rejects(executor.submitSignature(requestId, signature), /the request is (sent|confirmed)/);
+  const twice = await post({ signature });
+  assert.equal(twice.status, 409);
+  assert.match(((await twice.json()) as { error: string }).error, /the request is (sent|confirmed)/);
 });
 
 test("an approval the vault moved past is superseded, and an expired one is refused", async () => {
@@ -432,6 +457,15 @@ test("the agent wallet registers itself as the agent's ERC-8004 identity, once",
   assert.equal(again.txHash, null);
   assert.equal(await agentNonce(), nonce, "not registered twice");
   say(`ERC-8004: agent wallet ${agent} registered as agent ${identity.agentId}, tx ${identity.txHash}`);
+  // The vault page reads the agent wallet: its gas and identity on the chain.
+  const shown = (await (await fetch(`${api}/agents/${owner.address}`)).json()) as AgentStatus;
+  assert.equal(shown.agent, agent);
+  const here = shown.chains[0];
+  assert.ok(here && "balance" in here);
+  assert.equal(here.registered, true);
+  assert.equal(here.agentId, "0");
+  assert.ok(BigInt(here.balance) > 0n);
+  say(`GET /agents/${owner.address}: agent ${shown.agent}, ${here.balanceText}, ERC-8004 agent ${here.agentId}`);
   // Registration comes with a vault: an address without one gets nothing.
   const stranger = privateKeyToAccount(generatePrivateKey()).address;
   await assert.rejects(executor.registerIdentity(CHAIN, stranger), /has no Familiar vault yet/);

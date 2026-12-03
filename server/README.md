@@ -18,7 +18,7 @@ rather than reaching into each other.
 | `src/replayer/` | Price replayer (Unichain mainnet replay, Hedera Pyth). See below | T5 |
 | `src/collector/` | Swap log subscription per chain, pool snapshots, wake checks, queue | T6 |
 | `src/agents/` | Agent council: analysis, risk, decision (Claude) | T7 |
-| `src/executor/` | Permission check, per-user agent wallets | T8 |
+| `src/executor/` | Permission check, executor, per-user agent wallets. See below | T8 |
 | `src/hcs/` | HCS decision and ledger topic | T9 |
 | `src/scorer/` | Scoring against "hold" and the Tier ladder | T10 |
 
@@ -159,3 +159,61 @@ a failed `preview_move` leaves the swap as planned and the simulation decides.
 
 Prices: the pool price is token1 per token0; the replayer's reference is quote per base (`ReferencePrice`), so a pool
 with the dollar token as currency0 compares 1 / pool price with the reference. USD values use the quote token.
+
+## Executor and agent wallets (`src/executor/`)
+
+The only part of the server that holds keys and sends vault transactions. It is off unless `AGENT_WALLET_MNEMONIC` is
+set, and a chain is off unless its `*_VAULT_FACTORY` is set (names in `.env.example`).
+
+```sh
+pnpm --filter @familiar/server test:anvil     # the executor against the real contracts on anvil (needs anvil, forge)
+pnpm --filter @familiar/server executor:demo status|move|sign <chain> <vault>   # one step on a testnet vault
+pnpm --filter @familiar/server executor:demo register <chain> <owner>
+```
+
+**Agent wallets.** One BIP-39 mnemonic derives every owner's agent wallet at `m/44'/60'/0'/0/<n>`, where `n` is the
+first 31 bits of HMAC-SHA256(a key derived from the seed, owner address). The wallet is the same on both chains (one
+secp256k1 key), survives restarts and server moves, and needs no backup beyond the mnemonic. Nobody can compute `n`
+without the seed, so nobody can pick an address that lands on another owner's wallet; two owners share one by chance
+with probability about users² / 2³² (one in ten thousand at a thousand users). The wallet is:
+
+- the vault's `agent` (in-limit moves) and the sender of owner-signed moves (`rebalanceWithSignature`);
+- the agent's ERC-8004 identity: it calls `register(agentURI)` on each chain's Identity registry itself;
+- gas only. The owner sends it gas from MetaMask when creating the vault (the web shows its address and balance from
+  `GET /agents/:owner`); the server has no funding key.
+
+Only the executor holds `AgentWallets`. The council and its model see addresses and the executor's answers, never a key;
+the wallets object prints as `[AgentWallets]` and errors never echo the mnemonic. Create the mnemonic with
+`node server/src/executor/new-seed.ts <file>`: it writes `AGENT_WALLET_MNEMONIC=…` to a new file (mode 600, never
+overwrites) and prints nothing of it. Losing it loses every agent wallet; replacing it means `setAgent` on every vault.
+
+**An in-limit move** (council route `execute`): Kit hands over the `rebalance` bytes Nyx simulated. The executor checks
+that the bytes are the decision's move, that the vault was made by the chain's factory (`isVault`: a contract posing as
+a vault could otherwise make another owner's agent wallet pay gas) and that its agent is the owner's agent wallet. It
+reads the vault at the newest block, runs the limit check itself (`limits.ts`, an integer port of `FamiliarLimits`:
+tier from the contract, share = swap value ÷ vault value at the pool price, swap rounded up and vault down) and asks
+the vault (`previewRebalance`) at the same block; both must pass and agree. It then simulates, checks the wallet can pay
+the gas, checks the reference deadline once more and sends. Any doubt refuses, and a refusal means nothing was sent.
+A move over the limits is refused with the vault's reason and the council takes it to the owner's signature. Each
+meeting is handed over at most once; a send whose answer was lost counts as sent (a second move is worse).
+
+**A move over the limits** (route `signature`): the executor builds the exact `MoveRequest` (a wider price window than
+the agent's: ±min(width, 200) ticks) with the vault's current nonce and a 15-minute deadline (from the later of server
+and block time), checks its EIP-712 digest equals the vault's `rebalanceDigest`, and stores the request. The owner signs
+the typed data with `eth_signTypedData_v4`; the agent wallet sends `rebalanceWithSignature`. A request the vault moved
+past (nonce or range changed) is `superseded`; one past its deadline is `expired`.
+
+Price window and `minAmountOut` (`encode.ts`): half window = min(100, max(tick spacing, width / 2)) ticks around the
+pool price; `minAmountOut` = the input at the window's worst price, less the pool fee and 1%.
+
+| Route | |
+|---|---|
+| `GET /agents/:owner` | agent wallet address, gas balance and ERC-8004 registration per chain |
+| `POST /agents/:owner/identity` | `{"chain"?}`: registers the agent wallet (every chain when left out); only for an owner with a vault |
+| `GET /signatures?chain&vault`, `GET /signatures/:id` | signature requests with the typed data to sign |
+| `POST /signatures/:id` | `{"signature"}`: the agent wallet sends the signed move |
+| `GET /executions?chain&vault` | hand-offs, the executor's and the vault's checks, transaction links |
+
+The routes send no CORS headers yet; the web calls them through its own server or adds them (DES-827, DES-829).
+Records live in memory: a restart forgets them, and the vault's nonce, cooldown and deadlines keep a forgotten
+hand-off or approval from turning into a second move.

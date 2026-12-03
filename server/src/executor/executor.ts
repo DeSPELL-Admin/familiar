@@ -149,6 +149,26 @@ export interface SignatureRequestRecord {
   explorerUrl: string | null;
 }
 
+/** An owner's agent wallet on each chain: the gas it holds and its ERC-8004 identity. */
+export interface AgentStatus {
+  owner: Hex;
+  agent: Hex;
+  chains: (
+    | {
+        chain: ChainKey;
+        /** Native balance in wei (Hedera: weibar, 18 decimals like ETH). */
+        balance: string;
+        balanceText: string;
+        registry: Hex | null;
+        /** Whether the wallet holds an identity in the registry (null without a registry). */
+        registered: boolean | null;
+        /** The identity's agent id, when this server registered or looked it up. */
+        agentId: string | null;
+      }
+    | { chain: ChainKey; error: string }
+  )[];
+}
+
 /** A refusal: nothing was sent. */
 class Refusal extends Error {
   readonly reason: "expired" | "limit" | "other";
@@ -203,6 +223,41 @@ export class Executor {
   /** The agent wallet of a vault owner (same address on every chain). */
   agentOf(owner: Hex): AgentWallet {
     return this.#wallets.of(owner);
+  }
+
+  /** The owner's agent wallet, its gas and its identity on each chain (for the vault page). */
+  async agentStatus(owner: Hex): Promise<AgentStatus> {
+    const agent = this.#wallets.of(owner);
+    const chains = await Promise.all(
+      this.chains().map(async (chain): Promise<AgentStatus["chains"][number]> => {
+        try {
+          const client = this.client(chain);
+          const registry = this.#chains[chain]?.identityRegistry ?? null;
+          const [balance, held] = await Promise.all([
+            client.getBalance({ address: agent.address }),
+            registry
+              ? (client.readContract({
+                  address: registry,
+                  abi: IDENTITY_ABI,
+                  functionName: "balanceOf",
+                  args: [agent.address],
+                }) as Promise<bigint>)
+              : Promise.resolve(null),
+          ]);
+          return {
+            chain,
+            balance: balance.toString(),
+            balanceText: `${formatEther(balance)} ${CHAINS[chain].nativeSymbol}`,
+            registry,
+            registered: held === null ? null : held > 0n,
+            agentId: this.#identities.get(`${chain}:${agent.address.toLowerCase()}`)?.agentId ?? null,
+          };
+        } catch (error) {
+          return { chain, error: errorText(error) };
+        }
+      }),
+    );
+    return { owner: agent.owner, agent: agent.address, chains };
   }
 
   client(chain: ChainKey): PublicClient {
@@ -769,7 +824,8 @@ function typedMessageToRequest(m: ReturnType<typeof typedDataJson>["message"]): 
   };
 }
 
-function errorText(error: unknown): string {
+/** The first line of an error's short message: never the RPC URL or request body viem puts in the full message. */
+export function errorText(error: unknown): string {
   const text =
     error instanceof Error ? ((error as { shortMessage?: string }).shortMessage ?? error.message) : String(error);
   return text.split("\n")[0] ?? "unknown error";
