@@ -263,9 +263,18 @@ pool price; `minAmountOut` = the input at the window's worst price, less the poo
 | `POST /agents/:owner/identity` | `{"chain"?}`: registers the agent wallet (every chain when left out); only for an owner with a vault |
 | `GET /signatures?chain&vault`, `GET /signatures/:id` | signature requests with the typed data to sign |
 | `POST /signatures/:id` | `{"signature"}`: the agent wallet sends the signed move |
+| `POST /signatures/:id/reject` | the owner says no: the request ends `rejected`, nothing is sent |
+| `GET /signatures/:id/fit` | "Shrink to fit": the largest move the same way the agent may make alone (nothing sent) |
+| `POST /signatures/:id/fit` | `{"to":{"tickLower","tickUpper"}}`: the agent sends that move as its own (`execute`, the tier's limits) |
 | `GET /executions?chain&vault` | hand-offs, the executor's and the vault's checks, transaction links |
 
 The routes send no CORS headers yet; the web calls them through its own server or adds them (DES-827, DES-829).
+
+Known limitations (testnet, DES-829): the routes do not check who is asking. `GET /signatures?chain&vault` lists a
+vault's requests, ids included, to anyone; with an id, anyone can reject a request or take its shrunk move. Neither
+moves money outside the tier's limits: a shrunk move is one the agent may make alone, and a rejection only passes the
+chance up. Ids are random (`sig_` and a UUID), and a move over the limits or a tier raise still needs the owner's own
+signature or `setTier` transaction.
 Records live in memory: a restart forgets them, and the vault's nonce, cooldown and deadlines keep a forgotten
 hand-off or approval from turning into a second move.
 
