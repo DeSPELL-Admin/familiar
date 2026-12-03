@@ -427,10 +427,29 @@ export function demoAnswer(request: ModelRequest): unknown {
     }
     case "decision": {
       const choice = request.options?.[0] ?? "hold";
+      const failed = failedGates(prompt);
       if (choice === "hold") {
-        return { choice, statement: "Holding the range: the checks above rule out a move this time." };
+        if (failed.some((g) => g.id === "reference-deviation")) {
+          return {
+            choice,
+            statement: `Holding: the pool is ${ref(f("pool price vs reference"))} off the reference, so a move now would follow a pushed price.`,
+          };
+        }
+        if (failed.some((g) => g.id === "cooldown")) {
+          return {
+            choice,
+            statement: `Holding until the contract cooldown ends, ${ref(f("cooldown left"))} from now.`,
+          };
+        }
+        const gains = facts.filter((x) => x.label.endsWith(": gain over hold") && !x.label.startsWith("hold"));
+        const best = gains.sort((a, b) => b.value - a.value)[0];
+        const id = best?.label.split(":")[0] ?? "spot";
+        return {
+          choice,
+          statement: `Holding: the best move gains ${ref(best)} over holding, under the ${ref(f(`${id}: move threshold`))} threshold, even though the price has left the range.`,
+        };
       }
-      const signing = failedGates(prompt).some(
+      const signing = failed.some(
         (g) =>
           (g.id === "limits" || g.id === "simulation" || g.id === "reference-missing") &&
           (g.candidate === choice || g.candidate === null),
@@ -438,16 +457,19 @@ export function demoAnswer(request: ModelRequest): unknown {
       return {
         choice,
         statement: signing
-          ? `Re-centering on ${choice} gains ${ref(f(`${choice}: gain over hold`))} over holding, well above the ${ref(f(`${choice}: move threshold`))} threshold, but it is outside what the agents may do alone, so I am asking you to sign.`
+          ? `Re-centering on ${choice} gains ${ref(f(`${choice}: gain over hold`))} over holding, above the ${ref(f(`${choice}: move threshold`))} threshold, but it is outside what the agents may do alone, so I am asking you to sign.`
           : `Re-centering on ${choice}: it gains ${ref(f(`${choice}: gain over hold`))} over holding against a ${ref(f(`${choice}: move threshold`))} threshold, with ${ref(f(`${choice}: in-range ratio`))} expected time in range.`,
       };
     }
     case "answer": {
-      const gain = facts.find((x) => x.label.endsWith(": gain over hold") && !x.label.startsWith("hold"));
+      const moved = /: move to ([a-z]+)/.exec(prompt)?.[1];
+      const gain = moved
+        ? f(`${moved}: gain over hold`)
+        : facts.find((x) => x.label.endsWith(": gain over hold") && !x.label.startsWith("hold"));
       const threshold = gain ? f(gain.label.replace("gain over hold", "move threshold")) : undefined;
       return {
         reply: gain
-          ? `In the last meeting the best move gained ${ref(gain)} over holding, against a ${ref(threshold)} threshold.`
+          ? `In the last meeting the chosen range gained ${ref(gain)} over holding, against a ${ref(threshold)} threshold.`
           : `The last meeting found the pool at ${ref(f("pool price"))} and held.`,
       };
     }

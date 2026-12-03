@@ -478,7 +478,8 @@ export class Council {
     };
 
     // Kit acts: log first, then send or ask. A failed side effect stays in the record (the tool call has ok: false).
-    await logDecision(kit, ports, meeting).catch(() => null);
+    // The HCS log is public and permanent: the owner's chat text stays in the private meeting store only.
+    await logDecision(kit, ports, { ...meeting, userMessage: null }).catch(() => null);
     if (action === "move") {
       const intent = { chain, vault: vaultAddress, from: vault.agent, to: chosen.range };
       if (route === "execute") {

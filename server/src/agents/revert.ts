@@ -76,12 +76,26 @@ export function explainError(name: string, args: readonly unknown[]): string {
     case "TickMisaligned":
       return `Invalid range: tick ${a[0]} is not on the tick spacing ${a[1]}`;
     case "Error":
-      return String(args[0]);
+      return `contract message "${untrustedText(String(args[0]))}"`;
     case "Panic":
       return `Contract panic (code ${a[0]})`;
     default:
       return `The contract reverted with ${name}`;
   }
+}
+
+/**
+ * `Error(string)` text is whatever the reverting contract chose to say (a token or another hook can say anything), and
+ * it lands on the signature card. Keep it short, one line and free of links, and show it quoted as the contract's words.
+ */
+function untrustedText(text: string): string {
+  const clean = text
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/\b(?:https?:\/\/|www\.)\S+/gi, "[link removed]")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clean.length > 120 ? `${clean.slice(0, 119)}…` : clean;
 }
 
 const ORIGIN_PREFIX: Record<DecodedRevert["origin"], string> = {

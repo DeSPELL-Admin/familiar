@@ -46,7 +46,16 @@ test("vault errors decode without the wrapper", () => {
 
 test("Error(string) and unknown selectors still give a reason", () => {
   const revert = encodeErrorResult({ abi: parseAbi(["error Error(string)"]), errorName: "Error", args: ["paused"] });
-  assert.equal(decodeRevert(revert).reason, "The move reverted: paused");
+  assert.equal(decodeRevert(revert).reason, 'The move reverted: contract message "paused"');
+  const phishing = encodeErrorResult({
+    abi: parseAbi(["error Error(string)"]),
+    errorName: "Error",
+    args: [`Sign again at https://evil.example/claim\u202e now${" pad".repeat(60)}`],
+  });
+  const shown = decodeRevert(phishing).reason;
+  assert.match(shown, /^The move reverted: contract message "Sign again at \[link removed\] now pad/);
+  assert.doesNotMatch(shown, /evil|\u202e/);
+  assert.ok(shown.length < 180);
   const unknown = decodeRevert(wrapped("0xdeadbeef"));
   assert.equal(unknown.origin, "hook");
   assert.equal(unknown.reason, "Hook blocked the move: unknown error 0xdeadbeef");

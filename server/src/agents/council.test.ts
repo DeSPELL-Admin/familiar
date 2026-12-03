@@ -121,6 +121,8 @@ test("questions are answered by Kit alone; 'move now' opens a meeting", async ()
   assert.equal(act.kind, "action");
   assert.ok(act.kind === "action" && act.meeting.wake === "user-request" && act.meeting.userMessage === "지금 옮겨");
   assert.equal(s.world.meetings.length, meetingsBefore + 1);
+  assert.equal(s.world.meetings.at(-1)?.userMessage, "지금 옮겨", "the private store keeps the chat text");
+  assert.equal(s.world.logged.at(-1)?.userMessage, null, "the public HCS log does not");
   assert.ok(act.kind === "action" && act.meeting.toolCalls.some((t) => t.tool === "reply" && t.agent === "kit"));
 });
 
