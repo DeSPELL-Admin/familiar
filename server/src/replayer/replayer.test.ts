@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { test } from "node:test";
-import type { Hex } from "viem";
+import { createPublicClient, createWalletClient, custom, defineChain, type Hex, toFunctionSelector } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
 import { PoolDriver, type PoolState, planSwap, type SwapPlan } from "./driver.ts";
 import { type Follower, HistoryFollower, PythFollower } from "./followers.ts";
@@ -645,52 +646,178 @@ test("thin background liquidity is added again before the step, and a failed ref
   assert.match(follower.status.reason ?? "", /^background liquidity refill failed: ERC20/);
 });
 
-test("PoolDriver.refillIfThin adds the configured amount only under half of it", async () => {
-  const sent: unknown[] = [];
-  const liquidityWord = (value: bigint) => `0x${value.toString(16).padStart(64, "0")}` as Hex;
+test("settings: background liquidity for refill is parsed exactly", () => {
+  const settings = loadReplayerSettings({
+    UNICHAIN_REPLAY_POOL: POOL_JSON,
+    UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY: "5e17",
+  });
+  assert.equal(settings.unichain?.background, 500000000000000000n);
+  assert.throws(
+    () => loadReplayerSettings({ UNICHAIN_REPLAY_POOL: POOL_JSON, UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY: "1.5" }),
+    /UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY must be a positive integer/,
+  );
+});
+
+// --- real viem clients over a mock JSON-RPC -------------------------------------------------------------------
+
+const word = (value: bigint) => `0x${value.toString(16).padStart(64, "0")}` as Hex;
+
+/**
+ * Real viem public and wallet clients whose JSON-RPC is answered here: eth_call by function selector, a legacy-fee
+ * chain, and receipts that always succeed. `onEstimate` runs on every eth_estimateGas (to make it slow).
+ */
+function mockRpc(options: { calls: Record<string, (data: Hex) => Hex>; onEstimate?: (selector: Hex) => void }) {
+  const broadcast: Hex[] = [];
+  const request = async ({ method, params }: { method: string; params?: unknown[] }): Promise<unknown> => {
+    const tx = (params?.[0] ?? {}) as { data?: Hex };
+    switch (method) {
+      case "eth_chainId":
+        return "0x128";
+      case "eth_call": {
+        const answer = options.calls[(tx.data ?? "0x").slice(0, 10)];
+        if (!answer) throw new Error(`unexpected eth_call ${tx.data?.slice(0, 10)}`);
+        return answer(tx.data as Hex);
+      }
+      case "eth_estimateGas":
+        options.onEstimate?.((tx.data ?? "0x").slice(0, 10) as Hex);
+        return "0x30000";
+      case "eth_getTransactionCount":
+        return "0x0";
+      case "eth_getBlockByNumber":
+        return { number: "0x10", hash: word(16n), timestamp: "0x1", transactions: [] };
+      case "eth_gasPrice":
+        return "0x3b9aca00";
+      case "eth_sendRawTransaction": {
+        const hash = word(BigInt(broadcast.length + 1));
+        broadcast.push(params?.[0] as Hex);
+        return hash;
+      }
+      case "eth_blockNumber":
+        return "0x11";
+      case "eth_getTransactionReceipt":
+        return {
+          transactionHash: params?.[0],
+          blockHash: word(17n),
+          blockNumber: "0x11",
+          status: "0x1",
+          logs: [],
+          logsBloom: `0x${"0".repeat(512)}`,
+          cumulativeGasUsed: "0x1",
+          gasUsed: "0x1",
+          effectiveGasPrice: "0x1",
+          from: ZERO,
+          to: ZERO,
+          transactionIndex: "0x0",
+          type: "0x0",
+          contractAddress: null,
+        };
+      default:
+        throw new Error(`unexpected ${method}`);
+    }
+  };
+  const chain = defineChain({
+    id: 296,
+    name: "mock",
+    nativeCurrency: { name: "HBAR", symbol: "HBAR", decimals: 18 },
+    rpcUrls: { default: { http: ["http://mock"] } },
+  });
+  const transport = custom({ request }, { retryCount: 0 });
+  const account = privateKeyToAccount(`0x${"11".repeat(32)}`);
+  return {
+    broadcast,
+    publicClient: createPublicClient({ chain, transport, pollingInterval: 5 }),
+    walletClient: createWalletClient({ chain, transport, account }),
+  };
+}
+
+const selector = (signature: string) => toFunctionSelector(signature);
+const SLOT0_PRICE_ONE = word(2n ** 96n); // sqrtPriceX96 for price 1, tick 0
+
+function mockPool(chain: "hedera-testnet" | "unichain-sepolia") {
+  return {
+    chain,
+    key: {
+      currency0: ZERO,
+      currency1: "0x2222222222222222222222222222222222222222",
+      fee: 3000,
+      tickSpacing: 60,
+      hooks: ZERO,
+    },
+    decimals0: 8,
+    decimals1: 8,
+    base: "currency0",
+    poolManager: "0x3333333333333333333333333333333333333333",
+    swapRouter: "0x4444444444444444444444444444444444444444",
+    liquidityRouter: "0x5555555555555555555555555555555555555555",
+  } as const;
+}
+
+test("Hedera with real viem clients: gas estimation that pushes the price past 60 s sends no swap", async () => {
+  let nowS = NOW_S;
+  const rpc = mockRpc({
+    calls: {
+      [selector("extsload(bytes32)")]: () => SLOT0_PRICE_ONE,
+      [selector("allowance(address,address)")]: () => word(2n ** 256n - 1n),
+      [selector("getUpdateFee(bytes[])")]: () => word(1n),
+      [selector("updatePriceFeeds(bytes[])")]: () => "0x",
+      [selector("swap((address,address,uint24,int24,address),(bool,int256,uint160),(bool,bool),bytes)")]: () =>
+        word(0n),
+    },
+    onEstimate: (sel) => {
+      if (sel === selector("swap((address,address,uint24,int24,address),(bool,int256,uint160),(bool,bool),bytes)")) {
+        nowS += 5; // gas estimation for the swap is slow: 59 s -> 64 s
+      }
+    },
+  });
+  const driver = new PoolDriver({
+    pool: mockPool("hedera-testnet"),
+    publicClient: rpc.publicClient,
+    walletClient: rpc.walletClient,
+    maxInput: { currency0: 10n ** 14n, currency1: 10n ** 14n },
+    deadband: 0.002,
+  });
+  const follower = new PythFollower({
+    driver,
+    publicClient: rpc.publicClient,
+    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 59))) }),
+    feedId: HBAR,
+    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
+    feeValueScale: 10n ** 10n,
+    log: () => {},
+    now: () => nowS * 1000,
+  });
+  await follower.step();
+  assert.equal(rpc.broadcast.length, 1, "only the Pyth update was broadcast, not the swap");
+  assert.equal(follower.status.state, "paused");
+  assert.match(follower.status.reason ?? "", /went stale before swapping .*published 64 s ago/);
+  assert.equal(follower.status.lastSwapTx, undefined);
+  assert.ok(follower.status.lastPythUpdateTx);
+});
+
+test("PoolDriver.refillIfThin: only under half, cooldown, count limit, and failures before sending do not count", async () => {
   let poolLiquidity = 600n;
   let nowMs = 0;
-  const slot0 = `0x${(2n ** 96n).toString(16).padStart(64, "0")}` as Hex; // price 1, tick 0
-  const publicClient = {
-    readContract: async ({ functionName, args }: { functionName: string; args: unknown[] }) => {
-      if (functionName === "extsload") {
-        const slot = args[0] as Hex;
-        return slot === poolLiquiditySlot(driver.poolId) ? liquidityWord(poolLiquidity) : slot0;
-      }
-      if (functionName === "allowance") return 2n ** 256n - 1n;
-      throw new Error(`unexpected ${functionName}`);
-    },
-    simulateContract: async (call: unknown) => ({ request: call }),
-    waitForTransactionReceipt: async () => ({ status: "success" }),
-  };
-  const walletClient = {
-    account: { address: "0x00000000000000000000000000000000000000aa" },
-    writeContract: async (request: unknown) => {
-      sent.push(request);
-      return "0xrefill" as Hex;
-    },
-  };
-  const driver = new PoolDriver({
-    pool: {
-      chain: "unichain-sepolia",
-      key: {
-        currency0: ZERO,
-        currency1: "0x2222222222222222222222222222222222222222",
-        fee: 3000,
-        tickSpacing: 60,
-        hooks: ZERO,
+  let allowanceFails = 0;
+  const pool = mockPool("unichain-sepolia");
+  const liquiditySlot = poolLiquiditySlot(poolIdOf(pool.key)).slice(2);
+  const rpc = mockRpc({
+    calls: {
+      [selector("extsload(bytes32)")]: (data) => (data.endsWith(liquiditySlot) ? word(poolLiquidity) : SLOT0_PRICE_ONE),
+      [selector("allowance(address,address)")]: () => {
+        if (allowanceFails > 0) {
+          allowanceFails--;
+          throw new Error("RPC down");
+        }
+        return word(2n ** 256n - 1n);
       },
-      decimals0: 18,
-      decimals1: 18,
-      base: "currency0",
-      poolManager: "0x00b036b58a818b1bc34d502d3fe730db729e62ac",
-      swapRouter: "0x9140a78c1a137c7ff1c151ec8231272af78a99a4",
-      liquidityRouter: "0x5fa728c0a5cfd51bee4b060773f50554c0c8a7ab",
+      [selector("modifyLiquidity((address,address,uint24,int24,address),(int24,int24,int256,bytes32),bytes)")]: () =>
+        word(0n),
     },
-    // biome-ignore lint/suspicious/noExplicitAny: only the calls above are used.
-    publicClient: publicClient as any,
-    // biome-ignore lint/suspicious/noExplicitAny: only the calls above are used.
-    walletClient: walletClient as any,
+  });
+  const driver = new PoolDriver({
+    pool,
+    publicClient: rpc.publicClient,
+    walletClient: rpc.walletClient,
     maxInput: { currency0: 1n, currency1: 1n },
     deadband: 0,
     refill: {
@@ -704,99 +831,17 @@ test("PoolDriver.refillIfThin adds the configured amount only under half of it",
   });
   assert.equal(await driver.refillIfThin(), undefined, "600 is not under half of 1000");
   poolLiquidity = 400n;
-  const result = await driver.refillIfThin();
-  assert.deepEqual(result, { before: 400n, txHash: "0xrefill" });
-  assert.equal(sent.length, 1);
-  const call = sent[0] as { functionName: string; args: [unknown, { liquidityDelta: bigint; salt: Hex }] };
-  assert.equal(call.functionName, "modifyLiquidity");
-  assert.equal(call.args[1].liquidityDelta, 1000n);
-  assert.equal(call.args[1].salt, BACKGROUND_SALT);
-  // Removed again at once: the cooldown holds the next refill back, then the count limit stops them.
+  // Three RPC failures before anything is sent use up neither the limit nor the cooldown.
+  allowanceFails = 3;
+  for (let i = 0; i < 3; i++) await assert.rejects(driver.refillIfThin(), /RPC down/);
+  assert.equal(rpc.broadcast.length, 0);
+  assert.ok(await driver.refillIfThin(), "first refill once the RPC is back");
+  assert.equal(rpc.broadcast.length, 1);
   nowMs = 500;
   assert.equal(await driver.refillIfThin(), undefined, "within the cooldown");
   nowMs = 1500;
   assert.ok(await driver.refillIfThin(), "second refill after the cooldown");
   nowMs = 3000;
   await assert.rejects(driver.refillIfThin(), /refill limit reached \(2 since start\)/);
-  assert.equal(sent.length, 2);
-});
-
-test("settings: background liquidity for refill is parsed exactly", () => {
-  const settings = loadReplayerSettings({
-    UNICHAIN_REPLAY_POOL: POOL_JSON,
-    UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY: "5e17",
-  });
-  assert.equal(settings.unichain?.background, 500000000000000000n);
-  assert.throws(
-    () => loadReplayerSettings({ UNICHAIN_REPLAY_POOL: POOL_JSON, UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY: "1.5" }),
-    /UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY must be a positive integer/,
-  );
-});
-
-test("Hedera with the real driver: a slow final swap simulation past 60 s sends no swap", async () => {
-  let nowS = NOW_S;
-  let swapSimulations = 0;
-  const written: string[] = [];
-  const slot0 = `0x${(2n ** 96n).toString(16).padStart(64, "0")}` as Hex; // pool price 1, far from 0.07
-  const publicClient = {
-    readContract: async ({ functionName }: { functionName: string }) => {
-      if (functionName === "extsload") return slot0;
-      if (functionName === "allowance") return 2n ** 256n - 1n;
-      if (functionName === "getUpdateFee") return 1n;
-      throw new Error(`unexpected ${functionName}`);
-    },
-    simulateContract: async (call: { functionName: string }) => {
-      if (call.functionName === "swap" && ++swapSimulations === 2) nowS += 5; // only the last check is slow
-      return { request: call };
-    },
-    waitForTransactionReceipt: async () => ({ status: "success" }),
-  };
-  const walletClient = {
-    account: { address: "0x00000000000000000000000000000000000000aa" },
-    writeContract: async (request: { functionName: string }) => {
-      written.push(request.functionName);
-      return `0x${written.length}` as Hex;
-    },
-  };
-  const driver = new PoolDriver({
-    pool: {
-      chain: "hedera-testnet",
-      key: {
-        currency0: ZERO,
-        currency1: "0x2222222222222222222222222222222222222222",
-        fee: 3000,
-        tickSpacing: 60,
-        hooks: ZERO,
-      },
-      decimals0: 8,
-      decimals1: 8,
-      base: "currency0",
-      poolManager: "0x3333333333333333333333333333333333333333",
-      swapRouter: "0x4444444444444444444444444444444444444444",
-      liquidityRouter: "0x5555555555555555555555555555555555555555",
-    },
-    // biome-ignore lint/suspicious/noExplicitAny: only the calls above are used.
-    publicClient: publicClient as any,
-    // biome-ignore lint/suspicious/noExplicitAny: only the calls above are used.
-    walletClient: walletClient as any,
-    maxInput: { currency0: 10n ** 14n, currency1: 10n ** 14n },
-    deadband: 0.002,
-  });
-  const follower = new PythFollower({
-    driver,
-    // biome-ignore lint/suspicious/noExplicitAny: same mock client.
-    publicClient: publicClient as any,
-    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 59))) }),
-    feedId: HBAR,
-    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
-    feeValueScale: 10n ** 10n,
-    log: () => {},
-    now: () => nowS * 1000,
-  });
-  await follower.step();
-  assert.equal(swapSimulations, 2);
-  assert.deepEqual(written, ["updatePriceFeeds"], "the Pyth update went out, the swap did not");
-  assert.equal(follower.status.state, "paused");
-  assert.match(follower.status.reason ?? "", /went stale before swapping .*published 64 s ago/);
-  assert.equal(follower.status.lastSwapTx, undefined);
+  assert.equal(rpc.broadcast.length, 2);
 });

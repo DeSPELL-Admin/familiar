@@ -1,5 +1,15 @@
 import type { ChainKey } from "@familiar/shared";
-import type { Abi, Account, Address, Chain, Hex, PublicClient, Transport, WalletClient } from "viem";
+import {
+  type Abi,
+  type Account,
+  type Address,
+  type Chain,
+  encodeFunctionData,
+  type Hex,
+  type PublicClient,
+  type Transport,
+  type WalletClient,
+} from "viem";
 import {
   type BaseCurrency,
   MAX_SQRT_PRICE,
@@ -247,6 +257,7 @@ export class PoolDriver {
     liquidity: bigint,
     widthFactor: number,
     salt: Hex,
+    beforeWrite?: () => void,
   ): Promise<{ txHash: Hex; tickLower: number; tickUpper: number }> {
     const { poolPrice } = await this.read();
     const spacing = this.pool.key.tickSpacing;
@@ -256,12 +267,15 @@ export class PoolDriver {
     );
     const tickUpper =
       usableTick(priceToTick(poolPrice * widthFactor, this.pool.decimals0, this.pool.decimals1), spacing) + spacing;
-    const txHash = await this.send({
-      address: this.pool.liquidityRouter,
-      abi: poolModifyLiquidityTestAbi,
-      functionName: "modifyLiquidity",
-      args: [this.pool.key, { tickLower, tickUpper, liquidityDelta: liquidity, salt }, "0x"],
-    });
+    const txHash = await this.send(
+      {
+        address: this.pool.liquidityRouter,
+        abi: poolModifyLiquidityTestAbi,
+        functionName: "modifyLiquidity",
+        args: [this.pool.key, { tickLower, tickUpper, liquidityDelta: liquidity, salt }, "0x"],
+      },
+      beforeWrite,
+    );
     return { txHash, tickLower, tickUpper };
   }
 
@@ -279,24 +293,46 @@ export class PoolDriver {
     if (this.refills >= maxCount) {
       throw new Error(`background liquidity refill limit reached (${maxCount} since start); check who removes it`);
     }
-    const nowMs = (this.refill.now ?? Date.now)();
-    if (nowMs - this.lastRefillMs < (this.refill.cooldownMs ?? 10 * 60_000)) return undefined;
-    this.refills += 1;
-    this.lastRefillMs = nowMs;
+    const now = this.refill.now ?? Date.now;
+    if (now() - this.lastRefillMs < (this.refill.cooldownMs ?? 10 * 60_000)) return undefined;
     await this.approveOnce();
+    // Counted once the refill is prepared and about to be signed, so RPC failures before that do not use up the limit.
+    let counted = false;
     const { txHash } = await this.addBackgroundLiquidity(
       this.refill.liquidity,
       this.refill.widthFactor,
       this.refill.salt,
+      () => {
+        if (counted) return;
+        counted = true;
+        this.refills += 1;
+        this.lastRefillMs = now();
+      },
     );
     return { before: liquidity, txHash };
   }
 
-  /** Simulates first so a revert costs nothing, then sends from the replayer wallet and waits for the receipt. */
+  /**
+   * Simulates first so a revert costs nothing, prepares the transaction (gas, nonce, fees), signs and sends it from the
+   * replayer wallet, and waits for the receipt. `beforeWrite` runs after preparing and again after signing, each time
+   * right before the next step, so nothing slow sits between its last check and the broadcast; throw from it to send
+   * nothing.
+   */
   async send(call: ContractCall, beforeWrite?: () => void): Promise<Hex> {
-    const { request } = await this.publicClient.simulateContract({ ...call, account: this.walletClient.account });
+    const { account } = this.walletClient;
+    await this.publicClient.simulateContract({ ...call, account });
+    const prepared = await this.walletClient.prepareTransactionRequest({
+      account,
+      chain: this.walletClient.chain,
+      to: call.address,
+      data: encodeFunctionData({ abi: call.abi, functionName: call.functionName, args: call.args }),
+      ...(call.value === undefined ? {} : { value: call.value }),
+    });
     beforeWrite?.();
-    const hash = await this.walletClient.writeContract(request);
+    // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what signTransaction takes; viem's generics do not line up here.
+    const serializedTransaction = await this.walletClient.signTransaction(prepared as any);
+    beforeWrite?.();
+    const hash = await this.walletClient.sendRawTransaction({ serializedTransaction });
     const receipt = await this.publicClient.waitForTransactionReceipt({ hash });
     if (receipt.status !== "success") throw new Error(`transaction ${hash} reverted on ${this.pool.chain}`);
     return hash;
