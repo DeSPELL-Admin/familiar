@@ -59,5 +59,6 @@ curl http://127.0.0.1:3402/health
 
 The deploy key is never stored in this repo or passed as an argument. Run deploy commands through
 [`scripts/with-key.mjs`](scripts/with-key.mjs), which reads the team's injected key file and hands the key to the
-command as `DEPLOYER_PRIVATE_KEY` (masked in output). From `contracts/`:
-`node --env-file=<team key file> ../scripts/with-key.mjs -- forge script <script> --rpc-url unichain_sepolia --broadcast`.
+command as `DEPLOYER_PRIVATE_KEY` (masked in output; nothing else from the key file reaches the command). Load the
+project env first so Forge can resolve RPC URLs. From `contracts/`:
+`node --env-file=../.env.local --env-file=<team key file> ../scripts/with-key.mjs -- forge script <script> --rpc-url unichain_sepolia --broadcast`.

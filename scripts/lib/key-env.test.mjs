@@ -23,23 +23,28 @@ test("childEnv drops key-file and CAPTURE_* names and adds DEPLOYER_PRIVATE_KEY"
   assert.deepEqual(env, { PATH: "/bin", DEPLOYER_PRIVATE_KEY: "0xkey" });
 });
 
-test("with-key.mjs passes only DEPLOYER_PRIVATE_KEY from the key file to the child", () => {
+test("with-key.mjs passes only DEPLOYER_PRIVATE_KEY from the key file, and keeps other env files", () => {
   const dir = mkdtempSync(join(tmpdir(), "with-key-"));
   try {
+    const projectFile = join(dir, "project.env");
     const keyFile = join(dir, "key.env");
+    writeFileSync(projectFile, "UNICHAIN_SEPOLIA_RPC_URL=http://rpc.example\n");
     // Throwaway value built at run time; not a real key.
     writeFileSync(keyFile, `CAPTURE_PRIVATE_KEY=${"ab".repeat(32)}\nOTHER_SECRET=do-not-pass\n`);
     const probe =
-      "console.log(JSON.stringify({ deployer: process.env.DEPLOYER_PRIVATE_KEY, other: process.env.OTHER_SECRET ?? null, capture: process.env.CAPTURE_PRIVATE_KEY ?? null }))";
+      "console.log(JSON.stringify({ deployer: process.env.DEPLOYER_PRIVATE_KEY, other: process.env.OTHER_SECRET ?? null, capture: process.env.CAPTURE_PRIVATE_KEY ?? null, rpc: process.env.UNICHAIN_SEPOLIA_RPC_URL ?? null }))";
     const result = spawnSync(
       process.execPath,
-      [`--env-file=${keyFile}`, withKey, "--", process.execPath, "-e", probe],
-      {
-        encoding: "utf8",
-      },
+      [`--env-file=${projectFile}`, `--env-file=${keyFile}`, withKey, "--", process.execPath, "-e", probe],
+      { encoding: "utf8" },
     );
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout), { deployer: "0x[redacted]", other: null, capture: null });
+    assert.deepEqual(JSON.parse(result.stdout), {
+      deployer: "0x[redacted]",
+      other: null,
+      capture: null,
+      rpc: "http://rpc.example",
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

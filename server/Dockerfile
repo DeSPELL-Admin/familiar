@@ -25,5 +25,5 @@ EXPOSE 3402
 USER node
 WORKDIR /app/server
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["node", "-e", "const h=process.env.HOST?.trim();const host=!h||h==='0.0.0.0'?'127.0.0.1':h;fetch('http://'+host+':'+(process.env.PORT?.trim()||3402)+'/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+  CMD ["node", "src/healthcheck.ts"]
 CMD ["node", "src/index.ts"]

@@ -2,11 +2,12 @@
 // Runs one command with the team's injected testnet key. The key is never written to a file,
 // never passed as an argument, and is masked in the command's output.
 //
-//   node --env-file=<team key file> scripts/with-key.mjs -- forge script ... --broadcast
+//   node --env-file=.env.local --env-file=<team key file> scripts/with-key.mjs -- forge script ... --broadcast
 //
 // The key is read from CAPTURE_PRIVATE_KEY (change with --from <VAR>), removed from this process,
 // and handed to the child only as DEPLOYER_PRIVATE_KEY. Solidity scripts read vm.envUint("DEPLOYER_PRIVATE_KEY").
-// Other variables from the key file (and any CAPTURE_* variable) are removed from the child's environment.
+// Other variables from the key file (and any CAPTURE_* variable) are removed from the child's environment;
+// variables from other env files given before it (e.g. --env-file=../.env.local for RPC URLs) are kept.
 // Every line the child prints has the key (hex and decimal) replaced with [redacted].
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -45,14 +46,17 @@ const hexPattern = new RegExp(hex, "gi");
 const decimal = BigInt(`0x${hex}`).toString(10);
 const scrub = (line) => line.replace(hexPattern, "[redacted]").split(decimal).join("[redacted]");
 
-// Names only: the key file is read here just to learn which variables it defined.
+// Names only: env files are read here just to learn which variables they define. Only a file that defines
+// the key variable counts as a key file; other env files (e.g. ../.env.local with RPC URLs) pass through.
 const keyFileNames = new Set([from]);
 for (const path of envFilePaths(process.execArgv)) {
+  let names;
   try {
-    for (const name of envNames(readFileSync(path, "utf8"))) keyFileNames.add(name);
+    names = envNames(readFileSync(path, "utf8"));
   } catch {
-    // --env-file-if-exists with a missing file: nothing to remove.
+    continue; // --env-file-if-exists with a missing file
   }
+  if (names.has(from)) for (const name of names) keyFileNames.add(name);
 }
 
 const child = spawn(args[0], args.slice(1), {
