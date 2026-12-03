@@ -14,10 +14,13 @@ import {
   vaultValue,
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
+import { type AgentCard, agentCards, beatHolding, pct, resultCell } from "../lib/scorecard.ts";
 import { useLocalTierChanges } from "../lib/tier-port.ts";
+import { useScorer } from "../lib/use-scorer.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
 import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
-import { Erc8004Link, HcsLink, rangeText, timeText } from "./council-cards.tsx";
+import { Avatar } from "./characters.tsx";
+import { HcsLink, rangeText, timeText } from "./council-cards.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { Side } from "./side.tsx";
 import { ChainLogo } from "./tokens.tsx";
@@ -61,6 +64,11 @@ function Ledger({ vref }: { vref: VaultRef }) {
   const signed = all.filter((r) => r.kind === "signed").length;
   const topicUrl = logState.state === "ready" ? logState.topicUrl : null;
   const topicId = logState.state === "ready" ? logState.topicId : null;
+  const scorer = useScorer(vref.chain, vref.vault);
+  const scores = scorer.state === "ready" ? scorer.view : null;
+  const scoreOf = new Map((scores?.decisions ?? []).map((d) => [d.meetingId, d]));
+  const beat = beatHolding(scores);
+  const cards = agentCards(scores);
 
   return (
     <div className="app no-right">
@@ -80,10 +88,24 @@ function Ledger({ vref }: { vref: VaultRef }) {
                 <span className="sm"> · {signed}</span>
               </div>
             </div>
-            <div className="card tile">
+            <div className="card tile" data-tile="beat-holding">
               <div className="l">Beat holding</div>
-              <div className="n num dimn">—</div>
-              <div className="s">Scored calls appear here</div>
+              {beat.scored > 0 ? (
+                <>
+                  <div className="n num">
+                    {beat.beat}
+                    <span className="sm"> / {beat.scored}</span>
+                  </div>
+                  <div className={`s num ${(beat.total ?? 0) > 0 ? "up" : (beat.total ?? 0) < 0 ? "down" : ""}`}>
+                    {pct(beat.total ?? 0)} vs. holding, added up
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="n num dimn">—</div>
+                  <div className="s">{scorer.state === "off" ? "Scorer off" : "Scored calls appear here"}</div>
+                </>
+              )}
             </div>
             <div className="card tile">
               <div className="l">Tier now</div>
@@ -147,6 +169,7 @@ function Ledger({ vref }: { vref: VaultRef }) {
               </div>
             </div>
           </div>
+          <ByAgent cards={cards} note={scorer.state === "off" ? `The scorer is off: ${scorer.reason}` : null} />
           <div className="card sec">
             <div className="filters">
               <h3>Log</h3>
@@ -170,9 +193,6 @@ function Ledger({ vref }: { vref: VaultRef }) {
                   <Icon.ext />
                 </a>
               ) : null}
-              <span className="chip">
-                <Erc8004Link label="ERC-8004 reputation" url={null} />
-              </span>
             </div>
             {logState.state === "loading" && <div className="lognote">Reading the decision log from Hedera…</div>}
             {logState.state === "off" && <div className="lognote">Decision log is off: {logState.reason}</div>}
@@ -194,27 +214,42 @@ function Ledger({ vref }: { vref: VaultRef }) {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r) => (
-                  <tr key={r.key}>
-                    <td className="num dim">{timeText(r.at)}</td>
-                    <td>
-                      <span className={`pill ${r.pill[1]}`}>{r.pill[0]}</span>
-                    </td>
-                    <td>{r.what}</td>
-                    <td className="dim">{r.who}</td>
-                    <td className="r num dim sm">{r.result ?? r.unscored ?? "—"}</td>
-                    <td>
-                      <ChainLogo chain={r.chain} size={18} />
-                    </td>
-                    <td>
-                      {r.hcs ? (
-                        <HcsLink label={r.hcs.label} url={r.hcs.url} />
-                      ) : (
-                        <span className="pill amber">Simulated · this browser</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                {rows.map((r) => {
+                  const score = r.meetingId ? scoreOf.get(r.meetingId) : undefined;
+                  const cell = resultCell(score, timeText);
+                  const entry = score?.agents.find((a) => a.agent === "kit")?.feedback ?? null;
+                  return (
+                    <tr key={r.key}>
+                      <td className="num dim">{timeText(r.at)}</td>
+                      <td>
+                        <span className={`pill ${r.pill[1]}`}>{r.pill[0]}</span>
+                      </td>
+                      <td>{r.what}</td>
+                      <td className="dim">{r.who}</td>
+                      <td className={`r num sm ${cell ? cell[1] : "dim"}`}>
+                        {cell ? cell[0] : (r.result ?? r.unscored ?? "—")}
+                      </td>
+                      <td>
+                        <ChainLogo chain={r.chain} size={18} />
+                      </td>
+                      <td>
+                        <span className="proof">
+                          {r.hcs ? (
+                            <HcsLink label={r.hcs.label} url={r.hcs.url} />
+                          ) : (
+                            <span className="pill amber">Simulated · this browser</span>
+                          )}
+                          {entry && (
+                            <a className="link" href={entry.link} target="_blank" rel="noreferrer">
+                              ERC-8004
+                              <Icon.ext />
+                            </a>
+                          )}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
                 {rows.length === 0 && logState.state === "ready" && (
                   <tr>
                     <td colSpan={7} className="dim">
@@ -232,6 +267,44 @@ function Ledger({ vref }: { vref: VaultRef }) {
         </div>
       </main>
     </div>
+  );
+}
+
+/** The three agents scored side by side: only Kit's vault result moves the tier; every result goes to ERC-8004. */
+function ByAgent({ cards, note }: { cards: AgentCard[]; note: string | null }) {
+  return (
+    <section className="byagent" data-section="by-agent">
+      <div className="byhead">
+        <b>BY AGENT</b>
+        <span>
+          Scored at the same time. Only the vault result moves the tier. Each result goes to ERC-8004, tagged by agent.
+        </span>
+      </div>
+      {note && <div className="lognote">{note}</div>}
+      <div className="agents3">
+        {cards.map((c) => (
+          <div key={c.agent} className="card acard" data-agent={c.agent}>
+            <div className="ahd">
+              <Avatar agent={c.agent} size={34} />
+              <span>
+                <b>{c.agent === "lumen" ? "Lumen" : c.agent === "nyx" ? "Nyx" : "Kit"}</b>
+                <span className="role">{c.role}</span>
+              </span>
+              <span className={`big num ${c.tone}`}>{c.headline ?? "—"}</span>
+            </div>
+            <p>{c.line}</p>
+            {c.entry ? (
+              <a className="link" href={c.entry.link} target="_blank" rel="noreferrer">
+                ERC-8004{c.entry.agentId ? ` #${c.entry.agentId}` : ""} · {c.agent}
+                <Icon.ext />
+              </a>
+            ) : (
+              <span className="link pending">ERC-8004 · no entry yet</span>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
   );
 }
 
