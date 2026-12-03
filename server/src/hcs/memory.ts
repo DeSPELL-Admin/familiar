@@ -58,10 +58,20 @@ export class MemoryTopic implements TopicSubmitter {
     this.messages.push({ ...message, sequence_number: this.messages.length + 1, consensus_timestamp: this.#tick() });
   }
 
-  /** Mirror Node `GET /api/v1/topics/{id}/messages?sequencenumber=gt:N&order=asc&limit=L` with `links.next`. */
+  /**
+   * Mirror Node `GET /api/v1/topics/{id}/messages?sequencenumber=gte:N&order=asc&limit=L` with `links.next`. Like the
+   * real one, it answers 400 to a sequence number filter below 1 (`gt:0`).
+   */
   readonly fetch: typeof fetch = async (input) => {
     const url = new URL(String(input));
-    const gt = Number((url.searchParams.get("sequencenumber") ?? "gt:0").replace(/^gt:/, ""));
+    const filter = url.searchParams.get("sequencenumber") ?? "gte:1";
+    const [, op, raw] = /^(gte?|eq):?(\d+)$/.exec(filter) ?? [];
+    const n = Number(raw);
+    if (!op || !(n >= 1)) {
+      const body = { _status: { messages: [{ message: "Invalid parameter: sequencenumber" }] } };
+      return new Response(JSON.stringify(body), { status: 400, headers: { "content-type": "application/json" } });
+    }
+    const gt = op === "gt" ? n : n - 1;
     const limit = Math.min(Number(url.searchParams.get("limit") ?? 25), this.#pageSize);
     const after = url.searchParams.get("timestamp")?.replace(/^gt:/, "") ?? null;
     const rest = this.messages.filter(
@@ -71,7 +81,7 @@ export class MemoryTopic implements TopicSubmitter {
     const last = page.at(-1);
     const next =
       rest.length > page.length && last
-        ? `${url.pathname}?sequencenumber=gt:${gt}&order=asc&limit=${limit}&timestamp=gt:${last.consensus_timestamp}`
+        ? `${url.pathname}?sequencenumber=${filter}&order=asc&limit=${limit}&timestamp=gt:${last.consensus_timestamp}`
         : null;
     return new Response(JSON.stringify({ messages: page, links: { next } }), {
       headers: { "content-type": "application/json" },

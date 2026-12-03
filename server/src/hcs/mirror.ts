@@ -98,8 +98,9 @@ export class MirrorTopicReader {
   /** Reads every message after the last one read and returns the entries this read completed. */
   async poll(): Promise<LoggedEntry[]> {
     const base = this.#o.mirrorUrl.replace(/\/+$/, "");
+    // `gte:` with the next number: the Mirror Node answers 400 to `sequencenumber=gt:0`.
     let path: string | null =
-      `/api/v1/topics/${this.topicId}/messages?sequencenumber=gt:${this.#lastSequence}&order=asc&limit=100`;
+      `/api/v1/topics/${this.topicId}/messages?sequencenumber=gte:${this.#lastSequence + 1}&order=asc&limit=100`;
     const done: LoggedEntry[] = [];
     for (let page = 0; path && page < (this.#o.maxPages ?? 50); page++) {
       const res = await this.#fetch(`${base}${path}`, { headers: { accept: "application/json" } });
