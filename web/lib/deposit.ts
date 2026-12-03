@@ -30,3 +30,9 @@ export function token0Share(amounts: Amounts, price: number): number {
 export function exceedsBalance(amounts: Amounts, balances: Amounts): boolean {
   return amounts[0] > balances[0] + 1e-12 || amounts[1] > balances[1] + 1e-12;
 }
+
+/** A plain non-negative decimal as typed in an amount box: "0.25", "500", ".5" or "3.". */
+export function isAmount(text: string): boolean {
+  const t = text.trim();
+  return /^(\d+\.?\d*|\.\d+)$/.test(t) && Number.isFinite(Number(t));
+}

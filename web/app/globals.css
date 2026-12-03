@@ -1231,3 +1231,12 @@ code.tool {
   gap: 14px;
   align-items: center;
 }
+
+.tokin input.bad {
+  color: var(--coral);
+}
+.choice:disabled,
+.seg button:disabled,
+.max:disabled {
+  cursor: default;
+}

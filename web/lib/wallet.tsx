@@ -41,8 +41,8 @@ export interface WalletState {
   connect(): Promise<Hex | null>;
   /** Asks the wallet to switch (adding the chain if needed). Resolves false if the user says no. */
   switchChain(chain: ChainKey): Promise<boolean>;
-  /** Asks the wallet which network it is on right now (state can lag behind a switch in MetaMask). */
-  readChainId(): Promise<number | null>;
+  /** Asks the wallet which account and network it is on right now (React state can lag behind MetaMask). */
+  readSession(): Promise<{ account: Hex | null; chainId: number | null }>;
 }
 
 const WalletContext = createContext<WalletState | null>(null);
@@ -141,17 +141,19 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     return true;
   }, []);
 
-  const readChainId = useCallback(async () => {
+  const readSession = useCallback(async () => {
     const eth = window.ethereum;
-    if (!eth) return null;
-    const id = Number.parseInt(String(await eth.request({ method: "eth_chainId" })), 16);
-    setChainId(id);
-    return id;
+    if (!eth) return { account: null, chainId: null };
+    const [accounts, id] = await Promise.all([
+      eth.request({ method: "eth_accounts" }) as Promise<string[]>,
+      eth.request({ method: "eth_chainId" }),
+    ]);
+    return { account: (accounts[0] as Hex | undefined) ?? null, chainId: Number.parseInt(String(id), 16) };
   }, []);
 
   const value = useMemo<WalletState>(
-    () => ({ status, account, chainId, connect, switchChain, readChainId }),
-    [status, account, chainId, connect, switchChain, readChainId],
+    () => ({ status, account, chainId, connect, switchChain, readSession }),
+    [status, account, chainId, connect, switchChain, readSession],
   );
   return <WalletContext value={value}>{children}</WalletContext>;
 }

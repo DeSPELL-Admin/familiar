@@ -103,14 +103,23 @@ export function signSteps(draft: VaultDraft): SignStep[] {
   return steps;
 }
 
-function hexFrom(seed: string, bytes: number): Hex {
+/** Stable fake hex for a seed: the whole seed is hashed first, then expanded. */
+export function hexFrom(seed: string, bytes: number): Hex {
   let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619) >>> 0;
   let out = "";
   for (let i = 0; out.length < bytes * 2; i++) {
-    h = Math.imul(h ^ seed.charCodeAt(i % seed.length) ^ i, 16777619) >>> 0;
+    h = Math.imul(h ^ (i + 0x9e3779b9), 16777619) >>> 0;
+    h = (h ^ (h >>> 13)) >>> 0;
     out += h.toString(16).padStart(8, "0");
   }
   return `0x${out.slice(0, bytes * 2)}`;
+}
+
+/** Fresh random fake hex, for things that must differ on every run (receipts, vault ids). */
+function randomHex(bytes: number): Hex {
+  const b = crypto.getRandomValues(new Uint8Array(bytes));
+  return `0x${Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")}`;
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -126,23 +135,23 @@ export function createSimulatedVaultClient(confirm: (step: SignStep) => Promise<
     async runStep(draft, step) {
       if (!(await confirm(step))) throw new WalletRejectedError();
       await wait(700);
-      return { txHash: hexFrom(`${draft.owner}:${step.kind}:${Date.now()}`, 32) };
+      return { txHash: randomHex(32) };
     },
     async finish(draft, results) {
       await wait(500);
-      const seed = `${draft.owner}:${draft.pool.id}:${Date.now()}`;
-      const depositTx = results.at(-1)?.txHash ?? hexFrom(seed, 32);
+      const depositTx = results.at(-1)?.txHash ?? randomHex(32);
       return {
-        id: `${draft.pool.id}-${depositTx.slice(2, 8)}`,
-        vault: hexFrom(`${seed}:vault`, 20),
+        id: `${draft.pool.id}-${randomHex(6).slice(2)}`,
+        vault: randomHex(20),
         chain: draft.pool.chain,
         depositTx,
         agent: {
-          address: hexFrom(`${draft.owner}:agent`, 20),
+          // One agent wallet per user (DES-826), so the same owner always gets the same address.
+          address: hexFrom(`agent:${draft.owner.toLowerCase()}`, 20),
           agentId: 12,
           registrations: [
-            { chain: "unichain-sepolia", txHash: hexFrom(`${seed}:8004:u`, 32) },
-            { chain: "hedera-testnet", txHash: hexFrom(`${seed}:8004:h`, 32) },
+            { chain: "unichain-sepolia", txHash: randomHex(32) },
+            { chain: "hedera-testnet", txHash: randomHex(32) },
           ],
         },
       };

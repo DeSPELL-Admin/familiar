@@ -6,7 +6,7 @@ import { depositValue } from "../lib/deposit.ts";
 import { fmt, pct, usd } from "../lib/format.ts";
 import { poolById, presetById } from "../lib/pools.ts";
 import { useVaults, useVaultsReady } from "../lib/vault-store.ts";
-import { shortAddress } from "../lib/wallet.tsx";
+import { shortAddress, useWallet } from "../lib/wallet.tsx";
 import { rangeLabel } from "./cards.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
 import { Pips } from "./icons.tsx";
@@ -19,10 +19,14 @@ import { ChainLogo, PairIcon } from "./tokens.tsx";
  */
 export function VaultScreen({ id }: { id: string }) {
   const ready = useVaultsReady();
-  const vault = useVaults(null).find((v) => v.id === id);
+  const wallet = useWallet();
+  // Only the connected wallet's vaults: switching or disconnecting hides the previous owner's vault.
+  const owner = wallet.status === "connected" ? wallet.account : null;
+  const mine = useVaults(owner ?? "");
+  const vault = owner ? mine.find((v) => v.id === id) : undefined;
   const pool = vault ? poolById(vault.poolId) : undefined;
 
-  if (!ready) {
+  if (!ready || wallet.status === "loading") {
     return (
       <div className="app no-right">
         <Side active={id} />
@@ -38,11 +42,22 @@ export function VaultScreen({ id }: { id: string }) {
         <main className="main">
           <div className="thread">
             <AgentMessage agent="kit">
-              I can’t find that vault in this browser.{" "}
-              <Link href="/new" style={{ color: "var(--ember)" }}>
-                Start a new one
-              </Link>
-              ?
+              {!owner ? (
+                <>
+                  Connect the wallet that owns this vault to see it.{" "}
+                  <button type="button" className="btn primary sm" onClick={() => void wallet.connect()}>
+                    Connect MetaMask
+                  </button>
+                </>
+              ) : (
+                <>
+                  I can’t find that vault for {shortAddress(owner)} in this browser.{" "}
+                  <Link href="/new" style={{ color: "var(--ember)" }}>
+                    Start a new one
+                  </Link>
+                  ?
+                </>
+              )}
             </AgentMessage>
           </div>
         </main>

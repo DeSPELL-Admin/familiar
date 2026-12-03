@@ -25,7 +25,7 @@ import {
   type StepResult,
   WalletRejectedError,
 } from "../lib/vault-client.ts";
-import { saveVault } from "../lib/vault-store.ts";
+import { type StoredVault, saveVault } from "../lib/vault-store.ts";
 import { useWallet } from "../lib/wallet.tsx";
 import {
   DepositCard,
@@ -80,6 +80,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
   const results = useRef<StepResult[]>([]);
   const signedBy = useRef<string | null>(null);
+  const unsaved = useRef<StoredVault | null>(null);
   const started = useRef(false);
   const talking = useRef(false);
 
@@ -166,6 +167,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   };
 
   const changeRange = (r: PriceRange, m: RangeMode) => {
+    if (step !== STEP.range) return;
     setRange(r);
     setMode(m);
   };
@@ -287,27 +289,44 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     }
     const steps = client.steps(draft);
     const say = (text: string) => run([{ kind: "agent", agent: "kit", text }]);
+    const forget = () => {
+      signedBy.current = null;
+      results.current = [];
+      setSignDone(0);
+    };
+    /** True if MetaMask is still on the account and network this run started with. */
+    const unchanged = async () => {
+      const now = await wallet.readSession();
+      if (now.account?.toLowerCase() === owner.toLowerCase() && now.chainId === CHAINS[pool.chain].chainId) return true;
+      setBusy(null);
+      setConfirming(null);
+      forget();
+      await say(
+        now.account?.toLowerCase() !== owner.toLowerCase()
+          ? "MetaMask is on a different account now. Signatures start again from the first step for that account."
+          : `MetaMask moved to another network. Switch back to ${CHAINS[pool.chain].name} and sign again from the first step.`,
+      );
+      return false;
+    };
     let v: CreatedVault;
     try {
       while (done < steps.length) {
         const s = steps[done];
         if (!s) break;
-        if ((await wallet.readChainId()) !== CHAINS[pool.chain].chainId) {
-          setBusy(null);
-          await say(`MetaMask moved to another network. Switch back to ${CHAINS[pool.chain].name} and press continue.`);
-          return;
-        }
+        if (!(await unchanged())) return;
         setBusy("Confirm in MetaMask…");
         try {
           results.current[done] = await client.runStep(draft, s);
         } finally {
           setConfirming(null);
         }
+        if (!(await unchanged())) return;
         done += 1;
         setSignDone(done);
       }
       setBusy("Opening vault…");
       v = await client.finish(draft, results.current);
+      if (!(await unchanged())) return;
     } catch (e) {
       setBusy(null);
       setConfirming(null);
@@ -323,7 +342,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
       }
       return;
     }
-    saveVault({
+    const record: StoredVault = {
       ...v,
       poolId: pool.id,
       owner: draft.owner,
@@ -333,10 +352,16 @@ export function NewVaultFlow({ speed }: { speed: number }) {
       tier: 0,
       simulated: client.simulated,
       createdAt: new Date().toISOString(),
-    });
+    };
+    unsaved.current = saveVault(record) ? null : record;
     setBusy(null);
     setCreated(v);
     setStep(STEP.live);
+    if (unsaved.current) {
+      await say(
+        "The vault is open, but this browser couldn’t remember it (storage is full or blocked). Free up site storage, then press Open vault and I’ll save it again.",
+      );
+    }
     await run([
       { kind: "agent", agent: "kit", card: "live" },
       {
@@ -353,12 +378,32 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     ]);
   };
 
+  const openVault = async () => {
+    if (!created) return;
+    if (unsaved.current) {
+      if (!saveVault(unsaved.current)) {
+        await run([
+          {
+            kind: "agent",
+            agent: "kit",
+            text: "Still couldn’t save it in this browser. Free up site storage and try again.",
+          },
+        ]);
+        return;
+      }
+      unsaved.current = null;
+    }
+    router.push(`/vaults/${created.id}`);
+  };
+
   const send = async (line: string) => {
     const t = line.trim();
     if (!t || talking.current) return;
     setText("");
     if (step === STEP.range && pool && range && prices) {
-      const intent = parseRangeIntent(t, halfWidthOf(range, pool.price));
+      // On a preset, step from its exact width; edges read back after rounding can sit just past it.
+      const current = mode === "custom" ? halfWidthOf(range, pool.price) : RANGE_PRESETS[mode].halfWidth;
+      const intent = parseRangeIntent(t, current);
       if (intent.kind !== "none") {
         const r = rangeAround(pool.price, intent.halfWidth, pool.priceDecimals);
         const m = modeOf(r, pool.price, pool.priceDecimals);
@@ -437,7 +482,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
             balances={SAMPLE_BALANCES[pool.id]}
             sampleBalances
             locked={step !== STEP.deposit}
-            onChange={setAmounts}
+            onChange={(a) => step === STEP.deposit && setAmounts(a)}
             onContinue={continueDeposit}
           />
         ) : null;
@@ -447,7 +492,12 @@ export function NewVaultFlow({ speed }: { speed: number }) {
             className={step !== STEP.preset ? "locked" : ""}
             style={{ display: "flex", flexDirection: "column", gap: 10 }}
           >
-            <PresetCard value={value} selected={preset} locked={step !== STEP.preset} onPick={setPreset} />
+            <PresetCard
+              value={value}
+              selected={preset}
+              locked={step !== STEP.preset}
+              onPick={(id) => step === STEP.preset && setPreset(id)}
+            />
             <div className="hide-when-locked" style={{ display: "flex", justifyContent: "flex-end" }}>
               <button type="button" className="btn primary sm" onClick={confirmPreset}>
                 Use {presetById(preset).name}
@@ -473,12 +523,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         ) : null;
       case "live":
         return pool && created ? (
-          <LiveCard
-            pool={pool}
-            created={created}
-            simulated={client.simulated}
-            onOpen={() => router.push(`/vaults/${created.id}`)}
-          />
+          <LiveCard pool={pool} created={created} simulated={client.simulated} onOpen={openVault} />
         ) : null;
       default:
         return null;

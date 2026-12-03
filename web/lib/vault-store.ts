@@ -27,7 +27,7 @@ const EMPTY: StoredVault[] = [];
 let cache: { raw: string | null; list: StoredVault[] } = { raw: null, list: EMPTY };
 
 /** Keeps only entries that have the fields the screens read, so an old or edited entry can't crash a render. */
-function isStoredVault(x: unknown): x is StoredVault {
+export function isStoredVault(x: unknown): x is StoredVault {
   if (typeof x !== "object" || x === null) return false;
   const v = x as Record<string, unknown>;
   const range = v.range as Record<string, unknown> | null;

@@ -123,6 +123,7 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
             role="radio"
             aria-checked={mode === m}
             className={mode === m ? "on" : ""}
+            disabled={locked}
             onClick={() => pickMode(m)}
           >
             {label}

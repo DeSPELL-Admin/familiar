@@ -35,13 +35,16 @@ function asIntent(halfWidth: number): RangeIntent {
   return { kind: "width", halfWidth: w };
 }
 
+/** Range edges are rounded to the pool's price decimals, so a preset read back from them can be off by this much. */
+const SAME_WIDTH = 0.002;
+
 /** Next preset half-width in the given direction, or one small step past the end of the ladder. */
 function stepLadder(current: number, dir: -1 | 1): number {
   if (dir < 0) {
-    const next = [...LADDER].reverse().find((w) => w < current - 1e-9);
+    const next = [...LADDER].reverse().find((w) => w < current - SAME_WIDTH);
     return next ?? Math.max(SMALL_STEP, current - SMALL_STEP);
   }
-  const next = LADDER.find((w) => w > current + 1e-9);
+  const next = LADDER.find((w) => w > current + SAME_WIDTH);
   return next ?? current + RANGE_PRESETS.balanced.halfWidth;
 }
 

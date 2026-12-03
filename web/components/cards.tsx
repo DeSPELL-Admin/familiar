@@ -2,7 +2,7 @@
 
 import { CHAINS } from "@familiar/shared";
 import { Fragment, type ReactNode, useState } from "react";
-import { type Amounts, balanceFrom, depositValue, exceedsBalance, token0Share } from "../lib/deposit.ts";
+import { type Amounts, balanceFrom, depositValue, exceedsBalance, isAmount, token0Share } from "../lib/deposit.ts";
 import { compactUsd, fmt, pct, usd } from "../lib/format.ts";
 import { type AutonomyPreset, type PoolOption, PRESETS, type PresetId, presetById } from "../lib/pools.ts";
 import { amountsPerLiquidity, type PriceRange } from "../lib/range.ts";
@@ -37,6 +37,7 @@ export function PoolCard({
           type="button"
           className={`choice pool${selected === p.id ? " on" : ""}`}
           aria-pressed={selected === p.id}
+          disabled={locked}
           onClick={() => onPick(p.id)}
         >
           <div className="hd">
@@ -98,6 +99,7 @@ export function DepositCard({
   onContinue(): void;
 }) {
   const value = depositValue(amounts, pool.price);
+  const [invalid, setInvalid] = useState<[boolean, boolean]>([false, false]);
   const share0 = token0Share(amounts, pool.price);
   const over = exceedsBalance(amounts, balances);
   const decimals: [number, number] = [pool.amountDecimals, 2];
@@ -126,6 +128,7 @@ export function DepositCard({
           usdValue={i === 0 ? amounts[0] * pool.price : amounts[1]}
           balance={balances[i]}
           locked={locked || unused[i]}
+          onValid={(ok) => setInvalid((v) => (i === 0 ? [!ok, v[1]] : [v[0], !ok]))}
           {...(unused[i] ? { note: `Not needed: the range is ${i === 0 ? "below" : "above"} the price` } : {})}
           onAmount={(n) => onChange(balanceFrom(i, n, pool.price, range))}
         />
@@ -160,7 +163,13 @@ export function DepositCard({
       >
         {sampleBalances && <span className="note">Sample balances until the test tokens are deployed</span>}
         {over && <span className="pill coral">Not enough balance</span>}
-        <button type="button" className="btn primary sm" disabled={over || value <= 0} onClick={onContinue}>
+        {(invalid[0] || invalid[1]) && <span className="pill coral">Enter an amount like 0.25</span>}
+        <button
+          type="button"
+          className="btn primary sm"
+          disabled={over || value <= 0 || invalid[0] || invalid[1]}
+          onClick={onContinue}
+        >
           Continue
         </button>
       </div>
@@ -177,6 +186,7 @@ function AmountInput({
   locked,
   note,
   onAmount,
+  onValid,
 }: {
   symbol: PoolOption["token0"];
   amount: number;
@@ -186,8 +196,10 @@ function AmountInput({
   locked: boolean;
   note?: string;
   onAmount(n: number): void;
+  onValid(ok: boolean): void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const bad = draft !== null && !isAmount(draft);
   return (
     <div className="tokin">
       <div className="r1">
@@ -195,13 +207,20 @@ function AmountInput({
           aria-label={`${symbol} amount`}
           inputMode="decimal"
           readOnly={locked}
+          aria-invalid={bad}
+          className={bad ? "bad" : undefined}
           value={draft ?? amount.toFixed(decimals)}
           onChange={(e) => {
-            setDraft(e.target.value);
-            const n = Number(e.target.value);
-            if (Number.isFinite(n) && n >= 0) onAmount(n);
+            const t = e.target.value;
+            setDraft(t);
+            const ok = isAmount(t);
+            onValid(ok);
+            if (ok) onAmount(Number(t));
           }}
-          onBlur={() => setDraft(null)}
+          // Keep a bad entry on screen (with the error) instead of quietly putting the old amount back.
+          onBlur={() => {
+            if (!bad) setDraft(null);
+          }}
         />
         <span className="tk">
           <TokenIcon symbol={symbol} size={26} />
@@ -215,8 +234,10 @@ function AmountInput({
           <button
             type="button"
             className="max dim-when-locked"
+            disabled={locked}
             onClick={() => {
               setDraft(null);
+              onValid(true);
               onAmount(balance);
             }}
           >
@@ -275,6 +296,7 @@ export function PresetCard({
             type="button"
             className={`choice${selected === t.id ? " on" : ""}`}
             aria-pressed={selected === t.id}
+            disabled={locked}
             onClick={() => onPick(t.id)}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>

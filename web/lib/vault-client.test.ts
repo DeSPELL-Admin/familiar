@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { POOLS } from "./pools.ts";
 import { rangeAround } from "./range.ts";
-import { createSimulatedVaultClient, signSteps, type VaultDraft, WalletRejectedError } from "./vault-client.ts";
+import {
+  createSimulatedVaultClient,
+  hexFrom,
+  signSteps,
+  type VaultDraft,
+  WalletRejectedError,
+} from "./vault-client.ts";
 
 function draft(id: "eth-usdc" | "hbar-usdc"): VaultDraft {
   const pool = POOLS.find((p) => p.id === id);
@@ -44,4 +50,27 @@ test("simulated client: a rejected step throws WalletRejectedError, a confirmed 
     v.agent.registrations.map((x) => x.chain),
     ["unichain-sepolia", "hedera-testnet"],
   );
+});
+
+test("two vaults from the same draft get different ids and receipts; the agent wallet stays per user", async () => {
+  const d = draft("eth-usdc");
+  const client = createSimulatedVaultClient(async () => true);
+  const [approve, deposit] = signSteps(d);
+  assert.ok(approve && deposit);
+  const a = [await client.runStep(d, approve), await client.runStep(d, deposit)];
+  const b = [await client.runStep(d, approve), await client.runStep(d, deposit)];
+  assert.equal(new Set([...a, ...b].map((r) => r.txHash)).size, 4);
+  const va = await client.finish(d, a);
+  const vb = await client.finish(d, b);
+  assert.notEqual(va.id, vb.id);
+  assert.notEqual(va.vault, vb.vault);
+  assert.equal(va.agent.address, vb.agent.address);
+  const other = await client.finish({ ...d, owner: "0xbbbb000000000000000000000000000000000002" }, a);
+  assert.notEqual(other.agent.address, va.agent.address);
+});
+
+test("hexFrom uses the whole seed", () => {
+  assert.notEqual(hexFrom("0x7a1c0000:approve:1", 32), hexFrom("0x7a1c0000:approve:2", 32));
+  assert.equal(hexFrom("same", 20), hexFrom("same", 20));
+  assert.match(hexFrom("x", 20), /^0x[0-9a-f]{40}$/);
 });
