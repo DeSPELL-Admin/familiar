@@ -329,20 +329,18 @@ export class CollectorService implements CollectorView {
       });
       this.#collectors.push(collector);
       this.#watched.push({ collector, client });
-      let started = false;
       this.#loops.push(
         runEvery(
           c.pollMs,
           async () => {
             try {
-              if (!started) {
+              if (!collector.started) {
                 await collector.start([await watchedPool(client, c.spec)]);
-                started = true;
                 return;
               }
               await collector.poll();
             } catch (error) {
-              const reason = `${started ? "poll failed" : "could not start"}: ${shortError(error)}`;
+              const reason = `${collector.started ? "poll failed" : "could not start"}: ${shortError(error)}`;
               collector.fail(reason);
               this.#log(`collector:${c.chain}`, reason);
             }

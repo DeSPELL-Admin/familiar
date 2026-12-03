@@ -109,6 +109,10 @@ export class ChainCollector {
   #lastSwapLagSec = new Map<string, number>();
   #lastLogged = new Map<string, number>();
   #pendingLogs = new Map<string, number>();
+  /** True once `start` read the backfill to the end and applied it. */
+  #started = false;
+  /** Backfill parts read so far: the feed's cursor moved past them, so a failed `start` keeps them for its retry. */
+  #backfill: ChainLog[] = [];
 
   constructor(options: ChainCollectorOptions) {
     this.chain = options.chain;
@@ -123,13 +127,15 @@ export class ChainCollector {
     return wallMs * this.#o.timeScale;
   }
 
+  /** Pools read and the backfill applied: snapshots and wake checks can run. */
   get started(): boolean {
-    return this.#pools.size > 0;
+    return this.#started;
   }
 
   /**
    * Reads every allowed pool's state once (StateView-style) and backfills the look-back from the log feed. `poll`
-   * follows the feed from there.
+   * follows the feed from there. When it throws it can be called again: pools already read and backfill parts already
+   * read are kept, and the feed goes on from where it stopped.
    */
   async start(pools: WatchedPool[]): Promise<void> {
     const now = this.#now();
@@ -153,10 +159,12 @@ export class ChainCollector {
     }
     // The look-back backfill, read to the head (a long one comes in parts). The earliest backfilled swap's price stands
     // in for the price at its start.
-    const logs = await this.#o.source.next();
+    this.#backfill.push(...(await this.#o.source.next()));
     for (let part = 1; !this.#o.source.caughtUp && part < MAX_BACKFILL_PARTS; part++) {
-      logs.push(...(await this.#o.source.next()));
+      this.#backfill.push(...(await this.#o.source.next()));
     }
+    const logs = this.#backfill;
+    this.#backfill = [];
     const firstSwap = new Map<string, number>();
     for (const log of logs) {
       const event = decodeCollectorLog(log);
@@ -170,6 +178,7 @@ export class ChainCollector {
     }
     for (const [poolId, price] of firstSwap) this.#pools.get(poolId)?.history.setAnchor(price);
     this.#apply(logs, { backfill: true });
+    this.#started = true;
     this.#state = "running";
     this.#reason = undefined;
   }

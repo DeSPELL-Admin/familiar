@@ -33,13 +33,20 @@ export interface MarketStats {
 }
 
 /**
- * Last hour against the mean of the baseline hours, capped at MAX_RATIO. Without at least MIN_BASELINE_HOURS baseline
- * hours that saw any activity there is no usual level to compare with (a pool that sat still, or traded once, would
- * make its next swap look like a 100x change), so the ratio is 1.
+ * Last hour against the mean of the baseline hours, capped at MAX_RATIO. `baseline` is newest first.
+ *
+ * The quiet hours before the pool's first activity are not part of its usual level: a pool that starts trading
+ * steadily would otherwise read as 7x busier than usual for hours (23 baseline hours, 3 of them active). So the mean
+ * runs from the oldest active hour. Without at least MIN_BASELINE_HOURS active baseline hours there is no usual level
+ * to compare with (a pool that sat still, or traded once, would make its next swap look like a 100x change), so the
+ * ratio is 1.
  */
-function ratio(last: number, baseline: readonly number[]): number {
-  if (baseline.filter((x) => x > 0).length < MIN_BASELINE_HOURS) return 1;
-  const usual = baseline.reduce((s, x) => s + x, 0) / baseline.length;
+export function ratio(last: number, baseline: readonly number[]): number {
+  let end = baseline.length;
+  while (end > 0 && !((baseline[end - 1] ?? 0) > 0)) end--;
+  const since = baseline.slice(0, end);
+  if (since.filter((x) => x > 0).length < MIN_BASELINE_HOURS) return 1;
+  const usual = since.reduce((s, x) => s + x, 0) / since.length;
   return Math.min(MAX_RATIO, last / usual);
 }
 
@@ -136,12 +143,13 @@ export class PoolHistory {
 
   /**
    * The snapshot's market numbers at pool time `now`.
-   *   - volume1hRatio: volume in the last hour / mean volume of the fully covered hours among the 23 before it.
+   *   - volume1hRatio: volume in the last hour / mean volume of the fully covered hours among the 23 before it,
+   *     counted from the oldest one with any volume.
    *   - volatility1hRatio: realized volatility of the last hour's minute closes / the same mean over those hours.
    *   - volatility24h: realized volatility of the last 24 hours' minute closes. With less than 24 hours covered it is
    *     scaled up by sqrt(24 h / covered span), the square-root-of-time rule, so a fresh collector does not report a
    *     calm market just because it has seen little.
-   * Fewer than MIN_BASELINE_HOURS covered hours: both ratios are 1 (no baseline to call the hour unusual against).
+   * Fewer than MIN_BASELINE_HOURS active baseline hours: both ratios are 1 (no baseline to call the hour unusual against).
    */
   stats(now: number): MarketStats {
     const closes = this.minuteCloses(now, 24 * 60);

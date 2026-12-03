@@ -139,18 +139,19 @@ export class WakeLoop {
     const now = this.#now();
     const memory = this.#memory.get(key) ?? newVaultMemory(now);
     this.#memory.set(key, memory);
+    // The wake that queued this job, used once: a later meeting the check did not call must not reuse it.
     const seen = this.#lastView.get(key);
+    this.#lastView.delete(key);
     // The meeting reads the pool's latest snapshot, so it has seen every swap up to now.
     const collector = this.#o.chains.find((c) => c.collector.chain === job.chain)?.collector;
     // A meeting the check did not call (chat, signature result) still handles the signals that are on. Without a
     // vault reading of our own the range and tier are unknown, so the next routine check counts them as changed.
-    const last = seen?.view ?? memory.lastMeeting;
     memory.lastMeeting = {
       at: now,
       swapBlock: collector?.lastSwapBlock(job.poolId) ?? seen?.swapBlock ?? 0,
-      tickLower: last?.tickLower ?? Number.NaN,
-      tickUpper: last?.tickUpper ?? Number.NaN,
-      tier: last?.tier ?? Number.NaN,
+      tickLower: seen?.view.tickLower ?? Number.NaN,
+      tickUpper: seen?.view.tickUpper ?? Number.NaN,
+      tier: seen?.view.tier ?? Number.NaN,
     };
     memory.routineFrom = now;
   }

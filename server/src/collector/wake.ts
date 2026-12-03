@@ -13,7 +13,8 @@
  *
  * Cooldown: after any range move the vault's tier cooldown (read from the contract, never kept here) runs; market
  * signals and routine checks are ignored until it ends, and each ignored signal is logged once. A signal still on when
- * the cooldown ends wakes then.
+ * the cooldown ends wakes then. A range move restarts the range signals (out-of-range, near-edge), so the new range
+ * leaving the price behind is a new signal.
  */
 import type { PoolSnapshot, Preset, WakeReason } from "@familiar/shared";
 import type { VaultView } from "./chain.ts";
@@ -53,11 +54,16 @@ export interface VaultMemory {
   routineFrom: number;
   /** `${signal}@${since}` already logged as ignored during a cooldown. */
   ignoredLogged: Set<string>;
+  /** The range (and its last move) the signals were last checked against: `${tickLower}:${tickUpper}:${lastMoveAt}`. */
+  range?: string;
 }
 
 export function newVaultMemory(now: number): VaultMemory {
   return { signalSince: {}, lastMeeting: null, routineFrom: now, ignoredLogged: new Set() };
 }
+
+/** Signals measured against the vault's range: a new range starts them fresh. */
+const RANGE_SIGNALS: readonly MarketSignal[] = ["out-of-range", "near-edge"];
 
 export type WakeLogEntry =
   | { kind: "wake"; reasons: WakeReason[]; detail: string }
@@ -124,6 +130,13 @@ export function checkWake(input: WakeInput): WakeResult {
     "market-shift": `volume ${snapshot.volume1hRatio.toFixed(2)}x, volatility ${snapshot.volatility1hRatio.toFixed(2)}x usual`,
   };
 
+  // After a range move, out of range or near the edge of the new range is a new signal, even when the old range was
+  // in the same state at the last check: otherwise it would date from before the last meeting and never wake.
+  const range = `${vault.tickLower}:${vault.tickUpper}:${vault.lastMoveAt}`;
+  if (memory.range !== undefined && memory.range !== range) {
+    for (const signal of RANGE_SIGNALS) delete memory.signalSince[signal];
+  }
+  memory.range = range;
   for (const signal of Object.keys(active) as MarketSignal[]) {
     if (active[signal]) memory.signalSince[signal] ??= now;
     else delete memory.signalSince[signal];

@@ -21,7 +21,7 @@ import {
   vaultCreatedEvent,
   vaultCreatedFilter,
 } from "./logs.ts";
-import { MeetingQueue } from "./queue.ts";
+import { type MeetingJob, MeetingQueue } from "./queue.ts";
 import { buildSnapshot, canonicalJson, snapshotHash } from "./snapshot.ts";
 import { checkWake, newVaultMemory, toEdge } from "./wake.ts";
 import { WakeLoop } from "./watcher.ts";
@@ -173,6 +173,21 @@ test("history: a huge swap after a thin but active baseline is capped, not Infin
   for (let hour = 0; hour < 4; hour++) h.add({ t: hour * HOUR_MS + MINUTE_MS, price: 100, volumeUsd: 1, block: hour });
   h.add({ t: 4 * HOUR_MS + 10 * MINUTE_MS, price: 100, volumeUsd: 1e9, block: 9 });
   assert.equal(h.stats(4 * HOUR_MS + 20 * MINUTE_MS).volume1hRatio, MAX_RATIO);
+});
+
+test("history: steady trading that starts after a quiet stretch reads 1x, and a real shift still reads 2x", () => {
+  // 24 covered hours, quiet for the first 20; then one $100 swap every 10 minutes, price alternating 100 / 101.
+  const h = new PoolHistory(0, 100);
+  const swap = (m: number, high: number, volumeUsd: number) =>
+    h.add({ t: m * MINUTE_MS, price: Math.floor(m / 10) % 2 ? high : 100, volumeUsd, block: m });
+  for (let m = 20 * 60 + 5; m < 24 * 60; m += 10) swap(m, 101, 100);
+  const steady = h.stats(24 * HOUR_MS);
+  assert.ok(Math.abs(steady.volume1hRatio - 1) < 0.01, `volume ratio ${steady.volume1hRatio}`);
+  assert.ok(Math.abs(steady.volatility1hRatio - 1) < 0.2, `volatility ratio ${steady.volatility1hRatio}`);
+  for (let m = 24 * 60 + 5; m < 25 * 60; m += 10) swap(m, 102.01, 200);
+  const shift = h.stats(25 * HOUR_MS);
+  assert.ok(Math.abs(shift.volume1hRatio - 2) < 0.01, `volume ratio ${shift.volume1hRatio}`);
+  assert.ok(shift.volatility1hRatio > 1.8, `volatility ratio ${shift.volatility1hRatio}`);
 });
 
 test("history: prune keeps the last dropped price as the anchor", () => {
@@ -583,6 +598,30 @@ test("collector: a long backfill is read to the end before the first snapshot", 
   assert.equal(collector.lastSwapBlock(POOL_ID), 85);
 });
 
+test("collector: a backfill that fails part way is not started, and the retry keeps the parts already read", async () => {
+  class FlakySource extends FakeSource {
+    calls = 0;
+    override async next(): Promise<ChainLog[]> {
+      if (++this.calls === 2) throw new Error("range 2 failed");
+      return super.next();
+    }
+  }
+  const source = new FlakySource();
+  const { collector } = makeCollector(source, { t: T0 });
+  source.behind = 2;
+  source.queue.push(
+    [swapLog({ price: 1990, block: 80, at: T0 - 30 * MINUTE_MS })],
+    [swapLog({ price: 1995, block: 85, at: T0 - 20 * MINUTE_MS })],
+  );
+  await assert.rejects(collector.start([WATCH]), /range 2 failed/);
+  assert.equal(collector.started, false, "no wake checks on a half-read backfill");
+  assert.equal(collector.snapshot(POOL_ID), null);
+  await collector.start([WATCH]);
+  assert.equal(collector.started, true);
+  assert.equal(collector.status().pools[0]?.swapsInHistory, 2, "the first part survived the failure");
+  assert.equal(collector.lastSwapBlock(POOL_ID), 85);
+});
+
 test("collector: a successful poll after a failure clears the error", async () => {
   const source = new FakeSource();
   const { collector } = makeCollector(source, { t: T0 });
@@ -761,6 +800,33 @@ test("wake: during the contract cooldown signals are ignored and logged once, th
   assert.deepEqual(tier0.reasons, ["out-of-range"]);
 });
 
+test("wake: after a range move, leaving the new range is a new signal: ignored during the cooldown, then wakes", () => {
+  const memory = newVaultMemory(T0);
+  const check = (minutes: number, vault: VaultView, price: number) =>
+    checkWake({
+      now: T0 + minutes * MINUTE_MS,
+      vault,
+      snapshot: snapshotAt(price),
+      preset: NORMAL,
+      lastSwapBlock: 1,
+      memory,
+    });
+  const old = vaultView();
+  assert.deepEqual(check(0, old, 2150).reasons, ["out-of-range"]);
+  memory.lastMeeting = { at: T0 + 1000, swapBlock: 1, ...old };
+  // The meeting moved the range to 2050..2250; by the next check the price already left it.
+  const moved = vaultView({
+    tickLower: priceToTick(2050, 18, 6),
+    tickUpper: priceToTick(2250, 18, 6),
+    lastMoveAt: (T0 + 30_000) / 1000,
+    cooldownSec: 900,
+  });
+  const during = check(1, moved, 2260);
+  assert.deepEqual(during.reasons, []);
+  assert.equal(during.entries[0]?.kind === "ignored" && during.entries[0].signal, "out-of-range");
+  assert.deepEqual(check(16, moved, 2260).reasons, ["out-of-range"], "wakes when the cooldown ends");
+});
+
 test("wake: routine after the preset interval; unchanged since the last meeting holds without a meeting", () => {
   const memory = newVaultMemory(T0);
   const vault = vaultView();
@@ -936,6 +1002,44 @@ test("wake loop: reads vaults, logs wakes and ignored signals, queues out-of-ran
   release();
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(started, [VAULT_A, VAULT_C]);
+});
+
+test("wake loop: a meeting the check did not call does not reuse the range of an earlier check's wake", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 };
+  const { collector, client } = makeCollector(source, now, { price: 2150, block: 100 });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  const jobs: MeetingJob[] = [];
+  const queue = new MeetingQueue({
+    concurrency: 1,
+    log: () => {},
+    now: () => now.t,
+    run: async (job) => {
+      jobs.push(job);
+    },
+  });
+  const loop = new WakeLoop({
+    chains: [{ collector, client }],
+    queue,
+    now: () => now.t,
+    log: () => {},
+    readVault: async () => vaultView(),
+  });
+  await loop.tick();
+  await new Promise((r) => setImmediate(r));
+  const woken = jobs[0];
+  assert.ok(woken, "out of range: woken by the check");
+  loop.meetingStarted(woken);
+  // A chat meeting later: the range and tier it worked with are unknown to the check.
+  now.t = T0 + MINUTE_MS;
+  loop.meetingStarted({ ...woken, reasons: ["user-request"], enqueuedAt: now.t });
+  // 30 minutes on (Normal's routine), no new swap: the range counts as changed, so the routine check meets.
+  now.t = T0 + 31 * MINUTE_MS;
+  await loop.tick();
+  const last = loop.records().at(-1);
+  assert.equal(last?.kind, "wake");
+  assert.deepEqual(last?.kind === "wake" && last.reasons, ["routine"]);
 });
 
 // --- settings ----------------------------------------------------------------------------------------------------
