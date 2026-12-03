@@ -197,3 +197,39 @@ test("the agent wallet cannot score itself: refused in simulation, no transactio
   );
   assert.equal(await client.getTransactionCount({ address: agent.address }), nonce);
 });
+
+test("a receipt not seen in time: the retry waits for the same transaction instead of sending a second", async () => {
+  const writer = new ReputationWriter({
+    scorer,
+    chains: { [CHAIN]: { chain: anvilChain, transport: http(RPC), registries } },
+    receiptTimeoutMs: 1_000,
+    log: () => {},
+  });
+  const score: ScoreFeedback = {
+    chain: CHAIN,
+    agentId,
+    agent: "nyx",
+    vault: "0x000000000000000000000000000000000000fa01",
+    value: "42",
+    decimals: 0,
+    record: { topicId: "0.0.11718992", sequenceNumber: 64 },
+    snapshotHash: `0x${"ab".repeat(32)}`,
+  };
+  const before = await client.getTransactionCount({ address: scorer.address });
+  await rpc("evm_setAutomine", [false]);
+  try {
+    await assert.rejects(writer.give(score), /Timed out|timeout/i);
+  } finally {
+    await rpc("evm_setAutomine", [true]);
+  }
+  await rpc("evm_mine", []);
+  const receipt = await writer.give(score);
+  assert.equal(await client.getTransactionCount({ address: scorer.address }), before + 1, "one transaction in all");
+  const last = await client.readContract({
+    address: registries.reputation,
+    abi: REPUTATION_ABI,
+    functionName: "getLastIndex",
+    args: [BigInt(agentId), scorer.address],
+  });
+  assert.equal(receipt.feedbackIndex, last.toString());
+});

@@ -22,6 +22,7 @@ import {
   getAddress,
   isAddress,
   isHex,
+  keccak256,
   type LocalAccount,
   type PublicClient,
   parseEventLogs,
@@ -154,6 +155,8 @@ export class ReputationWriter {
   readonly #log: (line: string) => void;
   readonly #queues = new Map<ChainKey, Promise<unknown>>();
   readonly #written = new Map<string, Promise<FeedbackReceipt>>();
+  /** Transactions sent per score, kept until the score is on chain or the transaction reverted. */
+  readonly #sent = new Map<string, Hex>();
 
   constructor(options: ReputationWriterOptions) {
     this.#account = options.scorer;
@@ -180,15 +183,19 @@ export class ReputationWriter {
     return client;
   }
 
-  /** Writes one score. Resolves once the feedback is on chain, with the entry and its explorer link. */
-  give(score: ScoreFeedback): Promise<FeedbackReceipt> {
+  /**
+   * Writes one score. Resolves once the feedback is on chain, with the entry and its explorer link. A score already
+   * written (or being written) in this process is given back, not written again; a score whose transaction was sent but
+   * not seen landing waits for that transaction on a retry instead of sending a second one.
+   */
+  async give(score: ScoreFeedback): Promise<FeedbackReceipt> {
     const args = feedbackArgs(score, this.#mirror);
     const key = [score.chain, ...args.map(String)].join("|");
     const known = this.#written.get(key);
     if (known) return known;
-    const written = this.#onChain(score.chain, () => this.#give(score, args));
+    const written = this.#onChain(score.chain, () => this.#give(score, args, key));
     this.#written.set(key, written);
-    // A failed write may be retried.
+    // A failed write may be retried (it reuses a sent transaction, see #give).
     written.catch(() => this.#written.delete(key));
     return written;
   }
@@ -203,27 +210,50 @@ export class ReputationWriter {
     return next;
   }
 
-  async #give(score: ScoreFeedback, args: ReturnType<typeof feedbackArgs>): Promise<FeedbackReceipt> {
+  async #give(score: ScoreFeedback, args: ReturnType<typeof feedbackArgs>, key: string): Promise<FeedbackReceipt> {
     const link = this.#chains[score.chain];
     if (!link) throw new Error(`reputation is off on ${score.chain}`);
     const client = this.client(score.chain);
     const registry = link.registries.reputation;
-    // Simulating first turns a refusal (self-feedback, an unknown agent id) into an error before any gas is spent.
-    await client.simulateContract({
-      account: this.#account,
-      address: registry,
-      abi: REPUTATION_ABI,
-      functionName: "giveFeedback",
-      args,
-    });
-    const data = encodeFunctionData({ abi: REPUTATION_ABI, functionName: "giveFeedback", args });
-    const estimate = await client.estimateGas({ account: this.#account.address, to: registry, data });
-    const gas = (estimate * BigInt(Math.round((1 + this.#headroom) * 1000))) / 1000n;
-    const wallet = createWalletClient({ account: this.#account, chain: link.chain, transport: link.transport });
-    const txHash = await wallet.sendTransaction({ account: this.#account, chain: link.chain, to: registry, data, gas });
-    this.#log(`${AGENT_TAGS[score.agent]} on agent ${score.agentId} (${score.chain}): ${txUrl(score.chain, txHash)}`);
+    let txHash = this.#sent.get(key);
+    // Sent before but never seen landing: wait for that one while the node knows it, else send again.
+    if (txHash && (await client.getTransaction({ hash: txHash }).catch(() => null)) === null) {
+      this.#sent.delete(key);
+      txHash = undefined;
+    }
+    if (!txHash) {
+      // Simulating first turns a refusal (self-feedback, an unknown agent id) into an error before any gas is spent.
+      await client.simulateContract({
+        account: this.#account,
+        address: registry,
+        abi: REPUTATION_ABI,
+        functionName: "giveFeedback",
+        args,
+      });
+      const data = encodeFunctionData({ abi: REPUTATION_ABI, functionName: "giveFeedback", args });
+      const estimate = await client.estimateGas({ account: this.#account.address, to: registry, data });
+      const gas = (estimate * BigInt(Math.round((1 + this.#headroom) * 1000))) / 1000n;
+      const wallet = createWalletClient({ account: this.#account, chain: link.chain, transport: link.transport });
+      const prepared = await wallet.prepareTransactionRequest({
+        account: this.#account,
+        chain: link.chain,
+        to: registry,
+        data,
+        gas,
+      });
+      // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what signTransaction takes.
+      const serialized = await wallet.signTransaction(prepared as any);
+      txHash = keccak256(serialized);
+      // Kept before sending: if the RPC errors after taking it, a retry finds it instead of sending a second one.
+      this.#sent.set(key, txHash);
+      await client.sendRawTransaction({ serializedTransaction: serialized });
+      this.#log(`${AGENT_TAGS[score.agent]} on agent ${score.agentId} (${score.chain}): ${txUrl(score.chain, txHash)}`);
+    }
     const receipt = await client.waitForTransactionReceipt({ hash: txHash, timeout: this.#timeout });
-    if (receipt.status !== "success") throw new Error(`the feedback ${txUrl(score.chain, txHash)} reverted`);
+    if (receipt.status !== "success") {
+      this.#sent.delete(key);
+      throw new Error(`the feedback ${txUrl(score.chain, txHash)} reverted`);
+    }
     const [event] = parseEventLogs({ abi: [NEW_FEEDBACK_EVENT], logs: receipt.logs, eventName: "NewFeedback" });
     if (!event) throw new Error(`the feedback ${txUrl(score.chain, txHash)} emitted no NewFeedback event`);
     return {

@@ -51,6 +51,14 @@ export function registriesFromEnv(chain: ChainKey, env: NodeJS.ProcessEnv = proc
   return DEFAULT_REGISTRIES[chain];
 }
 
+/**
+ * A chain's Identity registry only, for the executor's registration: `<CHAIN>_ERC8004_IDENTITY` or the default. The
+ * reputation variable is not read, so a missing or bad one never turns the executor off.
+ */
+export function identityRegistryFromEnv(chain: ChainKey, env: NodeJS.ProcessEnv = process.env): Hex | null {
+  return envAddress(env, ENV[chain].identity) ?? DEFAULT_REGISTRIES[chain]?.identity ?? null;
+}
+
 export const IDENTITY_ABI = parseAbi([
   "function register(string agentURI) returns (uint256 agentId)",
   "function balanceOf(address owner) view returns (uint256)",

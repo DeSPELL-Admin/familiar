@@ -44,7 +44,7 @@ function fail(message: string): never {
 const json = (value: unknown) => JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? v.toString() : v), 2);
 
 function scorerAccount(): LocalAccount {
-  const key = (process.env.SCORER_PRIVATE_KEY ?? process.env.DEPLOYER_PRIVATE_KEY)?.trim();
+  const key = process.env.SCORER_PRIVATE_KEY?.trim() || process.env.DEPLOYER_PRIVATE_KEY?.trim();
   if (!key) fail("set SCORER_PRIVATE_KEY, or run through scripts/with-key.mjs (DEPLOYER_PRIVATE_KEY)");
   if (!/^0x[0-9a-fA-F]{64}$/.test(key)) fail("the scorer key must be 32 bytes of 0x-prefixed hex");
   return privateKeyToAccount(key as Hex);
@@ -151,7 +151,8 @@ if (command === "feedback") {
 }
 
 if (command === "show") {
-  const agentId = BigInt(rest[0] ?? fail("usage: demo.ts show <chain> <agentId>"));
+  if (!/^\d+$/.test(rest[0] ?? "")) fail("usage: demo.ts show <chain> <agentId>");
+  const agentId = BigInt(rest[0] as string);
   const scorer = scorerAccount().address;
   const owner = await client.readContract({
     address: link.registries.identity,

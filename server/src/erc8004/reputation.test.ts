@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { privateKeyToAccount } from "viem/accounts";
+import { loadExecutorSettings } from "../executor/config.ts";
 import { loadReputationSettings } from "./config.ts";
 import { OFFICIAL_REGISTRIES, registriesFromEnv } from "./registries.ts";
-import { feedbackArgs, hcsMessageUri, registryUrl, type ScoreFeedback } from "./reputation.ts";
+import { feedbackArgs, hcsMessageUri, ReputationWriter, registryUrl, type ScoreFeedback } from "./reputation.ts";
 
 const SCORE: ScoreFeedback = {
   chain: "hedera-testnet",
@@ -87,4 +89,26 @@ test("scorecard links go to the chain's explorer", () => {
     registryUrl("unichain-sepolia", OFFICIAL_REGISTRIES.reputation),
     `https://sepolia.uniscan.xyz/address/${OFFICIAL_REGISTRIES.reputation}`,
   );
+});
+
+test("a bad score rejects the promise instead of throwing at the call", async () => {
+  const writer = new ReputationWriter({ scorer: privateKeyToAccount(`0x${"11".repeat(32)}`), chains: {} });
+  let promise: Promise<unknown> | undefined;
+  assert.doesNotThrow(() => {
+    promise = writer.give({ ...SCORE, value: "87.5" });
+  });
+  await assert.rejects(promise as Promise<unknown>, /not an integer/);
+});
+
+test("the executor reads only the Identity registry: a missing or bad reputation variable leaves it on", () => {
+  const env = {
+    AGENT_WALLET_MNEMONIC: "test test test test test test test test test test test junk",
+    HEDERA_VAULT_FACTORY: "0x00000000000000000000000000000000000000f1",
+    HEDERA_ERC8004_IDENTITY: "0x00000000000000000000000000000000000000a1",
+    HEDERA_ERC8004_REPUTATION: "not an address",
+  };
+  const settings = loadExecutorSettings(env);
+  assert.equal(settings.state, "on");
+  assert.ok(settings.state === "on");
+  assert.equal(settings.chains["hedera-testnet"]?.identityRegistry, "0x00000000000000000000000000000000000000A1");
 });

@@ -4,14 +4,14 @@
  * - AGENT_WALLET_MNEMONIC: the agent wallets' master mnemonic. Unset = the executor is off.
  * - UNICHAIN_VAULT_FACTORY / HEDERA_VAULT_FACTORY: the FamiliarVaultFactory whose vaults the executor serves on that
  *   chain (the `factory` of contracts/deployments/<chainId>.json). A chain without one is off.
- * - <CHAIN>_ERC8004_IDENTITY and _REPUTATION: the ERC-8004 registries (both or neither); unset = the chain's default in
- *   erc8004/registries.ts (Hedera testnet: the official ones; Unichain Sepolia: ours, DES-831).
+ * - <CHAIN>_ERC8004_IDENTITY: the ERC-8004 Identity registry; unset = the chain's default in erc8004/registries.ts
+ *   (Hedera testnet: the official one; Unichain Sepolia: ours, DES-831).
  * - UNICHAIN_SEPOLIA_RPC_URL / HEDERA_RPC_URL: the chains' RPC, as for the replayer (public RPC when unset).
  */
 import type { ChainKey, Hex } from "@familiar/shared";
 import { getAddress, http, isAddress } from "viem";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
-import { registriesFromEnv } from "../erc8004/registries.ts";
+import { identityRegistryFromEnv } from "../erc8004/registries.ts";
 import type { ExecutorChain } from "./executor.ts";
 import { type AgentWallets, agentWalletsFromEnv } from "./wallets.ts";
 
@@ -59,7 +59,7 @@ export function loadExecutorSettings(env: NodeJS.ProcessEnv = process.env): Exec
     let identity: Hex | null;
     try {
       factory = address(env, spec.factory);
-      identity = registriesFromEnv(key, env)?.identity ?? null;
+      identity = identityRegistryFromEnv(key, env);
     } catch (error) {
       off.push({ chain: key, reason: (error as Error).message });
       continue;
