@@ -551,6 +551,18 @@
 .tile .s.down {
   color: var(--coral);
 }
+.res .r i.mint {
+  background: var(--mint);
+}
+.res .r i.coral {
+  background: var(--coral);
+}
+.res .r .num.mint {
+  color: var(--mint);
+}
+.res .r .num.coral {
+  color: var(--coral);
+}
 .proof {
   display: inline-flex;
   align-items: center;

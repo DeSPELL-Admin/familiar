@@ -62,8 +62,8 @@ export function HcsLink({ label, url }: { label: string; url: string }) {
 export function Erc8004Link({ label, url }: { label: string; url: string | null }) {
   if (!url) {
     return (
-      <span className="link pending" title="The ERC-8004 reputation registry is not deployed yet">
-        {label} · after deploy
+      <span className="link pending" title="The scorer has not written an ERC-8004 entry for this agent yet">
+        {label} · no entry yet
       </span>
     );
   }

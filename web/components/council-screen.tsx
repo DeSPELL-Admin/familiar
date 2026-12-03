@@ -33,6 +33,7 @@ import {
   timeText,
 } from "./council-cards.tsx";
 import { Icon, Pips } from "./icons.tsx";
+import { CallResult, scoredCount, useScoredCalls } from "./scored-calls.tsx";
 import { Side } from "./side.tsx";
 import { VaultGate, VaultTop } from "./vault-top.tsx";
 
@@ -79,6 +80,8 @@ function Council({ vref }: { vref: VaultRef }) {
   const events = tierEvents(log, local);
   /** Who set the tier now: the last change, or the owner when it is still the tier they started with. */
   const lastBy = events.at(-1)?.by ?? null;
+  const scored = useScoredCalls(vref.chain, vref.vault);
+  const lastFive = decisions.slice(-5).reverse();
 
   const [session, setSession] = useState<SessionItem[]>([]);
   const [open, setOpen] = useState<Set<string>>(new Set());
@@ -431,29 +434,31 @@ function Council({ vref }: { vref: VaultRef }) {
             )}
           </div>
           <div className="row wrap">
-            <Erc8004Link label="ERC-8004 reputation" url={null} />
+            <Erc8004Link label="ERC-8004 reputation" url={scored.kitEntry?.link ?? null} />
           </div>
         </div>
         <div className="rtitle rt2">
           LAST 5 CALLS VS. HOLDING
-          <span className="num">{decisions.length ? "0 scored" : ""}</span>
+          <span className="num">
+            {lastFive.length
+              ? `${scoredCount(
+                  scored,
+                  lastFive.map((l) => l.entry.record.id),
+                )} scored`
+              : ""}
+          </span>
         </div>
         <div className="card res">
           {decisions.length === 0 ? (
             <div className="r dim">No calls yet</div>
           ) : (
-            decisions
-              .slice(-5)
-              .reverse()
-              .map((l) => (
-                <div key={l.entry.record.id} className="r">
-                  <i />
+            lastFive.map((l) => (
+              <div key={l.entry.record.id} className="r">
+                <CallResult calls={scored} meetingId={l.entry.record.id} held={l.entry.record.outcome === "held"}>
                   <span className="num dim">{timeText(l.entry.record.startedAt)}</span>
-                  <span className="num dim" style={{ marginLeft: "auto" }}>
-                    {l.entry.record.outcome === "held" ? "Held · not scored" : "Not scored yet"}
-                  </span>
-                </div>
-              ))
+                </CallResult>
+              </div>
+            ))
           )}
         </div>
       </aside>
