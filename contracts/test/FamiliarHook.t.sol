@@ -238,10 +238,11 @@ contract FamiliarVaultFactoryTest is FamiliarFixture {
         vm.expectRevert(abi.encodeWithSelector(FamiliarVaultFactory.UnsupportedHook.selector, address(key.hooks)));
         factory.createVault(key, LOWER, UPPER, agent, 1, 0, 0);
 
-        // A FamiliarHook bound to another factory is refused too.
-        FamiliarVaultFactory other = new FamiliarVaultFactory(manager, scorer, [COOLDOWN1, COOLDOWN2, COOLDOWN3]);
+        // Neither is a hook with the right bits that claims this factory: only the one the factory deployed counts
+        // (a look-alike could, for example, make its pool's fee dynamic and raise it).
         address lookAlike = address(FAMILIAR_HOOK_FLAGS | (uint160(0x6666) << 144));
-        deployCodeTo("FamiliarHook.sol:FamiliarHook", abi.encode(manager, other), lookAlike);
+        deployCodeTo("FamiliarHook.sol:FamiliarHook", abi.encode(manager, factory), lookAlike);
+        assertEq(address(FamiliarHook(lookAlike).factory()), address(factory));
         key = _key(IHooks(lookAlike));
         vm.expectRevert(abi.encodeWithSelector(FamiliarVaultFactory.UnsupportedHook.selector, lookAlike));
         factory.createVault(key, LOWER, UPPER, agent, 1, 0, 0);
@@ -249,6 +250,28 @@ contract FamiliarVaultFactoryTest is FamiliarFixture {
         // Our hook and no hook are accepted.
         factory.createVault(hookedKey, LOWER, UPPER, agent, 1, 0, 0);
         factory.createVault(plainKey, LOWER, UPPER, agent, 1, 0, 0);
+    }
+
+    /// The factory deploys its hook once; a salt without the right address bits fails in the hook's constructor.
+    function test_HookIsDeployedOnceByFactory() public {
+        assertEq(factory.hook(), address(hook));
+        assertEq(address(hook.factory()), address(factory));
+        vm.expectRevert(abi.encodeWithSelector(FamiliarVaultFactory.HookAlreadyDeployed.selector, address(hook)));
+        factory.deployHook(bytes32(uint256(1)));
+
+        FamiliarVaultFactory fresh = new FamiliarVaultFactory(manager, scorer, [COOLDOWN1, COOLDOWN2, COOLDOWN3]);
+        bytes32 good = _mineHookSalt(fresh);
+        vm.expectRevert(); // Hooks.HookAddressNotValid from BaseHook, wrapped by CREATE2
+        fresh.deployHook(bytes32(uint256(good) + 1));
+        assertEq(fresh.hook(), address(0));
+        // Until it has a hook, the factory takes hookless pools only.
+        vm.expectRevert(abi.encodeWithSelector(FamiliarVaultFactory.UnsupportedHook.selector, address(hook)));
+        fresh.createVault(hookedKey, LOWER, UPPER, agent, 1, 0, 0);
+        fresh.createVault(plainKey, LOWER, UPPER, agent, 1, 0, 0);
+
+        address deployed = fresh.deployHook(good);
+        assertEq(fresh.hook(), deployed);
+        assertEq(uint160(deployed) & Hooks.ALL_HOOK_MASK, FAMILIAR_HOOK_FLAGS);
     }
 
     function test_OneVaultPerOwnerAndPool() public {

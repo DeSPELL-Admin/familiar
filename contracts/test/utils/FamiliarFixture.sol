@@ -58,10 +58,8 @@ abstract contract FamiliarFixture is Test {
         (token0, token1) = address(a) < address(b) ? (a, b) : (b, a);
 
         factory = new FamiliarVaultFactory(manager, scorer, [COOLDOWN1, COOLDOWN2, COOLDOWN3]);
-        // Hook permissions live in the low address bits; deploy the hook at an address that carries exactly its flags.
-        address hookAddress = address(FAMILIAR_HOOK_FLAGS | (uint160(0x4444) << 144));
-        deployCodeTo("FamiliarHook.sol:FamiliarHook", abi.encode(manager, factory), hookAddress);
-        hook = FamiliarHook(hookAddress);
+        // Hook permissions live in the low address bits: the factory deploys its hook with a salt mined for them.
+        hook = FamiliarHook(factory.deployHook(_mineHookSalt(factory)));
 
         lpRouter = new PoolModifyLiquidityTest(manager);
         swapRouter = new PoolSwapTest(manager);
@@ -79,6 +77,17 @@ abstract contract FamiliarFixture is Test {
         token1.approve(address(swapRouter), type(uint256).max);
         _addBackground(hookedKey);
         _addBackground(plainKey);
+    }
+
+    /// The first CREATE2 salt that puts `f`'s FamiliarHook at an address carrying exactly FAMILIAR_HOOK_FLAGS (what the
+    /// deploy scripts do with v4-periphery's HookMiner).
+    function _mineHookSalt(FamiliarVaultFactory f) internal view returns (bytes32 salt) {
+        bytes32 initCodeHash = keccak256(abi.encodePacked(type(FamiliarHook).creationCode, abi.encode(manager, f)));
+        for (uint256 i;; ++i) {
+            salt = bytes32(i);
+            address at = vm.computeCreate2Address(salt, initCodeHash, address(f));
+            if (uint160(at) & Hooks.ALL_HOOK_MASK == FAMILIAR_HOOK_FLAGS && at.code.length == 0) return salt;
+        }
     }
 
     function _key(IHooks hooks) internal view returns (PoolKey memory) {

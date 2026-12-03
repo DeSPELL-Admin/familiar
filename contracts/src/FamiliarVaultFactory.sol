@@ -4,29 +4,30 @@ pragma solidity 0.8.26;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
-import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
 
 import {FamiliarVault} from "./FamiliarVault.sol";
 import {FamiliarVaultDeployer} from "./FamiliarVaultDeployer.sol";
-import {FAMILIAR_HOOK_FLAGS} from "./FamiliarHook.sol";
-import {IFamiliarHook} from "./interfaces/IFamiliarHook.sol";
+import {FamiliarHook} from "./FamiliarHook.sol";
 import {IFamiliarVaultFactory} from "./interfaces/IFamiliarVaultFactory.sol";
 
 /// @title FamiliarVaultFactory
 /// @notice Creates one FamiliarVault per user and pool. Anyone can create a vault for themselves; the caller becomes its
-/// owner. FamiliarHook limits exactly the vaults listed here. Vaults go only on pools with no hook or with a
-/// FamiliarHook bound to this factory, so no other hook can touch a vault's funds. No admin functions: the scorer and
-/// the cooldowns are fixed at deployment.
+/// owner. FamiliarHook limits exactly the vaults listed here. The factory deploys its one FamiliarHook itself, and
+/// vaults go only on pools with no hook or with that hook, so no other hook can touch a vault's funds or fee. No admin
+/// functions: the scorer and the cooldowns are fixed at deployment.
 contract FamiliarVaultFactory is IFamiliarVaultFactory {
     using SafeERC20 for IERC20;
 
-    /// @notice The pool's hook is neither absent nor a FamiliarHook bound to this factory.
+    /// @notice The pool's hook is neither absent nor this factory's FamiliarHook.
     error UnsupportedHook(address hooks);
+    /// @notice `deployHook` already ran.
+    error HookAlreadyDeployed(address hook);
     /// @notice The caller already has `vault` on this pool; deposit into it instead.
     error VaultExists(address vault);
 
+    event HookDeployed(address hook);
     event VaultCreated(
         address indexed vault, address indexed owner, address indexed agent, PoolId poolId, uint8 tierCeiling
     );
@@ -38,6 +39,8 @@ contract FamiliarVaultFactory is IFamiliarVaultFactory {
     uint32 internal immutable cooldown2;
     uint32 internal immutable cooldown3;
 
+    /// @notice The FamiliarHook this factory deployed (zero until `deployHook`).
+    address public hook;
     /// @inheritdoc IFamiliarVaultFactory
     mapping(address account => bool) public isVault;
     mapping(address owner => address[]) private _vaultsOf;
@@ -51,6 +54,17 @@ contract FamiliarVaultFactory is IFamiliarVaultFactory {
         (cooldown1, cooldown2, cooldown3) = (cooldowns_[0], cooldowns_[1], cooldowns_[2]);
     }
 
+    /// @notice Deploys this factory's FamiliarHook with CREATE2, once. Anyone may call it: whatever the salt, the result
+    /// is a FamiliarHook bound to this factory, and its constructor reverts unless the address carries exactly the hook's
+    /// permission bits. Mine the salt with deployer = this factory, FamiliarHook's creation code, and constructor
+    /// arguments abi.encode(poolManager, this factory).
+    function deployHook(bytes32 salt) external returns (address deployed) {
+        if (hook != address(0)) revert HookAlreadyDeployed(hook);
+        deployed = address(new FamiliarHook{salt: salt}(poolManager, this));
+        hook = deployed;
+        emit HookDeployed(deployed);
+    }
+
     /// @notice Creates a vault owned by the caller on `key`, with its position range and tier ceiling (preset).
     /// When amounts are given, pulls them from the caller (approve this factory first) and adds them to the range.
     function createVault(
@@ -62,12 +76,10 @@ contract FamiliarVaultFactory is IFamiliarVaultFactory {
         uint256 amount0,
         uint256 amount1
     ) external returns (FamiliarVault vault) {
+        // v4 lets only a hook make a pool's fee dynamic, and FamiliarHook refuses dynamic-fee pools, so every pool
+        // accepted here has a fixed fee.
         address hooks = address(key.hooks);
-        if (
-            hooks != address(0)
-                && (uint160(hooks) & Hooks.ALL_HOOK_MASK != FAMILIAR_HOOK_FLAGS
-                    || IFamiliarHook(hooks).factory() != address(this))
-        ) revert UnsupportedHook(hooks);
+        if (hooks != address(0) && hooks != hook) revert UnsupportedHook(hooks);
         PoolId id = key.toId();
         address existing = vaultOf[msg.sender][id];
         if (existing != address(0)) revert VaultExists(existing);

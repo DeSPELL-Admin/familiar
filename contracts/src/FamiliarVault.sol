@@ -7,7 +7,6 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {FullMath} from "@uniswap/v4-core/src/libraries/FullMath.sol";
-import {FixedPoint96} from "@uniswap/v4-core/src/libraries/FixedPoint96.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 
@@ -107,6 +106,9 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
     TierSource public tierSource;
     /// @notice Time of the last range move (0 if none).
     uint64 public lastMoveAt;
+    /// @dev Values inside the check are token1 amounts times 2^64, so the share keeps its precision for small balances.
+    uint256 private constant Q64 = 1 << 64;
+
     /// @notice Nonce the next signed move must carry. Every move (agent's, owner's or signed) and `invalidateNonce` use
     /// one.
     uint256 public nonce;
@@ -216,16 +218,17 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
 
     /// @notice What the agent's move would run into, without sending it. Reverts like `rebalance` on a bad range or a
     /// price outside the window; otherwise returns the ABI-encoded FamiliarLimits error the agent's `rebalance` would
-    /// revert with (empty when it fits) and the values the check used. Pool-side failures (the hook's own record,
-    /// slippage, nothing to add) show only in a simulated `rebalance`.
+    /// revert with (empty when it fits) and the values the check used, in token1 (swap rounded up, vault down).
+    /// Pool-side failures (the hook's own record, slippage, nothing to add) show only in a simulated `rebalance`.
     function previewRebalance(MoveRequest calldata m)
         external
         view
         returns (bytes memory violation, uint256 swapValue, uint256 vaultValue)
     {
         _precheck(m);
-        (swapValue, vaultValue) = _valuation(m.swap);
-        violation = _violation(m, swapValue, vaultValue);
+        (uint256 swapX64, uint256 vaultX64) = _valuation(m.swap);
+        violation = _violation(m, swapX64, vaultX64);
+        (swapValue, vaultValue) = _inToken1(swapX64, vaultX64);
     }
 
     /// @notice EIP-712 digest the owner signs to approve move `m` from the vault's current range.
@@ -314,7 +317,7 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
     function totalValue() external view returns (uint256 amount0, uint256 amount1, uint256 valueInToken1) {
         uint160 sqrtPriceX96 = _sqrtPriceX96();
         (amount0, amount1) = _holdings(sqrtPriceX96);
-        valueInToken1 = _toToken1(amount0, sqrtPriceX96) + amount1;
+        valueInToken1 = _token0ValueX64(amount0, sqrtPriceX96, false) / Q64 + amount1;
     }
 
     // ---------------------------------------------------------------- internal
@@ -322,20 +325,19 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
     function _move(MoveRequest calldata m, Mover mover) private {
         _precheck(m);
         bool approved = mover != Mover.Agent;
-        (uint256 swapValue, uint256 vaultValue) = _valuation(m.swap);
-        bytes memory violation = approved ? bytes("") : _violation(m, swapValue, vaultValue);
+        (uint256 swapX64, uint256 vaultX64) = _valuation(m.swap);
+        bytes memory violation = approved ? bytes("") : _violation(m, swapX64, vaultX64);
         (int24 fromLower, int24 fromUpper) = (tickLower, tickUpper);
         nonce++; // any move ends the owner's pending approvals
 
-        _poolMove(
-            m.tickLower, m.tickUpper, m.swap, _context(FamiliarHookData.Action.Move, approved, swapValue, vaultValue)
-        );
+        _poolMove(m.tickLower, m.tickUpper, m.swap, _context(FamiliarHookData.Action.Move, approved, swapX64, vaultX64));
         // The vault's own enforcement of the same check runs after the pool call on purpose. On a FamiliarHook pool the
         // hook has already rejected an over-limit move inside the pool, against its own records; on any other pool
         // this line is the guard. Either way a revert undoes the whole move.
         FamiliarLimits.enforce(violation);
 
         lastMoveAt = uint64(block.timestamp);
+        (uint256 swapValue, uint256 vaultValue) = _inToken1(swapX64, vaultX64);
         emit Rebalanced(fromLower, fromUpper, m.tickLower, m.tickUpper, swapValue, vaultValue, mover);
     }
 
@@ -375,27 +377,38 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
         });
     }
 
-    /// @dev Swap input value and vault value, both in token1 at the current pool price. Rounded so the share is never
-    /// understated: the swap up, the vault down.
-    function _valuation(SwapIntent calldata swap) private view returns (uint256 swapValue, uint256 vaultValue) {
+    /// @dev Swap input value and vault value at the current pool price, in token1 times 2^64. Rounded so the share is
+    /// never understated (the swap up, the vault down), by less than 2^-64 token1 each.
+    function _valuation(SwapIntent calldata swap) private view returns (uint256 swapX64, uint256 vaultX64) {
         uint160 sqrtPriceX96 = _sqrtPriceX96();
         (uint256 amount0, uint256 amount1) = _holdings(sqrtPriceX96);
-        vaultValue = _toToken1(amount0, sqrtPriceX96) + amount1;
-        swapValue = swap.zeroForOne
-            ? FullMath.mulDivRoundingUp(
-                FullMath.mulDivRoundingUp(swap.amountIn, sqrtPriceX96, FixedPoint96.Q96), sqrtPriceX96, FixedPoint96.Q96
-            )
-            : swap.amountIn;
+        vaultX64 = _token0ValueX64(amount0, sqrtPriceX96, false) + amount1 * Q64;
+        swapX64 = swap.zeroForOne ? _token0ValueX64(swap.amountIn, sqrtPriceX96, true) : swap.amountIn * Q64;
+    }
+
+    /// @dev Value of `amount0` in token1 times 2^64: amount0 * sqrtPrice^2 / 2^128, rounded once below sqrt price 2^128
+    /// (where sqrtPrice^2 fits 256 bits) and twice in the same direction above it.
+    function _token0ValueX64(uint256 amount0, uint160 sqrtPriceX96, bool roundUp) private pure returns (uint256) {
+        uint256 s = sqrtPriceX96;
+        (uint256 ratio, uint256 denominator) = s <= type(uint128).max
+            ? (s * s, Q64 * Q64)
+            : (roundUp ? FullMath.mulDivRoundingUp(s, s, Q64) : FullMath.mulDiv(s, s, Q64), Q64);
+        return
+            roundUp
+                ? FullMath.mulDivRoundingUp(amount0, ratio, denominator)
+                : FullMath.mulDiv(amount0, ratio, denominator);
+    }
+
+    /// @dev Back to token1 units for events and previews, rounded the same way as the check.
+    function _inToken1(uint256 swapX64, uint256 vaultX64) private pure returns (uint256 swapValue, uint256 vaultValue) {
+        swapValue = swapX64 / Q64 + (swapX64 % Q64 == 0 ? 0 : 1);
+        vaultValue = vaultX64 / Q64;
     }
 
     function _holdings(uint160 sqrtPriceX96) private view returns (uint256 amount0, uint256 amount1) {
         (amount0, amount1) = _positionAmounts(sqrtPriceX96);
         amount0 += IERC20(token0()).balanceOf(address(this));
         amount1 += IERC20(token1()).balanceOf(address(this));
-    }
-
-    function _toToken1(uint256 amount0, uint160 sqrtPriceX96) private pure returns (uint256) {
-        return FullMath.mulDiv(FullMath.mulDiv(amount0, sqrtPriceX96, FixedPoint96.Q96), sqrtPriceX96, FixedPoint96.Q96);
     }
 
     function _onlyOwner() private view {

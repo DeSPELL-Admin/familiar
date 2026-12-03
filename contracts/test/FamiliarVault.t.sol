@@ -648,46 +648,57 @@ contract FamiliarVaultPlainPoolTest is FamiliarFixture {
 
 /// @notice Random deposits, moves and swaps: rounding never makes the vault owe the pool more than it holds, the hook's
 /// record follows the vault, and a full withdrawal empties the vault to the owner.
-/// @notice The share is never understated by rounding.
+/// @notice The share is exact for small balances too: never understated, and an in-limit swap is not refused.
 contract FamiliarVaultValuationTest is FamiliarFixture {
     /// At price 1/4 the vault's 400 token0 are worth exactly 100 token1, so tier 1 allows a swap worth 10.
-    /// 43 token0 are worth 10.75: rounding down would call that 10 (10%) and let it through.
-    function test_ShareRoundsAgainstTheSwap() public {
+    /// 43 token0 are worth 10.75 (10.75%): rounding the swap down to 10 would let it through.
+    function test_ShareIsNotUnderstated() public {
+        FamiliarVault v = _quarterPriceVault(400);
+        (,, uint256 value) = v.totalValue();
+        assertEq(value, 100);
+
+        _assertShare(v, _swap(43, true, 0), 11, _over(1075));
+        _assertShare(v, _swap(40, true, 0), 10, "");
+        _assertShare(v, _swap(11, false, 0), 11, _over(1100));
+        _assertShare(v, _swap(10, false, 0), 10, "");
+    }
+
+    /// 419 token0 are worth 104.75 token1. 41 token0 (9.79%) fit tier 1; rounding the swap up to 11 and the vault down
+    /// to 104 would call it 10.58% and refuse it.
+    function test_ShareIsNotOverstated() public {
+        FamiliarVault v = _quarterPriceVault(419);
+        _assertShare(v, _swap(41, true, 0), 11, "");
+        _assertShare(v, _swap(42, true, 0), 11, _over(1003)); // 10.02%
+        _assertShare(v, _swap(10, false, 0), 10, ""); // 9.55%
+        _assertShare(v, _swap(11, false, 0), 11, _over(1051)); // 10.50%
+    }
+
+    /// A vault on a hookless pool at price 1/4 that has had a range (so the agent may move) and now holds exactly
+    /// `amount0` token0, idle.
+    function _quarterPriceVault(uint256 amount0) internal returns (FamiliarVault v) {
         PoolKey memory key = _key(IHooks(address(0)));
         key.fee = 500;
         manager.initialize(key, uint160(PRICE_ONE >> 1)); // sqrt(1/4)
 
-        FamiliarVault v = _quarterPriceVault(key);
-        (,, uint256 value) = v.totalValue();
-        assertEq(value, 100);
-
-        _assertShare(
-            v, _swap(43, true, 0), 11, abi.encodeWithSelector(FamiliarLimits.TierShareExceeded.selector, 1100, 1000)
-        );
-        _assertShare(v, _swap(40, true, 0), 10, "");
-        _assertShare(
-            v, _swap(11, false, 0), 11, abi.encodeWithSelector(FamiliarLimits.TierShareExceeded.selector, 1100, 1000)
-        );
-        _assertShare(v, _swap(10, false, 0), 10, "");
-    }
-
-    /// A vault on `key` that has had a range (so the agent may move) and now holds exactly 400 token0, idle.
-    function _quarterPriceVault(PoolKey memory key) internal returns (FamiliarVault v) {
-        token0.mint(owner, DEPOSIT + 400);
+        token0.mint(owner, DEPOSIT + amount0);
         token1.mint(owner, DEPOSIT);
         vm.startPrank(owner);
         token0.approve(address(factory), DEPOSIT);
         token1.approve(address(factory), DEPOSIT);
         v = factory.createVault(key, -14400, -13200, agent, 1, DEPOSIT, DEPOSIT); // spans the price tick -13863
         v.withdraw(10_000);
-        token0.approve(address(v), 400);
-        v.deposit(400, 0); // one token into a range around the price: stays idle
+        token0.approve(address(v), amount0);
+        v.deposit(amount0, 0); // one token into a range around the price: stays idle
         v.setTier(1);
         vm.stopPrank();
         assertTrue(v.hasRange());
         assertEq(v.liquidity(), 0);
-        assertEq(token0.balanceOf(address(v)), 400);
+        assertEq(token0.balanceOf(address(v)), amount0);
         assertEq(token1.balanceOf(address(v)), 0);
+    }
+
+    function _over(uint256 shareBps) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(FamiliarLimits.TierShareExceeded.selector, shareBps, 1000);
     }
 
     function _assertShare(FamiliarVault v, PoolAdapter.SwapIntent memory swap, uint256 swapValue, bytes memory expected)

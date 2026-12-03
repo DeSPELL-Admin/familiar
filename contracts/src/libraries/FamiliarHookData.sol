@@ -17,9 +17,9 @@ library FamiliarHookData {
         Action action;
         /// True when the owner sent it or signed it; the hook then skips the limit check.
         bool approved;
-        /// Rebalancing swap input value, in token1 at the pre-move price (Move only).
+        /// Rebalancing swap input value, in token1 times 2^64 at the pre-move price, rounded up (Move only).
         uint256 swapValue;
-        /// Vault value (position + idle tokens), in token1 at the pre-move price (Move only).
+        /// Vault value (position + idle tokens), in token1 times 2^64 at the pre-move price, rounded down (Move only).
         uint256 vaultValue;
     }
 
