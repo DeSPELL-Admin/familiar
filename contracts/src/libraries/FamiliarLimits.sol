@@ -37,6 +37,9 @@ library FamiliarLimits {
     error MoveWidthExceeded(int24 shiftTicks, int24 limitTicks);
     /// @notice The rebalancing swap is a larger share of the vault than the tier allows (basis points, rounded up).
     error TierShareExceeded(uint256 shareBps, uint256 limitBps);
+    /// @notice The vault has never placed liquidity, so there is no range to judge the agent's move from; the first
+    /// placement needs the owner (own transaction or signature).
+    error UnknownRange();
     /// @notice Tiers run from 0 to 3.
     error InvalidTier(uint8 tier);
 

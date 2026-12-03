@@ -18,6 +18,9 @@ abstract contract PoolAdapter {
     int24 public tickLower;
     /// @notice Upper tick of the vault's single position.
     int24 public tickUpper;
+    /// @notice The vault has added liquidity to a range at least once (FamiliarHook keeps the same fact in its record).
+    /// Until then there is no range to limit a move from, so the agent cannot move alone.
+    bool public hasRange;
 
     function token0() public view virtual returns (address);
 

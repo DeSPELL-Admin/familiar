@@ -3,6 +3,7 @@ pragma solidity 0.8.26;
 
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 
 import {FamiliarVault} from "../src/FamiliarVault.sol";
@@ -308,6 +309,25 @@ contract FamiliarVaultSignatureTest is FamiliarFixture {
         vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
     }
 
+    /// Every move uses a nonce, so even a round trip back to the signed "from" range voids an unused approval.
+    function test_AnyMoveEndsPendingApprovals() public {
+        FamiliarVault.MoveRequest memory m = _req(1800, 3000, _noSwap());
+        bytes memory sig = _signMove(vault, m, deadline);
+        uint256 n = vault.nonce();
+
+        _setTier(vault, 1);
+        vm.prank(agent);
+        vault.rebalance(_req(0, 1200, _noSwap())); // agent, within limits
+        vm.prank(owner);
+        vault.rebalance(_req(LOWER, UPPER, _noSwap())); // owner, back to the range the approval was signed from
+        assertEq(vault.nonce(), n + 2);
+        assertEq(vault.rebalanceDigest(m, n, deadline) == vault.rebalanceDigest(m, vault.nonce(), deadline), false);
+
+        vm.expectRevert(FamiliarVault.InvalidSignature.selector);
+        vm.prank(agent);
+        vault.rebalanceWithSignature(m, deadline, sig);
+    }
+
     function test_SignatureBindsPriceWindow() public {
         FamiliarVault.MoveRequest memory m = _req(1800, 3000, _noSwap());
         bytes memory sig = _signMove(vault, m, deadline);
@@ -492,6 +512,20 @@ contract FamiliarVaultRolesTest is FamiliarFixture {
         assertEq(vault.tier(), 1);
     }
 
+    /// Only lowering the ceiling pulls the tier down: raising or re-saving it keeps a tier the owner set above it.
+    function test_RaisingCeilingKeepsOwnerTier() public {
+        vm.startPrank(owner);
+        vault.setTierCeiling(1);
+        vault.setTier(3);
+        vault.setTierCeiling(2); // raise
+        assertEq(vault.tier(), 3);
+        vault.setTierCeiling(2); // same value again
+        assertEq(vault.tier(), 3);
+        vault.setTierCeiling(1); // lower
+        assertEq(vault.tier(), 1);
+        vm.stopPrank();
+    }
+
     function test_ScorerLowersCeilingOnOwnerRequestOnly() public {
         vm.prank(owner);
         vault.setTier(2);
@@ -553,6 +587,31 @@ contract FamiliarVaultPlainPoolTest is FamiliarFixture {
         _setTier(vault, 1);
     }
 
+    /// Without a hook the vault applies the hook's rule itself: the first placement needs the owner.
+    function test_FirstPlacementNeedsOwnerWithoutHook() public {
+        address alice = makeAddr("alice");
+        token1.mint(alice, DEPOSIT);
+        vm.startPrank(alice);
+        token1.approve(address(factory), DEPOSIT);
+        FamiliarVault fresh = factory.createVault(plainKey, LOWER, UPPER, agent, 3, 0, DEPOSIT); // token1 only: idle
+        fresh.setTier(3);
+        vm.stopPrank();
+        assertFalse(fresh.hasRange());
+
+        // Half the vault swapped is within tier 3's 50%, but there is no range yet to judge the move from.
+        FamiliarVault.MoveRequest memory m = _req(LOWER, UPPER, _swap(DEPOSIT / 2, false, 0));
+        (bytes memory violation,,) = fresh.previewRebalance(m);
+        assertEq(violation, abi.encodeWithSelector(FamiliarLimits.UnknownRange.selector));
+        vm.expectRevert(violation);
+        vm.prank(agent);
+        fresh.rebalance(m);
+
+        vm.prank(alice);
+        fresh.rebalance(m);
+        assertTrue(fresh.hasRange());
+        assertGt(fresh.liquidity(), 0);
+    }
+
     function test_VaultRevertsSwapOverTierShare() public {
         PoolAdapter.SwapIntent memory swap = _swap(30 ether, false, 0);
         (bytes memory violation,,) = vault.previewRebalance(_req(0, 1200, swap));
@@ -589,6 +648,58 @@ contract FamiliarVaultPlainPoolTest is FamiliarFixture {
 
 /// @notice Random deposits, moves and swaps: rounding never makes the vault owe the pool more than it holds, the hook's
 /// record follows the vault, and a full withdrawal empties the vault to the owner.
+/// @notice The share is never understated by rounding.
+contract FamiliarVaultValuationTest is FamiliarFixture {
+    /// At price 1/4 the vault's 400 token0 are worth exactly 100 token1, so tier 1 allows a swap worth 10.
+    /// 43 token0 are worth 10.75: rounding down would call that 10 (10%) and let it through.
+    function test_ShareRoundsAgainstTheSwap() public {
+        PoolKey memory key = _key(IHooks(address(0)));
+        key.fee = 500;
+        manager.initialize(key, uint160(PRICE_ONE >> 1)); // sqrt(1/4)
+
+        FamiliarVault v = _quarterPriceVault(key);
+        (,, uint256 value) = v.totalValue();
+        assertEq(value, 100);
+
+        _assertShare(
+            v, _swap(43, true, 0), 11, abi.encodeWithSelector(FamiliarLimits.TierShareExceeded.selector, 1100, 1000)
+        );
+        _assertShare(v, _swap(40, true, 0), 10, "");
+        _assertShare(
+            v, _swap(11, false, 0), 11, abi.encodeWithSelector(FamiliarLimits.TierShareExceeded.selector, 1100, 1000)
+        );
+        _assertShare(v, _swap(10, false, 0), 10, "");
+    }
+
+    /// A vault on `key` that has had a range (so the agent may move) and now holds exactly 400 token0, idle.
+    function _quarterPriceVault(PoolKey memory key) internal returns (FamiliarVault v) {
+        token0.mint(owner, DEPOSIT + 400);
+        token1.mint(owner, DEPOSIT);
+        vm.startPrank(owner);
+        token0.approve(address(factory), DEPOSIT);
+        token1.approve(address(factory), DEPOSIT);
+        v = factory.createVault(key, -14400, -13200, agent, 1, DEPOSIT, DEPOSIT); // spans the price tick -13863
+        v.withdraw(10_000);
+        token0.approve(address(v), 400);
+        v.deposit(400, 0); // one token into a range around the price: stays idle
+        v.setTier(1);
+        vm.stopPrank();
+        assertTrue(v.hasRange());
+        assertEq(v.liquidity(), 0);
+        assertEq(token0.balanceOf(address(v)), 400);
+        assertEq(token1.balanceOf(address(v)), 0);
+    }
+
+    function _assertShare(FamiliarVault v, PoolAdapter.SwapIntent memory swap, uint256 swapValue, bytes memory expected)
+        internal
+        view
+    {
+        (bytes memory violation, uint256 value,) = v.previewRebalance(_req(-14400, -13200, swap));
+        assertEq(value, swapValue);
+        assertEq(violation, expected);
+    }
+}
+
 contract FamiliarVaultFuzzTest is FamiliarFixture {
     using StateLibrary for IPoolManager;
 

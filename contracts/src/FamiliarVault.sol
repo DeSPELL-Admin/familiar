@@ -32,8 +32,8 @@ import {IFamiliarVault} from "./interfaces/IFamiliarVault.sol";
 contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault {
     using SafeERC20 for IERC20;
 
-    /// @notice EIP-712 type the owner signs to approve one move that is over the agent's limits. Besides the move it
-    /// binds the range the vault must still be in (from), so an approval cannot be used after other moves.
+    /// @notice EIP-712 type the owner signs to approve one move that is over the agent's limits. It binds the range the
+    /// vault is in (from) and the nonce, which every move uses up, so an approval holds only until the vault next moves.
     bytes32 public constant REBALANCE_TYPEHASH = keccak256(
         "Rebalance(int24 fromLower,int24 fromUpper,int24 tickLower,int24 tickUpper,bool zeroForOne,uint256 amountIn,uint256 minAmountOut,uint160 minSqrtPriceX96,uint160 maxSqrtPriceX96,uint256 nonce,uint256 deadline)"
     );
@@ -107,7 +107,8 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
     TierSource public tierSource;
     /// @notice Time of the last range move (0 if none).
     uint64 public lastMoveAt;
-    /// @notice Nonce the next signed move must carry.
+    /// @notice Nonce the next signed move must carry. Every move (agent's, owner's or signed) and `invalidateNonce` use
+    /// one.
     uint256 public nonce;
 
     modifier onlyOwner() {
@@ -202,11 +203,9 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
     {
         if (msg.sender != owner && msg.sender != agent) revert NotAgent();
         if (block.timestamp > deadline) revert SignatureExpired(deadline);
-        uint256 n = nonce;
-        if (!SignatureChecker.isValidSignatureNow(owner, rebalanceDigest(m, n, deadline), signature)) {
+        if (!SignatureChecker.isValidSignatureNow(owner, rebalanceDigest(m, nonce, deadline), signature)) {
             revert InvalidSignature();
         }
-        nonce = n + 1;
         _move(m, Mover.Signature);
     }
 
@@ -226,7 +225,7 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
     {
         _precheck(m);
         (swapValue, vaultValue) = _valuation(m.swap);
-        violation = FamiliarLimits.check(limit(), _moveFacts(m, swapValue, vaultValue));
+        violation = _violation(m, swapValue, vaultValue);
     }
 
     /// @notice EIP-712 digest the owner signs to approve move `m` from the vault's current range.
@@ -255,8 +254,8 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
         _setTier(newTier, TierSource.Owner);
     }
 
-    /// @notice The owner sets the highest tier the record can reach (the preset). A tier above a lowered ceiling
-    /// drops to it at once.
+    /// @notice The owner sets the highest tier the record can reach (the preset). Lowering it drops a higher tier to the
+    /// new ceiling at once; raising it leaves the tier alone.
     function setTierCeiling(uint8 newCeiling) external onlyOwner {
         _setCeiling(newCeiling, TierSource.Owner);
     }
@@ -324,9 +323,9 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
         _precheck(m);
         bool approved = mover != Mover.Agent;
         (uint256 swapValue, uint256 vaultValue) = _valuation(m.swap);
-        bytes memory violation =
-            approved ? bytes("") : FamiliarLimits.check(limit(), _moveFacts(m, swapValue, vaultValue));
+        bytes memory violation = approved ? bytes("") : _violation(m, swapValue, vaultValue);
         (int24 fromLower, int24 fromUpper) = (tickLower, tickUpper);
+        nonce++; // any move ends the owner's pending approvals
 
         _poolMove(
             m.tickLower, m.tickUpper, m.swap, _context(FamiliarHookData.Action.Move, approved, swapValue, vaultValue)
@@ -349,6 +348,16 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
         }
     }
 
+    /// @dev What the agent's move alone runs into: no range yet (as FamiliarHook judges it), else the tier's limits.
+    function _violation(MoveRequest calldata m, uint256 swapValue, uint256 vaultValue)
+        private
+        view
+        returns (bytes memory)
+    {
+        if (!hasRange) return abi.encodeWithSelector(FamiliarLimits.UnknownRange.selector);
+        return FamiliarLimits.check(limit(), _moveFacts(m, swapValue, vaultValue));
+    }
+
     function _moveFacts(MoveRequest calldata m, uint256 swapValue, uint256 vaultValue)
         private
         view
@@ -366,12 +375,17 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
         });
     }
 
-    /// @dev Swap input value and vault value, both in token1 at the current pool price.
+    /// @dev Swap input value and vault value, both in token1 at the current pool price. Rounded so the share is never
+    /// understated: the swap up, the vault down.
     function _valuation(SwapIntent calldata swap) private view returns (uint256 swapValue, uint256 vaultValue) {
         uint160 sqrtPriceX96 = _sqrtPriceX96();
         (uint256 amount0, uint256 amount1) = _holdings(sqrtPriceX96);
         vaultValue = _toToken1(amount0, sqrtPriceX96) + amount1;
-        swapValue = swap.zeroForOne ? _toToken1(swap.amountIn, sqrtPriceX96) : swap.amountIn;
+        swapValue = swap.zeroForOne
+            ? FullMath.mulDivRoundingUp(
+                FullMath.mulDivRoundingUp(swap.amountIn, sqrtPriceX96, FixedPoint96.Q96), sqrtPriceX96, FixedPoint96.Q96
+            )
+            : swap.amountIn;
     }
 
     function _holdings(uint160 sqrtPriceX96) private view returns (uint256 amount0, uint256 amount1) {
@@ -394,9 +408,11 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
 
     function _setCeiling(uint8 newCeiling, TierSource source) private {
         if (newCeiling > FamiliarLimits.MAX_TIER) revert FamiliarLimits.InvalidTier(newCeiling);
-        emit TierCeilingChanged(tierCeiling, newCeiling);
+        uint8 old = tierCeiling;
+        emit TierCeilingChanged(old, newCeiling);
         tierCeiling = newCeiling;
-        if (tier > newCeiling) _setTier(newCeiling, source);
+        // Only a lowered ceiling pulls the tier down; raising or re-saving it keeps a tier the owner set above it.
+        if (newCeiling < old && tier > newCeiling) _setTier(newCeiling, source);
     }
 
     function _setTier(uint8 newTier, TierSource source) private {

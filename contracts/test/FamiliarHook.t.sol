@@ -99,7 +99,7 @@ contract FamiliarHookTest is FamiliarFixture {
         FamiliarVault vault = factory.createVault(hookedKey, LOWER, UPPER, agent, 2, 0, 0);
         _setTier(vault, 3);
         vm.prank(address(manager));
-        vm.expectRevert(FamiliarHook.UnknownRange.selector);
+        vm.expectRevert(FamiliarLimits.UnknownRange.selector);
         hook.beforeAddLiquidity(
             address(vault), hookedKey, _params(-600, 600), _data(FamiliarHookData.Action.Move, false, 0, 1)
         );
@@ -183,11 +183,14 @@ contract FamiliarVaultFactoryTest is FamiliarFixture {
         assertEq(token1.balanceOf(address(vault)), DEPOSIT);
         (,,, bool hasRange) = hook.records(address(vault));
         assertFalse(hasRange);
+        assertFalse(vault.hasRange());
 
         // The agent cannot make the first placement alone: the hook has no range to judge it against.
         _setTier(vault, 3);
         vm.expectRevert(
-            _hookRevert(IHooks.beforeAddLiquidity.selector, abi.encodeWithSelector(FamiliarHook.UnknownRange.selector))
+            _hookRevert(
+                IHooks.beforeAddLiquidity.selector, abi.encodeWithSelector(FamiliarLimits.UnknownRange.selector)
+            )
         );
         vm.prank(agent);
         vault.rebalance(_req(LOWER, UPPER, _swap(DEPOSIT / 2, false, 0)));
@@ -197,6 +200,7 @@ contract FamiliarVaultFactoryTest is FamiliarFixture {
         assertGt(vault.liquidity(), 0);
         (,,, hasRange) = hook.records(address(vault));
         assertTrue(hasRange);
+        assertTrue(vault.hasRange());
     }
 
     function test_OwnerDepositsMore() public {
@@ -245,6 +249,19 @@ contract FamiliarVaultFactoryTest is FamiliarFixture {
         // Our hook and no hook are accepted.
         factory.createVault(hookedKey, LOWER, UPPER, agent, 1, 0, 0);
         factory.createVault(plainKey, LOWER, UPPER, agent, 1, 0, 0);
+    }
+
+    function test_OneVaultPerOwnerAndPool() public {
+        FamiliarVault first = factory.createVault(hookedKey, LOWER, UPPER, agent, 1, 0, 0);
+        assertEq(factory.vaultOf(address(this), hookedKey.toId()), address(first));
+        vm.expectRevert(abi.encodeWithSelector(FamiliarVaultFactory.VaultExists.selector, address(first)));
+        factory.createVault(hookedKey, -1200, 1200, agent, 2, 0, 0);
+
+        // Another pool, or another owner on the same pool, is fine.
+        factory.createVault(plainKey, LOWER, UPPER, agent, 1, 0, 0);
+        vm.prank(stranger);
+        FamiliarVault theirs = factory.createVault(hookedKey, LOWER, UPPER, agent, 1, 0, 0);
+        assertEq(factory.vaultOf(stranger, hookedKey.toId()), address(theirs));
     }
 
     function test_VaultRejectsForeignUnlockCallback() public {

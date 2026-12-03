@@ -34,8 +34,6 @@ contract FamiliarHook is BaseHook {
     uint160 public constant FLAGS = FAMILIAR_HOOK_FLAGS;
 
     error DynamicFeeNotAllowed();
-    /// @notice A Familiar vault moved the range before it ever added liquidity through this hook.
-    error UnknownRange();
 
     event VaultRangeRecorded(address indexed vault, int24 tickLower, int24 tickUpper, bool moved, bool approved);
 
@@ -121,7 +119,7 @@ contract FamiliarHook is BaseHook {
             bool moved = d.action == FamiliarHookData.Action.Move;
             if (moved) {
                 if (!d.approved) {
-                    if (!r.hasRange) revert UnknownRange();
+                    if (!r.hasRange) revert FamiliarLimits.UnknownRange();
                     FamiliarLimits.enforce(
                         FamiliarLimits.check(
                             limitOf(sender),

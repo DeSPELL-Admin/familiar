@@ -24,6 +24,8 @@ contract FamiliarVaultFactory is IFamiliarVaultFactory {
 
     /// @notice The pool's hook is neither absent nor a FamiliarHook bound to this factory.
     error UnsupportedHook(address hooks);
+    /// @notice The caller already has `vault` on this pool; deposit into it instead.
+    error VaultExists(address vault);
 
     event VaultCreated(
         address indexed vault, address indexed owner, address indexed agent, PoolId poolId, uint8 tierCeiling
@@ -39,6 +41,8 @@ contract FamiliarVaultFactory is IFamiliarVaultFactory {
     /// @inheritdoc IFamiliarVaultFactory
     mapping(address account => bool) public isVault;
     mapping(address owner => address[]) private _vaultsOf;
+    /// @notice The vault of `owner` on pool `poolId`, or zero. One per owner and pool.
+    mapping(address owner => mapping(PoolId poolId => address)) public vaultOf;
 
     /// @param cooldowns_ Tier 1, 2 and 3 cooldowns in seconds (plan defaults: 1800, 900, 300).
     constructor(IPoolManager manager, address scorer_, uint32[3] memory cooldowns_) {
@@ -64,12 +68,16 @@ contract FamiliarVaultFactory is IFamiliarVaultFactory {
                 && (uint160(hooks) & Hooks.ALL_HOOK_MASK != FAMILIAR_HOOK_FLAGS
                     || IFamiliarHook(hooks).factory() != address(this))
         ) revert UnsupportedHook(hooks);
+        PoolId id = key.toId();
+        address existing = vaultOf[msg.sender][id];
+        if (existing != address(0)) revert VaultExists(existing);
         vault = FamiliarVaultDeployer.deploy(
             poolManager, key, tickLower, tickUpper, msg.sender, agent, scorer, tierCeiling, cooldowns()
         );
         isVault[address(vault)] = true;
         _vaultsOf[msg.sender].push(address(vault));
-        emit VaultCreated(address(vault), msg.sender, agent, key.toId(), tierCeiling);
+        vaultOf[msg.sender][id] = address(vault);
+        emit VaultCreated(address(vault), msg.sender, agent, id, tierCeiling);
 
         if (amount0 != 0 || amount1 != 0) {
             if (amount0 != 0) IERC20(vault.token0()).safeTransferFrom(msg.sender, address(vault), amount0);

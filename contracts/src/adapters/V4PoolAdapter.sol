@@ -217,6 +217,7 @@ abstract contract V4PoolAdapter is PoolAdapter, IUnlockCallback {
             context
         );
         liquidity += added;
+        hasRange = true;
     }
 
     /// @dev Largest liquidity the amounts pay for. Unlike periphery's LiquidityAmounts, which casts both legs to uint128
