@@ -6,9 +6,12 @@
 //
 // The key is read from CAPTURE_PRIVATE_KEY (change with --from <VAR>), removed from this process,
 // and handed to the child only as DEPLOYER_PRIVATE_KEY. Solidity scripts read vm.envUint("DEPLOYER_PRIVATE_KEY").
+// Other variables from the key file (and any CAPTURE_* variable) are removed from the child's environment.
 // Every line the child prints has the key (hex and decimal) replaced with [redacted].
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { childEnv, envFilePaths, envNames } from "./lib/key-env.mjs";
 
 const args = process.argv.slice(2);
 let from = "CAPTURE_PRIVATE_KEY";
@@ -42,8 +45,18 @@ const hexPattern = new RegExp(hex, "gi");
 const decimal = BigInt(`0x${hex}`).toString(10);
 const scrub = (line) => line.replace(hexPattern, "[redacted]").split(decimal).join("[redacted]");
 
+// Names only: the key file is read here just to learn which variables it defined.
+const keyFileNames = new Set([from]);
+for (const path of envFilePaths(process.execArgv)) {
+  try {
+    for (const name of envNames(readFileSync(path, "utf8"))) keyFileNames.add(name);
+  } catch {
+    // --env-file-if-exists with a missing file: nothing to remove.
+  }
+}
+
 const child = spawn(args[0], args.slice(1), {
-  env: { ...process.env, DEPLOYER_PRIVATE_KEY: `0x${hex}` },
+  env: childEnv(process.env, keyFileNames, `0x${hex}`),
   stdio: ["inherit", "pipe", "pipe"],
 });
 const relay = (stream, sink) =>

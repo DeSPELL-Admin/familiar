@@ -14,10 +14,11 @@
     "lint": "biome check . && pnpm --filter @familiar/contracts lint",
     "format": "biome check --write . && pnpm --filter @familiar/contracts format",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test",
+    "test": "pnpm -r test && pnpm test:scripts",
     "build": "pnpm -r build",
     "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build",
-    "docker:server": "docker build -f server/Dockerfile -t familiar-server ."
+    "docker:server": "docker build -f server/Dockerfile -t familiar-server .",
+    "test:scripts": "node --test \"scripts/**/*.test.mjs\""
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
