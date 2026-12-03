@@ -48,5 +48,7 @@ a malformed setting turns it off with the reason in `GET /replay` and leaves the
 
 Background liquidity goes through the v4-core test router, so the position is owned by the router (keyed by salt), not
 by the replayer wallet, and anyone who calls the router with the same key, ticks and salt could remove it. That is
-acceptable here: it is test tokens, the vaults' own positions are unaffected, and a thinner pool only makes the
-replayer's price-limited swaps cheaper. A product would hold it through PositionManager or its own contract.
+acceptable here: it is test tokens and the vaults' own positions are unaffected. With
+`*_REPLAY_BACKGROUND_LIQUIDITY` set, the replayer checks the pool's in-range liquidity before every step and adds that
+amount again around the current price when it falls under half, so removed (or out-of-range) background liquidity comes
+back within one step. A product would hold it through PositionManager or its own contract.

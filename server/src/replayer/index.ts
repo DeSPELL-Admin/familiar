@@ -22,12 +22,12 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import { DEFAULT_SPEED, ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
-import { type PoolConfig, PoolDriver } from "./driver.ts";
+import { type PoolConfig, PoolDriver, type RefillOptions } from "./driver.ts";
 import { type Follower, HistoryFollower, type Log, PythFollower, runEvery, shortError } from "./followers.ts";
 import type { BaseCurrency } from "./pool-math.ts";
 import { HermesClient, PYTH_FEEDS, PYTH_HEDERA_TESTNET } from "./pyth.ts";
 import { loadRecord, type PriceRecord } from "./record.ts";
-import { erc20Abi, type PoolKey, poolIdOf } from "./v4.ts";
+import { BACKGROUND_SALT, BACKGROUND_WIDTH, erc20Abi, type PoolKey, parseLiquidityAmount, poolIdOf } from "./v4.ts";
 
 /** Chain definition without OP-stack formatters, so both chains share the plain client types the driver uses. */
 function plainChain(chain: Chain): Chain {
@@ -64,6 +64,8 @@ export interface PoolSpec {
 export interface ChainSettings {
   rpcUrl: string;
   spec: PoolSpec;
+  /** *_REPLAY_BACKGROUND_LIQUIDITY: background liquidity the replayer keeps topped up (unset = no refill). */
+  background?: bigint;
 }
 
 export interface ReplayerSettings {
@@ -171,6 +173,10 @@ export function parsePoolSpec(chain: ChainKey, raw: string | undefined, name: st
 }
 
 /** Fills in token decimals from the chain and default swap caps. */
+function refillOptions(background: bigint | undefined): { refill?: RefillOptions } {
+  return background ? { refill: { liquidity: background, widthFactor: BACKGROUND_WIDTH, salt: BACKGROUND_SALT } } : {};
+}
+
 /** 1,000,000 whole tokens, capped at what one swap can carry. */
 function defaultMaxInput(decimals: number): bigint {
   const million = 10n ** BigInt(decimals + 6);
@@ -241,8 +247,20 @@ export function loadReplayerSettings(env: NodeJS.ProcessEnv = process.env, nowMs
     hederaDeadband: numberEnv(env, "HEDERA_REPLAY_DEADBAND", 0.002),
   };
   if (key) settings.privateKey = key as Hex;
-  if (unichainPool && unichainRpc) settings.unichain = { rpcUrl: unichainRpc, spec: unichainPool };
-  if (hederaPool && hederaRpc) settings.hedera = { rpcUrl: hederaRpc, spec: hederaPool };
+  const background = (name: string) => {
+    const raw = env[name]?.trim();
+    return raw ? { background: parseLiquidityAmount(raw, name) } : {};
+  };
+  if (unichainPool && unichainRpc) {
+    settings.unichain = {
+      rpcUrl: unichainRpc,
+      spec: unichainPool,
+      ...background("UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY"),
+    };
+  }
+  if (hederaPool && hederaRpc) {
+    settings.hedera = { rpcUrl: hederaRpc, spec: hederaPool, ...background("HEDERA_REPLAY_BACKGROUND_LIQUIDITY") };
+  }
   if (env.PYTH_HERMES_URL?.trim()) settings.hermesUrl = env.PYTH_HERMES_URL.trim();
   if (env.PYTH_API_KEY?.trim()) settings.pythApiKey = env.PYTH_API_KEY.trim();
   return settings;
@@ -304,7 +322,7 @@ export class Replayer {
     const account = privateKeyToAccount(settings.privateKey as Hex);
 
     if (settings.unichain) {
-      const { rpcUrl, spec } = settings.unichain;
+      const { rpcUrl, spec, background } = settings.unichain;
       this.launch("unichain-sepolia", settings.unichainIntervalMs, async () => {
         const transport = http(rpcUrl);
         const publicClient = createPublicClient({ chain: plainChain(unichainSepolia), transport });
@@ -316,6 +334,7 @@ export class Replayer {
           walletClient,
           maxInput,
           deadband: settings.unichainDeadband,
+          ...refillOptions(background),
         });
         return new HistoryFollower({ driver, clock: this.clock, log: this.logFor("unichain-sepolia") });
       });
@@ -324,7 +343,7 @@ export class Replayer {
     }
 
     if (settings.hedera) {
-      const { rpcUrl, spec } = settings.hedera;
+      const { rpcUrl, spec, background } = settings.hedera;
       this.launch("hedera-testnet", settings.hederaIntervalMs, async () => {
         const transport = http(rpcUrl);
         const publicClient = createPublicClient({ chain: plainChain(hederaTestnet), transport });
@@ -336,6 +355,7 @@ export class Replayer {
           walletClient,
           maxInput,
           deadband: settings.hederaDeadband,
+          ...refillOptions(background),
         });
         return new PythFollower({
           driver,

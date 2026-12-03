@@ -3,7 +3,7 @@ import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import type { Hex } from "viem";
 import { ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
-import { type PoolState, planSwap, type SwapPlan } from "./driver.ts";
+import { PoolDriver, type PoolState, planSwap, type SwapPlan } from "./driver.ts";
 import { type Follower, HistoryFollower, PythFollower } from "./followers.ts";
 import { loadReplayerSettings, loadReplayerSettingsOrOff, RECORD_PATH, Replayer, resolvePool } from "./index.ts";
 import {
@@ -19,7 +19,7 @@ import {
 import { HermesClient, type HermesError, PYTH_FEEDS } from "./pyth.ts";
 import { bucketByMinute, formatRecord, loadRecord, type PriceRecord, parseRecord } from "./record.ts";
 import { parseLiquidity } from "./seed-liquidity.ts";
-import { decodeSlot0, poolIdOf } from "./v4.ts";
+import { BACKGROUND_SALT, decodeSlot0, poolIdOf, poolLiquiditySlot } from "./v4.ts";
 
 const ZERO = "0x0000000000000000000000000000000000000000";
 
@@ -238,6 +238,9 @@ function fakeDriver(calls: DriverCall[], poolReference: number) {
     },
     async simulateSwap() {
       calls.push({ kind: "simulateSwap" });
+    },
+    async refillIfThin(): Promise<{ before: bigint; txHash: Hex } | undefined> {
+      return undefined;
     },
     async swap() {
       calls.push({ kind: "swap" });
@@ -607,4 +610,109 @@ test("Hedera: a price that goes stale while the Pyth update is mined is not trad
   assert.equal(follower.status.state, "paused");
   assert.match(follower.status.reason ?? "", /went stale before swapping .*published 64 s ago/);
   assert.ok(follower.status.lastPythUpdateTx, "the posted update is still recorded");
+});
+
+test("thin background liquidity is added again before the step, and a failed refill pauses with its reason", async () => {
+  const calls: DriverCall[] = [];
+  const logs: string[] = [];
+  const clock = new ReplayClock({ record: syntheticRecord(200), startedAtMs: 0 });
+  let refill: () => Promise<{ before: bigint; txHash: Hex } | undefined> = async () => {
+    calls.push({ kind: "refill" });
+    return { before: 10n, txHash: "0xrefill" as Hex };
+  };
+  const follower = new HistoryFollower({
+    driver: {
+      ...fakeDriver(calls, 1000),
+      pool: { chain: "unichain-sepolia" },
+      refillIfThin: () => refill(),
+      // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
+    } as any,
+    clock,
+    log: (line) => logs.push(line),
+    now: () => 4000,
+  });
+  await follower.step();
+  assert.deepEqual(
+    calls.map((call) => call.kind),
+    ["refill", "stepTowards"],
+  );
+  assert.ok(logs.some((line) => /background liquidity was 10, .*added it again, tx 0xrefill/.test(line)));
+  refill = async () => {
+    throw new Error("ERC20: transfer amount exceeds balance");
+  };
+  await follower.step();
+  assert.equal(follower.status.state, "paused");
+  assert.match(follower.status.reason ?? "", /^background liquidity refill failed: ERC20/);
+});
+
+test("PoolDriver.refillIfThin adds the configured amount only under half of it", async () => {
+  const sent: unknown[] = [];
+  const liquidityWord = (value: bigint) => `0x${value.toString(16).padStart(64, "0")}` as Hex;
+  let poolLiquidity = 600n;
+  const slot0 = `0x${(2n ** 96n).toString(16).padStart(64, "0")}` as Hex; // price 1, tick 0
+  const publicClient = {
+    readContract: async ({ functionName, args }: { functionName: string; args: unknown[] }) => {
+      if (functionName === "extsload") {
+        const slot = args[0] as Hex;
+        return slot === poolLiquiditySlot(driver.poolId) ? liquidityWord(poolLiquidity) : slot0;
+      }
+      if (functionName === "allowance") return 2n ** 256n - 1n;
+      throw new Error(`unexpected ${functionName}`);
+    },
+    simulateContract: async (call: unknown) => ({ request: call }),
+    waitForTransactionReceipt: async () => ({ status: "success" }),
+  };
+  const walletClient = {
+    account: { address: "0x00000000000000000000000000000000000000aa" },
+    writeContract: async (request: unknown) => {
+      sent.push(request);
+      return "0xrefill" as Hex;
+    },
+  };
+  const driver = new PoolDriver({
+    pool: {
+      chain: "unichain-sepolia",
+      key: {
+        currency0: ZERO,
+        currency1: "0x2222222222222222222222222222222222222222",
+        fee: 3000,
+        tickSpacing: 60,
+        hooks: ZERO,
+      },
+      decimals0: 18,
+      decimals1: 18,
+      base: "currency0",
+      poolManager: "0x00b036b58a818b1bc34d502d3fe730db729e62ac",
+      swapRouter: "0x9140a78c1a137c7ff1c151ec8231272af78a99a4",
+      liquidityRouter: "0x5fa728c0a5cfd51bee4b060773f50554c0c8a7ab",
+    },
+    // biome-ignore lint/suspicious/noExplicitAny: only the calls above are used.
+    publicClient: publicClient as any,
+    // biome-ignore lint/suspicious/noExplicitAny: only the calls above are used.
+    walletClient: walletClient as any,
+    maxInput: { currency0: 1n, currency1: 1n },
+    deadband: 0,
+    refill: { liquidity: 1000n, widthFactor: 4, salt: BACKGROUND_SALT },
+  });
+  assert.equal(await driver.refillIfThin(), undefined, "600 is not under half of 1000");
+  poolLiquidity = 400n;
+  const result = await driver.refillIfThin();
+  assert.deepEqual(result, { before: 400n, txHash: "0xrefill" });
+  assert.equal(sent.length, 1);
+  const call = sent[0] as { functionName: string; args: [unknown, { liquidityDelta: bigint; salt: Hex }] };
+  assert.equal(call.functionName, "modifyLiquidity");
+  assert.equal(call.args[1].liquidityDelta, 1000n);
+  assert.equal(call.args[1].salt, BACKGROUND_SALT);
+});
+
+test("settings: background liquidity for refill is parsed exactly", () => {
+  const settings = loadReplayerSettings({
+    UNICHAIN_REPLAY_POOL: POOL_JSON,
+    UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY: "5e17",
+  });
+  assert.equal(settings.unichain?.background, 500000000000000000n);
+  assert.throws(
+    () => loadReplayerSettings({ UNICHAIN_REPLAY_POOL: POOL_JSON, UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY: "1.5" }),
+    /UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY must be a positive integer/,
+  );
 });

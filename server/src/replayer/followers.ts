@@ -32,6 +32,21 @@ export abstract class Follower {
     this.status = { ...rest, state: "following", updatedAt: this.stamp() };
   }
 
+  /** Tops the background liquidity up when it has thinned out; errors are labelled so the pause reason says so. */
+  protected async refillBackground(driver: PoolDriver): Promise<void> {
+    let refilled: Awaited<ReturnType<PoolDriver["refillIfThin"]>>;
+    try {
+      refilled = await driver.refillIfThin();
+    } catch (error) {
+      throw new Error(`background liquidity refill failed: ${shortError(error)}`);
+    }
+    if (refilled) {
+      this.log(
+        `background liquidity was ${refilled.before}, under half the configured amount; added it again, tx ${refilled.txHash}`,
+      );
+    }
+  }
+
   protected stamp(): string {
     return new Date(this.now()).toISOString();
   }
@@ -65,6 +80,7 @@ export class HistoryFollower extends Follower {
       pass: this.clock.passAt(nowMs),
     };
     try {
+      await this.refillBackground(this.driver);
       const result = await this.driver.stepTowards(point.price);
       this.resume();
       const poolPrice = (result.after ?? result.before).referencePrice;
@@ -77,7 +93,8 @@ export class HistoryFollower extends Follower {
       }
     } catch (error) {
       this.status = { ...this.status, reference, replay };
-      this.pause(`swap failed: ${shortError(error)}`);
+      const message = shortError(error);
+      this.pause(message.startsWith("background liquidity") ? message : `swap failed: ${message}`);
     }
   }
 }
@@ -144,6 +161,7 @@ export class PythFollower extends Follower {
       return;
     }
     try {
+      await this.refillBackground(driver);
       const { before, plan } = await driver.prepare(update.price.price);
       this.resume();
       this.status = { ...this.status, poolPrice: before.referencePrice, updatedAt: this.stamp() };
@@ -183,7 +201,8 @@ export class PythFollower extends Follower {
         `Pyth ${update.price.price.toPrecision(6)} (age ${age} s) pool ${before.referencePrice.toPrecision(6)} -> ${after.referencePrice.toPrecision(6)} pyth tx ${pythTx} swap tx ${swapTx}`,
       );
     } catch (error) {
-      this.pause(`update or swap failed: ${shortError(error)}`);
+      const message = shortError(error);
+      this.pause(message.startsWith("background liquidity") ? message : `update or swap failed: ${message}`);
     }
   }
 }

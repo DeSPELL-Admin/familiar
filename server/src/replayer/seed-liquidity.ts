@@ -7,40 +7,26 @@
  * `--width 4` spans price/4 .. price*4 around the current pool price. `--liquidity` is the v4 liquidity amount (L).
  * `--dry-run` sends nothing and prints the wallet's token balances and router approvals. Reads the same variables as the server (see .env.example).
  */
-import {
-  type Chain,
-  createPublicClient,
-  createWalletClient,
-  defineChain,
-  type Hex,
-  http,
-  keccak256,
-  toHex,
-} from "viem";
+import { type Chain, createPublicClient, createWalletClient, defineChain, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import { PoolDriver } from "./driver.ts";
 import { loadReplayerSettings, resolvePool } from "./index.ts";
-import { erc20Abi } from "./v4.ts";
+import { BACKGROUND_SALT, BACKGROUND_WIDTH, erc20Abi, parseLiquidityAmount } from "./v4.ts";
 
 function argValue(name: string): string | undefined {
   const index = process.argv.indexOf(name);
   return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
-/** Exact positive integer from "500000000000000000" or "5e17" (no float rounding). */
 export function parseLiquidity(text: string): bigint {
-  const match = /^([0-9]+)(?:e([0-9]+))?$/i.exec(text.trim());
-  if (!match) throw new Error(`--liquidity must be a positive integer like 500000000000000000 or 5e17, got "${text}"`);
-  const value = BigInt(match[1] ?? "0") * 10n ** BigInt(match[2] ?? "0");
-  if (value <= 0n || value >= 2n ** 127n) throw new Error(`--liquidity must be between 1 and 2^127, got "${text}"`);
-  return value;
+  return parseLiquidityAmount(text, "--liquidity");
 }
 
 async function main(): Promise<void> {
   const chainKey = argValue("--chain");
   const liquidityText = argValue("--liquidity");
-  const width = Number(argValue("--width") ?? "4");
+  const width = Number(argValue("--width") ?? String(BACKGROUND_WIDTH));
   const dryRun = process.argv.includes("--dry-run");
   if (chainKey !== "unichain-sepolia" && chainKey !== "hedera-testnet") {
     throw new Error("--chain must be unichain-sepolia or hedera-testnet");
@@ -66,7 +52,6 @@ async function main(): Promise<void> {
   const walletClient = createWalletClient({ chain, transport, account });
   const { pool, maxInput } = await resolvePool(publicClient, target.spec);
   const driver = new PoolDriver({ pool, publicClient, walletClient, maxInput, deadband: 0 });
-  const salt: Hex = keccak256(toHex("familiar.replayer.background"));
 
   const before = await driver.read();
   console.log(
@@ -99,7 +84,7 @@ async function main(): Promise<void> {
 
   const approvals = await driver.ensureApprovals();
   for (const hash of approvals) console.log(`approve tx ${hash}`);
-  const { txHash, tickLower, tickUpper } = await driver.addBackgroundLiquidity(liquidity, width, salt);
+  const { txHash, tickLower, tickUpper } = await driver.addBackgroundLiquidity(liquidity, width, BACKGROUND_SALT);
   const after = await driver.read();
   console.log(
     `added liquidity ${liquidity} ticks [${tickLower}, ${tickUpper}] tx ${txHash}; pool liquidity now ${after.liquidity}`,

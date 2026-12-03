@@ -107,6 +107,14 @@ export interface PoolDriverOptions {
   maxInput: { currency0: bigint; currency1: bigint };
   /** Relative price difference below which no swap is sent. */
   deadband: number;
+  /** Background liquidity to keep in the pool; see `refillIfThin`. */
+  refill?: RefillOptions;
+}
+
+export interface RefillOptions {
+  liquidity: bigint;
+  widthFactor: number;
+  salt: Hex;
 }
 
 /** Reads one of our v4 pools and swaps it toward a target price with the replayer wallet. */
@@ -117,6 +125,7 @@ export class PoolDriver {
   private readonly walletClient: WalletClient<Transport, Chain, Account>;
   private readonly maxInput: { currency0: bigint; currency1: bigint };
   private readonly deadband: number;
+  private readonly refill: RefillOptions | undefined;
   private approved = false;
 
   constructor(options: PoolDriverOptions) {
@@ -126,6 +135,7 @@ export class PoolDriver {
     this.walletClient = options.walletClient;
     this.maxInput = options.maxInput;
     this.deadband = options.deadband;
+    this.refill = options.refill;
   }
 
   get address(): Address {
@@ -245,6 +255,24 @@ export class PoolDriver {
       args: [this.pool.key, { tickLower, tickUpper, liquidityDelta: liquidity, salt }, "0x"],
     });
     return { txHash, tickLower, tickUpper };
+  }
+
+  /**
+   * The background position sits in the shared test router, so anyone can remove it, and it also stops counting once
+   * the price leaves its range. When the pool's in-range liquidity is under half the configured amount, this adds the
+   * configured amount again around the current price. Returns undefined when nothing was needed.
+   */
+  async refillIfThin(): Promise<{ before: bigint; txHash: Hex } | undefined> {
+    if (!this.refill) return undefined;
+    const { liquidity } = await this.read();
+    if (liquidity * 2n >= this.refill.liquidity) return undefined;
+    await this.approveOnce();
+    const { txHash } = await this.addBackgroundLiquidity(
+      this.refill.liquidity,
+      this.refill.widthFactor,
+      this.refill.salt,
+    );
+    return { before: liquidity, txHash };
   }
 
   /** Simulates first so a revert costs nothing, then sends from the replayer wallet and waits for the receipt. */

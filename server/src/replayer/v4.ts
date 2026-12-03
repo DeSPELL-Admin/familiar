@@ -1,4 +1,4 @@
-import { type Address, encodeAbiParameters, type Hex, keccak256, parseAbi, parseAbiItem } from "viem";
+import { type Address, encodeAbiParameters, type Hex, keccak256, parseAbi, parseAbiItem, toHex } from "viem";
 
 /** Uniswap v4 PoolKey. Currencies are sorted (currency0 < currency1). */
 export interface PoolKey {
@@ -124,3 +124,17 @@ export const erc20Abi = parseAbi([
   "function balanceOf(address owner) view returns (uint256)",
   "function decimals() view returns (uint8)",
 ]);
+
+/** Salt of the replayer's background positions in the liquidity router (seed script and automatic refill). */
+export const BACKGROUND_SALT: Hex = keccak256(toHex("familiar.replayer.background"));
+/** Background range around the current price: price / 4 to price * 4. */
+export const BACKGROUND_WIDTH = 4;
+
+/** Exact positive v4 liquidity amount from "500000000000000000" or "5e17" (no float rounding). */
+export function parseLiquidityAmount(text: string, name: string): bigint {
+  const match = /^([0-9]+)(?:e([0-9]+))?$/i.exec(text.trim());
+  if (!match) throw new Error(`${name} must be a positive integer like 500000000000000000 or 5e17, got "${text}"`);
+  const value = BigInt(match[1] ?? "0") * 10n ** BigInt(match[2] ?? "0");
+  if (value <= 0n || value >= 2n ** 127n) throw new Error(`${name} must be between 1 and 2^127, got "${text}"`);
+  return value;
+}
