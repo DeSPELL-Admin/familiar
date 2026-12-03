@@ -9,23 +9,27 @@ import { DEFAULT_PRESET_ID, POOLS, type PoolOption, type PresetId, presetById } 
 import { sampleHistorySource } from "../lib/price-history.ts";
 import {
   DEFAULT_RANGE_MODE,
-  halfWidthOf,
+  MAX_HALF_WIDTH,
+  MIN_HALF_WIDTH,
   modeOf,
   type PriceRange,
   RANGE_PRESETS,
   type RangeMode,
   rangeAround,
+  rangeCentre,
   rangeStats,
+  relativeHalfWidth,
 } from "../lib/range.ts";
 import { parseRangeIntent } from "../lib/range-intent.ts";
+import { runSigning, stepsDone } from "../lib/sign-run.ts";
 import {
   type CreatedVault,
   createSimulatedVaultClient,
   type SignStep,
   type StepResult,
-  WalletRejectedError,
+  type VaultDraft,
 } from "../lib/vault-client.ts";
-import { type StoredVault, saveVault } from "../lib/vault-store.ts";
+import { browserAgentDirectory, type StoredVault, saveVault } from "../lib/vault-store.ts";
 import { useWallet } from "../lib/wallet.tsx";
 import {
   DepositCard,
@@ -78,16 +82,24 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const [created, setCreated] = useState<CreatedVault | null>(null);
   const [text, setText] = useState("");
   const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
-  const results = useRef<StepResult[]>([]);
-  const signedBy = useRef<string | null>(null);
+  /** Receipts by step index for the draft being signed; kept across tries so a signed step is never asked again. */
+  const signing = useRef<{ draft: VaultDraft; results: (StepResult | undefined)[] } | null>(null);
+  /** Held from the first click until the run ends, so a double click can't open two confirmations. */
+  const signLock = useRef(false);
   const unsaved = useRef<StoredVault | null>(null);
   const started = useRef(false);
   const talking = useRef(false);
 
   const client = useMemo(
     () =>
-      createSimulatedVaultClient((s) => new Promise<boolean>((resolve) => setConfirming({ step: s, answer: resolve }))),
-    [],
+      createSimulatedVaultClient({
+        confirm: (s) => new Promise<boolean>((resolve) => setConfirming({ step: s, answer: resolve })),
+        session: () => wallet.readSession(),
+        chainIdOf: (c) => CHAINS[c].chainId,
+        agents: browserAgentDirectory(),
+      }),
+    // readSession is stable (useCallback with no deps).
+    [wallet.readSession],
   );
 
   const run = async (list: ChatItem[]) => {
@@ -243,105 +255,91 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   };
 
   const sign = async () => {
-    if (!pool || step !== STEP.sign || busy) return;
-    // Read the account from connect() itself: the wallet state in this closure is from before the click.
-    let owner = wallet.status === "connected" ? wallet.account : null;
-    if (!owner) {
-      setBusy("Connect MetaMask…");
-      owner = await wallet.connect().catch(() => null);
-      setBusy(null);
-      if (!owner) {
-        await run([
-          {
-            kind: "agent",
-            agent: "kit",
-            text: "I need your wallet to open the vault. Press sign again when you’re ready.",
-          },
-        ]);
-        return;
-      }
-    }
-    if (!range) return;
-    const draft = { pool, range, amounts, preset, slippage: SLIPPAGE, owner };
-    if (wallet.chainId !== CHAINS[pool.chain].chainId) {
-      setBusy("Switch network…");
-      const ok = await wallet.switchChain(pool.chain).catch(() => false);
-      setBusy(null);
-      if (!ok) {
-        await run([
-          {
-            kind: "agent",
-            agent: "kit",
-            text: `MetaMask stayed on another network. Switch to ${CHAINS[pool.chain].name} and press sign again.`,
-          },
-        ]);
-        return;
-      }
-    }
-    // Signatures given earlier only count for the same account on the same network.
-    const signer = `${owner.toLowerCase()}@${pool.chain}`;
-    let done = signDone;
-    if (signedBy.current !== signer) {
-      signedBy.current = signer;
-      results.current = [];
-      done = 0;
-      setSignDone(0);
-    }
-    const steps = client.steps(draft);
-    const say = (text: string) => run([{ kind: "agent", agent: "kit", text }]);
-    const forget = () => {
-      signedBy.current = null;
-      results.current = [];
-      setSignDone(0);
-    };
-    /** True if MetaMask is still on the account and network this run started with. */
-    const unchanged = async () => {
-      const now = await wallet.readSession();
-      if (now.account?.toLowerCase() === owner.toLowerCase() && now.chainId === CHAINS[pool.chain].chainId) return true;
-      setBusy(null);
-      setConfirming(null);
-      forget();
-      await say(
-        now.account?.toLowerCase() !== owner.toLowerCase()
-          ? "MetaMask is on a different account now. Signatures start again from the first step for that account."
-          : `MetaMask moved to another network. Switch back to ${CHAINS[pool.chain].name} and sign again from the first step.`,
-      );
-      return false;
-    };
-    let v: CreatedVault;
+    if (!pool || !range || step !== STEP.sign || signLock.current) return;
+    signLock.current = true;
     try {
-      while (done < steps.length) {
-        const s = steps[done];
-        if (!s) break;
-        if (!(await unchanged())) return;
-        setBusy("Confirm in MetaMask…");
-        try {
-          results.current[done] = await client.runStep(draft, s);
-        } finally {
-          setConfirming(null);
-        }
-        if (!(await unchanged())) return;
-        done += 1;
-        setSignDone(done);
-      }
-      setBusy("Opening vault…");
-      v = await client.finish(draft, results.current);
-      if (!(await unchanged())) return;
-    } catch (e) {
+      await signOnce(pool, range);
+    } finally {
+      signLock.current = false;
       setBusy(null);
       setConfirming(null);
-      if (e instanceof WalletRejectedError) {
-        await say(
-          done
-            ? "Rejected in MetaMask. The earlier steps are kept. Press continue when you’re ready."
-            : "Rejected in MetaMask. Nothing was sent.",
-        );
-      } else {
-        console.error(e);
-        await say("Something went wrong opening the vault. Nothing more was sent. Press sign to try again.");
-      }
-      return;
     }
+  };
+
+  const signOnce = async (pool: PoolOption, range: PriceRange) => {
+    const say = (text: string) => run([{ kind: "agent", agent: "kit", text }]);
+    const chain = CHAINS[pool.chain];
+    let current = signing.current;
+    // Once the deposit has a receipt the vault is the depositor's: finish it for them whatever the wallet shows now.
+    const deposited =
+      current !== null &&
+      stepsDone(current.results, client.steps(current.draft).length) === client.steps(current.draft).length;
+    if (!deposited) {
+      // Read the account from connect() itself: the wallet state in this closure is from before the click.
+      let owner = wallet.status === "connected" ? wallet.account : null;
+      if (!owner) {
+        setBusy("Connect MetaMask…");
+        owner = await wallet.connect().catch(() => null);
+        setBusy(null);
+        if (!owner) return say("I need your wallet to open the vault. Press sign again when you’re ready.");
+      }
+      const session = await wallet.readSession().catch(() => null);
+      if (session?.chainId !== chain.chainId) {
+        setBusy("Switch network…");
+        const ok = await wallet.switchChain(pool.chain).catch(() => false);
+        setBusy(null);
+        if (!ok) return say(`MetaMask stayed on another network. Switch to ${chain.name} and press sign again.`);
+      }
+      // Signatures given earlier only count for the same account (the draft is fixed by now).
+      if (!current || current.draft.owner.toLowerCase() !== owner.toLowerCase()) {
+        current = { draft: { pool, range, amounts, preset, slippage: SLIPPAGE, owner }, results: [] };
+        signing.current = current;
+        setSignDone(0);
+      }
+    }
+    if (!current) return;
+    const { draft } = current;
+    const outcome = await runSigning({
+      client,
+      draft,
+      results: current.results,
+      check: async () => {
+        const now = await wallet.readSession();
+        if (now.account?.toLowerCase() !== draft.owner.toLowerCase()) return "account";
+        return now.chainId === chain.chainId ? "ok" : "chain";
+      },
+      onProgress: (done, label) => {
+        setSignDone(done);
+        setBusy(label);
+      },
+    });
+    if (outcome.kind === "changed") {
+      // Nothing after the last receipt was signed; earlier receipts only help the same account, so start over.
+      signing.current = null;
+      setSignDone(0);
+      return say(
+        outcome.what === "account"
+          ? "MetaMask is on a different account now. Signatures start again from the first step for that account."
+          : `MetaMask moved to another network. Switch back to ${chain.name} and sign again from the first step.`,
+      );
+    }
+    if (outcome.kind === "rejected") {
+      return say(
+        outcome.done
+          ? "Rejected in MetaMask. The earlier steps are kept. Press continue when you’re ready."
+          : "Rejected in MetaMask. Nothing was sent.",
+      );
+    }
+    if (outcome.kind === "failed") {
+      console.error(outcome.error);
+      return say(
+        outcome.done === client.steps(draft).length
+          ? "Your deposit went through, but opening the vault failed. Press continue to try again; nothing is signed twice."
+          : "Something went wrong talking to MetaMask. Signed steps are kept. Press continue to try again.",
+      );
+    }
+    const v = outcome.vault;
+    signing.current = null;
     const record: StoredVault = {
       ...v,
       poolId: pool.id,
@@ -354,7 +352,6 @@ export function NewVaultFlow({ speed }: { speed: number }) {
       createdAt: new Date().toISOString(),
     };
     unsaved.current = saveVault(record) ? null : record;
-    setBusy(null);
     setCreated(v);
     setStep(STEP.live);
     if (unsaved.current) {
@@ -401,14 +398,29 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     if (!t || talking.current) return;
     setText("");
     if (step === STEP.range && pool && range && prices) {
-      // On a preset, step from its exact width; edges read back after rounding can sit just past it.
-      const current = mode === "custom" ? halfWidthOf(range, pool.price) : RANGE_PRESETS[mode].halfWidth;
-      const intent = parseRangeIntent(t, current);
+      const intent = parseRangeIntent(t, relativeHalfWidth(range, pool.price, mode));
+      if (intent.kind === "limit") {
+        await run([
+          { kind: "user", text: t },
+          {
+            kind: "agent",
+            agent: "lumen",
+            text:
+              intent.edge === "min"
+                ? `That’s as narrow as it goes: ±${MIN_HALF_WIDTH * 100}%. Any tighter and we’d be moving it all day.`
+                : `That’s as wide as it goes: ±${MAX_HALF_WIDTH * 100}%.`,
+          },
+        ]);
+        return;
+      }
       if (intent.kind !== "none") {
-        const r = rangeAround(pool.price, intent.halfWidth, pool.priceDecimals);
+        // "narrower"/"wider" keep where the range sits; a preset or an explicit "±N%" centres on the price.
+        const centre = intent.kind === "resize" ? rangeCentre(range, pool.price, mode) : pool.price;
+        const r = rangeAround(centre, intent.halfWidth, pool.priceDecimals);
         const m = modeOf(r, pool.price, pool.priceDecimals);
         changeRange(r, m);
         const s = rangeStats(prices, pool.price, r, pool.priceDecimals);
+        const width = relativeHalfWidth(r, pool.price, m);
         await run([
           { kind: "user", text: t },
           {
@@ -416,8 +428,8 @@ export function NewVaultFlow({ speed }: { speed: number }) {
             agent: "lumen",
             text: (
               <>
-                Done: ±{(s.halfWidth * 100).toFixed(1)}%, {rangeLabel(r, pool)}. Over the last 7 days that range held
-                the price {pct(s.timeInRange)} of the time
+                Done: ±{(width * 100).toFixed(1)}%, {rangeLabel(r, pool)}. Over the last 7 days that range held the
+                price {pct(s.timeInRange)} of the time
                 <Tool name="time_in_range" /> and earns about ×{s.feeMultiplier.toFixed(1)} the fees of Wide
                 <Tool name="fee_vs_wide" />.
               </>

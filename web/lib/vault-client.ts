@@ -51,10 +51,46 @@ export interface CreatedVault {
 export interface VaultClient {
   readonly simulated: boolean;
   steps(draft: VaultDraft): SignStep[];
-  /** Sends one step. Rejects with WalletRejectedError when the user rejects it in the wallet. */
+  /**
+   * Sends one step from `draft.owner` on the pool's chain. Rejects with WalletRejectedError when the user says no,
+   * and with SessionChangedError when the wallet is no longer on that account or chain (MetaMask refuses a
+   * transaction whose sender isn't the selected account).
+   */
   runStep(draft: VaultDraft, step: SignStep): Promise<StepResult>;
-  /** Called after the last step: reads the new vault and registers the agent wallet. */
+  /** Called after the last step: reads the new vault and registers the agent wallet, or reuses the user's one. */
   finish(draft: VaultDraft, results: StepResult[]): Promise<CreatedVault>;
+}
+
+export class SessionChangedError extends Error {
+  readonly what: "account" | "chain";
+  constructor(what: "account" | "chain") {
+    super(`Wallet ${what} changed`);
+    this.name = "SessionChangedError";
+    this.what = what;
+  }
+}
+
+/** Where agent identities are looked up: one per user, reused for every vault they make. */
+export interface AgentDirectory {
+  find(owner: Hex): AgentIdentity | null;
+  /** Next free ERC-8004 id for a new identity. */
+  nextId(): number;
+  /** Called with the identity a vault ended up with. */
+  remember(owner: Hex, agent: AgentIdentity): void;
+}
+
+/** In-memory directory (tests, and the fallback when the browser can't store anything). */
+export function memoryAgentDirectory(firstId = 12): AgentDirectory {
+  const byOwner = new Map<string, AgentIdentity>();
+  let next = firstId;
+  return {
+    find: (owner) => byOwner.get(owner.toLowerCase()) ?? null,
+    nextId: () => next,
+    remember(owner, a) {
+      byOwner.set(owner.toLowerCase(), a);
+      next = Math.max(next, a.agentId + 1);
+    },
+  };
 }
 
 export class WalletRejectedError extends Error {
@@ -128,32 +164,46 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * Stand-in until the vault contracts and agent registry are deployed: no transaction is sent, hashes are fake,
  * and the UI marks every result "Simulated".
  */
-export function createSimulatedVaultClient(confirm: (step: SignStep) => Promise<boolean>): VaultClient {
+export function createSimulatedVaultClient(opts: {
+  confirm: (step: SignStep) => Promise<boolean>;
+  /** The wallet's account and chain id right now; checked after each confirm like MetaMask checks the sender. */
+  session?: () => Promise<{ account: string | null; chainId: number | null }>;
+  agents?: AgentDirectory;
+  chainIdOf?: (chain: ChainKey) => number;
+}): VaultClient {
+  const agents = opts.agents ?? memoryAgentDirectory();
   return {
     simulated: true,
     steps: signSteps,
     async runStep(draft, step) {
-      if (!(await confirm(step))) throw new WalletRejectedError();
+      if (!(await opts.confirm(step))) throw new WalletRejectedError();
+      if (opts.session) {
+        const now = await opts.session();
+        if (now.account?.toLowerCase() !== draft.owner.toLowerCase()) throw new SessionChangedError("account");
+        if (opts.chainIdOf && now.chainId !== opts.chainIdOf(draft.pool.chain)) throw new SessionChangedError("chain");
+      }
       await wait(700);
       return { txHash: randomHex(32) };
     },
     async finish(draft, results) {
       await wait(500);
       const depositTx = results.at(-1)?.txHash ?? randomHex(32);
+      // One agent wallet and one ERC-8004 identity per user (DES-826): a second vault reuses them.
+      const agent: AgentIdentity = agents.find(draft.owner) ?? {
+        address: hexFrom(`agent:${draft.owner.toLowerCase()}`, 20),
+        agentId: agents.nextId(),
+        registrations: [
+          { chain: "unichain-sepolia", txHash: randomHex(32) },
+          { chain: "hedera-testnet", txHash: randomHex(32) },
+        ],
+      };
+      agents.remember(draft.owner, agent);
       return {
         id: `${draft.pool.id}-${randomHex(6).slice(2)}`,
         vault: randomHex(20),
         chain: draft.pool.chain,
         depositTx,
-        agent: {
-          // One agent wallet per user (DES-826), so the same owner always gets the same address.
-          address: hexFrom(`agent:${draft.owner.toLowerCase()}`, 20),
-          agentId: 12,
-          registrations: [
-            { chain: "unichain-sepolia", txHash: randomHex(32) },
-            { chain: "hedera-testnet", txHash: randomHex(32) },
-          ],
-        },
+        agent,
       };
     },
   };

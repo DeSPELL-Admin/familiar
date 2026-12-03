@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isAmount } from "./deposit.ts";
 import { POOLS } from "./pools.ts";
-import { halfWidthOf, rangeAround } from "./range.ts";
+import { halfWidthOf, rangeAround, rangeCentre, relativeHalfWidth } from "./range.ts";
 import { parseRangeIntent } from "./range-intent.ts";
 import { isStoredVault } from "./vault-store.ts";
 
@@ -11,9 +11,9 @@ test("'narrower' and 'wider' from Balanced move a preset on both pools at their 
     const balanced = rangeAround(p.price, 0.05, p.priceDecimals);
     const read = halfWidthOf(balanced, p.price);
     const narrower = parseRangeIntent("narrower", read);
-    assert.deepEqual(narrower, { kind: "preset", mode: "narrow", halfWidth: 0.03 }, p.id);
+    assert.deepEqual(narrower, { kind: "resize", halfWidth: 0.03 }, p.id);
     assert.notDeepEqual(rangeAround(p.price, 0.03, p.priceDecimals), balanced, p.id);
-    assert.deepEqual(parseRangeIntent("wider", read), { kind: "preset", mode: "wide", halfWidth: 0.1 }, p.id);
+    assert.deepEqual(parseRangeIntent("wider", read), { kind: "resize", halfWidth: 0.1 }, p.id);
   }
 });
 
@@ -26,16 +26,59 @@ test("isStoredVault drops entries missing fields the screens read", () => {
   const good = {
     id: "eth-usdc-abc",
     owner: "0xaaaa",
+    vault: "0x1234",
+    chain: "unichain-sepolia",
+    depositTx: "0xdead",
     poolId: "eth-usdc",
     preset: 2,
     tier: 0,
+    simulated: true,
+    createdAt: "2026-12-04T00:00:00.000Z",
     amounts: [1, 2],
     range: { lo: 1, hi: 2 },
-    agent: { address: "0x1", agentId: 1, registrations: [] },
+    agent: { address: "0x1", agentId: 1, registrations: [{ chain: "hedera-testnet", txHash: "0xbeef" }] },
   };
   assert.ok(isStoredVault(good));
-  assert.ok(!isStoredVault({ ...good, owner: undefined }));
-  assert.ok(!isStoredVault({ ...good, preset: 9 }));
-  assert.ok(!isStoredVault({ ...good, range: null }));
-  assert.ok(!isStoredVault(null));
+  for (const [why, bad] of [
+    ["no owner", { ...good, owner: undefined }],
+    ["preset out of range", { ...good, preset: 9 }],
+    ["no range", { ...good, range: null }],
+    ["agent without address", { ...good, agent: { agentId: 1, registrations: [] } }],
+    ["agent id not a number", { ...good, agent: { ...good.agent, agentId: "12" } }],
+    ["amount is null", { ...good, amounts: [1, null] }],
+    ["amount is a string", { ...good, amounts: ["1", 2] }],
+    ["registration without hash", { ...good, agent: { ...good.agent, registrations: [{ chain: "x" }] } }],
+    ["not an object", null],
+  ] as const) {
+    assert.ok(!isStoredVault(bad), why);
+  }
+});
+
+test("at the narrowest (±0.5%) 'narrower' says so instead of widening; at ±50% 'wider' says so", () => {
+  for (const text of ["좀 더 좁게 해 줘", "narrower", "a bit narrower"]) {
+    assert.deepEqual(parseRangeIntent(text, 0.005), { kind: "limit", edge: "min" }, text);
+  }
+  // ±0.5% read back from rounded edges (ETH 1,977–1,997 is ±0.503%) is still the narrowest.
+  const read = relativeHalfWidth(rangeAround(1987.4, 0.005, 0), 1987.4, "custom");
+  assert.ok(read > 0.005, `${read}`);
+  assert.deepEqual(parseRangeIntent("좀 더 좁게 해 줘", read), { kind: "limit", edge: "min" });
+  assert.deepEqual(parseRangeIntent("a bit narrower", 0.012), { kind: "resize", halfWidth: 0.005 });
+  assert.deepEqual(parseRangeIntent("narrower", 0.012), { kind: "resize", halfWidth: 0.005 });
+  assert.deepEqual(parseRangeIntent("wider", 0.5), { kind: "limit", edge: "max" });
+  assert.deepEqual(parseRangeIntent("wider", 0.48), { kind: "resize", halfWidth: 0.5 });
+});
+
+test("'a bit narrower' on a custom range keeps its centre (a range above the price stays above it)", () => {
+  const price = 1987.4;
+  const custom = { lo: 2100, hi: 2200 };
+  const w = relativeHalfWidth(custom, price, "custom");
+  const intent = parseRangeIntent("a bit narrower", w);
+  assert.equal(intent.kind, "resize");
+  if (intent.kind !== "resize") return;
+  const next = rangeAround(rangeCentre(custom, price, "custom"), intent.halfWidth, 0);
+  assert.equal((next.lo + next.hi) / 2, 2150);
+  assert.ok(next.lo > price && next.hi - next.lo < custom.hi - custom.lo, JSON.stringify(next));
+  // A preset still steps around the price.
+  assert.equal(rangeCentre(rangeAround(price, 0.05, 0), price, "balanced"), price);
+  assert.equal(relativeHalfWidth(rangeAround(price, 0.05, 0), price, "balanced"), 0.05);
 });

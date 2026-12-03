@@ -38,9 +38,9 @@ test("simulated client: a rejected step throws WalletRejectedError, a confirmed 
   const d = draft("eth-usdc");
   const [approve] = signSteps(d);
   assert.ok(approve);
-  const no = createSimulatedVaultClient(async () => false);
+  const no = createSimulatedVaultClient({ confirm: async () => false });
   await assert.rejects(no.runStep(d, approve), WalletRejectedError);
-  const yes = createSimulatedVaultClient(async () => true);
+  const yes = createSimulatedVaultClient({ confirm: async () => true });
   assert.equal(yes.simulated, true);
   const r = await yes.runStep(d, approve);
   assert.match(r.txHash, /^0x[0-9a-f]{64}$/);
@@ -54,7 +54,7 @@ test("simulated client: a rejected step throws WalletRejectedError, a confirmed 
 
 test("two vaults from the same draft get different ids and receipts; the agent wallet stays per user", async () => {
   const d = draft("eth-usdc");
-  const client = createSimulatedVaultClient(async () => true);
+  const client = createSimulatedVaultClient({ confirm: async () => true });
   const [approve, deposit] = signSteps(d);
   assert.ok(approve && deposit);
   const a = [await client.runStep(d, approve), await client.runStep(d, deposit)];
@@ -73,4 +73,16 @@ test("hexFrom uses the whole seed", () => {
   assert.notEqual(hexFrom("0x7a1c0000:approve:1", 32), hexFrom("0x7a1c0000:approve:2", 32));
   assert.equal(hexFrom("same", 20), hexFrom("same", 20));
   assert.match(hexFrom("x", 20), /^0x[0-9a-f]{40}$/);
+});
+
+test("ERC-8004 identity: a different user gets a different id, the same user's second vault reuses theirs", async () => {
+  const client = createSimulatedVaultClient({ confirm: async () => true });
+  const a = draft("eth-usdc");
+  const b = { ...a, owner: "0xbbbb000000000000000000000000000000000002" as const };
+  const va1 = await client.finish(a, []);
+  const vb = await client.finish(b, []);
+  const va2 = await client.finish(draft("hbar-usdc"), []);
+  assert.notEqual(va1.agent.agentId, vb.agent.agentId);
+  assert.notEqual(va1.agent.address, vb.agent.address);
+  assert.deepEqual(va2.agent, va1.agent);
 });

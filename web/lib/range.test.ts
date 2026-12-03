@@ -91,12 +91,12 @@ test("sample history is deterministic and spreads around the current price", () 
 });
 
 test("parseRangeIntent: 'a bit narrower' steps one point, 'narrower' jumps a preset", () => {
-  assert.deepEqual(parseRangeIntent("a bit narrower", 0.05), { kind: "width", halfWidth: 0.04 });
-  assert.deepEqual(parseRangeIntent("좀 더 좁게 해 줘", 0.05), { kind: "width", halfWidth: 0.04 });
-  assert.deepEqual(parseRangeIntent("narrower please", 0.05), { kind: "preset", mode: "narrow", halfWidth: 0.03 });
-  assert.deepEqual(parseRangeIntent("wider", 0.05), { kind: "preset", mode: "wide", halfWidth: 0.1 });
-  assert.deepEqual(parseRangeIntent("조금 넓게", 0.03), { kind: "width", halfWidth: 0.04 });
-  assert.deepEqual(parseRangeIntent("narrower", 0.03), { kind: "width", halfWidth: 0.02 });
+  assert.deepEqual(parseRangeIntent("a bit narrower", 0.05), { kind: "resize", halfWidth: 0.04 });
+  assert.deepEqual(parseRangeIntent("좀 더 좁게 해 줘", 0.05), { kind: "resize", halfWidth: 0.04 });
+  assert.deepEqual(parseRangeIntent("narrower please", 0.05), { kind: "resize", halfWidth: 0.03 });
+  assert.deepEqual(parseRangeIntent("wider", 0.05), { kind: "resize", halfWidth: 0.1 });
+  assert.deepEqual(parseRangeIntent("조금 넓게", 0.03), { kind: "resize", halfWidth: 0.04 });
+  assert.deepEqual(parseRangeIntent("narrower", 0.03), { kind: "resize", halfWidth: 0.02 });
 });
 
 test("parseRangeIntent: explicit percent, preset words and unrelated text", () => {

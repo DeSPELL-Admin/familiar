@@ -137,3 +137,15 @@ export function rangeStats(prices: readonly number[], price: number, range: Pric
     feeMultiplier: feeMultiplierVsWide(prices, price, range, decimals),
   };
 }
+
+/** Where a range sits for "narrower"/"wider": a preset is centred on the price, a custom range on its own middle. */
+export function rangeCentre(range: PriceRange, price: number, mode: RangeMode): number {
+  return mode === "custom" ? (range.lo + range.hi) / 2 : price;
+}
+
+/** Half-width relative to the range's centre; a preset reports its exact width (its edges are rounded). */
+export function relativeHalfWidth(range: PriceRange, price: number, mode: RangeMode): number {
+  if (mode !== "custom") return RANGE_PRESETS[mode].halfWidth;
+  const centre = rangeCentre(range, price, mode);
+  return centre > 0 ? (range.hi - range.lo) / 2 / centre : 0;
+}

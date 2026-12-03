@@ -4,7 +4,7 @@ import { useSyncExternalStore } from "react";
 import type { Amounts } from "./deposit.ts";
 import type { PoolOption, PresetId } from "./pools.ts";
 import type { PriceRange } from "./range.ts";
-import type { CreatedVault } from "./vault-client.ts";
+import { type AgentDirectory, type CreatedVault, memoryAgentDirectory } from "./vault-client.ts";
 
 /**
  * Vaults this browser created, so the sidebar and the vault page can show them.
@@ -28,25 +28,42 @@ let cache: { raw: string | null; list: StoredVault[] } = { raw: null, list: EMPT
 
 /** Keeps only entries that have the fields the screens read, so an old or edited entry can't crash a render. */
 export function isStoredVault(x: unknown): x is StoredVault {
-  if (typeof x !== "object" || x === null) return false;
-  const v = x as Record<string, unknown>;
-  const range = v.range as Record<string, unknown> | null;
+  if (!isObject(x)) return false;
+  const { range, agent, amounts } = x;
   return (
-    typeof v.id === "string" &&
-    typeof v.owner === "string" &&
-    (v.poolId === "eth-usdc" || v.poolId === "hbar-usdc") &&
-    typeof v.preset === "number" &&
-    [0, 1, 2, 3].includes(v.preset) &&
-    typeof v.tier === "number" &&
-    Array.isArray(v.amounts) &&
-    v.amounts.length === 2 &&
-    typeof range === "object" &&
-    range !== null &&
-    typeof range.lo === "number" &&
-    typeof range.hi === "number" &&
-    typeof v.agent === "object" &&
-    v.agent !== null
+    typeof x.id === "string" &&
+    isHex(x.owner) &&
+    isHex(x.vault) &&
+    isHex(x.depositTx) &&
+    (x.chain === "unichain-sepolia" || x.chain === "hedera-testnet") &&
+    (x.poolId === "eth-usdc" || x.poolId === "hbar-usdc") &&
+    typeof x.preset === "number" &&
+    [0, 1, 2, 3].includes(x.preset) &&
+    typeof x.tier === "number" &&
+    typeof x.simulated === "boolean" &&
+    typeof x.createdAt === "string" &&
+    Array.isArray(amounts) &&
+    amounts.length === 2 &&
+    amounts.every(isNumber) &&
+    isObject(range) &&
+    isNumber(range.lo) &&
+    isNumber(range.hi) &&
+    isObject(agent) &&
+    isHex(agent.address) &&
+    isNumber(agent.agentId) &&
+    Array.isArray(agent.registrations) &&
+    agent.registrations.every((r) => isObject(r) && typeof r.chain === "string" && isHex(r.txHash))
   );
+}
+
+function isObject(x: unknown): x is Record<string, unknown> {
+  return typeof x === "object" && x !== null;
+}
+function isNumber(x: unknown): x is number {
+  return typeof x === "number" && Number.isFinite(x);
+}
+function isHex(x: unknown): x is string {
+  return typeof x === "string" && /^0x[0-9a-fA-F]+$/.test(x);
 }
 
 function readRaw(): string | null {
@@ -111,4 +128,17 @@ export function useVaults(owner: string | null): StoredVault[] {
   const all = useSyncExternalStore(subscribe, read, () => EMPTY);
   if (!owner) return all;
   return all.filter((v) => v.owner.toLowerCase() === owner.toLowerCase());
+}
+
+/**
+ * Agent identities from the vaults saved in this browser: a user's second vault reuses their identity.
+ * Identities made this session are also kept in memory, in case saving to the browser fails.
+ */
+export function browserAgentDirectory(firstId = 12): AgentDirectory {
+  const mem = memoryAgentDirectory(firstId);
+  return {
+    find: (owner) => read().find((v) => v.owner.toLowerCase() === owner.toLowerCase())?.agent ?? mem.find(owner),
+    nextId: () => Math.max(mem.nextId(), ...read().map((v) => v.agent.agentId + 1)),
+    remember: (owner, agent) => mem.remember(owner, agent),
+  };
 }
