@@ -7,10 +7,17 @@
     "dev": "node --env-file-if-exists=../.env.local --watch src/index.ts",
     "start": "node src/index.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test \"src/**/*.test.ts\""
+    "test": "node --test \"src/**/*.test.ts\"",
+    "test:anvil": "node --test src/executor/anvil.e2e.ts",
+    "council:demo": "node src/agents/demo.ts",
+    "executor:demo": "node src/executor/demo.ts",
+    "hcs:demo": "node src/hcs/demo.ts",
+    "hcs:read": "node src/hcs/read.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.16.0",
     "@familiar/shared": "workspace:*",
+    "@hiero-ledger/sdk": "2.91.0",
     "viem": "2.58.8"
   },
   "devDependencies": {
