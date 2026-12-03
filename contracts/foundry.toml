@@ -17,6 +17,12 @@ remappings = [
   "solmate/=node_modules/@uniswap/v4-core/lib/solmate/",
   "@openzeppelin/=node_modules/@uniswap/v4-core/lib/openzeppelin-contracts/",
 ]
+# Deploy scripts read the official PoolManager build artifact shipped in the v4-core npm package and record
+# deployed addresses in deployments/<chainId>.json.
+fs_permissions = [
+  { access = "read", path = "./node_modules/@uniswap/v4-core/out" },
+  { access = "read-write", path = "./deployments" },
+]
 
 [fmt]
 line_length = 120
