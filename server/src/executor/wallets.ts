@@ -4,11 +4,13 @@
  * EVM chain, so the wallet is the same on Unichain Sepolia and Hedera testnet.
  *
  * Keys are derived, never stored: one BIP-39 master mnemonic (server env `AGENT_WALLET_MNEMONIC`) and the BIP-44 path
- * m/44'/60'/0'/0/<n>, where n is the owner's number: the first 31 bits of HMAC-SHA256(number key, owner address), the
- * number key itself an HMAC of the BIP-39 seed. The same owner always gets the same wallet, after a restart or on another
- * server holding the same mnemonic, with nothing to back up but the mnemonic. Without the seed nobody can compute a
- * number, so nobody can pick an address that lands on another owner's wallet. Two owners still share a number by chance
- * with probability about users^2 / 2^32 (one in ten thousand at a thousand users).
+ * m/44'/60'/<a>'/0/<b>, where (a, b) is the owner's slot: two 31-bit numbers cut from HMAC-SHA256(slot key, owner
+ * address), the slot key itself an HMAC of the BIP-39 seed. The same owner always gets the same wallet, after a restart
+ * or on another server holding the same mnemonic, with nothing to back up but the mnemonic. Without the seed nobody can
+ * compute a slot, so nobody can pick an address that lands on another owner's wallet, and 62 bits leave no search to
+ * run through the server either. Two owners share a slot by chance with probability about users^2 / 2^63 (one in ten
+ * trillion at a thousand users, one in ten million at a million). Any BIP-44 tool recovers a wallet from the mnemonic
+ * and its path.
  *
  * Only the executor holds this object. The agent council (and its LLM) gets addresses and the executor's answers, never
  * a key: nothing here prints the mnemonic or a key, and errors never echo them.
@@ -18,10 +20,10 @@ import type { Hex } from "@familiar/shared";
 import { getAddress, hexToBytes, isAddress, toHex } from "viem";
 import { english, HDKey, type LocalAccount, privateKeyToAccount } from "viem/accounts";
 
-/** BIP-44 path of an agent wallet; `<n>` is `AgentWallets.numberOf(owner)`. */
-export const AGENT_WALLET_PATH = "m/44'/60'/0'/0/<n>";
-/** Label of the owner-number key derived from the seed (a new label would renumber every owner). */
-const NUMBER_KEY_LABEL = "familiar/agent-wallet-number/v1";
+/** BIP-44 path of an agent wallet; `<a>` and `<b>` are the owner's slot (`AgentWallets.slotOf`). */
+export const AGENT_WALLET_PATH = "m/44'/60'/<a>'/0/<b>";
+/** Label of the slot key derived from the seed (a new label would move every owner to another wallet). */
+const SLOT_KEY_LABEL = "familiar/agent-wallet-slot/v1";
 
 const WORD_COUNTS = new Set([12, 15, 18, 21, 24]);
 const WORD_INDEX = new Map(english.map((word, i) => [word, i]));
@@ -47,18 +49,22 @@ export function isValidMnemonic(phrase: string): boolean {
   return expected === bits.slice(bits.length - checksumBits);
 }
 
-export interface AgentWallet {
+/** Where an owner's agent wallet sits: `m/44'/60'/<account>'/0/<index>`, each below 2^31. */
+export interface AgentSlot {
+  account: number;
+  index: number;
+}
+
+export interface AgentWallet extends AgentSlot {
   owner: Hex;
   address: Hex;
-  /** The owner's number in `AGENT_WALLET_PATH` (`AgentWallets.numberOf`). */
-  index: number;
 }
 
 /** The derivation, behind which only the executor signs. */
 export class AgentWallets {
   readonly #root: HDKey;
-  readonly #numberKey: Buffer;
-  readonly #accounts = new Map<number, LocalAccount>();
+  readonly #slotKey: Buffer;
+  readonly #accounts = new Map<string, LocalAccount>();
 
   /** Throws (without the phrase in the message) when it is not a valid mnemonic. */
   constructor(mnemonic: string) {
@@ -69,40 +75,44 @@ export class AgentWallets {
     const words = mnemonic.normalize("NFKD").trim().split(/\s+/).join(" ");
     const seed = pbkdf2Sync(words, "mnemonic", 2048, 64, "sha512");
     this.#root = HDKey.fromMasterSeed(seed);
-    this.#numberKey = createHmac("sha256", seed).update(NUMBER_KEY_LABEL).digest();
+    this.#slotKey = createHmac("sha256", seed).update(SLOT_KEY_LABEL).digest();
   }
 
   /**
-   * The owner's number in the derivation path: the first 31 bits (non-hardened) of HMAC-SHA256(number key, the 20
-   * address bytes). Keyed by the seed, so it cannot be computed, or ground for a collision, from outside.
+   * The owner's slot in the derivation path: the first two 32-bit words of HMAC-SHA256(slot key, the 20 address bytes),
+   * each cut to 31 bits (the account is then hardened, the index stays non-hardened). Keyed by the seed, so it cannot be
+   * computed, or ground for a collision, from outside.
    */
-  numberOf(owner: Hex): number {
+  slotOf(owner: Hex): AgentSlot {
     if (!isAddress(owner, { strict: false })) throw new Error(`not an address: ${owner}`);
-    const mac = createHmac("sha256", this.#numberKey)
+    const mac = createHmac("sha256", this.#slotKey)
       .update(hexToBytes(owner.toLowerCase() as Hex))
       .digest();
-    return mac.readUInt32BE(0) >>> 1;
+    return { account: mac.readUInt32BE(0) >>> 1, index: mac.readUInt32BE(4) >>> 1 };
   }
 
-  /** The agent wallet of a vault owner. */
+  /** The agent wallet of a vault owner. Derived each time: a lookup for any address must not grow the cache. */
   of(owner: Hex): AgentWallet {
-    const index = this.numberOf(owner);
-    return { owner: getAddress(owner), address: this.#account(index).address, index };
+    const slot = this.slotOf(owner);
+    return { owner: getAddress(owner), address: this.#account(slot, false).address, ...slot };
   }
 
-  /** The signing account of an owner's agent wallet. For the executor's own transactions only. */
+  /**
+   * The signing account of an owner's agent wallet. For the executor's own transactions only, after it checked the
+   * vault, so only owners with a vault are kept.
+   */
   signer(owner: Hex): LocalAccount {
-    return this.#account(this.numberOf(owner));
+    return this.#account(this.slotOf(owner), true);
   }
 
-  #account(index: number): LocalAccount {
-    let account = this.#accounts.get(index);
-    if (!account) {
-      const key = this.#root.derive(AGENT_WALLET_PATH.replace("<n>", String(index))).privateKey;
-      if (!key) throw new Error("agent wallet derivation gave no private key");
-      account = privateKeyToAccount(toHex(key));
-      this.#accounts.set(index, account);
-    }
+  #account(slot: AgentSlot, keep: boolean): LocalAccount {
+    const path = AGENT_WALLET_PATH.replace("<a>", String(slot.account)).replace("<b>", String(slot.index));
+    const known = this.#accounts.get(path);
+    if (known) return known;
+    const key = this.#root.derive(path).privateKey;
+    if (!key) throw new Error("agent wallet derivation gave no private key");
+    const account = privateKeyToAccount(toHex(key));
+    if (keep) this.#accounts.set(path, account);
     return account;
   }
 

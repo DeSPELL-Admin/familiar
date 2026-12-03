@@ -10,11 +10,14 @@ const MNEMONIC = generateMnemonic(english);
 const ALICE: Hex = "0x1111111111111111111111111111111111111111";
 const BOB: Hex = "0x2222222222222222222222222222222222222222";
 
-test("each owner gets the wallet at m/44'/60'/0'/0/<owner number>, the same one every time", () => {
+test("each owner gets the wallet at m/44'/60'/<slot account>'/0/<slot index>, the same one every time", () => {
   const wallets = new AgentWallets(MNEMONIC);
   const alice = wallets.of(ALICE);
-  assert.equal(alice.index, wallets.numberOf(ALICE));
-  assert.equal(alice.address, mnemonicToAccount(MNEMONIC, { addressIndex: alice.index }).address);
+  const slot = wallets.slotOf(ALICE);
+  assert.deepEqual({ account: alice.account, index: alice.index }, slot);
+  // The standard BIP-44 derivation (viem's) at that path gives the same address.
+  const standard = mnemonicToAccount(MNEMONIC, { accountIndex: slot.account, addressIndex: slot.index });
+  assert.equal(alice.address, standard.address);
   assert.equal(wallets.signer(ALICE).address, alice.address);
   // Same owner, any address casing, another instance: same wallet.
   assert.equal(new AgentWallets(MNEMONIC).of(ALICE.toUpperCase().replace("0X", "0x") as Hex).address, alice.address);
@@ -22,23 +25,28 @@ test("each owner gets the wallet at m/44'/60'/0'/0/<owner number>, the same one 
   assert.notEqual(wallets.of(BOB).address, alice.address);
 });
 
-test("owner numbers are non-hardened (31 bits), spread, and keyed by the seed", () => {
+test("slots are two 31-bit numbers, spread over both, and keyed by the seed", () => {
   const wallets = new AgentWallets(MNEMONIC);
   const other = new AgentWallets(generateMnemonic(english));
-  const numbers = new Set<number>();
+  const accounts = new Set<number>();
+  const indexes = new Set<number>();
   let same = 0;
   for (let i = 1; i <= 200; i++) {
     const owner = `0x${i.toString(16).padStart(40, "0")}` as Hex;
-    const n = wallets.numberOf(owner);
-    assert.ok(Number.isInteger(n) && n >= 0 && n < 2 ** 31);
-    assert.equal(wallets.numberOf(owner.toUpperCase().replace("0X", "0x") as Hex), n, "any casing");
-    numbers.add(n);
-    if (other.numberOf(owner) === n) same++;
+    const slot = wallets.slotOf(owner);
+    for (const n of [slot.account, slot.index]) assert.ok(Number.isInteger(n) && n >= 0 && n < 2 ** 31);
+    assert.deepEqual(wallets.slotOf(owner.toUpperCase().replace("0X", "0x") as Hex), slot, "any casing");
+    accounts.add(slot.account);
+    indexes.add(slot.index);
+    const theirs = other.slotOf(owner);
+    if (theirs.account === slot.account || theirs.index === slot.index) same++;
   }
-  assert.equal(numbers.size, 200);
-  // Another seed numbers the same owners differently: the number cannot be computed (or ground) without the seed.
+  // Both halves vary from owner to owner (62 bits in all, not one number with a fixed account).
+  assert.equal(accounts.size, 200);
+  assert.equal(indexes.size, 200);
+  // Another seed puts the same owners elsewhere: a slot cannot be computed (or ground) without the seed.
   assert.equal(same, 0);
-  assert.throws(() => wallets.numberOf("0x1234" as Hex), /not an address/);
+  assert.throws(() => wallets.slotOf("0x1234" as Hex), /not an address/);
 });
 
 test("a mnemonic with a bad word or checksum is refused without echoing it", () => {

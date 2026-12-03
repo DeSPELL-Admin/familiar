@@ -171,11 +171,12 @@ pnpm --filter @familiar/server executor:demo status|move|sign <chain> <vault>   
 pnpm --filter @familiar/server executor:demo register <chain> <owner>
 ```
 
-**Agent wallets.** One BIP-39 mnemonic derives every owner's agent wallet at `m/44'/60'/0'/0/<n>`, where `n` is the
-first 31 bits of HMAC-SHA256(a key derived from the seed, owner address). The wallet is the same on both chains (one
-secp256k1 key), survives restarts and server moves, and needs no backup beyond the mnemonic. Nobody can compute `n`
-without the seed, so nobody can pick an address that lands on another owner's wallet; two owners share one by chance
-with probability about users² / 2³² (one in ten thousand at a thousand users). The wallet is:
+**Agent wallets.** One BIP-39 mnemonic derives every owner's agent wallet at `m/44'/60'/<a>'/0/<b>`, where `a` and
+`b` are two 31-bit numbers cut from HMAC-SHA256(a key derived from the seed, owner address). The wallet is the same on
+both chains (one secp256k1 key), survives restarts and server moves, and needs no backup beyond the mnemonic. Nobody
+can compute `(a, b)` without the seed, so nobody can pick an address that lands on another owner's wallet, and 62 bits
+leave no search to run through the server's routes either; two owners share one by chance with probability about
+users² / 2⁶³ (one in ten million at a million users). The wallet is:
 
 - the vault's `agent` (in-limit moves) and the sender of owner-signed moves (`rebalanceWithSignature`);
 - the agent's ERC-8004 identity: it calls `register(agentURI)` on each chain's Identity registry itself;

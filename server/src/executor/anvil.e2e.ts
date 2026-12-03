@@ -6,13 +6,15 @@
  *   pnpm --filter @familiar/server test:anvil      (needs anvil and forge on PATH)
  *
  * Keys and the mnemonic are generated for this run and passed to forge through its environment only; nothing is
- * printed. The deploy record contracts/deployments/31337.json is removed afterwards (and gitignored).
+ * printed. Each run has its own free port and chain id (3133700000 + port), so runs side by side in one worktree do not
+ * share the scripts' deploy record (contracts/deployments/<chainId>.json); the record and forge's broadcast files for
+ * that chain id are removed afterwards (and gitignored).
  */
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
 import type { Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createNetServer } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -43,12 +45,22 @@ import { AgentWallets } from "./wallets.ts";
 
 const run = promisify(execFile);
 const CONTRACTS = fileURLToPath(new URL("../../../contracts/", import.meta.url));
-const RECORD = `${CONTRACTS}deployments/31337.json`;
-const PORT = 18_545 + (process.pid % 1000);
+const SCRIPTS = ["DeployV4", "DeployFamiliar", "CreatePool", "CreateVault"];
+/** A port free right now; the chain id below makes sure the RPC that answers on it is this run's anvil. */
+const PORT = await new Promise<number>((resolve, reject) => {
+  const probe = createNetServer();
+  probe.once("error", reject);
+  probe.listen(0, "127.0.0.1", () => {
+    const { port } = probe.address() as AddressInfo;
+    probe.close(() => resolve(port));
+  });
+});
+const CHAIN_ID = 3_133_700_000 + PORT;
+const RECORD = `${CONTRACTS}deployments/${CHAIN_ID}.json`;
 const RPC = `http://127.0.0.1:${PORT}`;
-const CHAIN = "unichain-sepolia" as const; // the executor's label for this chain; the chain id is anvil's 31337
+const CHAIN = "unichain-sepolia" as const; // the executor's label for this chain; the chain id is this run's own
 const anvilChain = defineChain({
-  id: 31337,
+  id: CHAIN_ID,
   name: "anvil",
   nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: [RPC] } },
@@ -109,17 +121,18 @@ const OWNER_ABI = parseAbi([
 ]);
 
 before(async () => {
-  anvil = spawn("anvil", ["--port", String(PORT), "--silent"], { stdio: "ignore" });
+  anvil = spawn("anvil", ["--port", String(PORT), "--chain-id", String(CHAIN_ID), "--silent"], { stdio: "ignore" });
   client = createPublicClient({ chain: anvilChain, transport: http(RPC), pollingInterval: 50 }) as PublicClient;
-  for (let i = 0; ; i++) {
-    try {
-      await client.getChainId();
-      break;
-    } catch (error) {
+  let id: number | null = null;
+  for (let i = 0; id === null; i++) {
+    id = await client.getChainId().catch((error: unknown) => {
       if (i > 100) throw error;
-      await new Promise((r) => setTimeout(r, 100));
-    }
+      return null;
+    });
+    if (id === null) await new Promise((r) => setTimeout(r, 100));
   }
+  // Another program took the port first: send nothing to it.
+  if (id !== CHAIN_ID) throw new Error(`port ${PORT} answers with chain ${id}, not this run's anvil`);
   await rpc("anvil_setBalance", [owner.address, `0x${parseEther("1000").toString(16)}`]);
   rmSync(RECORD, { force: true });
   await forge("DeployV4");
@@ -130,6 +143,7 @@ before(async () => {
   const record = JSON.parse(readFileSync(RECORD, "utf8")) as { demoVault: Hex; factory: Hex };
   vault = record.demoVault;
   factory = record.factory;
+  assert.ok(vault && factory, `no demoVault or factory in the deploy output: ${Object.keys(record).join(", ")}`);
   // The owner sends the agent wallet its gas (decision 2, option A), and allows Tier 1.
   await ownerWallet().sendTransaction({ to: agent, value: parseEther("1") } as never);
   await ownerSends("setTier", [1]);
@@ -151,6 +165,11 @@ after(() => {
   http_?.close();
   anvil?.kill();
   rmSync(RECORD, { force: true });
+  for (const script of SCRIPTS) {
+    for (const dir of ["broadcast", "cache"]) {
+      rmSync(`${CONTRACTS}${dir}/${script}.s.sol/${CHAIN_ID}`, { recursive: true, force: true });
+    }
+  }
 });
 
 const read = () => readVault(client, CHAIN, vault);
