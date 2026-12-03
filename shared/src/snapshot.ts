@@ -9,6 +9,46 @@ export type Hex = `0x${string}`;
  */
 export type BigIntString = string;
 
+/** The price a pool is steered towards (decision dec-2026-12-03-020), in the same unit as PoolSnapshot.price. */
+export interface ReferencePrice {
+  source: ReferencePriceSource;
+  price: number;
+  /**
+   * ISO-8601 time of the price. Pyth: its publishTime. Mainnet replay: the original mainnet minute being replayed
+   * (replay runs 30x faster than that history, see ReplayerChainStatus.replay).
+   */
+  at: string;
+}
+
+/**
+ * What the price replayer is doing on one chain. Served at GET /replay.
+ * "paused" means it stopped swapping on purpose (stale or unreachable Pyth, failed swap) and says why.
+ */
+export interface ReplayerChainStatus {
+  chain: ChainKey;
+  state: "off" | "following" | "paused";
+  /** Why the replayer is off or paused. */
+  reason?: string;
+  reference?: ReferencePrice;
+  /** Our pool's price at the last step, same unit as the reference. */
+  poolPrice?: number;
+  lastSwapTx?: Hex;
+  /** Hedera only: the last Pyth `updatePriceFeeds` transaction sent before a swap. */
+  lastPythUpdateTx?: Hex;
+  /** Unichain only: position in the recorded history. */
+  replay?: {
+    /** Recorded minutes per wall-clock minute (30 = 1 minute every 2 seconds). */
+    speed: number;
+    /** Minute index in the record and the record length. */
+    minute: number;
+    totalMinutes: number;
+    /** Completed passes over the replayed week. */
+    pass: number;
+  };
+  /** ISO-8601 time of the last step. */
+  updatedAt: string;
+}
+
 /**
  * One pool at one moment, in the same shape on every chain.
  * The collector builds it once per pool; agents and the scorer read only this, never the chain directly.
@@ -26,12 +66,7 @@ export interface PoolSnapshot {
   /** Human price of token1 per token0, derived from sqrtPriceX96. */
   price: number;
   /** Price the pool is steered towards: Pyth on Hedera, mainnet history replay on Unichain. */
-  reference: {
-    source: ReferencePriceSource;
-    price: number;
-    /** ISO-8601 time of the reference price. */
-    at: string;
-  };
+  reference: ReferencePrice;
   /** Last-hour volume divided by the usual hourly volume (1 = normal). */
   volume1hRatio: number;
   /** 24-hour realized volatility as a fraction (0.031 = 3.1%). */

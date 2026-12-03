@@ -1,5 +1,6 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { CHAIN_KEYS } from "@familiar/shared";
+import { CHAIN_KEYS, type ReplayerChainStatus } from "@familiar/shared";
+import type { ReferenceHistory } from "./replayer/index.ts";
 
 const startedAt = Date.now();
 
@@ -8,11 +9,23 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-/** HTTP surface of the server. Only /health for now; later issues add their routes here. */
-export function createHttpServer(): Server {
+/** What the HTTP layer needs from the price replayer. */
+export interface ReplayerView {
+  status(): ReplayerChainStatus[];
+  unichainHistory(minutes?: number): ReferenceHistory;
+}
+
+export interface HttpDeps {
+  replayer?: ReplayerView;
+}
+
+const MAX_HISTORY_MINUTES = 7 * 24 * 60;
+
+/** HTTP surface of the server. Later issues add their routes here. */
+export function createHttpServer(deps: HttpDeps = {}): Server {
   return createServer((req, res) => {
     // Split instead of `new URL()`: a malformed request target must not throw inside the handler.
-    const path = (req.url ?? "/").split("?", 1)[0];
+    const [path, query = ""] = (req.url ?? "/").split("?", 2);
     if (req.method === "GET" && path === "/health") {
       sendJson(res, 200, {
         status: "ok",
@@ -20,6 +33,24 @@ export function createHttpServer(): Server {
         chains: CHAIN_KEYS,
         uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
       });
+      return;
+    }
+    if (req.method === "GET" && path === "/replay") {
+      sendJson(res, 200, { chains: deps.replayer?.status() ?? [] });
+      return;
+    }
+    if (req.method === "GET" && path === "/replay/history") {
+      if (!deps.replayer) {
+        sendJson(res, 503, { error: "replayer_not_running" });
+        return;
+      }
+      const raw = new URLSearchParams(query).get("minutes");
+      const minutes = raw === null ? MAX_HISTORY_MINUTES : Number(raw);
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > MAX_HISTORY_MINUTES) {
+        sendJson(res, 400, { error: "minutes must be an integer from 1 to 10080" });
+        return;
+      }
+      sendJson(res, 200, { chain: "unichain-sepolia", ...deps.replayer.unichainHistory(minutes) });
       return;
     }
     sendJson(res, 404, { error: "not_found" });

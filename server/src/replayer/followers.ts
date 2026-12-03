@@ -1,0 +1,198 @@
+import type { ChainKey, ReplayerChainStatus } from "@familiar/shared";
+import type { Address, Chain, Hex, PublicClient, Transport } from "viem";
+import type { ReplayClock } from "./clock.ts";
+import type { PoolDriver } from "./driver.ts";
+import { type HermesClient, MAX_PRICE_AGE_SECONDS, priceAgeSeconds, pythAbi } from "./pyth.ts";
+
+export type Log = (message: string) => void;
+
+/** Shared status bookkeeping: logs only when the state or reason changes, so a long pause is one line, not hundreds. */
+export abstract class Follower {
+  status: ReplayerChainStatus;
+  protected readonly log: Log;
+  protected readonly now: () => number;
+
+  constructor(chain: ChainKey, log: Log, now: () => number) {
+    this.status = { chain, state: "following", updatedAt: new Date(now()).toISOString() };
+    this.log = log;
+    this.now = now;
+  }
+
+  protected pause(reason: string): void {
+    if (this.status.state !== "paused" || this.status.reason !== reason) {
+      this.log(`paused, not swapping: ${reason}`);
+    }
+    this.status = { ...this.status, state: "paused", reason, updatedAt: this.stamp() };
+  }
+
+  protected resume(): void {
+    if (this.status.state === "paused") this.log(`resumed following (was paused: ${this.status.reason})`);
+    const { reason: _reason, ...rest } = this.status;
+    this.status = { ...rest, state: "following", updatedAt: this.stamp() };
+  }
+
+  protected stamp(): string {
+    return new Date(this.now()).toISOString();
+  }
+
+  abstract step(): Promise<void>;
+}
+
+/** Unichain: steers the pool along the recorded mainnet ETH/USDC path at demo speed. */
+export class HistoryFollower extends Follower {
+  private readonly driver: PoolDriver;
+  private readonly clock: ReplayClock;
+
+  constructor(options: { driver: PoolDriver; clock: ReplayClock; log: Log; now?: () => number }) {
+    super(options.driver.pool.chain, options.log, options.now ?? Date.now);
+    this.driver = options.driver;
+    this.clock = options.clock;
+  }
+
+  async step(): Promise<void> {
+    const nowMs = this.now();
+    const point = this.clock.pointAt(nowMs);
+    const reference = {
+      source: "mainnet-replay" as const,
+      price: point.price,
+      at: new Date(point.sourceMinute * 1000).toISOString(),
+    };
+    const replay = {
+      speed: this.clock.speed,
+      minute: point.index,
+      totalMinutes: this.clock.record.prices.length,
+      pass: this.clock.passAt(nowMs),
+    };
+    try {
+      const result = await this.driver.stepTowards(point.price);
+      this.resume();
+      const poolPrice = (result.after ?? result.before).referencePrice;
+      this.status = { ...this.status, reference, replay, poolPrice, updatedAt: this.stamp() };
+      if (result.txHash) {
+        this.status.lastSwapTx = result.txHash;
+        this.log(
+          `minute ${point.index} target ${point.price} pool ${result.before.referencePrice.toPrecision(6)} -> ${poolPrice.toPrecision(6)} tx ${result.txHash}`,
+        );
+      }
+    } catch (error) {
+      this.status = { ...this.status, reference, replay };
+      this.pause(`swap failed: ${shortError(error)}`);
+    }
+  }
+}
+
+export interface PythFollowerOptions {
+  driver: PoolDriver;
+  publicClient: PublicClient<Transport, Chain>;
+  hermes: HermesClient;
+  feedId: Hex;
+  pyth: Address;
+  /**
+   * Multiplier from the contract's fee unit to the transaction value unit. Hedera contracts see tinybars while the
+   * JSON-RPC relay takes weibars (1 tinybar = 10^10 weibar) and rejects a nonzero value under one tinybar, so Hedera
+   * uses 10^10 (https://docs.hedera.com/evm/differences/hbar-decimals.md).
+   */
+  feeValueScale: bigint;
+  maxAgeSeconds?: number;
+  log: Log;
+  now?: () => number;
+}
+
+/**
+ * Hedera: follows the live Pyth HBAR/USD price. Before each swap the same wallet posts the Hermes update on-chain
+ * (`updatePriceFeeds`), then swaps toward exactly that price, so the on-chain Pyth value and the pool move together.
+ * A stale (> 60 s) or missing Hermes price pauses swapping until a fresh one arrives.
+ */
+export class PythFollower extends Follower {
+  private readonly options: PythFollowerOptions;
+  private readonly maxAgeSeconds: number;
+
+  constructor(options: PythFollowerOptions) {
+    super(options.driver.pool.chain, options.log, options.now ?? Date.now);
+    this.options = options;
+    this.maxAgeSeconds = options.maxAgeSeconds ?? MAX_PRICE_AGE_SECONDS;
+  }
+
+  async step(): Promise<void> {
+    const { driver, hermes, feedId, pyth, publicClient, feeValueScale } = this.options;
+    let update: Awaited<ReturnType<HermesClient["latest"]>>;
+    try {
+      update = await hermes.latest(feedId);
+    } catch (error) {
+      this.pause(`Pyth Hermes unavailable: ${shortError(error)}`);
+      return;
+    }
+    const age = priceAgeSeconds(update.price, this.now());
+    const reference = {
+      source: "pyth" as const,
+      price: update.price.price,
+      at: new Date(update.price.publishTime * 1000).toISOString(),
+    };
+    this.status = { ...this.status, reference };
+    if (age > this.maxAgeSeconds) {
+      this.pause(`Pyth HBAR/USD is stale: published ${age} s ago (limit ${this.maxAgeSeconds} s)`);
+      return;
+    }
+    try {
+      const { before, plan } = await driver.prepare(update.price.price);
+      this.resume();
+      this.status = { ...this.status, poolPrice: before.referencePrice, updatedAt: this.stamp() };
+      if (!plan) return;
+      const fee = await publicClient.readContract({
+        address: pyth,
+        abi: pythAbi,
+        functionName: "getUpdateFee",
+        args: [update.updateData],
+      });
+      const pythTx = await driver.send({
+        address: pyth,
+        abi: pythAbi,
+        functionName: "updatePriceFeeds",
+        args: [update.updateData],
+        value: fee * feeValueScale,
+      });
+      const swapTx = await driver.swap(plan);
+      const after = await driver.read();
+      this.status = {
+        ...this.status,
+        poolPrice: after.referencePrice,
+        lastPythUpdateTx: pythTx,
+        lastSwapTx: swapTx,
+        updatedAt: this.stamp(),
+      };
+      this.log(
+        `Pyth ${update.price.price.toPrecision(6)} (age ${age} s) pool ${before.referencePrice.toPrecision(6)} -> ${after.referencePrice.toPrecision(6)} pyth tx ${pythTx} swap tx ${swapTx}`,
+      );
+    } catch (error) {
+      this.pause(`update or swap failed: ${shortError(error)}`);
+    }
+  }
+}
+
+export function shortError(error: unknown): string {
+  const message =
+    error instanceof Error ? ((error as { shortMessage?: string }).shortMessage ?? error.message) : String(error);
+  return message.split("\n")[0] ?? message;
+}
+
+/** Runs `step` every `intervalMs` without overlapping runs, until the signal aborts. */
+export function runEvery(intervalMs: number, step: () => Promise<void>, signal: AbortSignal): Promise<void> {
+  return (async () => {
+    while (!signal.aborted) {
+      const started = Date.now();
+      await step();
+      const wait = Math.max(0, intervalMs - (Date.now() - started));
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, wait);
+        signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+    }
+  })();
+}

@@ -1,0 +1,398 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Hex } from "viem";
+import { ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
+import { type PoolState, planSwap, type SwapPlan } from "./driver.ts";
+import { type Follower, HistoryFollower, PythFollower } from "./followers.ts";
+import { loadReplayerSettings, RECORD_PATH, Replayer } from "./index.ts";
+import {
+  MAX_SQRT_PRICE,
+  MIN_SQRT_PRICE,
+  poolToReferencePrice,
+  priceToSqrtPriceX96,
+  priceToTick,
+  referenceToPoolPrice,
+  sqrtPriceX96ToPrice,
+  usableTick,
+} from "./pool-math.ts";
+import { HermesClient, type HermesError, PYTH_FEEDS } from "./pyth.ts";
+import { bucketByMinute, formatRecord, loadRecord, type PriceRecord, parseRecord } from "./record.ts";
+import { decodeSlot0, poolIdOf } from "./v4.ts";
+
+const ZERO = "0x0000000000000000000000000000000000000000";
+
+function syntheticRecord(minutes: number, price = (i: number) => 1000 + i): PriceRecord {
+  return { startMinute: 1_700_000_040, prices: Array.from({ length: minutes }, (_, i) => price(i)), notes: [] };
+}
+
+// --- pool math -------------------------------------------------------------------------------------------------
+
+test("PoolId matches the Unichain mainnet ETH/USDC 0.05% pool", () => {
+  const id = poolIdOf({
+    currency0: ZERO,
+    currency1: "0x078D782b760474a361dDA0AF3839290b0EF57AD6",
+    fee: 500,
+    tickSpacing: 10,
+    hooks: ZERO,
+  });
+  assert.equal(id, "0x3258f413c7a88cda2fa8709a589d221a80f6574f63df5a5b6774485d8acc39d9");
+});
+
+test("Slot0 unpacks sqrtPriceX96 and a negative tick (values read from Unichain mainnet)", () => {
+  const sqrt = 3174482157573480934494783n;
+  const tick = -202509;
+  const word =
+    `0x${((BigInt(500) << 208n) | (BigInt(tick & 0xffffff) << 160n) | sqrt).toString(16).padStart(64, "0")}` as Hex;
+  assert.deepEqual(decodeSlot0(word), { sqrtPriceX96: sqrt, tick });
+  assert.ok(Math.abs(sqrtPriceX96ToPrice(sqrt, 18, 6) - 1605.4124) < 0.001);
+  assert.equal(priceToTick(sqrtPriceX96ToPrice(sqrt, 18, 6), 18, 6), tick);
+});
+
+test("price -> sqrtPriceX96 -> price round-trips across decimals and magnitudes", () => {
+  for (const [price, d0, d1] of [
+    [1605.41, 18, 6],
+    [0.0805, 8, 6],
+    [12.5, 18, 18],
+    [1 / 1605.41, 6, 18],
+  ] as const) {
+    const back = sqrtPriceX96ToPrice(priceToSqrtPriceX96(price, d0, d1), d0, d1);
+    assert.ok(Math.abs(back / price - 1) < 1e-9, `${price} came back as ${back}`);
+  }
+});
+
+test("sqrt prices are clamped to the v4 limits", () => {
+  assert.equal(priceToSqrtPriceX96(1e-45, 18, 18), MIN_SQRT_PRICE);
+  assert.equal(priceToSqrtPriceX96(1e40, 18, 18), MAX_SQRT_PRICE - 1n);
+  assert.throws(() => priceToSqrtPriceX96(0, 18, 18), RangeError);
+});
+
+test("usable ticks round down to the spacing", () => {
+  assert.equal(usableTick(-202509, 10), -202510);
+  assert.equal(usableTick(105, 60), 60);
+  assert.equal(usableTick(-887272, 60), -887220);
+});
+
+test("reference and pool prices flip when the base asset is currency1", () => {
+  assert.equal(referenceToPoolPrice(2000, "currency0"), 2000);
+  assert.equal(referenceToPoolPrice(2000, "currency1"), 1 / 2000);
+  assert.equal(poolToReferencePrice(1 / 2000, "currency1"), 2000);
+});
+
+// --- swap planning ---------------------------------------------------------------------------------------------
+
+const caps = { currency0: 10n ** 24n, currency1: 10n ** 12n };
+
+test("a higher target sells currency1 with the target as the price limit", () => {
+  const current = priceToSqrtPriceX96(1600, 18, 6);
+  const target = priceToSqrtPriceX96(1610, 18, 6);
+  const plan = planSwap(current, target, 0.0005, caps);
+  assert.deepEqual(plan, { zeroForOne: false, amountSpecified: -caps.currency1, sqrtPriceLimitX96: target });
+});
+
+test("a lower target sells currency0", () => {
+  const current = priceToSqrtPriceX96(1600, 18, 6);
+  const target = priceToSqrtPriceX96(1590, 18, 6);
+  const plan = planSwap(current, target, 0.0005, caps) as SwapPlan;
+  assert.equal(plan.zeroForOne, true);
+  assert.equal(plan.amountSpecified, -caps.currency0);
+  assert.equal(plan.sqrtPriceLimitX96, target);
+});
+
+test("no swap inside the deadband", () => {
+  const current = priceToSqrtPriceX96(1600, 18, 6);
+  assert.equal(planSwap(current, priceToSqrtPriceX96(1600.5, 18, 6), 0.0005, caps), null);
+  assert.notEqual(planSwap(current, priceToSqrtPriceX96(1601.5, 18, 6), 0.0005, caps), null);
+});
+
+// --- record and clock ------------------------------------------------------------------------------------------
+
+test("records round-trip through CSV and reject gaps", () => {
+  const record = { startMinute: 1_700_000_040, prices: [1601.23456, 1602.5, 1603], notes: ["test"] };
+  const text = formatRecord(record);
+  assert.match(text, /^# test\nminute,price\n1700000040,1601.23\n/);
+  assert.deepEqual(parseRecord(text).prices, [1601.23, 1602.5, 1603]);
+  assert.throws(() => parseRecord("minute,price\n60,1\n180,2\n"), /breaks the one-row-per-minute/);
+});
+
+test("trades bucket into per-minute closes with forward fill", () => {
+  const trades = [
+    { timestamp: 125, price: 2 },
+    { timestamp: 61, price: 1 },
+    { timestamp: 299, price: 4 },
+  ];
+  // minutes 60, 120, 180, 240: first trade price before any trade, last trade wins, gaps repeat.
+  assert.deepEqual(bucketByMinute(trades, 0, 240), [1, 1, 2, 2, 4]);
+});
+
+test("demo speed: 1 recorded minute every 2 seconds, a 7-day replay takes 5.6 hours", () => {
+  const clock = new ReplayClock({ record: syntheticRecord(2 * WEEK_MINUTES), startedAtMs: 0 });
+  assert.equal(clock.lookbackMinutes, WEEK_MINUTES);
+  assert.equal(clock.passDurationMs, 5.6 * 3600 * 1000);
+  assert.equal(clock.indexAt(0), WEEK_MINUTES);
+  assert.equal(clock.indexAt(1999), WEEK_MINUTES);
+  assert.equal(clock.indexAt(2000), WEEK_MINUTES + 1);
+  assert.equal(clock.indexAt(60_000), WEEK_MINUTES + 30);
+  // After a full pass it loops to the start of the replayed week, not into the look-back.
+  assert.equal(clock.indexAt(clock.passDurationMs), WEEK_MINUTES);
+  assert.equal(clock.passAt(clock.passDurationMs + 1), 1);
+});
+
+test("history always holds the full window, reaching into the look-back at the start", () => {
+  const clock = new ReplayClock({ record: syntheticRecord(2 * WEEK_MINUTES), startedAtMs: 0 });
+  const week = clock.historyAt(0, WEEK_MINUTES);
+  assert.equal(week.length, WEEK_MINUTES);
+  assert.equal(week.at(-1)?.index, WEEK_MINUTES);
+  assert.equal(week[0]?.index, 1);
+  assert.equal(week.at(-1)?.sourceMinute, 1_700_000_040 + WEEK_MINUTES * 60);
+});
+
+test("realized volatility sums squared log returns", () => {
+  assert.equal(realizedVolatility([100, 100, 100]), 0);
+  const v = realizedVolatility([100, 101, 100]);
+  assert.ok(Math.abs(v - Math.sqrt(Math.log(1.01) ** 2 + Math.log(100 / 101) ** 2)) < 1e-12);
+});
+
+test("the committed Unichain record covers 14 days of minutes from mainnet", () => {
+  const record = loadRecord(RECORD_PATH);
+  assert.ok(record.prices.length >= 2 * WEEK_MINUTES - 60, `only ${record.prices.length} minutes`);
+  assert.ok(
+    record.notes.some((note) => note.includes("0x3258f413c7a88cda2fa8709a589d221a80f6574f63df5a5b6774485d8acc39d9")),
+  );
+  for (const price of record.prices) assert.ok(price > 100 && price < 100_000);
+});
+
+// --- Hermes and followers --------------------------------------------------------------------------------------
+
+const HBAR = PYTH_FEEDS["HBAR/USD"];
+const NOW_S = 1_796_320_000;
+
+function hermesBody(publishTime: number) {
+  return {
+    binary: { encoding: "hex", data: ["504e4155"] },
+    parsed: [{ id: HBAR.slice(2), price: { price: "8055012", conf: "5531", expo: -8, publish_time: publishTime } }],
+  };
+}
+
+function fakeFetch(handler: () => Response | Promise<Response>): typeof fetch {
+  return (async () => handler()) as typeof fetch;
+}
+
+test("Hermes client sends the API key and parses the update", async () => {
+  let seenAuth: string | null = null;
+  const hermes = new HermesClient({
+    apiKey: "k",
+    fetch: (async (_url: string, init?: RequestInit) => {
+      seenAuth = new Headers(init?.headers).get("authorization");
+      return Response.json(hermesBody(NOW_S));
+    }) as typeof fetch,
+  });
+  const update = await hermes.latest(HBAR);
+  assert.equal(seenAuth, "Bearer k");
+  assert.ok(Math.abs(update.price.price - 0.08055012) < 1e-12);
+  assert.equal(update.price.publishTime, NOW_S);
+  assert.deepEqual(update.updateData, ["0x504e4155"]);
+});
+
+test("Hermes 401 and network failures become HermesError", async () => {
+  const unauthorized = new HermesClient({ fetch: fakeFetch(() => new Response("unauthorized", { status: 401 })) });
+  await assert.rejects(
+    unauthorized.latest(HBAR),
+    (error: HermesError) => error.reason === "http" && /401/.test(error.message),
+  );
+  const down = new HermesClient({
+    fetch: fakeFetch(() => {
+      throw new TypeError("fetch failed");
+    }),
+  });
+  await assert.rejects(down.latest(HBAR), (error: HermesError) => error.reason === "unreachable");
+});
+
+interface DriverCall {
+  kind: string;
+  detail?: unknown;
+}
+
+function fakeDriver(calls: DriverCall[], poolReference: number) {
+  const state: PoolState = {
+    sqrtPriceX96: 1n,
+    tick: 0,
+    liquidity: 1n,
+    poolPrice: poolReference,
+    referencePrice: poolReference,
+  };
+  return {
+    pool: { chain: "hedera-testnet" as const },
+    async prepare(reference: number) {
+      calls.push({ kind: "prepare", detail: reference });
+      const plan = Math.abs(reference / state.referencePrice - 1) < 0.002 ? null : ({} as SwapPlan);
+      return { before: { ...state }, plan };
+    },
+    async read() {
+      return { ...state };
+    },
+    async send(call: { functionName: string; value?: bigint }) {
+      calls.push({ kind: "send", detail: { fn: call.functionName, value: call.value } });
+      return "0xpyth" as Hex;
+    },
+    async swap() {
+      calls.push({ kind: "swap" });
+      state.referencePrice = 0.08055012;
+      return "0xswap" as Hex;
+    },
+    async stepTowards(reference: number) {
+      calls.push({ kind: "stepTowards", detail: reference });
+      return {
+        action: "swap" as const,
+        before: { ...state },
+        after: { ...state, referencePrice: reference },
+        txHash: "0xswap" as Hex,
+        target: reference,
+      };
+    },
+  };
+}
+
+function pythFollower(calls: DriverCall[], logs: string[], hermesFetch: typeof fetch, nowS = NOW_S): Follower {
+  return new PythFollower({
+    // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
+    driver: fakeDriver(calls, 0.07) as any,
+    // biome-ignore lint/suspicious/noExplicitAny: only readContract(getUpdateFee) is used.
+    publicClient: { readContract: async () => 1n } as any,
+    hermes: new HermesClient({ fetch: hermesFetch }),
+    feedId: HBAR,
+    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
+    feeValueScale: 10n ** 10n,
+    log: (message) => logs.push(message),
+    now: () => nowS * 1000,
+  });
+}
+
+test("Hedera: each swap is preceded by a Pyth update in the same flow, paying the fee in weibars", async () => {
+  const calls: DriverCall[] = [];
+  const logs: string[] = [];
+  const follower = pythFollower(
+    calls,
+    logs,
+    fakeFetch(() => Response.json(hermesBody(NOW_S - 3))),
+  );
+  await follower.step();
+  assert.deepEqual(
+    calls.map((call) => call.kind),
+    ["prepare", "send", "swap"],
+  );
+  assert.deepEqual(calls[1]?.detail, { fn: "updatePriceFeeds", value: 10n ** 10n });
+  assert.equal(follower.status.state, "following");
+  assert.equal(follower.status.reference?.source, "pyth");
+  assert.equal(follower.status.lastPythUpdateTx, "0xpyth");
+  assert.equal(follower.status.lastSwapTx, "0xswap");
+  assert.match(logs.at(-1) ?? "", /pyth tx 0xpyth swap tx 0xswap/);
+});
+
+test("Hedera: a Pyth price older than 60 s pauses swapping with the reason, then resumes when fresh", async () => {
+  const calls: DriverCall[] = [];
+  const logs: string[] = [];
+  let publishTime = NOW_S - 61;
+  const follower = pythFollower(
+    calls,
+    logs,
+    fakeFetch(() => Response.json(hermesBody(publishTime))),
+  );
+  await follower.step();
+  await follower.step();
+  assert.equal(calls.length, 0, "no update or swap while stale");
+  assert.equal(follower.status.state, "paused");
+  assert.match(follower.status.reason ?? "", /stale: published 61 s ago/);
+  assert.equal(logs.length, 1, "a repeated reason is logged once");
+  publishTime = NOW_S - 2;
+  await follower.step();
+  assert.equal(follower.status.state, "following");
+  assert.match(logs[1] ?? "", /resumed following/);
+  assert.ok(calls.some((call) => call.kind === "swap"));
+});
+
+test("Hedera: an unreachable Hermes pauses swapping with the reason", async () => {
+  const calls: DriverCall[] = [];
+  const logs: string[] = [];
+  const follower = pythFollower(
+    calls,
+    logs,
+    fakeFetch(() => {
+      throw new TypeError("fetch failed");
+    }),
+  );
+  await follower.step();
+  assert.equal(follower.status.state, "paused");
+  assert.match(follower.status.reason ?? "", /Hermes unavailable/);
+  assert.equal(calls.length, 0);
+});
+
+test("Unichain: each step targets the recorded minute playing now", async () => {
+  const calls: DriverCall[] = [];
+  const clock = new ReplayClock({ record: syntheticRecord(200), startedAtMs: 0 });
+  const follower = new HistoryFollower({
+    // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
+    driver: { ...fakeDriver(calls, 1000), pool: { chain: "unichain-sepolia" } } as any,
+    clock,
+    log: () => {},
+    now: () => 4000,
+  });
+  await follower.step();
+  assert.deepEqual(calls[0], { kind: "stepTowards", detail: 1000 + 100 + 2 });
+  assert.equal(follower.status.reference?.source, "mainnet-replay");
+  assert.equal(follower.status.replay?.minute, 102);
+  assert.equal(follower.status.poolPrice, 1102);
+});
+
+// --- settings --------------------------------------------------------------------------------------------------
+
+const POOL_JSON = JSON.stringify({
+  currency0: "0x1111111111111111111111111111111111111111",
+  currency1: "0x2222222222222222222222222222222222222222",
+  fee: 3000,
+  tickSpacing: 60,
+  hooks: ZERO,
+  decimals0: 18,
+  decimals1: 6,
+  base: "currency0",
+  poolManager: "0x00b036b58a818b1bc34d502d3fe730db729e62ac",
+  swapRouter: "0x9140a78c1a137c7ff1c151ec8231272af78a99a4",
+  liquidityRouter: "0x5fa728c0a5cfd51bee4b060773f50554c0c8a7ab",
+});
+
+test("settings: off by default, empty values count as unset", () => {
+  const settings = loadReplayerSettings({ REPLAYER_ENABLED: "", UNICHAIN_REPLAY_POOL: "", PYTH_API_KEY: "" }, 5);
+  assert.equal(settings.enabled, false);
+  assert.equal(settings.unichain, undefined);
+  assert.equal(settings.pythApiKey, undefined);
+  assert.equal(settings.speed, 30);
+  assert.equal(settings.startedAtMs, 5);
+  assert.equal(settings.unichainIntervalMs, 2000);
+});
+
+test("settings: pool JSON is validated and given default swap caps", () => {
+  const settings = loadReplayerSettings({ UNICHAIN_REPLAY_POOL: POOL_JSON, REPLAY_STARTED_AT: "2026-12-04T00:00:00Z" });
+  assert.equal(settings.unichain?.pool.key.fee, 3000);
+  assert.equal(settings.unichain?.maxInput.currency0, 10n ** 24n);
+  assert.equal(settings.unichain?.maxInput.currency1, 10n ** 12n);
+  assert.equal(settings.startedAtMs, Date.parse("2026-12-04T00:00:00Z"));
+  assert.throws(() => loadReplayerSettings({ HEDERA_REPLAY_POOL: "{" }), /not valid JSON/);
+  assert.throws(
+    () => loadReplayerSettings({ HEDERA_REPLAY_POOL: JSON.stringify({ ...JSON.parse(POOL_JSON), base: "eth" }) }),
+    /base must be/,
+  );
+});
+
+test("a replayer without settings reports both chains off with the reason and still serves history", () => {
+  const replayer = new Replayer(loadReplayerSettings({}, 0), syntheticRecord(2 * WEEK_MINUTES));
+  replayer.start();
+  assert.deepEqual(
+    replayer.status().map((status) => [status.chain, status.state, status.reason]),
+    [
+      ["unichain-sepolia", "off", "REPLAYER_ENABLED is not true"],
+      ["hedera-testnet", "off", "REPLAYER_ENABLED is not true"],
+    ],
+  );
+  const history = replayer.unichainHistory(60, 0);
+  assert.equal(history.points.length, 60);
+  assert.ok(history.volatility7d > 0 && history.volatility24h > 0);
+});
