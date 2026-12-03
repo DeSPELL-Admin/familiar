@@ -115,6 +115,14 @@ export class PythFollower extends Follower {
     this.maxAgeSeconds = options.maxAgeSeconds ?? MAX_PRICE_AGE_SECONDS;
   }
 
+  /** Pauses and returns true when `price` is older than the limit right now. */
+  private staleBefore(what: string, price: Parameters<typeof priceAgeSeconds>[0]): boolean {
+    const age = priceAgeSeconds(price, this.now());
+    if (age <= this.maxAgeSeconds) return false;
+    this.pause(`Pyth HBAR/USD went stale before ${what}: published ${age} s ago (limit ${this.maxAgeSeconds} s)`);
+    return true;
+  }
+
   async step(): Promise<void> {
     const { driver, hermes, feedId, pyth, publicClient, feeValueScale } = this.options;
     let update: Awaited<ReturnType<HermesClient["latest"]>>;
@@ -142,14 +150,8 @@ export class PythFollower extends Follower {
       if (!plan) return;
       // Check the swap would go through before paying for the Pyth update, so a failing swap costs nothing.
       await driver.simulateSwap(plan);
-      // The checks above take time; do not post or trade on a price that went stale meanwhile.
-      const ageNow = priceAgeSeconds(update.price, this.now());
-      if (ageNow > this.maxAgeSeconds) {
-        this.pause(
-          `Pyth HBAR/USD went stale before sending: published ${ageNow} s ago (limit ${this.maxAgeSeconds} s)`,
-        );
-        return;
-      }
+      // The checks above take time; do not post a price that went stale meanwhile.
+      if (this.staleBefore("posting it", update.price)) return;
       const fee = await publicClient.readContract({
         address: pyth,
         abi: pythAbi,
@@ -172,6 +174,8 @@ export class PythFollower extends Follower {
         );
         return;
       }
+      // Mining the Pyth update takes time too; do not trade on a price that went stale while it did.
+      if (this.staleBefore(`swapping (pyth tx ${pythTx} posted)`, update.price)) return;
       const swapTx = await driver.swap(fresh.plan);
       const after = await driver.read();
       this.status = { ...this.status, poolPrice: after.referencePrice, lastSwapTx: swapTx, updatedAt: this.stamp() };

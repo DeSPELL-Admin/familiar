@@ -385,6 +385,8 @@ test("settings: explicit pool JSON is validated", () => {
   assert.throws(() => bad({ base: "eth" }), /base must be/);
   assert.throws(() => bad({ maxInput0: "-5" }), /maxInput0 must be a positive integer/);
   assert.throws(() => bad({ maxInput1: "0" }), /maxInput1 must be a positive integer/);
+  assert.throws(() => bad({ maxInput0: (2n ** 127n).toString() }), /at most 2\^127 - 1/);
+  assert.equal(bad({ maxInput0: (2n ** 127n - 1n).toString() }).hedera?.spec.maxInput0, 2n ** 127n - 1n);
   assert.throws(
     () =>
       bad({
@@ -429,6 +431,12 @@ test("settings: the DES-818 deploy record is accepted as is", () => {
 test("settings: a malformed key turns the replayer off instead of crashing", () => {
   const settings = loadReplayerSettingsOrOff({ REPLAYER_ENABLED: "true", REPLAYER_PRIVATE_KEY: "0x1234" }, 0);
   assert.match(settings.error ?? "", /32 bytes/);
+  const zero = loadReplayerSettingsOrOff({ REPLAYER_ENABLED: "true", REPLAYER_PRIVATE_KEY: `0x${"0".repeat(64)}` }, 0);
+  assert.match(zero.error ?? "", /not a valid secp256k1 private key/);
+  assert.doesNotMatch(zero.error ?? "", /0{64}/);
+  const replayer = new Replayer(zero, syntheticRecord(2 * WEEK_MINUTES));
+  replayer.start();
+  assert.equal(replayer.status()[0]?.state, "off");
 });
 
 test("pool decimals come from the chain and caps default to a million tokens", async () => {
@@ -565,5 +573,38 @@ test("Hedera: a price that goes stale during the checks is not posted or traded"
     ["prepare", "simulateSwap"],
   );
   assert.equal(follower.status.state, "paused");
-  assert.match(follower.status.reason ?? "", /went stale before sending: published 64 s ago/);
+  assert.match(follower.status.reason ?? "", /went stale before posting it: published 64 s ago/);
+});
+
+test("Hedera: a price that goes stale while the Pyth update is mined is not traded", async () => {
+  const calls: DriverCall[] = [];
+  let nowS = NOW_S;
+  const base = fakeDriver(calls, 0.07);
+  const follower = new PythFollower({
+    driver: {
+      ...base,
+      async send(call: { functionName: string; value?: bigint }) {
+        const hash = await base.send(call);
+        nowS += 5; // the receipt came back after the price passed 60 s
+        return hash;
+      },
+      // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
+    } as any,
+    // biome-ignore lint/suspicious/noExplicitAny: only readContract(getUpdateFee) is used.
+    publicClient: { readContract: async () => 1n } as any,
+    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 59))) }),
+    feedId: HBAR,
+    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
+    feeValueScale: 10n ** 10n,
+    log: () => {},
+    now: () => nowS * 1000,
+  });
+  await follower.step();
+  assert.deepEqual(
+    calls.map((call) => call.kind),
+    ["prepare", "simulateSwap", "send", "prepare"],
+  );
+  assert.equal(follower.status.state, "paused");
+  assert.match(follower.status.reason ?? "", /went stale before swapping .*published 64 s ago/);
+  assert.ok(follower.status.lastPythUpdateTx, "the posted update is still recorded");
 });

@@ -95,11 +95,15 @@ function integer(value: unknown, name: string): number {
   return value;
 }
 
+/** Largest single-swap input: v4 settles balance deltas as int128. */
+export const MAX_SWAP_INPUT = 2n ** 127n - 1n;
+
 function positiveRaw(value: unknown, name: string): bigint | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "string" || !/^[0-9]+$/.test(value) || BigInt(value) === 0n) {
     throw new Error(`${name} must be a positive integer as a decimal string`);
   }
+  if (BigInt(value) > MAX_SWAP_INPUT) throw new Error(`${name} must be at most 2^127 - 1`);
   return BigInt(value);
 }
 
@@ -167,6 +171,12 @@ export function parsePoolSpec(chain: ChainKey, raw: string | undefined, name: st
 }
 
 /** Fills in token decimals from the chain and default swap caps. */
+/** 1,000,000 whole tokens, capped at what one swap can carry. */
+function defaultMaxInput(decimals: number): bigint {
+  const million = 10n ** BigInt(decimals + 6);
+  return million < MAX_SWAP_INPUT ? million : MAX_SWAP_INPUT;
+}
+
 export async function resolvePool(
   publicClient: PublicClient<Transport, Chain>,
   spec: PoolSpec,
@@ -186,8 +196,8 @@ export async function resolvePool(
     liquidityRouter: spec.liquidityRouter,
   };
   const maxInput = {
-    currency0: spec.maxInput0 ?? 10n ** BigInt(decimals0 + 6),
-    currency1: spec.maxInput1 ?? 10n ** BigInt(decimals1 + 6),
+    currency0: spec.maxInput0 ?? defaultMaxInput(decimals0),
+    currency1: spec.maxInput1 ?? defaultMaxInput(decimals1),
   };
   return { pool, maxInput };
 }
@@ -206,6 +216,14 @@ export function loadReplayerSettings(env: NodeJS.ProcessEnv = process.env, nowMs
   // Checked here so a malformed key turns the replayer off instead of throwing when the account is created.
   if (key && !/^0x[0-9a-fA-F]{64}$/.test(key))
     throw new Error("REPLAYER_PRIVATE_KEY must be 32 bytes of 0x-prefixed hex");
+  if (key) {
+    try {
+      privateKeyToAccount(key as Hex);
+    } catch {
+      // The library error may echo the key; say only what is wrong with it.
+      throw new Error("REPLAYER_PRIVATE_KEY is not a valid secp256k1 private key");
+    }
+  }
   const unichainPool = parsePoolSpec("unichain-sepolia", env.UNICHAIN_REPLAY_POOL, "UNICHAIN_REPLAY_POOL");
   const hederaPool = parsePoolSpec("hedera-testnet", env.HEDERA_REPLAY_POOL, "HEDERA_REPLAY_POOL");
   const startedAt = env.REPLAY_STARTED_AT?.trim();
