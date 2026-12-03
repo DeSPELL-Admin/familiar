@@ -16,8 +16,8 @@ import {FullMath} from "@uniswap/v4-core/src/libraries/FullMath.sol";
 ///
 /// - Share: value of the swap that rebalances the two tokens for the new range, divided by the vault's value, both
 ///   in token1 at the pool price before the move.
-/// - Range move: the larger edge shift, max(|newLower - oldLower|, |newUpper - oldUpper|), in ticks, must be at most
-///   the multiple times the old width. The agent may keep or widen the width; narrowing needs a signature.
+/// - Range move: the agent keeps the width (changing it is the owner's call), and the edge shift |newLower - oldLower|,
+///   in ticks, must be at most the multiple times that width.
 /// - Cooldown: seconds after the previous move before the agent may move alone again. Default 30 / 15 / 5 minutes;
 ///   demo deployments may shorten them to match the replay speed.
 ///
@@ -31,8 +31,8 @@ library FamiliarLimits {
     error SignatureRequired();
     /// @notice The previous move was too recent; the agent may move alone again at `readyAt` (unix seconds).
     error CooldownActive(uint64 readyAt);
-    /// @notice The new range is narrower than the old one; narrowing needs the owner's signature.
-    error RangeNarrowed(int24 widthTicks, int24 minWidthTicks);
+    /// @notice The new range has a different width; only the owner (own transaction or signature) changes the width.
+    error WidthChanged(int24 widthTicks, int24 expectedTicks);
     /// @notice A range edge moved further than the tier allows.
     error MoveWidthExceeded(int24 shiftTicks, int24 limitTicks);
     /// @notice The rebalancing swap is a larger share of the vault than the tier allows (basis points, rounded up).
@@ -73,7 +73,8 @@ library FamiliarLimits {
         revert InvalidTier(tier);
     }
 
-    /// @notice The whole check, in order: tier 0, cooldown, narrowing, edge shift, share.
+    /// @notice The whole check, in order: tier 0, cooldown, width, edge shift, share. Callers pass ranges the pool
+    /// accepts (ticks within +-887272).
     function check(Limit memory limit, Move memory move) internal pure returns (bytes memory violation) {
         violation = checkTiming(limit, move.lastMoveAt, move.at);
         if (violation.length != 0) return violation;
@@ -92,21 +93,21 @@ library FamiliarLimits {
         return "";
     }
 
-    /// @notice Width may not shrink, and neither edge may shift more than `moveMultiple` times the old width.
+    /// @notice The width stays the same, and the range shifts at most `moveMultiple` times that width.
     function checkRange(Limit memory limit, int24 fromLower, int24 fromUpper, int24 toLower, int24 toUpper)
         internal
         pure
         returns (bytes memory)
     {
         // Ticks are bounded by +-887272, so every value below fits in int24.
-        int256 oldWidth = int256(fromUpper) - fromLower;
+        int256 width = int256(fromUpper) - fromLower;
         int256 newWidth = int256(toUpper) - toLower;
-        if (newWidth < oldWidth) {
+        if (newWidth != width) {
             // forge-lint: disable-next-line(unsafe-typecast) widths fit in int24 (see above).
-            return abi.encodeWithSelector(RangeNarrowed.selector, int24(newWidth), int24(oldWidth));
+            return abi.encodeWithSelector(WidthChanged.selector, int24(newWidth), int24(width));
         }
-        int256 shift = _max(_abs(int256(toLower) - fromLower), _abs(int256(toUpper) - fromUpper));
-        int256 maxShift = oldWidth * int256(uint256(limit.moveMultiple));
+        int256 shift = _abs(int256(toLower) - fromLower);
+        int256 maxShift = width * int256(uint256(limit.moveMultiple));
         if (shift > maxShift) {
             // forge-lint: disable-next-line(unsafe-typecast) shift <= 2 * 887272 and maxShift <= 4 * 2 * 887272 < 2^23.
             return abi.encodeWithSelector(MoveWidthExceeded.selector, int24(shift), int24(maxShift));
@@ -139,9 +140,5 @@ library FamiliarLimits {
 
     function _abs(int256 x) private pure returns (int256) {
         return x < 0 ? -x : x;
-    }
-
-    function _max(int256 a, int256 b) private pure returns (int256) {
-        return a > b ? a : b;
     }
 }

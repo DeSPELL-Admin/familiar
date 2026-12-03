@@ -4,18 +4,26 @@ pragma solidity 0.8.26;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
 
 import {FamiliarVault} from "./FamiliarVault.sol";
+import {FamiliarVaultDeployer} from "./FamiliarVaultDeployer.sol";
+import {FAMILIAR_HOOK_FLAGS} from "./FamiliarHook.sol";
+import {IFamiliarHook} from "./interfaces/IFamiliarHook.sol";
 import {IFamiliarVaultFactory} from "./interfaces/IFamiliarVaultFactory.sol";
 
 /// @title FamiliarVaultFactory
 /// @notice Creates one FamiliarVault per user and pool. Anyone can create a vault for themselves; the caller becomes its
-/// owner. FamiliarHook limits exactly the vaults listed here. No admin functions: the scorer and the cooldowns are
-/// fixed at deployment.
+/// owner. FamiliarHook limits exactly the vaults listed here. Vaults go only on pools with no hook or with a
+/// FamiliarHook bound to this factory, so no other hook can touch a vault's funds. No admin functions: the scorer and
+/// the cooldowns are fixed at deployment.
 contract FamiliarVaultFactory is IFamiliarVaultFactory {
     using SafeERC20 for IERC20;
+
+    /// @notice The pool's hook is neither absent nor a FamiliarHook bound to this factory.
+    error UnsupportedHook(address hooks);
 
     event VaultCreated(
         address indexed vault, address indexed owner, address indexed agent, PoolId poolId, uint8 tierCeiling
@@ -50,7 +58,13 @@ contract FamiliarVaultFactory is IFamiliarVaultFactory {
         uint256 amount0,
         uint256 amount1
     ) external returns (FamiliarVault vault) {
-        vault = new FamiliarVault(
+        address hooks = address(key.hooks);
+        if (
+            hooks != address(0)
+                && (uint160(hooks) & Hooks.ALL_HOOK_MASK != FAMILIAR_HOOK_FLAGS
+                    || IFamiliarHook(hooks).factory() != address(this))
+        ) revert UnsupportedHook(hooks);
+        vault = FamiliarVaultDeployer.deploy(
             poolManager, key, tickLower, tickUpper, msg.sender, agent, scorer, tierCeiling, cooldowns()
         );
         isVault[address(vault)] = true;

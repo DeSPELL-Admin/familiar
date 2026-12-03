@@ -157,13 +157,26 @@ abstract contract FamiliarFixture is Test {
         return abi.encodePacked(r, s, v);
     }
 
-    function _signMove(
-        FamiliarVault vault,
-        int24 lower,
-        int24 upper,
-        PoolAdapter.SwapIntent memory swap,
-        uint256 deadline
-    ) internal view returns (bytes memory) {
-        return _sign(ownerKey, vault.rebalanceDigest(lower, upper, swap, vault.nonce(), deadline));
+    /// A move request with an open price window (any pool price accepted).
+    function _req(int24 lower, int24 upper, PoolAdapter.SwapIntent memory swap)
+        internal
+        pure
+        returns (FamiliarVault.MoveRequest memory)
+    {
+        return FamiliarVault.MoveRequest({
+            tickLower: lower,
+            tickUpper: upper,
+            swap: swap,
+            minSqrtPriceX96: TickMath.MIN_SQRT_PRICE,
+            maxSqrtPriceX96: TickMath.MAX_SQRT_PRICE
+        });
+    }
+
+    function _signMove(FamiliarVault vault, FamiliarVault.MoveRequest memory m, uint256 deadline)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return _sign(ownerKey, vault.rebalanceDigest(m, vault.nonce(), deadline));
     }
 }

@@ -39,6 +39,19 @@ contract FamiliarLimitsTest is Test {
         harness.enforce(""); // empty passes
     }
 
+    function test_AgentKeepsTheWidth() public view {
+        FamiliarLimits.Limit memory t3 = FamiliarLimits.limitOf(3, cooldowns);
+        // Narrowing and widening both need the owner, at any tier.
+        assertEq(
+            FamiliarLimits.check(t3, _move(-600, 600, -300, 300, 0, 1, 0, 1)),
+            abi.encodeWithSelector(FamiliarLimits.WidthChanged.selector, int24(600), int24(1200))
+        );
+        assertEq(
+            FamiliarLimits.check(t3, _move(-600, 600, -1200, 1200, 0, 1, 0, 1)),
+            abi.encodeWithSelector(FamiliarLimits.WidthChanged.selector, int24(2400), int24(1200))
+        );
+    }
+
     function test_EdgesOfEachLimit() public view {
         FamiliarLimits.Limit memory t1 = FamiliarLimits.limitOf(1, cooldowns);
         // Exactly 10% share and exactly 1x width shift pass.
@@ -65,7 +78,8 @@ contract FamiliarLimitsTest is Test {
         );
     }
 
-    /// The library returns exactly what the plan's tier table says, for any move.
+    /// The library returns exactly what the plan's tier table says, for any move. Half the runs keep the width, so
+    /// the shift and share checks are reached, not only the width check.
     function testFuzz_CheckMatchesTierTable(
         uint8 tierSeed,
         int24 fromLower,
@@ -80,6 +94,7 @@ contract FamiliarLimitsTest is Test {
         uint8 tier = uint8(bound(tierSeed, 0, 3));
         (fromLower, fromUpper) = _range(fromLower, fromUpper);
         (toLower, toUpper) = _range(toLower, toUpper);
+        if (tierSeed % 2 == 0) (toLower, toUpper) = _sameWidth(fromLower, fromUpper, toLower);
         swapValue = bound(swapValue, 0, type(uint128).max);
         vaultValue = bound(vaultValue, 0, type(uint128).max);
         lastMoveAt = uint64(bound(lastMoveAt, 0, type(uint32).max));
@@ -103,6 +118,7 @@ contract FamiliarLimitsTest is Test {
         uint8 tier = uint8(bound(tierSeed, 0, 2));
         (fromLower, fromUpper) = _range(fromLower, fromUpper);
         (toLower, toUpper) = _range(toLower, toUpper);
+        if (toUpper % 2 == 0) (toLower, toUpper) = _sameWidth(fromLower, fromUpper, toLower);
         swapValue = bound(swapValue, 0, type(uint128).max);
         vaultValue = bound(vaultValue, 0, type(uint128).max);
         FamiliarLimits.Move memory m = _move(fromLower, fromUpper, toLower, toUpper, swapValue, vaultValue, 0, 1);
@@ -125,15 +141,12 @@ contract FamiliarLimitsTest is Test {
         }
         int256 oldWidth = int256(m.fromUpper) - m.fromLower;
         int256 newWidth = int256(m.toUpper) - m.toLower;
-        if (newWidth < oldWidth) {
+        if (newWidth != oldWidth) {
             // forge-lint: disable-next-line(unsafe-typecast) bounded ticks keep widths inside int24.
-            return abi.encodeWithSelector(FamiliarLimits.RangeNarrowed.selector, int24(newWidth), int24(oldWidth));
+            return abi.encodeWithSelector(FamiliarLimits.WidthChanged.selector, int24(newWidth), int24(oldWidth));
         }
-        int256 dLower = int256(m.toLower) - m.fromLower;
-        int256 dUpper = int256(m.toUpper) - m.fromUpper;
-        if (dLower < 0) dLower = -dLower;
-        if (dUpper < 0) dUpper = -dUpper;
-        int256 shift = dLower > dUpper ? dLower : dUpper;
+        int256 shift = int256(m.toLower) - m.fromLower;
+        if (shift < 0) shift = -shift;
         if (shift > multiple[tier] * oldWidth) {
             // forge-lint: disable-next-line(unsafe-typecast) bounded ticks keep both values inside int24.
             int24 maxShift = int24(multiple[tier] * oldWidth);
@@ -151,6 +164,13 @@ contract FamiliarLimitsTest is Test {
             }
         }
         return "";
+    }
+
+    /// A range of the same width as [fromLower, fromUpper], placed near `seed` and inside the tick bounds.
+    function _sameWidth(int24 fromLower, int24 fromUpper, int24 seed) internal pure returns (int24 lower, int24 upper) {
+        int24 width = fromUpper - fromLower;
+        lower = int24(bound(seed, -MAX_TICK, MAX_TICK - width));
+        upper = lower + width;
     }
 
     function _range(int24 a, int24 b) internal pure returns (int24 lower, int24 upper) {

@@ -12,6 +12,7 @@ import {ImmutableState} from "@uniswap/v4-periphery/src/base/ImmutableState.sol"
 
 import {FamiliarHook, FAMILIAR_HOOK_FLAGS} from "../src/FamiliarHook.sol";
 import {FamiliarVault} from "../src/FamiliarVault.sol";
+import {FamiliarVaultFactory} from "../src/FamiliarVaultFactory.sol";
 import {V4PoolAdapter} from "../src/adapters/V4PoolAdapter.sol";
 import {FamiliarLimits} from "../src/libraries/FamiliarLimits.sol";
 import {FamiliarHookData} from "../src/libraries/FamiliarHookData.sol";
@@ -189,10 +190,10 @@ contract FamiliarVaultFactoryTest is FamiliarFixture {
             _hookRevert(IHooks.beforeAddLiquidity.selector, abi.encodeWithSelector(FamiliarHook.UnknownRange.selector))
         );
         vm.prank(agent);
-        vault.rebalance(LOWER, UPPER, _swap(DEPOSIT / 2, false, 0));
+        vault.rebalance(_req(LOWER, UPPER, _swap(DEPOSIT / 2, false, 0)));
 
         vm.prank(owner);
-        vault.rebalance(LOWER, UPPER, _swap(DEPOSIT / 2, false, 0));
+        vault.rebalance(_req(LOWER, UPPER, _swap(DEPOSIT / 2, false, 0)));
         assertGt(vault.liquidity(), 0);
         (,,, hasRange) = hook.records(address(vault));
         assertTrue(hasRange);
@@ -223,6 +224,27 @@ contract FamiliarVaultFactoryTest is FamiliarFixture {
         native.currency0 = Currency.wrap(address(0));
         vm.expectRevert(V4PoolAdapter.NativeCurrencyNotSupported.selector);
         factory.createVault(native, LOWER, UPPER, agent, 1, 0, 0);
+    }
+
+    /// Vaults go only on pools with no hook or with a FamiliarHook bound to this factory: no other hook (for example
+    /// one with return-delta permissions) can touch a vault's funds.
+    function test_RejectsForeignHooks() public {
+        PoolKey memory key =
+            _key(IHooks(address(uint160(0x5555) << 144 | Hooks.AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA_FLAG)));
+        vm.expectRevert(abi.encodeWithSelector(FamiliarVaultFactory.UnsupportedHook.selector, address(key.hooks)));
+        factory.createVault(key, LOWER, UPPER, agent, 1, 0, 0);
+
+        // A FamiliarHook bound to another factory is refused too.
+        FamiliarVaultFactory other = new FamiliarVaultFactory(manager, scorer, [COOLDOWN1, COOLDOWN2, COOLDOWN3]);
+        address lookAlike = address(FAMILIAR_HOOK_FLAGS | (uint160(0x6666) << 144));
+        deployCodeTo("FamiliarHook.sol:FamiliarHook", abi.encode(manager, other), lookAlike);
+        key = _key(IHooks(lookAlike));
+        vm.expectRevert(abi.encodeWithSelector(FamiliarVaultFactory.UnsupportedHook.selector, lookAlike));
+        factory.createVault(key, LOWER, UPPER, agent, 1, 0, 0);
+
+        // Our hook and no hook are accepted.
+        factory.createVault(hookedKey, LOWER, UPPER, agent, 1, 0, 0);
+        factory.createVault(plainKey, LOWER, UPPER, agent, 1, 0, 0);
     }
 
     function test_VaultRejectsForeignUnlockCallback() public {

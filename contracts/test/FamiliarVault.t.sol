@@ -8,10 +8,12 @@ import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import {FamiliarVault} from "../src/FamiliarVault.sol";
 import {FamiliarLimits} from "../src/libraries/FamiliarLimits.sol";
 import {PoolAdapter} from "../src/adapters/PoolAdapter.sol";
+import {V4PoolAdapter} from "../src/adapters/V4PoolAdapter.sol";
 import {FamiliarFixture} from "./utils/FamiliarFixture.sol";
 
 /// @notice Range moves by the agent on the FamiliarHook pool: what the hook passes and what it reverts.
 contract FamiliarVaultMoveTest is FamiliarFixture {
+    using StateLibrary for IPoolManager;
     FamiliarVault internal vault;
 
     function setUp() public override {
@@ -23,11 +25,11 @@ contract FamiliarVaultMoveTest is FamiliarFixture {
         _setTier(vault, 1);
         // Shift both edges by 600 ticks (half the 1200-tick width) and swap about 5% of the vault.
         PoolAdapter.SwapIntent memory swap = _swap(10 ether, false, 0);
-        (bytes memory violation,,) = vault.previewRebalance(0, 1200, swap);
+        (bytes memory violation,,) = vault.previewRebalance(_req(0, 1200, swap));
         assertEq(violation.length, 0, "preview says it fits");
 
         vm.prank(agent);
-        vault.rebalance(0, 1200, swap);
+        vault.rebalance(_req(0, 1200, swap));
 
         assertEq(vault.tickLower(), 0);
         assertEq(vault.tickUpper(), 1200);
@@ -44,7 +46,7 @@ contract FamiliarVaultMoveTest is FamiliarFixture {
         _setTier(vault, 1);
         // Vault is worth about 200 token1; a 30 token1 swap is about 15%, over tier 1's 10%.
         PoolAdapter.SwapIntent memory swap = _swap(30 ether, false, 0);
-        (bytes memory violation,, uint256 vaultValue) = vault.previewRebalance(0, 1200, swap);
+        (bytes memory violation,, uint256 vaultValue) = vault.previewRebalance(_req(0, 1200, swap));
         // forge-lint: disable-next-line(unsafe-typecast) first four bytes are the error selector.
         assertEq(bytes4(violation), FamiliarLimits.TierShareExceeded.selector);
         assertEq(
@@ -54,7 +56,7 @@ contract FamiliarVaultMoveTest is FamiliarFixture {
 
         vm.expectRevert(_hookRevert(IHooks.beforeAddLiquidity.selector, violation));
         vm.prank(agent);
-        vault.rebalance(0, 1200, swap);
+        vault.rebalance(_req(0, 1200, swap));
     }
 
     function test_HookRevertsMoveOverWidth() public {
@@ -64,30 +66,30 @@ contract FamiliarVaultMoveTest is FamiliarFixture {
             abi.encodeWithSelector(FamiliarLimits.MoveWidthExceeded.selector, int24(1800), int24(1200));
         vm.expectRevert(_hookRevert(IHooks.beforeAddLiquidity.selector, reason));
         vm.prank(agent);
-        vault.rebalance(1200, 2400, _noSwap());
+        vault.rebalance(_req(1200, 2400, _noSwap()));
 
         // Tier 2 allows 2x the width, so the same move passes.
         _setTier(vault, 2);
         vm.prank(agent);
-        vault.rebalance(1200, 2400, _noSwap());
+        vault.rebalance(_req(1200, 2400, _noSwap()));
         assertEq(vault.tickLower(), 1200);
     }
 
     function test_HookRevertsDuringCooldown() public {
         _setTier(vault, 1);
         vm.prank(agent);
-        vault.rebalance(-300, 900, _noSwap());
+        vault.rebalance(_req(-300, 900, _noSwap()));
         uint64 readyAt = uint64(block.timestamp) + COOLDOWN1;
 
         vm.warp(block.timestamp + COOLDOWN1 - 1);
         bytes memory reason = abi.encodeWithSelector(FamiliarLimits.CooldownActive.selector, readyAt);
         vm.expectRevert(_hookRevert(IHooks.beforeRemoveLiquidity.selector, reason));
         vm.prank(agent);
-        vault.rebalance(-600, 600, _noSwap());
+        vault.rebalance(_req(-600, 600, _noSwap()));
 
         vm.warp(readyAt);
         vm.prank(agent);
-        vault.rebalance(-600, 600, _noSwap());
+        vault.rebalance(_req(-600, 600, _noSwap()));
         assertEq(vault.tickLower(), -600);
     }
 
@@ -96,40 +98,80 @@ contract FamiliarVaultMoveTest is FamiliarFixture {
         bytes memory reason = abi.encodeWithSelector(FamiliarLimits.SignatureRequired.selector);
         vm.expectRevert(_hookRevert(IHooks.beforeRemoveLiquidity.selector, reason));
         vm.prank(agent);
-        vault.rebalance(-590, 610, _noSwap());
+        vault.rebalance(_req(-590, 610, _noSwap()));
     }
 
-    function test_HookRevertsNarrowing() public {
+    function test_HookRevertsWidthChange() public {
         _setTier(vault, 3);
-        bytes memory reason = abi.encodeWithSelector(FamiliarLimits.RangeNarrowed.selector, int24(600), int24(1200));
+        bytes memory reason = abi.encodeWithSelector(FamiliarLimits.WidthChanged.selector, int24(600), int24(1200));
         vm.expectRevert(_hookRevert(IHooks.beforeAddLiquidity.selector, reason));
         vm.prank(agent);
-        vault.rebalance(-300, 300, _noSwap());
+        vault.rebalance(_req(-300, 300, _noSwap()));
 
-        // Widening is allowed alone.
+        // Widening alone would let the next move's shift grow with the width, so it needs the owner too.
+        reason = abi.encodeWithSelector(FamiliarLimits.WidthChanged.selector, int24(2400), int24(1200));
+        vm.expectRevert(_hookRevert(IHooks.beforeAddLiquidity.selector, reason));
         vm.prank(agent);
-        vault.rebalance(-1200, 1200, _noSwap());
+        vault.rebalance(_req(-1200, 1200, _noSwap()));
+
+        vm.prank(owner);
+        vault.rebalance(_req(-1200, 1200, _noSwap()));
         assertEq(vault.tickUpper(), 1200);
+    }
+
+    /// An honest agent's move names the price it saw; a trade that pushes the price just before it makes it revert.
+    function test_PriceWindowStopsSandwich() public {
+        _setTier(vault, 1);
+        (uint160 seen,,,) = manager.getSlot0(hookedKey.toId());
+        FamiliarVault.MoveRequest memory m = _req(0, 1200, _swap(10 ether, false, 0));
+        (m.minSqrtPriceX96, m.maxSqrtPriceX96) = (seen - seen / 1000, seen + seen / 1000); // +-0.1%
+
+        _marketSwap(hookedKey, true, 100 ether); // front-run
+        (uint160 pushed,,,) = manager.getSlot0(hookedKey.toId());
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                FamiliarVault.PriceOutsideWindow.selector, pushed, m.minSqrtPriceX96, m.maxSqrtPriceX96
+            )
+        );
+        vm.prank(agent);
+        vault.rebalance(m);
+
+        _marketSwap(hookedKey, false, 100 ether); // price comes back near where the agent saw it
+        (uint160 back,,,) = manager.getSlot0(hookedKey.toId());
+        assertTrue(back >= m.minSqrtPriceX96 && back <= m.maxSqrtPriceX96);
+        vm.prank(agent);
+        vault.rebalance(m);
+        assertEq(vault.tickLower(), 0);
+    }
+
+    function test_BadRangeRevertsBeforeLimits() public {
+        _setTier(vault, 1);
+        // Out-of-bounds or unaligned ranges revert as such, never as a limit error with wrapped numbers.
+        vm.expectRevert(abi.encodeWithSelector(V4PoolAdapter.InvalidRange.selector, type(int24).min, type(int24).max));
+        vault.previewRebalance(_req(type(int24).min, type(int24).max, _noSwap()));
+        vm.expectRevert(abi.encodeWithSelector(V4PoolAdapter.InvalidRange.selector, int24(5), int24(1205)));
+        vm.prank(agent);
+        vault.rebalance(_req(5, 1205, _noSwap()));
     }
 
     function test_OwnerMovesFreely() public {
         // Tier 0, far shift, narrowing and a large swap: the owner's own move always passes.
         vm.prank(owner);
-        vault.rebalance(3000, 3200, _swap(60 ether, false, 0));
+        vault.rebalance(_req(3000, 3200, _swap(60 ether, false, 0)));
         assertEq(vault.tickLower(), 3000);
     }
 
     function test_StrangerCannotMove() public {
         vm.expectRevert(FamiliarVault.NotAgent.selector);
         vm.prank(stranger);
-        vault.rebalance(0, 1200, _noSwap());
+        vault.rebalance(_req(0, 1200, _noSwap()));
     }
 
     function test_SlippageGuard() public {
         _setTier(vault, 1);
         vm.expectRevert();
         vm.prank(agent);
-        vault.rebalance(0, 1200, _swap(10 ether, false, 10 ether));
+        vault.rebalance(_req(0, 1200, _swap(10 ether, false, 10 ether)));
     }
 
     function _ceilBps(uint256 swapValue, uint256 vaultValue) internal pure returns (uint256) {
@@ -151,42 +193,42 @@ contract FamiliarVaultSignatureTest is FamiliarFixture {
     function test_SignedMovePassesOverLimit() public {
         // Tier 0 (agent cannot move alone), 2400-tick shift and a ~30% swap: all over the limit.
         PoolAdapter.SwapIntent memory swap = _swap(60 ether, false, 0);
-        (bytes memory violation,,) = vault.previewRebalance(1800, 3000, swap);
+        (bytes memory violation,,) = vault.previewRebalance(_req(1800, 3000, swap));
         // forge-lint: disable-next-line(unsafe-typecast) first four bytes are the error selector.
         assertEq(bytes4(violation), FamiliarLimits.SignatureRequired.selector);
 
-        bytes memory sig = _signMove(vault, 1800, 3000, swap, deadline);
+        bytes memory sig = _signMove(vault, _req(1800, 3000, swap), deadline);
         vm.expectEmit(address(vault));
         emit FamiliarVault.Rebalanced(LOWER, UPPER, 1800, 3000, 60 ether, _vaultValue(), FamiliarVault.Mover.Signature);
         vm.prank(agent);
-        vault.rebalanceWithSignature(1800, 3000, swap, deadline, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, swap), deadline, sig);
 
         assertEq(vault.tickLower(), 1800);
         assertEq(vault.nonce(), 1);
     }
 
     function test_ExpiredSignatureFails() public {
-        bytes memory sig = _signMove(vault, 1800, 3000, _noSwap(), deadline);
+        bytes memory sig = _signMove(vault, _req(1800, 3000, _noSwap()), deadline);
         vm.warp(deadline + 1);
         vm.expectRevert(abi.encodeWithSelector(FamiliarVault.SignatureExpired.selector, deadline));
         vm.prank(agent);
-        vault.rebalanceWithSignature(1800, 3000, _noSwap(), deadline, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
     }
 
     function test_SignatureAtDeadlinePasses() public {
-        bytes memory sig = _signMove(vault, 1800, 3000, _noSwap(), deadline);
+        bytes memory sig = _signMove(vault, _req(1800, 3000, _noSwap()), deadline);
         vm.warp(deadline);
         vm.prank(agent);
-        vault.rebalanceWithSignature(1800, 3000, _noSwap(), deadline, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
         assertEq(vault.tickLower(), 1800);
     }
 
     function test_SignatureCannotBeReplayed() public {
-        bytes memory sig = _signMove(vault, 1800, 3000, _noSwap(), deadline);
+        bytes memory sig = _signMove(vault, _req(1800, 3000, _noSwap()), deadline);
         vm.startPrank(agent);
-        vault.rebalanceWithSignature(1800, 3000, _noSwap(), deadline, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
         vm.expectRevert(FamiliarVault.InvalidSignature.selector);
-        vault.rebalanceWithSignature(1800, 3000, _noSwap(), deadline, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
         vm.stopPrank();
     }
 
@@ -194,28 +236,28 @@ contract FamiliarVaultSignatureTest is FamiliarFixture {
         // Same vault address on both chains: the chain id in the domain keeps one chain's approval off the other.
         vm.chainId(1301);
         bytes32 unichainDomain = vault.domainSeparator();
-        bytes memory sig = _signMove(vault, 1800, 3000, _noSwap(), deadline);
+        bytes memory sig = _signMove(vault, _req(1800, 3000, _noSwap()), deadline);
 
         vm.chainId(296);
         assertTrue(vault.domainSeparator() != unichainDomain);
         vm.expectRevert(FamiliarVault.InvalidSignature.selector);
         vm.prank(agent);
-        vault.rebalanceWithSignature(1800, 3000, _noSwap(), deadline, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
 
         vm.chainId(1301);
         vm.prank(agent);
-        vault.rebalanceWithSignature(1800, 3000, _noSwap(), deadline, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
     }
 
     function test_SignatureBindsRangeAndSwap() public {
-        bytes memory sig = _signMove(vault, 1800, 3000, _swap(10 ether, false, 0), deadline);
+        bytes memory sig = _signMove(vault, _req(1800, 3000, _swap(10 ether, false, 0)), deadline);
         vm.startPrank(agent);
         vm.expectRevert(FamiliarVault.InvalidSignature.selector);
-        vault.rebalanceWithSignature(1800, 3000, _swap(50 ether, false, 0), deadline, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, _swap(50 ether, false, 0)), deadline, sig);
         vm.expectRevert(FamiliarVault.InvalidSignature.selector);
-        vault.rebalanceWithSignature(1810, 3010, _swap(10 ether, false, 0), deadline, sig);
+        vault.rebalanceWithSignature(_req(1810, 3010, _swap(10 ether, false, 0)), deadline, sig);
         vm.expectRevert(FamiliarVault.InvalidSignature.selector);
-        vault.rebalanceWithSignature(1800, 3000, _swap(10 ether, false, 0), deadline + 1, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, _swap(10 ether, false, 0)), deadline + 1, sig);
         vm.stopPrank();
     }
 
@@ -223,26 +265,24 @@ contract FamiliarVaultSignatureTest is FamiliarFixture {
         uint256 agentKey = 0xB0B;
         vm.prank(owner);
         vault.setAgent(vm.addr(agentKey));
-        bytes memory sig = _sign(agentKey, vault.rebalanceDigest(1800, 3000, _noSwap(), vault.nonce(), deadline));
+        bytes memory sig = _sign(agentKey, vault.rebalanceDigest(_req(1800, 3000, _noSwap()), vault.nonce(), deadline));
         vm.expectRevert(FamiliarVault.InvalidSignature.selector);
         vm.prank(vm.addr(agentKey));
-        vault.rebalanceWithSignature(1800, 3000, _noSwap(), deadline, sig);
+        vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
     }
 
     function test_DigestMatchesEip712() public view {
         PoolAdapter.SwapIntent memory swap = _swap(1 ether, true, 2);
+        FamiliarVault.MoveRequest memory m = _req(-1200, 600, swap);
+        (m.minSqrtPriceX96, m.maxSqrtPriceX96) = (uint160(3), uint160(4));
+        bytes32 typeHash = keccak256(
+            "Rebalance(int24 fromLower,int24 fromUpper,int24 tickLower,int24 tickUpper,bool zeroForOne,uint256 amountIn,uint256 minAmountOut,uint160 minSqrtPriceX96,uint160 maxSqrtPriceX96,uint256 nonce,uint256 deadline)"
+        );
+        // Static fields only, so the struct encoding is these words in order; the vault's range is the "from" range.
         bytes32 structHash = keccak256(
-            abi.encode(
-                keccak256(
-                    "Rebalance(int24 tickLower,int24 tickUpper,bool zeroForOne,uint256 amountIn,uint256 minAmountOut,uint256 nonce,uint256 deadline)"
-                ),
-                int24(-1200),
-                int24(600),
-                true,
-                uint256(1 ether),
-                uint256(2),
-                uint256(7),
-                deadline
+            bytes.concat(
+                abi.encode(typeHash, LOWER, UPPER, int24(-1200), int24(600), true),
+                abi.encode(uint256(1 ether), uint256(2), uint160(3), uint160(4), uint256(7), deadline)
             )
         );
         bytes32 domain = keccak256(
@@ -255,10 +295,41 @@ contract FamiliarVaultSignatureTest is FamiliarFixture {
             )
         );
         assertEq(vault.domainSeparator(), domain);
-        assertEq(
-            vault.rebalanceDigest(-1200, 600, swap, 7, deadline),
-            keccak256(abi.encodePacked("\x19\x01", domain, structHash))
-        );
+        assertEq(vault.rebalanceDigest(m, 7, deadline), keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
+    }
+
+    /// An approval holds only for the range the owner saw: once the vault has moved, it no longer verifies.
+    function test_SignatureBindsStartingRange() public {
+        bytes memory sig = _signMove(vault, _req(1800, 3000, _noSwap()), deadline);
+        vm.prank(owner);
+        vault.rebalance(_req(-300, 900, _noSwap()));
+        vm.expectRevert(FamiliarVault.InvalidSignature.selector);
+        vm.prank(agent);
+        vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
+    }
+
+    function test_SignatureBindsPriceWindow() public {
+        FamiliarVault.MoveRequest memory m = _req(1800, 3000, _noSwap());
+        bytes memory sig = _signMove(vault, m, deadline);
+        m.minSqrtPriceX96 = 1; // widened by the submitter
+        vm.expectRevert(FamiliarVault.InvalidSignature.selector);
+        vm.prank(agent);
+        vault.rebalanceWithSignature(m, deadline, sig);
+    }
+
+    function test_OwnerCancelsPendingSignature() public {
+        bytes memory sig = _signMove(vault, _req(1800, 3000, _noSwap()), deadline);
+        vm.expectEmit(address(vault));
+        emit FamiliarVault.NonceInvalidated(0);
+        vm.prank(owner);
+        vault.invalidateNonce();
+        vm.expectRevert(FamiliarVault.InvalidSignature.selector);
+        vm.prank(agent);
+        vault.rebalanceWithSignature(_req(1800, 3000, _noSwap()), deadline, sig);
+
+        vm.expectRevert(FamiliarVault.NotOwner.selector);
+        vm.prank(agent);
+        vault.invalidateNonce();
     }
 
     function _vaultValue() internal view returns (uint256 value) {
@@ -375,10 +446,11 @@ contract FamiliarVaultRolesTest is FamiliarFixture {
     }
 
     function test_ScorerCannotRaiseOwnerTierFurtherButCanLower() public {
-        vm.prank(owner);
-        vault.setTier(3);
+        // The owner keeps a careful preset but sets tier 3 directly, above it.
         vm.prank(owner);
         vault.setTierCeiling(1);
+        vm.prank(owner);
+        vault.setTier(3);
 
         vm.startPrank(scorer);
         vault.setTierByScore(2); // a loss drops the owner-set tier one step
@@ -398,6 +470,62 @@ contract FamiliarVaultRolesTest is FamiliarFixture {
         vm.expectRevert(abi.encodeWithSelector(FamiliarVault.TierNotLowered.selector, 1, 0));
         vault.lowerTierForOwner(1);
         vm.stopPrank();
+    }
+
+    /// A more careful preset takes effect at once: the tier drops to the new ceiling.
+    function test_LowerCeilingLowersTier() public {
+        vm.prank(owner);
+        vault.setTierCeiling(3);
+        vm.startPrank(scorer);
+        vault.setTierByScore(1);
+        vault.setTierByScore(2);
+        vault.setTierByScore(3);
+        vm.stopPrank();
+
+        vm.prank(owner);
+        vault.setTierCeiling(1); // owner picks Careful
+        assertEq(vault.tier(), 1);
+        assertEq(vault.tierCeiling(), 1);
+
+        vm.prank(owner);
+        vault.setTierCeiling(3); // back to Active: the tier climbs again only by the record
+        assertEq(vault.tier(), 1);
+    }
+
+    function test_ScorerLowersCeilingOnOwnerRequestOnly() public {
+        vm.prank(owner);
+        vault.setTier(2);
+        vm.startPrank(scorer);
+        vault.lowerCeilingForOwner(1); // "be conservative this week"
+        assertEq(vault.tierCeiling(), 1);
+        assertEq(vault.tier(), 1);
+        assertEq(uint8(vault.tierSource()), uint8(FamiliarVault.TierSource.OwnerRequest));
+        vm.expectRevert(abi.encodeWithSelector(FamiliarVault.CeilingNotLowered.selector, 2, 1));
+        vault.lowerCeilingForOwner(2);
+        vm.stopPrank();
+
+        vm.expectRevert(FamiliarVault.NotScorer.selector);
+        vm.prank(agent);
+        vault.lowerCeilingForOwner(0);
+    }
+
+    function test_ScorerRepeatKeepsOwnerSource() public {
+        vm.prank(owner);
+        vault.setTier(2);
+        vm.recordLogs();
+        vm.prank(scorer);
+        vault.setTierByScore(2);
+        assertEq(vm.getRecordedLogs().length, 0, "no TierChanged for the same tier");
+        assertEq(uint8(vault.tierSource()), uint8(FamiliarVault.TierSource.Owner));
+    }
+
+    function test_ReadyAtNeverAtTierZero() public {
+        assertEq(vault.readyAt(), type(uint64).max);
+        _setTier(vault, 1);
+        assertEq(vault.readyAt(), 0);
+        vm.prank(agent);
+        vault.rebalance(_req(0, 1200, _noSwap()));
+        assertEq(vault.readyAt(), block.timestamp + COOLDOWN1);
     }
 
     function test_TierChangesMoveTheHookLimit() public {
@@ -427,34 +555,34 @@ contract FamiliarVaultPlainPoolTest is FamiliarFixture {
 
     function test_VaultRevertsSwapOverTierShare() public {
         PoolAdapter.SwapIntent memory swap = _swap(30 ether, false, 0);
-        (bytes memory violation,,) = vault.previewRebalance(0, 1200, swap);
+        (bytes memory violation,,) = vault.previewRebalance(_req(0, 1200, swap));
         // forge-lint: disable-next-line(unsafe-typecast) first four bytes are the error selector.
         assertEq(bytes4(violation), FamiliarLimits.TierShareExceeded.selector);
         vm.expectRevert(violation);
         vm.prank(agent);
-        vault.rebalance(0, 1200, swap);
+        vault.rebalance(_req(0, 1200, swap));
     }
 
     function test_VaultRevertsMoveOverWidthAndCooldown() public {
         vm.expectRevert(abi.encodeWithSelector(FamiliarLimits.MoveWidthExceeded.selector, int24(1800), int24(1200)));
         vm.prank(agent);
-        vault.rebalance(1200, 2400, _noSwap());
+        vault.rebalance(_req(1200, 2400, _noSwap()));
 
         vm.prank(agent);
-        vault.rebalance(0, 1200, _noSwap());
+        vault.rebalance(_req(0, 1200, _noSwap()));
         vm.expectRevert(
             abi.encodeWithSelector(FamiliarLimits.CooldownActive.selector, uint64(block.timestamp) + COOLDOWN1)
         );
         vm.prank(agent);
-        vault.rebalance(-600, 600, _noSwap());
+        vault.rebalance(_req(-600, 600, _noSwap()));
     }
 
     function test_SignedMovePassesWithoutHook() public {
         uint256 deadline = block.timestamp + 1 hours;
         PoolAdapter.SwapIntent memory swap = _swap(60 ether, false, 0);
-        bytes memory sig = _signMove(vault, 3000, 4200, swap, deadline);
+        bytes memory sig = _signMove(vault, _req(3000, 4200, swap), deadline);
         vm.prank(agent);
-        vault.rebalanceWithSignature(3000, 4200, swap, deadline, sig);
+        vault.rebalanceWithSignature(_req(3000, 4200, swap), deadline, sig);
         assertEq(vault.tickLower(), 3000);
     }
 }
@@ -487,7 +615,7 @@ contract FamiliarVaultFuzzTest is FamiliarFixture {
 
         (uint256 held0, uint256 held1,) = vault.totalValue();
         uint256 amountIn = bound(swapSeed, 0, (zeroForOne ? held0 : held1) / 2);
-        vault.rebalance(center - halfWidth, center + halfWidth, _swap(amountIn, zeroForOne, 0));
+        vault.rebalance(_req(center - halfWidth, center + halfWidth, _swap(amountIn, zeroForOne, 0)));
         assertEq(vault.tickLower(), center - halfWidth);
         assertEq(vault.tickUpper(), center + halfWidth);
         (int24 lower, int24 upper,,) = hook.records(address(vault));
@@ -508,7 +636,7 @@ contract FamiliarVaultFuzzTest is FamiliarFixture {
     function test_MoveWhenPriceSitsJustAboveLowerEdge() public {
         FamiliarVault vault = _createVault(hookedKey, 3);
         vm.prank(owner);
-        vault.rebalance(0, 540, _swap(2, false, 0)); // the 2-wei swap lifts the price just off tick 0
+        vault.rebalance(_req(0, 540, _swap(2, false, 0))); // the 2-wei swap lifts the price just off tick 0
         assertGt(vault.liquidity(), 0);
         (uint160 sqrtPriceX96,,,) = manager.getSlot0(hookedKey.toId());
         assertGt(sqrtPriceX96, PRICE_ONE);
@@ -548,10 +676,10 @@ contract FamiliarVaultFuzzTest is FamiliarFixture {
         int24 newLower = vault.tickLower() + shift;
         int24 newUpper = vault.tickUpper() + shift;
         PoolAdapter.SwapIntent memory swap = _smallSwap(vault, swapSeed);
-        (bytes memory violation,,) = vault.previewRebalance(newLower, newUpper, swap);
+        (bytes memory violation,,) = vault.previewRebalance(_req(newLower, newUpper, swap));
         assertEq(violation, "");
         vm.prank(agent);
-        vault.rebalance(newLower, newUpper, swap);
+        vault.rebalance(_req(newLower, newUpper, swap));
         assertEq(vault.tickLower(), newLower);
     }
 

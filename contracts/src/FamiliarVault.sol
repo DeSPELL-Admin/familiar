@@ -25,17 +25,31 @@ import {IFamiliarVault} from "./interfaces/IFamiliarVault.sol";
 /// - Agent (the user's own agent wallet): moves the range. Alone only within the tier's limits; beyond them only with
 ///   the owner's signature. Cannot withdraw or change any setting.
 /// - Scorer (one per deployment): moves the tier by the track record, up one step at a time to the ceiling, or down;
-///   and lowers it when the owner asks in chat. Cannot move funds.
+///   and lowers the tier or the ceiling when the owner asks in chat. Cannot move funds or raise the ceiling.
 ///
 /// The vault holds a single position and moves it whole. Limits come from FamiliarLimits, the same library
 /// FamiliarHook runs inside the pool.
 contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault {
     using SafeERC20 for IERC20;
 
-    /// @notice EIP-712 type the owner signs to approve one move that is over the agent's limits.
+    /// @notice EIP-712 type the owner signs to approve one move that is over the agent's limits. Besides the move it
+    /// binds the range the vault must still be in (from), so an approval cannot be used after other moves.
     bytes32 public constant REBALANCE_TYPEHASH = keccak256(
-        "Rebalance(int24 tickLower,int24 tickUpper,bool zeroForOne,uint256 amountIn,uint256 minAmountOut,uint256 nonce,uint256 deadline)"
+        "Rebalance(int24 fromLower,int24 fromUpper,int24 tickLower,int24 tickUpper,bool zeroForOne,uint256 amountIn,uint256 minAmountOut,uint160 minSqrtPriceX96,uint160 maxSqrtPriceX96,uint256 nonce,uint256 deadline)"
     );
+
+    /// @notice One range move.
+    struct MoveRequest {
+        /// New range.
+        int24 tickLower;
+        int24 tickUpper;
+        /// Rebalancing swap before adding to the new range (`amountIn` 0 for none).
+        SwapIntent swap;
+        /// Pool price window (sqrt price, Q64.96, inclusive) the sender accepts when the move starts. Like
+        /// `minAmountOut` for the swap, it stops a move into a price someone pushed just before it.
+        uint160 minSqrtPriceX96;
+        uint160 maxSqrtPriceX96;
+    }
 
     enum Mover {
         Agent,
@@ -58,6 +72,8 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
     error InvalidShare(uint256 shareBps);
     error TierRaiseNotAllowed(uint8 tier, uint8 ceiling);
     error TierNotLowered(uint8 newTier, uint8 tier);
+    error CeilingNotLowered(uint8 newCeiling, uint8 ceiling);
+    error PriceOutsideWindow(uint160 sqrtPriceX96, uint160 minSqrtPriceX96, uint160 maxSqrtPriceX96);
 
     event Deposited(uint256 amount0, uint256 amount1);
     event Withdrawn(uint256 shareBps, uint256 amount0, uint256 amount1);
@@ -73,6 +89,7 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
     event TierChanged(uint8 from, uint8 to, TierSource indexed source);
     event TierCeilingChanged(uint8 from, uint8 to);
     event AgentChanged(address indexed from, address indexed to);
+    event NonceInvalidated(uint256 nonce);
 
     address public immutable owner;
     address public immutable scorer;
@@ -166,65 +183,61 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
 
     // ---------------------------------------------------------------- moves
 
-    /// @notice Moves the whole position to [newLower, newUpper], with an optional rebalancing swap first.
+    /// @notice Moves the whole position to the new range, with an optional rebalancing swap first.
     /// From the agent it must fit the tier's limits; from the owner it always passes.
-    function rebalance(int24 newLower, int24 newUpper, SwapIntent calldata swap) external nonReentrant {
+    function rebalance(MoveRequest calldata m) external nonReentrant {
         Mover mover;
         if (msg.sender == owner) mover = Mover.Owner;
         else if (msg.sender == agent) mover = Mover.Agent;
         else revert NotAgent();
-        _move(newLower, newUpper, swap, mover);
+        _move(m, mover);
     }
 
     /// @notice Moves the range with the owner's EIP-712 approval, which lifts the tier's limits for this one move.
-    /// The signature binds the range, the swap, the vault (domain), the chain id (domain), a nonce and a deadline.
-    function rebalanceWithSignature(
-        int24 newLower,
-        int24 newUpper,
-        SwapIntent calldata swap,
-        uint256 deadline,
-        bytes calldata signature
-    ) external nonReentrant {
+    /// The signature binds the current and new range, the swap, the price window, the vault and chain id (domain), a
+    /// nonce and a deadline.
+    function rebalanceWithSignature(MoveRequest calldata m, uint256 deadline, bytes calldata signature)
+        external
+        nonReentrant
+    {
         if (msg.sender != owner && msg.sender != agent) revert NotAgent();
         if (block.timestamp > deadline) revert SignatureExpired(deadline);
         uint256 n = nonce;
-        if (!SignatureChecker.isValidSignatureNow(
-                owner, rebalanceDigest(newLower, newUpper, swap, n, deadline), signature
-            )) {
+        if (!SignatureChecker.isValidSignatureNow(owner, rebalanceDigest(m, n, deadline), signature)) {
             revert InvalidSignature();
         }
         nonce = n + 1;
-        _move(newLower, newUpper, swap, Mover.Signature);
+        _move(m, Mover.Signature);
     }
 
-    /// @notice What the agent's move would run into, without sending it: the ABI-encoded FamiliarLimits error a
-    /// `rebalance` from the agent would revert with (empty when it fits), and the values the check used.
-    function previewRebalance(int24 newLower, int24 newUpper, SwapIntent calldata swap)
+    /// @notice Voids every signed move not used yet.
+    function invalidateNonce() external onlyOwner {
+        emit NonceInvalidated(nonce++);
+    }
+
+    /// @notice What the agent's move would run into, without sending it. Reverts like `rebalance` on a bad range or a
+    /// price outside the window; otherwise returns the ABI-encoded FamiliarLimits error the agent's `rebalance` would
+    /// revert with (empty when it fits) and the values the check used. Pool-side failures (the hook's own record,
+    /// slippage, nothing to add) show only in a simulated `rebalance`.
+    function previewRebalance(MoveRequest calldata m)
         external
         view
         returns (bytes memory violation, uint256 swapValue, uint256 vaultValue)
     {
-        (swapValue, vaultValue) = _valuation(swap);
-        violation = FamiliarLimits.check(limit(), _moveFacts(newLower, newUpper, swapValue, vaultValue));
+        _precheck(m);
+        (swapValue, vaultValue) = _valuation(m.swap);
+        violation = FamiliarLimits.check(limit(), _moveFacts(m, swapValue, vaultValue));
     }
 
-    /// @notice EIP-712 digest the owner signs to approve one move.
-    function rebalanceDigest(int24 newLower, int24 newUpper, SwapIntent calldata swap, uint256 nonce_, uint256 deadline)
-        public
-        view
-        returns (bytes32)
-    {
+    /// @notice EIP-712 digest the owner signs to approve move `m` from the vault's current range.
+    function rebalanceDigest(MoveRequest calldata m, uint256 nonce_, uint256 deadline) public view returns (bytes32) {
         return _hashTypedDataV4(
             keccak256(
-                abi.encode(
-                    REBALANCE_TYPEHASH,
-                    newLower,
-                    newUpper,
-                    swap.zeroForOne,
-                    swap.amountIn,
-                    swap.minAmountOut,
-                    nonce_,
-                    deadline
+                bytes.concat(
+                    abi.encode(REBALANCE_TYPEHASH, tickLower, tickUpper, m.tickLower, m.tickUpper, m.swap.zeroForOne),
+                    abi.encode(
+                        m.swap.amountIn, m.swap.minAmountOut, m.minSqrtPriceX96, m.maxSqrtPriceX96, nonce_, deadline
+                    )
                 )
             )
         );
@@ -242,16 +255,23 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
         _setTier(newTier, TierSource.Owner);
     }
 
-    /// @notice The owner sets the highest tier the record can reach (the preset).
+    /// @notice The owner sets the highest tier the record can reach (the preset). A tier above a lowered ceiling
+    /// drops to it at once.
     function setTierCeiling(uint8 newCeiling) external onlyOwner {
-        if (newCeiling > FamiliarLimits.MAX_TIER) revert FamiliarLimits.InvalidTier(newCeiling);
-        emit TierCeilingChanged(tierCeiling, newCeiling);
-        tierCeiling = newCeiling;
+        _setCeiling(newCeiling, TierSource.Owner);
+    }
+
+    /// @notice The scorer lowers the ceiling (a more careful preset) because the owner asked in chat. It can only lower.
+    function lowerCeilingForOwner(uint8 newCeiling) external onlyScorer {
+        if (newCeiling >= tierCeiling) revert CeilingNotLowered(newCeiling, tierCeiling);
+        _setCeiling(newCeiling, TierSource.OwnerRequest);
     }
 
     /// @notice The scorer moves the tier by the record: up one step, never above the ceiling; or down any amount.
+    /// The same tier again changes nothing (and keeps who set it).
     function setTierByScore(uint8 newTier) external onlyScorer {
         uint8 current = tier;
+        if (newTier == current) return;
         if (newTier > current && (newTier != current + 1 || newTier > tierCeiling)) {
             revert TierRaiseNotAllowed(newTier, tierCeiling);
         }
@@ -282,9 +302,12 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
         return [cooldown1, cooldown2, cooldown3];
     }
 
-    /// @notice Earliest time the agent may move alone again under the current tier.
+    /// @notice Earliest time the agent may move alone again under the current tier (0: now). At tier 0 the agent
+    /// never moves alone, so this is type(uint64).max.
     function readyAt() external view returns (uint64) {
-        return lastMoveAt == 0 ? 0 : lastMoveAt + limit().cooldown;
+        FamiliarLimits.Limit memory l = limit();
+        if (l.moveMultiple == 0) return type(uint64).max;
+        return lastMoveAt == 0 ? 0 : lastMoveAt + l.cooldown;
     }
 
     /// @notice Tokens in the vault (position at the current price plus idle; uncollected fees excluded) and their
@@ -297,24 +320,36 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
 
     // ---------------------------------------------------------------- internal
 
-    function _move(int24 newLower, int24 newUpper, SwapIntent calldata swap, Mover mover) private {
+    function _move(MoveRequest calldata m, Mover mover) private {
+        _precheck(m);
         bool approved = mover != Mover.Agent;
-        (uint256 swapValue, uint256 vaultValue) = _valuation(swap);
+        (uint256 swapValue, uint256 vaultValue) = _valuation(m.swap);
         bytes memory violation =
-            approved ? bytes("") : FamiliarLimits.check(limit(), _moveFacts(newLower, newUpper, swapValue, vaultValue));
+            approved ? bytes("") : FamiliarLimits.check(limit(), _moveFacts(m, swapValue, vaultValue));
         (int24 fromLower, int24 fromUpper) = (tickLower, tickUpper);
 
-        _poolMove(newLower, newUpper, swap, _context(FamiliarHookData.Action.Move, approved, swapValue, vaultValue));
+        _poolMove(
+            m.tickLower, m.tickUpper, m.swap, _context(FamiliarHookData.Action.Move, approved, swapValue, vaultValue)
+        );
         // The vault's own enforcement of the same check runs after the pool call on purpose. On a FamiliarHook pool the
         // hook has already rejected an over-limit move inside the pool, against its own records; on any other pool
         // this line is the guard. Either way a revert undoes the whole move.
         FamiliarLimits.enforce(violation);
 
         lastMoveAt = uint64(block.timestamp);
-        emit Rebalanced(fromLower, fromUpper, newLower, newUpper, swapValue, vaultValue, mover);
+        emit Rebalanced(fromLower, fromUpper, m.tickLower, m.tickUpper, swapValue, vaultValue, mover);
     }
 
-    function _moveFacts(int24 newLower, int24 newUpper, uint256 swapValue, uint256 vaultValue)
+    /// @dev Checks every move shares before the limits: a range the pool accepts and a price inside the window.
+    function _precheck(MoveRequest calldata m) private view {
+        _validateRange(m.tickLower, m.tickUpper);
+        uint160 sqrtPriceX96 = _sqrtPriceX96();
+        if (sqrtPriceX96 < m.minSqrtPriceX96 || sqrtPriceX96 > m.maxSqrtPriceX96) {
+            revert PriceOutsideWindow(sqrtPriceX96, m.minSqrtPriceX96, m.maxSqrtPriceX96);
+        }
+    }
+
+    function _moveFacts(MoveRequest calldata m, uint256 swapValue, uint256 vaultValue)
         private
         view
         returns (FamiliarLimits.Move memory)
@@ -322,8 +357,8 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
         return FamiliarLimits.Move({
             fromLower: tickLower,
             fromUpper: tickUpper,
-            toLower: newLower,
-            toUpper: newUpper,
+            toLower: m.tickLower,
+            toUpper: m.tickUpper,
             swapValue: swapValue,
             vaultValue: vaultValue,
             lastMoveAt: lastMoveAt,
@@ -355,6 +390,13 @@ contract FamiliarVault is V4PoolAdapter, EIP712, ReentrancyGuard, IFamiliarVault
 
     function _onlyScorer() private view {
         if (msg.sender != scorer) revert NotScorer();
+    }
+
+    function _setCeiling(uint8 newCeiling, TierSource source) private {
+        if (newCeiling > FamiliarLimits.MAX_TIER) revert FamiliarLimits.InvalidTier(newCeiling);
+        emit TierCeilingChanged(tierCeiling, newCeiling);
+        tierCeiling = newCeiling;
+        if (tier > newCeiling) _setTier(newCeiling, source);
     }
 
     function _setTier(uint8 newTier, TierSource source) private {
