@@ -4,7 +4,7 @@ import { CHAINS } from "@familiar/shared";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { type Amounts, depositValue, splitValue } from "../lib/deposit.ts";
-import { fmt, pct, usd } from "../lib/format.ts";
+import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { DEFAULT_PRESET_ID, POOLS, type PoolOption, type PresetId, presetById } from "../lib/pools.ts";
 import { sampleHistorySource } from "../lib/price-history.ts";
 import {
@@ -62,6 +62,20 @@ const SLIPPAGE = 0.005;
 
 function Tool({ name }: { name: string }) {
   return <code className="tool">{name}</code>;
+}
+
+const STEP_WORDS: Record<SignStep["kind"], (pool: PoolOption) => string> = {
+  associate: () => "link the vault token to your account",
+  approve: (p) => `let the vault use your ${p.token1}`,
+  deposit: () => "deposit and open the vault",
+};
+
+/** Kit's line before the sign card; follows the real steps (an all-ETH range skips the approve). */
+function signIntro(steps: SignStep[], pool: PoolOption): string {
+  const parts = steps.map((s) => STEP_WORDS[s.kind](pool));
+  if (parts.length === 1) return `All set. One signature to ${parts[0]}.`;
+  const count = ["", "One", "Two", "Three"][parts.length] ?? String(parts.length);
+  return `All set. ${count} quick signatures: ${parts.slice(0, -1).join(", ")}, then ${parts.at(-1)}.`;
 }
 
 export function NewVaultFlow({ speed }: { speed: number }) {
@@ -205,7 +219,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     await run([
       {
         kind: "user",
-        text: `${fmt(amounts[0], pool.amountDecimals)} ${pool.token0} + ${fmt(amounts[1], 2)} ${pool.token1} · ${usd(value)}`,
+        text: `${amount(amounts[0], pool.amountDecimals)} ${pool.token0} + ${amount(amounts[1], 2)} ${pool.token1} · ${usd(value)}`,
       },
       {
         kind: "agent",
@@ -221,10 +235,9 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   };
 
   const confirmPreset = async () => {
-    if (!pool || step !== STEP.preset || talking.current) return;
+    if (!pool || !range || step !== STEP.preset || talking.current) return;
     setStep(STEP.sign);
     const p = presetById(preset);
-    const hedera = pool.chain === "hedera-testnet";
     await run([
       { kind: "user", text: p.name },
       {
@@ -246,9 +259,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         kind: "agent",
         agent: "kit",
         mood: "happy",
-        text: hedera
-          ? `All set. Three quick signatures: link the vault token to your account, let the vault use your ${pool.token1}, then deposit.`
-          : `All set. Two quick signatures: one lets the vault use your ${pool.token1}, one deposits and opens the vault.`,
+        text: signIntro(client.steps({ pool, range, amounts, preset, slippage: SLIPPAGE, owner: "0x" }), pool),
         card: "sign",
       },
     ]);

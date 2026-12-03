@@ -3,7 +3,7 @@
 import { CHAINS } from "@familiar/shared";
 import Link from "next/link";
 import { depositValue } from "../lib/deposit.ts";
-import { fmt, pct, usd } from "../lib/format.ts";
+import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { poolById, presetById } from "../lib/pools.ts";
 import { useVaults, useVaultsReady } from "../lib/vault-store.ts";
 import { shortAddress, useWallet } from "../lib/wallet.tsx";
@@ -109,11 +109,11 @@ export function VaultScreen({ id }: { id: string }) {
           </div>
           <div className="kv">
             <span className="k">{pool.token0}</span>
-            <span className="v num">{fmt(vault.amounts[0], pool.amountDecimals)}</span>
+            <span className="v num">{amount(vault.amounts[0], pool.amountDecimals)}</span>
           </div>
           <div className="kv">
             <span className="k">{pool.token1}</span>
-            <span className="v num">{fmt(vault.amounts[1], 2)}</span>
+            <span className="v num">{amount(vault.amounts[1], 2)}</span>
           </div>
           <div className="kv">
             <span className="k">Range</span>

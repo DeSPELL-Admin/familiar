@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isAmount } from "./deposit.ts";
+import { amount } from "./format.ts";
 import { POOLS } from "./pools.ts";
 import { halfWidthOf, rangeAround, rangeCentre, relativeHalfWidth } from "./range.ts";
 import { parseRangeIntent } from "./range-intent.ts";
+import { signSteps } from "./vault-client.ts";
 import { isStoredVault } from "./vault-store.ts";
 
 test("'narrower' and 'wider' from Balanced move a preset on both pools at their real price decimals", () => {
@@ -81,4 +83,27 @@ test("'a bit narrower' on a custom range keeps its centre (a range above the pri
   // A preset still steps around the price.
   assert.equal(rangeCentre(rangeAround(price, 0.05, 0), price, "balanced"), price);
   assert.equal(relativeHalfWidth(rangeAround(price, 0.05, 0), price, "balanced"), 0.05);
+});
+
+test("token amounts never show a non-zero amount as 0", () => {
+  assert.equal(amount(0.001, 2), "0.001");
+  assert.equal(amount(0.0012345, 2), "0.00123");
+  assert.equal(amount(0, 2), "0.00");
+  assert.equal(amount(511.87, 2), "511.87");
+});
+
+test("an all-ETH deposit (range above the price) has no USDC approve step", () => {
+  const pool = POOLS.find((p) => p.id === "eth-usdc");
+  assert.ok(pool);
+  const base = { pool, range: { lo: 2100, hi: 2200 }, preset: 2 as const, slippage: 0.005, owner: "0x1" as const };
+  assert.deepEqual(
+    signSteps({ ...base, amounts: [0.5, 0] }).map((s) => s.kind),
+    ["deposit"],
+  );
+  const steps = signSteps({ ...base, amounts: [0.25, 0.001] });
+  assert.deepEqual(
+    steps.map((s) => s.kind),
+    ["approve", "deposit"],
+  );
+  assert.ok(JSON.stringify(steps).includes("0.001 USDC"), JSON.stringify(steps));
 });

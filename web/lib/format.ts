@@ -2,6 +2,17 @@ export function fmt(n: number, decimals = 2): string {
   return n.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 }
 
+/**
+ * A token amount at the usual decimals, but a non-zero amount never shows as 0: below the smallest step it keeps
+ * three significant digits (0.001 USDC stays "0.001", not "0.00").
+ */
+export function amount(n: number, decimals: number): string {
+  if (n !== 0 && Math.abs(n) < 10 ** -decimals) {
+    return n.toLocaleString("en-US", { maximumSignificantDigits: 3 });
+  }
+  return fmt(n, decimals);
+}
+
 export function usd(n: number, decimals = 2): string {
   return `$${fmt(n, decimals)}`;
 }

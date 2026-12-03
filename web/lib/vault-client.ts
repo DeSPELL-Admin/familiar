@@ -1,5 +1,6 @@
 import type { ChainKey, Hex } from "@familiar/shared";
 import type { Amounts } from "./deposit.ts";
+import { amount } from "./format.ts";
 import { type PoolOption, type PresetId, presetById } from "./pools.ts";
 import type { PriceRange } from "./range.ts";
 
@@ -100,10 +101,6 @@ export class WalletRejectedError extends Error {
   }
 }
 
-function fmt(n: number, d: number): string {
-  return n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
-}
-
 /** Sign steps for a draft. Hedera accounts must associate the vault share token before they can receive it. */
 export function signSteps(draft: VaultDraft): SignStep[] {
   const { pool, amounts } = draft;
@@ -118,20 +115,24 @@ export function signSteps(draft: VaultDraft): SignStep[] {
       ],
     });
   }
-  steps.push({
-    kind: "approve",
-    label: `Approve ${pool.token1}`,
-    rows: [
-      ["Spender", "Familiar vault"],
-      ["Cap", `${fmt(amounts[1], 2)} ${pool.token1}`],
-    ],
-  });
+  // token0 (ETH, HBAR) is the chain's own coin and goes in with the deposit; only the token1 side needs an
+  // allowance, and only when the range takes some of it.
+  if (amounts[1] > 0) {
+    steps.push({
+      kind: "approve",
+      label: `Approve ${pool.token1}`,
+      rows: [
+        ["Spender", "Familiar vault"],
+        ["Cap", `${amount(amounts[1], 2)} ${pool.token1}`],
+      ],
+    });
+  }
   steps.push({
     kind: "deposit",
     label: "Deposit",
     rows: [
-      [pool.token0, fmt(amounts[0], pool.amountDecimals)],
-      [pool.token1, fmt(amounts[1], 2)],
+      [pool.token0, amount(amounts[0], pool.amountDecimals)],
+      [pool.token1, amount(amounts[1], 2)],
       ["Max slippage", `${draft.slippage * 100}%`],
       ["Autonomy", `${presetById(draft.preset).name} · starts at Tier 0`],
     ],

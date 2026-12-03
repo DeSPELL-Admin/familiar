@@ -12,6 +12,7 @@ import {
   type RangeMode,
   rangeAround,
   rangeStats,
+  relativeHalfWidth,
   roundTo,
 } from "../lib/range.ts";
 import { Icon } from "./icons.tsx";
@@ -44,15 +45,18 @@ export interface RangeCardProps {
 /** Range card: 7-day time-at-price bars with the range on top, presets, min/max boxes and what each choice means. */
 export function RangeCard({ pool, prices, range, mode, locked, sample, onChange, onUse }: RangeCardProps) {
   const { price, priceDecimals: dp } = pool;
-  const halfWidth = (range.hi - range.lo) / 2 / price;
-  // The chart shows ±12% around the price, wider if the range needs it.
-  const span = Math.max(0.12, halfWidth * 1.25);
-  const min = price * (1 - span);
-  const max = price * (1 + span);
+  // Same width the chat reports: around the range's own centre (a preset reports its exact width).
+  const halfWidth = relativeHalfWidth(range, price, mode);
+  // The chart shows at least ±12% around the price and always both edges, with some room past them.
+  const pad = (range.hi - range.lo) * 0.25;
+  const min = Math.max(0, Math.min(price * 0.88, range.lo - pad));
+  const max = Math.max(price * 1.12, range.hi + pad);
+  const centre = (min + max) / 2;
+  const span = (max - min) / 2 / centre;
   const x = (p: number) => Math.max(0, Math.min(W, ((p - min) / (max - min)) * W));
   const priceAt = (px: number) => min + (px / W) * (max - min);
 
-  const bins = useMemo(() => (prices ? priceHistogram(prices, price, span, BINS) : []), [prices, price, span]);
+  const bins = useMemo(() => (prices ? priceHistogram(prices, centre, span, BINS) : []), [prices, centre, span]);
   const peak = Math.max(0.0001, ...bins.map((b) => b.share));
   const stats = prices ? rangeStats(prices, price, range, dp) : null;
   const unit = `${pool.token1} per ${pool.token0}`;
@@ -162,8 +166,13 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
               />
             );
           })}
-          {[range.lo, range.hi].map((v) => (
-            <g key={v}>
+          {(
+            [
+              ["lo", range.lo],
+              ["hi", range.hi],
+            ] as const
+          ).map(([edge, v]) => (
+            <g key={edge} data-edge={edge} data-x={Math.round(x(v))}>
               <line x1={x(v)} x2={x(v)} y1={0} y2={H} stroke="var(--ember)" strokeWidth={2} />
               {!locked && (
                 <>

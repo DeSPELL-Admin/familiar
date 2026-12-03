@@ -3,7 +3,7 @@
 import { CHAINS } from "@familiar/shared";
 import { Fragment, type ReactNode, useState } from "react";
 import { type Amounts, balanceFrom, depositValue, exceedsBalance, isAmount, token0Share } from "../lib/deposit.ts";
-import { compactUsd, fmt, pct, usd } from "../lib/format.ts";
+import { amount, compactUsd, fmt, pct, usd } from "../lib/format.ts";
 import { type AutonomyPreset, type PoolOption, PRESETS, type PresetId, presetById } from "../lib/pools.ts";
 import { amountsPerLiquidity, type PriceRange } from "../lib/range.ts";
 import type { CreatedVault, SignStep } from "../lib/vault-client.ts";
@@ -410,9 +410,9 @@ export function SignCard({
         <span className="k">Deposit</span>
         <span className="v num">
           <TokenIcon symbol={pool.token0} size={16} />
-          {fmt(amounts[0], pool.amountDecimals)}
+          {amount(amounts[0], pool.amountDecimals)}
           <TokenIcon symbol={pool.token1} size={16} />
-          {fmt(amounts[1], 2)} · {usd(depositValue(amounts, pool.price))}
+          {amount(amounts[1], 2)} · {usd(depositValue(amounts, pool.price))}
         </span>
       </div>
       <div className="kv">
