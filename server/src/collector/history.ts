@@ -32,9 +32,15 @@ export interface MarketStats {
   volatility24h: number;
 }
 
-function ratio(last: number, usual: number): number {
-  if (usual > 0) return Math.min(MAX_RATIO, last / usual);
-  return last > 0 ? MAX_RATIO : 1;
+/**
+ * Last hour against the mean of the baseline hours, capped at MAX_RATIO. Without at least MIN_BASELINE_HOURS baseline
+ * hours that saw any activity there is no usual level to compare with (a pool that sat still, or traded once, would
+ * make its next swap look like a 100x change), so the ratio is 1.
+ */
+function ratio(last: number, baseline: readonly number[]): number {
+  if (baseline.filter((x) => x > 0).length < MIN_BASELINE_HOURS) return 1;
+  const usual = baseline.reduce((s, x) => s + x, 0) / baseline.length;
+  return Math.min(MAX_RATIO, last / usual);
 }
 
 export class PoolHistory {
@@ -151,8 +157,6 @@ export class PoolHistory {
       volumes.push(this.volume(start, start + HOUR_MS));
       vols.push(realizedVolatility(hourCloses(k)));
     }
-    const mean = (xs: number[]) => xs.reduce((s, x) => s + x, 0) / xs.length;
-    const baseline = volumes.length >= MIN_BASELINE_HOURS;
 
     const span = Math.min(DAY_MS, now - this.#coveredFrom);
     const coveredMinutes = Math.floor(span / MINUTE_MS);
@@ -163,8 +167,8 @@ export class PoolHistory {
     }
 
     return {
-      volume1hRatio: baseline ? ratio(lastVolume, mean(volumes)) : 1,
-      volatility1hRatio: baseline ? ratio(lastVol, mean(vols)) : 1,
+      volume1hRatio: ratio(lastVolume, volumes),
+      volatility1hRatio: ratio(lastVol, vols),
       volatility24h,
     };
   }

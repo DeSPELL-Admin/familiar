@@ -144,10 +144,22 @@ test("history: a last hour with twice the usual volume and swings reads 2x", () 
   assert.ok(s.volatility24h > 0);
 });
 
-test("history: volume after a silent baseline is capped, not Infinity", () => {
+test("history: a pool that sat still has no usual level, so its next swap is not a sudden change", () => {
   const h = new PoolHistory(0, 100);
-  h.add({ t: 5 * HOUR_MS + MINUTE_MS, price: 100, volumeUsd: 50, block: 1 });
-  assert.equal(h.stats(5 * HOUR_MS + 2 * MINUTE_MS).volume1hRatio, MAX_RATIO);
+  h.add({ t: 5 * HOUR_MS + MINUTE_MS, price: 101, volumeUsd: 50, block: 1 });
+  const s = h.stats(5 * HOUR_MS + 2 * MINUTE_MS);
+  assert.equal(s.volume1hRatio, 1);
+  assert.equal(s.volatility1hRatio, 1);
+  // One quiet trade in the baseline is still not a usual level.
+  h.add({ t: 6 * HOUR_MS, price: 101, volumeUsd: 1, block: 2 });
+  assert.equal(h.stats(6 * HOUR_MS + 30 * MINUTE_MS).volume1hRatio, 1);
+});
+
+test("history: a huge swap after a thin but active baseline is capped, not Infinity", () => {
+  const h = new PoolHistory(0, 100);
+  for (let hour = 0; hour < 4; hour++) h.add({ t: hour * HOUR_MS + MINUTE_MS, price: 100, volumeUsd: 1, block: hour });
+  h.add({ t: 4 * HOUR_MS + 10 * MINUTE_MS, price: 100, volumeUsd: 1e9, block: 9 });
+  assert.equal(h.stats(4 * HOUR_MS + 20 * MINUTE_MS).volume1hRatio, MAX_RATIO);
 });
 
 test("history: prune keeps the last dropped price as the anchor", () => {
