@@ -9,6 +9,7 @@ import {
   type LocalTierChange,
   ledgerRows,
   parseTierCommand,
+  readVaultLog,
   stampAfter,
   tierEventText,
   tierMove,
@@ -26,6 +27,11 @@ function meeting(id: string, at: string, route: "execute" | "signature" | "none"
   const record = {
     id,
     outcome: route === "none" ? "held" : route === "signature" ? "signature-requested" : "handed-over",
+    wake: "near-edge",
+    startedAt: at,
+    statements: [],
+    analysis: { statement: { agent: "lumen", text: "", citations: [] } },
+    nyx: { verdict: "pass", gates: [] },
     candidates: [
       { id: "hold", priceLower: { value: 1 }, priceUpper: { value: 2 } },
       { id: "spot", priceLower: { value: 3 }, priceUpper: { value: 4 } },
@@ -36,7 +42,11 @@ function meeting(id: string, at: string, route: "execute" | "signature" | "none"
       action: route === "none" ? "hold" : "move",
       candidate: route === "none" ? "hold" : "spot",
       tier,
+      preset: 3,
       decidedAt: at,
+      reasons: { kit: "" },
+      blocks: [],
+      numbers: { moveAmount: null, limit: null },
     },
   } as unknown as MeetingRecord;
   return { kind: "decision", record } as DecisionEntry;
@@ -78,7 +88,19 @@ test("parseTierCommand reads English and Korean tier requests and ignores the re
   assert.equal(parseTierCommand("raise to tier3"), 3);
   assert.equal(parseTierCommand("단계 0으로"), 0);
   assert.equal(parseTierCommand("2단계로 올려 줘"), 2);
-  for (const no of ["why this range?", "tier 4", "tier", "attier 1", "", "move 3%"]) {
+  assert.equal(parseTierCommand("set tier 2."), 2);
+  assert.equal(parseTierCommand("단계 1로 내려 줘"), 1);
+  for (const no of [
+    "why this range?",
+    "what does tier 3 allow?",
+    "is tier 2 safer than tier 3",
+    "13단계",
+    "tier 4",
+    "tier",
+    "attier 1",
+    "",
+    "move 3%",
+  ]) {
     assert.equal(parseTierCommand(no), null, no);
   }
 });
@@ -154,4 +176,36 @@ test("stampAfter puts new chat after a log that runs ahead of the wall clock", (
   assert.equal(stampAfter(ahead, now), "2026-12-05T03:00:01.000Z");
   assert.equal(stampAfter(ahead, now, 2), "2026-12-05T03:00:01.002Z");
   assert.equal(stampAfter(0, now), "2026-12-04T00:00:00.000Z", "a log behind the clock changes nothing");
+});
+
+test("ledger rows say what happened: asked you, not that you signed", () => {
+  const rows = ledgerRows("unichain-sepolia", LOG, LOCAL, fmt);
+  assert.deepEqual(
+    rows.map((r) => [r.pill[0], r.who]),
+    [
+      ["Alone", "Agents alone"],
+      ["Tier change", "You"],
+      ["Asked you", "Waiting for your signature"],
+      ["Tier change", "Scorer"],
+      ["Alone", "Agents alone"],
+    ],
+  );
+});
+
+test("readVaultLog keeps readable entries and skips the rest", () => {
+  const broken = logged(meeting("bad", "2026-12-04T06:00:00Z", "execute", 2), [30]);
+  (broken.entry.record.decision as { tier: unknown }).tier = 7;
+  const noStatements = logged(meeting("old", "2026-12-04T07:00:00Z", "execute", 2), [31]);
+  (noStatements.entry.record as { statements?: unknown }).statements = undefined;
+  const badChange = logged(tierChange("not a time", 3, 2, "scorer"), [32]);
+  const read = readVaultLog({
+    decisions: [...LOG.decisions, broken, noStatements],
+    tierChanges: [...LOG.tierChanges, badChange],
+  });
+  assert.ok(read);
+  assert.equal(read.log.decisions.length, 3);
+  assert.equal(read.log.tierChanges.length, 1);
+  assert.equal(read.skipped, 3);
+  assert.equal(readVaultLog({ error: "server_unreachable" }), null);
+  assert.equal(readVaultLog(null), null);
 });

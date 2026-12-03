@@ -33,15 +33,9 @@ export function LedgerScreen({ id }: { id: string }) {
 const FILTERS: [LedgerFilter, string][] = [
   ["all", "All"],
   ["alone", "Alone"],
-  ["signed", "Signed"],
+  ["signed", "Signature"],
   ["tier", "Tier change"],
 ];
-
-const KIND: Record<"alone" | "signed" | "tier", [string, string]> = {
-  alone: ["Alone", "mint"],
-  signed: ["Signed", "amber"],
-  tier: ["Tier change", "lilac"],
-};
 
 function Ledger({ vref }: { vref: VaultRef }) {
   const logState = useVaultLog(vref.chain, vref.vault);
@@ -74,7 +68,7 @@ function Ledger({ vref }: { vref: VaultRef }) {
               <div className="n num">{decisions.length}</div>
             </div>
             <div className="card tile">
-              <div className="l">Alone · signed</div>
+              <div className="l">Alone · via signature</div>
               <div className="n num">
                 {alone}
                 <span className="sm"> · {signed}</span>
@@ -176,6 +170,11 @@ function Ledger({ vref }: { vref: VaultRef }) {
             </div>
             {logState.state === "loading" && <div className="lognote">Reading the decision log from Hedera…</div>}
             {logState.state === "off" && <div className="lognote">Decision log is off: {logState.reason}</div>}
+            {logState.state === "ready" && logState.skipped > 0 && (
+              <div className="lognote">
+                {logState.skipped} entr{logState.skipped === 1 ? "y" : "ies"} on the topic in another format left out.
+              </div>
+            )}
             <table className="t log">
               <thead>
                 <tr>
@@ -193,18 +192,10 @@ function Ledger({ vref }: { vref: VaultRef }) {
                   <tr key={r.key}>
                     <td className="num dim">{timeText(r.at)}</td>
                     <td>
-                      <span className={`pill ${KIND[r.kind][1]}`}>{KIND[r.kind][0]}</span>
+                      <span className={`pill ${r.pill[1]}`}>{r.pill[0]}</span>
                     </td>
                     <td>{r.what}</td>
-                    <td className="dim">
-                      {r.kind === "signed"
-                        ? "Your signature"
-                        : r.by === "agents"
-                          ? "Agents alone"
-                          : r.by === "scorer"
-                            ? "Scorer"
-                            : "You"}
-                    </td>
+                    <td className="dim">{r.who}</td>
                     <td className="r num dim sm">{r.result ?? r.unscored ?? "—"}</td>
                     <td>
                       <ChainLogo chain={r.chain} size={18} />

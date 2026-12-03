@@ -14,10 +14,12 @@ import {
   vaultValue,
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
+import { amount, usd } from "../lib/format.ts";
 import { localTierPort, useLocalTierChanges } from "../lib/tier-port.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
 import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
 import { shortAddress } from "../lib/wallet.tsx";
+import { rangeLabel } from "./cards.tsx";
 import { Avatar } from "./characters.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
 import {
@@ -75,7 +77,8 @@ function Council({ vref }: { vref: VaultRef }) {
     (latest ? vaultValue(latest) : null) ?? (vref.stored ? depositValue(vref.stored.amounts, vref.pool.price) : null);
   const tier = currentTier(log, local, vref.startTier);
   const events = tierEvents(log, local);
-  const lastBy = events.at(-1)?.by ?? "scorer";
+  /** Who set the tier now: the last change, or the owner when it is still the tier they started with. */
+  const lastBy = events.at(-1)?.by ?? null;
 
   const [session, setSession] = useState<SessionItem[]>([]);
   const [open, setOpen] = useState<Set<string>>(new Set());
@@ -102,6 +105,10 @@ function Council({ vref }: { vref: VaultRef }) {
       add({ key: nextKey(), at: stamp(1), kind: "agent", agent: "kit", text: `We’re already at Tier ${to}.` });
       return;
     }
+    // One open raise at a time, and only from the tier it was made at: any other change retires the waiting cards.
+    setSession((xs) =>
+      xs.map((x) => (x.kind === "raise" && x.status === "waiting" ? { ...x, status: "replaced" } : x)),
+    );
     if (move === "lower") {
       await localTierPort.apply({ chain: vref.chain, vault: vref.vault, from: tier, to, signed: false, at: stamp(1) });
       return;
@@ -127,11 +134,22 @@ function Council({ vref }: { vref: VaultRef }) {
       add({ key: nextKey(), at: stamp(), kind: "agent", agent: "kit", text: `Okay, we stay at Tier ${item.from}.` });
       return;
     }
+    if (item.status === "replaced" || item.from !== tier || tierMove(tier, item.to) !== "raise") {
+      setRaise(key, "replaced");
+      add({
+        key: nextKey(),
+        at: stamp(),
+        kind: "agent",
+        agent: "kit",
+        text: `We’re at Tier ${tier} now, so that card no longer applies. Ask again if you still want Tier ${item.to}.`,
+      });
+      return;
+    }
     setRaise(key, "signed");
     await localTierPort.apply({
       chain: vref.chain,
       vault: vref.vault,
-      from: item.from,
+      from: tier,
       to: item.to,
       signed: true,
       at: stamp(),
@@ -215,13 +233,19 @@ function Council({ vref }: { vref: VaultRef }) {
         <div className="thread" aria-live="polite">
           {logState.state === "loading" && <div className="lognote">Reading the decision log from Hedera…</div>}
           {logState.state === "off" && <div className="lognote">Decision log is off: {logState.reason}</div>}
+          {logState.state === "ready" && logState.skipped > 0 && (
+            <div className="lognote">
+              {logState.skipped} entr{logState.skipped === 1 ? "y" : "ies"} on the topic in another format left out.
+            </div>
+          )}
           {timeline.map((t) => {
             if (t.kind === "opened") {
               return (
                 <div key="opened">
                   <CouncilDivider text="Vault opened" />
                   <AgentMessage agent="kit" mood="happy">
-                    We’re on it. We start at Tier {vref.startTier}
+                    We’re on it. Your range is {vref.stored ? rangeLabel(vref.stored.range, vref.pool) : "set"} and we
+                    start at Tier {vref.startTier}
                     {vref.startTier === 0 ? ", so every move comes to you to sign first." : "."}
                   </AgentMessage>
                 </div>
@@ -316,6 +340,29 @@ function Council({ vref }: { vref: VaultRef }) {
         </div>
       </main>
       <aside className="right">
+        {vref.stored && (
+          <>
+            <div className="rtitle">POSITION</div>
+            <div className="card" style={{ padding: "4px 16px" }} data-card="position">
+              <div className="kv">
+                <span className="k">Deposited</span>
+                <span className="v num">{usd(depositValue(vref.stored.amounts, vref.pool.price))}</span>
+              </div>
+              <div className="kv">
+                <span className="k">{vref.pool.token0}</span>
+                <span className="v num">{amount(vref.stored.amounts[0], vref.pool.amountDecimals)}</span>
+              </div>
+              <div className="kv">
+                <span className="k">{vref.pool.token1}</span>
+                <span className="v num">{amount(vref.stored.amounts[1], 2)}</span>
+              </div>
+              <div className="kv">
+                <span className="k">Range</span>
+                <span className="v num">{rangeLabel(vref.stored.range, vref.pool)}</span>
+              </div>
+            </div>
+          </>
+        )}
         <div className="rtitle">AUTONOMY</div>
         <div className="card tierc" data-card="autonomy">
           <div className="row">
@@ -329,7 +376,7 @@ function Council({ vref }: { vref: VaultRef }) {
             </button>
             <Pips n={tier} cap={cap} />
             <span className={`pill ${lastBy === "owner" ? "lilac" : "grey"}`} style={{ marginLeft: "auto" }}>
-              {lastBy === "owner" ? "Set by you" : "By results"}
+              {lastBy === "owner" ? "Set by you" : lastBy === "scorer" ? "By results" : "Starting tier"}
             </span>
           </div>
           <div className="kv">

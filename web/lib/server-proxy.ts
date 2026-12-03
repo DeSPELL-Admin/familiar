@@ -4,8 +4,13 @@
  */
 const DEFAULT_SERVER_URL = "http://127.0.0.1:3402";
 
+/**
+ * `SERVER_URL` is read when the app runs. Next writes `NEXT_PUBLIC_*` values in at build time, even in server code, so
+ * that one is only the fallback.
+ */
 export function serverUrl(): string {
-  return (process.env.NEXT_PUBLIC_SERVER_URL?.trim() || DEFAULT_SERVER_URL).replace(/\/+$/, "");
+  const url = process.env.SERVER_URL?.trim() || process.env.NEXT_PUBLIC_SERVER_URL?.trim() || DEFAULT_SERVER_URL;
+  return url.replace(/\/+$/, "");
 }
 
 /** GETs `path` from the server and passes its JSON and status through; 502 with a reason when it is unreachable. */

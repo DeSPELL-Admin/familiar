@@ -409,7 +409,8 @@ export function TierSheet({
   );
 }
 
-export type RaiseStatus = "waiting" | "signing" | "signed" | "rejected";
+/** `replaced`: the tier changed (or another raise started) before this card was answered, so it no longer applies. */
+export type RaiseStatus = "waiting" | "signing" | "signed" | "rejected" | "replaced";
 
 /** The signature card for a raise: what the agents may then do alone, and the sign button. */
 export function RaiseCard({
@@ -443,6 +444,8 @@ export function RaiseCard({
           </span>
         ) : status === "rejected" ? (
           <span className="pill grey">Rejected · stays Tier {from}</span>
+        ) : status === "replaced" ? (
+          <span className="pill grey">Replaced · the tier changed</span>
         ) : (
           <span className="pill amber">Needs your signature</span>
         )}

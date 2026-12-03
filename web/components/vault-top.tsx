@@ -4,7 +4,7 @@ import { CHAINS } from "@familiar/shared";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { pct } from "../lib/format.ts";
-import type { VaultRef, VaultRefState } from "../lib/vault-ref.ts";
+import { DEMO_VAULTS, demoVaultRef, type VaultRef, type VaultRefState } from "../lib/vault-ref.ts";
 import { shortAddress, useWallet } from "../lib/wallet.tsx";
 import { AgentMessage } from "./chat.tsx";
 import { Side } from "./side.tsx";
@@ -73,6 +73,20 @@ export function VaultGate({ id, state }: { id: string; state: Exclude<VaultRefSt
                   ?
                 </>
               )}
+            </AgentMessage>
+            <AgentMessage agent="lumen">
+              Or watch a council at work on a demo vault, read from the HCS log:{" "}
+              {DEMO_VAULTS.map((d, i) => {
+                const ref = demoVaultRef(d.id);
+                return ref ? (
+                  <span key={d.id}>
+                    {i > 0 && " · "}
+                    <Link href={`/vaults/${d.id}`} style={{ color: "var(--ember)" }}>
+                      {ref.pool.token0} / {ref.pool.token1} on {CHAINS[ref.chain].name}
+                    </Link>
+                  </span>
+                ) : null;
+              })}
             </AgentMessage>
           </div>
         )}
