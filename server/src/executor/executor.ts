@@ -977,6 +977,8 @@ export class Executor {
             return;
           }
           if (receipt.status === "success") await this.#supersedeStale(vault);
+          // A wait that failed before is over: its note does not describe the answer.
+          if (record.detail?.startsWith("no receipt yet: ")) record.detail = null;
           record.status = receipt.status === "success" ? "confirmed" : "reverted";
           if (receipt.status !== "success") record.detail = "the transaction reverted on chain";
           if ("settledAt" in record) record.settledAt = iso(this.#now());

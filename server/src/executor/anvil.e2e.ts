@@ -817,6 +817,7 @@ test("a sent move holds its vault until the chain answers: through RPC errors un
   assert.equal(held.status === "refused" && held.reason, "other");
   assert.match(held.status === "refused" ? held.detail : "", /another move for this vault is on its way/);
   await until("the first move is confirmed", () => recordOf(hashOf(sent))?.status === "confirmed");
+  assert.equal(recordOf(hashOf(sent))?.detail, null, "the failed waits leave no note on the confirmed move");
   assert.equal(await agentNonce(), nonce + 1, "one move left the agent wallet");
   say(`receipt queries failing (429): the vault waited for ${hashOf(sent)}; a second move was refused meanwhile`);
 
