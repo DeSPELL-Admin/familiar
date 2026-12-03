@@ -1,0 +1,542 @@
+"use client";
+
+import {
+  type AgentName,
+  type AgentStatement,
+  type MeetingRecord,
+  TIERS,
+  type Tier,
+  type ToolName,
+  tierPolicy,
+} from "@familiar/shared";
+import { type ReactNode, useEffect, useState } from "react";
+import {
+  aloneLimit,
+  CANDIDATE_LABELS,
+  decisionRanges,
+  hashscanTxUrl,
+  hcsLabel,
+  type Logged,
+  type TierEvent,
+  tierMove,
+  wakeLabel,
+} from "../lib/council-log.ts";
+import { fmt, pct, usd } from "../lib/format.ts";
+import { Avatar } from "./characters.tsx";
+import { AgentMessage } from "./chat.tsx";
+import { Icon, Pips } from "./icons.tsx";
+import "./council.css";
+
+/** Price text that reads at any price level: 2,940 for ETH, 0.2814 for HBAR. */
+export function priceText(n: number): string {
+  const abs = Math.abs(n);
+  return fmt(n, abs >= 100 ? 0 : abs >= 1 ? 2 : 4);
+}
+
+export function rangeText([lo, hi]: [number, number]): string {
+  return `${priceText(lo)} – ${priceText(hi)}`;
+}
+
+/** "12-05 12:00" in the viewer's time zone. */
+export function timeText(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+export function HcsLink({ label, url }: { label: string; url: string }) {
+  return (
+    <a className="link" href={url} target="_blank" rel="noreferrer">
+      <span className="hmark">H</span>
+      {label}
+      <Icon.ext />
+    </a>
+  );
+}
+
+/**
+ * ERC-8004 reputation entry of the agent. The reputation registry is deployed by DES-831; until its address is known
+ * the link shows as pending instead of pointing somewhere wrong.
+ */
+export function Erc8004Link({ label, url }: { label: string; url: string | null }) {
+  if (!url) {
+    return (
+      <span className="link pending" title="The ERC-8004 reputation registry is not deployed yet">
+        {label} · after deploy
+      </span>
+    );
+  }
+  return (
+    <a className="link" href={url} target="_blank" rel="noreferrer">
+      {label}
+      <Icon.ext />
+    </a>
+  );
+}
+
+const AGENT_FOR: Record<AgentName, "lumen" | "nyx" | "kit"> = { lumen: "lumen", nyx: "nyx", kit: "kit" };
+
+function ToolChips({ statement }: { statement: AgentStatement }) {
+  const tools = [...new Set(statement.citations.map((c) => c.tool))] as ToolName[];
+  if (tools.length === 0) return null;
+  return (
+    <span className="tools">
+      {tools.map((t) => (
+        <code key={t} className="tool">
+          {t}
+        </code>
+      ))}
+    </span>
+  );
+}
+
+function Statement({ statement, card }: { statement: AgentStatement; card?: ReactNode }) {
+  return (
+    <AgentMessage agent={AGENT_FOR[statement.agent]} card={card}>
+      {statement.text}
+      <ToolChips statement={statement} />
+    </AgentMessage>
+  );
+}
+
+/** Lumen's candidates as `move_economics` scored them: score = expected fees − expected LVR − move cost. */
+export function ScoreCard({ record }: { record: MeetingRecord }) {
+  const chosen = record.decision.action === "move" ? record.decision.candidate : "hold";
+  const hold = record.candidates.find((c) => c.id === "hold");
+  const best = record.candidates.find((c) => c.id === record.decision.candidate);
+  return (
+    <div className="card scard" data-card="scores">
+      <div className="hd">
+        <code className="tool">move_economics</code>
+        <b>Candidates · same width, different centers</b>
+        <span className={`pill ${chosen === "hold" ? "grey" : "mint"}`} style={{ marginLeft: "auto" }}>
+          {chosen === "hold" ? "Hold" : "Move"}
+        </span>
+      </div>
+      <table className="t">
+        <thead>
+          <tr>
+            <th />
+            <th className="r">Range</th>
+            <th className="r">Fees</th>
+            <th className="r">LVR</th>
+            <th className="r">Cost</th>
+            <th className="r">Score</th>
+          </tr>
+        </thead>
+        <tbody>
+          {record.candidates.map((c) => (
+            <tr key={c.id} className={c.id === chosen ? "pick" : ""}>
+              <td>{CANDIDATE_LABELS[c.id]}</td>
+              <td className="r num">{rangeText([c.priceLower.value, c.priceUpper.value])}</td>
+              <td className="r num">{usd(c.expectedFees.value)}</td>
+              <td className="r num">−{usd(c.expectedLvr.value)}</td>
+              <td className="r num">{c.moveCost.value ? `−${usd(c.moveCost.value)}` : "—"}</td>
+              <td className="r num">
+                <b>{usd(c.score.value)}</b>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {best && hold && best.id !== "hold" && (
+        <div className="foot num">
+          <span>
+            {CANDIDATE_LABELS[best.id]} − hold <b>{usd(best.gainOverHold.value)}</b>
+          </span>
+          <span>
+            Bar <b>{usd(best.threshold.value)}</b> = max(cost × 2, 0.1% of value)
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Nyx's checks: every gate the meeting ran, failed ones first. */
+function ChecksCard({ record }: { record: MeetingRecord }) {
+  const gates = [...record.nyx.gates].sort((a, b) => Number(a.passed) - Number(b.passed));
+  return (
+    <div className="card checks" data-card="checks">
+      {gates.map((g) => (
+        <div key={`${g.id}:${g.candidate}`} className={`chk${g.passed ? "" : " bad"}`}>
+          <span className="ic">{g.passed ? <Icon.check /> : "!"}</span>
+          <span>{g.reason}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** What the meeting did: the move it sent, the signature it asked for, or the hold. */
+export function OutcomeCard({ logged }: { logged: Logged<Extract<Logged["entry"], { kind: "decision" }>> }) {
+  const record = logged.entry.record;
+  const d = record.decision;
+  const { from, to } = decisionRanges(record);
+  const pill =
+    record.outcome === "handed-over"
+      ? { cls: "mint", text: "Done alone", icon: true }
+      : record.outcome === "signature-requested"
+        ? { cls: "amber", text: "Needs your signature", icon: false }
+        : record.outcome === "held"
+          ? { cls: "grey", text: "Held", icon: false }
+          : { cls: "coral", text: "Not sent", icon: false };
+  const title = d.action === "hold" ? "Range held" : record.outcome === "handed-over" ? "Range moved" : "Move range";
+  return (
+    <div className="card ocard" data-card="outcome">
+      <div className="hd">
+        <b>{title}</b>
+        <span className={`pill ${pill.cls}`}>
+          {pill.icon && <Icon.check />}
+          {pill.text}
+        </span>
+        <span className="num when">{timeText(d.decidedAt)}</span>
+      </div>
+      <div>
+        {from && (
+          <div className="kv">
+            <span className="k">From</span>
+            <span className="v num">{rangeText(from)}</span>
+          </div>
+        )}
+        {to && (
+          <div className="kv">
+            <span className="k">To</span>
+            <span className="v num">
+              {rangeText(to)} · {CANDIDATE_LABELS[d.candidate]}
+            </span>
+          </div>
+        )}
+        {d.numbers.moveAmount && (
+          <div className="kv">
+            <span className="k">Swap to rebalance</span>
+            <span className="v num">
+              {usd(d.numbers.moveAmount.value, 0)}
+              {d.numbers.limit && (
+                <span className="dim">
+                  / Tier {d.tier} limit {pct(d.numbers.limit.value)} of vault
+                </span>
+              )}
+            </span>
+          </div>
+        )}
+        {d.blocks.map((b) => (
+          <div key={`${b.id}:${b.candidate}`} className="kv why">
+            <span className="k">Why it needs you</span>
+            <span className="v">{b.reason}</span>
+          </div>
+        ))}
+      </div>
+      <div className="links">
+        <HcsLink label={`${hcsLabel(logged.sequenceNumbers)} · decision`} url={hashscanTxUrl(logged.transactionId)} />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * One council meeting from the HCS log. Folded, it shows Kit's call and what happened; unfolded, the whole meeting:
+ * Lumen's read, the candidate scores, Nyx's checks and Kit's reasons.
+ */
+export function MeetingBlock({
+  logged,
+  index,
+  open,
+  onToggle,
+}: {
+  logged: Logged<Extract<Logged["entry"], { kind: "decision" }>>;
+  index: number;
+  open: boolean;
+  onToggle(): void;
+}) {
+  const record = logged.entry.record;
+  const by = (agent: AgentName) => record.statements.find((s) => s.agent === agent);
+  const lumen = by("lumen") ?? record.analysis.statement;
+  const nyx = by("nyx");
+  const kit = by("kit");
+  const split = record.nyx.verdict === "oppose";
+  return (
+    <div className="meeting" data-meeting={record.id}>
+      <div className="council in">
+        <span className="stack">
+          <Avatar agent="lumen" size={22} />
+          <Avatar agent="nyx" size={22} />
+          <Avatar agent="kit" size={22} />
+        </span>
+        <b>
+          Council #{index} · {timeText(record.startedAt)}
+        </b>
+        <span className="pill amber wake">
+          <Icon.eye />
+          {wakeLabel(record.wake)}
+        </span>
+        {split && <span className="pill coral">Nyx objects</span>}
+        <button type="button" className="mtoggle" aria-expanded={open} onClick={onToggle}>
+          {open ? "Hide meeting" : "Show meeting"}
+          <span className={`chev${open ? " up" : ""}`}>
+            <Icon.chev />
+          </span>
+        </button>
+      </div>
+      {open && (
+        <>
+          <Statement statement={lumen} card={<ScoreCard record={record} />} />
+          {nyx && <Statement statement={nyx} card={<ChecksCard record={record} />} />}
+        </>
+      )}
+      {kit && <Statement statement={kit} card={<OutcomeCard logged={logged} />} />}
+    </div>
+  );
+}
+
+/** A tier change line in the chat: diamonds before and after, who changed it, and its proof. */
+export function TierChangeCard({ event, cap }: { event: TierEvent; cap: Tier }) {
+  return (
+    <div className="mini tierline" data-card="tier-change">
+      <Pips n={event.from} cap={cap} />
+      <span>→</span>
+      <Pips n={event.to} cap={cap} />
+      <b className="num" style={{ color: "var(--text)" }}>
+        Tier {event.from} → {event.to}
+      </b>
+      <span className={`pill ${event.by === "owner" ? "lilac" : "grey"}`}>
+        {event.by === "owner" ? (event.signed ? "Signed by you" : "Set by you") : "By results"}
+      </span>
+      <span style={{ marginLeft: "auto" }}>
+        {event.hcs ? (
+          <HcsLink label={event.hcs.label} url={event.hcs.url} />
+        ) : (
+          <span className="pill amber" title="The tier API comes with DES-828 and DES-829">
+            Simulated · this browser only
+          </span>
+        )}
+      </span>
+    </div>
+  );
+}
+
+/** The tier picker: lowering applies now, raising goes to a signature. */
+export function TierSheet({
+  current,
+  cap,
+  value,
+  onClose,
+  onApply,
+}: {
+  current: Tier;
+  cap: Tier;
+  value: number | null;
+  onClose(): void;
+  onApply(to: Tier): void;
+}) {
+  const [pick, setPick] = useState<Tier>(current);
+  const move = tierMove(current, pick);
+  useEffect(() => {
+    const close = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [onClose]);
+  return (
+    <div className="sheet-bg">
+      <div className="sheet tiersheet" role="dialog" aria-label="Change tier">
+        <div className="hd">
+          <Avatar agent="nyx" size={36} />
+          <span className="title">Change tier</span>
+          <span className="pill grey num" style={{ marginLeft: "auto" }}>
+            Now Tier {current}
+          </span>
+        </div>
+        {TIERS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            className={`opt${pick === t.id ? " on" : ""}`}
+            aria-pressed={pick === t.id}
+            onClick={() => setPick(t.id)}
+          >
+            <Pips n={t.id} cap={3} />
+            <span className="lb">
+              <b className="num">
+                Tier {t.id}
+                {t.id > cap && <span className="pill amber capover">Above your cap</span>}
+              </b>
+              <span className="sm num">
+                {t.id === 0
+                  ? "You sign every move"
+                  : `Alone ${aloneLimit(t.id, value)} · shift ${t.maxShift}× · ${t.cooldownMin} min`}
+              </span>
+            </span>
+            <span className="sm">
+              {t.id < current ? (
+                "Instant"
+              ) : t.id > current ? (
+                <>
+                  <Icon.lock /> Sign
+                </>
+              ) : (
+                "Current"
+              )}
+            </span>
+          </button>
+        ))}
+        <div className="acts2">
+          <button type="button" className="btn ghost sm" onClick={onClose}>
+            Close
+          </button>
+          <button
+            type="button"
+            className={`btn sm${move === "same" ? "" : " primary"}`}
+            disabled={move === "same"}
+            onClick={() => onApply(pick)}
+          >
+            {move === "raise" ? (
+              <>
+                <Icon.lock />
+                Raise · needs your signature
+              </>
+            ) : move === "lower" ? (
+              "Lower now"
+            ) : (
+              "No change"
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export type RaiseStatus = "waiting" | "signing" | "signed" | "rejected";
+
+/** The signature card for a raise: what the agents may then do alone, and the sign button. */
+export function RaiseCard({
+  from,
+  to,
+  cap,
+  value,
+  status,
+  simulated,
+  onSign,
+  onReject,
+}: {
+  from: Tier;
+  to: Tier;
+  cap: Tier;
+  value: number | null;
+  status: RaiseStatus;
+  simulated: boolean;
+  onSign(): void;
+  onReject(): void;
+}) {
+  const t = tierPolicy(to);
+  return (
+    <div className="card ocard" data-card="raise">
+      <div className="hd">
+        <b>Raise to Tier {to}</b>
+        {status === "signed" ? (
+          <span className="pill mint">
+            <Icon.check />
+            Signed · Tier {to}
+          </span>
+        ) : status === "rejected" ? (
+          <span className="pill grey">Rejected · stays Tier {from}</span>
+        ) : (
+          <span className="pill amber">Needs your signature</span>
+        )}
+      </div>
+      <div>
+        <div className="kv">
+          <span className="k">Tier</span>
+          <span className="v num">
+            <Pips n={from} cap={cap} /> {from} → <Pips n={to} cap={cap} /> {to}
+          </span>
+        </div>
+        <div className="kv">
+          <span className="k">Alone, per move</span>
+          <span className="v num">{aloneLimit(to, value)}</span>
+        </div>
+        <div className="kv">
+          <span className="k">Range shift</span>
+          <span className="v num">{t.maxShift}×</span>
+        </div>
+        <div className="kv">
+          <span className="k">Wait between</span>
+          <span className="v num">{t.cooldownMin} min</span>
+        </div>
+        {to > cap && (
+          <div className="kv">
+            <span className="k">Your cap</span>
+            <span className="v num" style={{ color: "var(--amber)" }}>
+              Tier {cap} · going above
+            </span>
+          </div>
+        )}
+      </div>
+      {(status === "waiting" || status === "signing") && (
+        <div className="acts3">
+          {simulated && <span className="pill amber">Simulated</span>}
+          <button
+            type="button"
+            className={`btn primary${status === "signing" ? " pending" : ""}`}
+            onClick={onSign}
+            disabled={status === "signing"}
+          >
+            <Icon.lock />
+            Sign in MetaMask
+          </button>
+          <button type="button" className="btn" onClick={onReject} disabled={status === "signing"}>
+            Reject
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The wallet step of a raise while the tier API is not live: the same rows MetaMask will show, answered here. Nothing
+ * is signed or sent.
+ */
+export function SimulatedTierSign({ from, to, onAnswer }: { from: Tier; to: Tier; onAnswer(ok: boolean): void }) {
+  const t = tierPolicy(to);
+  return (
+    <div className="sheet-bg">
+      <div className="sheet" role="dialog" aria-label={`Raise to Tier ${to}`}>
+        <div className="hd">
+          <span className="pill amber">Simulated</span>
+        </div>
+        <div className="title">Raise to Tier {to}</div>
+        <div className="note">
+          The tier API is not live yet, so nothing is signed or sent. MetaMask asks here once it is.
+        </div>
+        <div className="rows">
+          <div className="kv">
+            <span className="k">Tier</span>
+            <span className="v num">
+              {from} → {to}
+            </span>
+          </div>
+          <div className="kv">
+            <span className="k">Share alone</span>
+            <span className="v num">{pct(t.share)}</span>
+          </div>
+          <div className="kv">
+            <span className="k">Range shift</span>
+            <span className="v num">{t.maxShift}×</span>
+          </div>
+        </div>
+        <div className="acts">
+          <button type="button" className="btn" onClick={() => onAnswer(false)}>
+            Reject
+          </button>
+          <button type="button" className="btn primary" onClick={() => onAnswer(true)}>
+            Confirm
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

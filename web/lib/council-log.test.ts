@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { HcsEntry, MeetingRecord, Tier } from "@familiar/shared";
+import {
+  aloneLimit,
+  currentTier,
+  filterRows,
+  hcsLabel,
+  type LocalTierChange,
+  ledgerRows,
+  parseTierCommand,
+  tierEventText,
+  tierMove,
+  type VaultLog,
+} from "./council-log.ts";
+
+type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
+type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
+
+const fmt = (r: [number, number]) => `${r[0]}–${r[1]}`;
+const VAULT = "0x000000000000000000000000000000000000fa01";
+
+/** Only the fields the log reader touches; the rest of MeetingRecord is not read here. */
+function meeting(id: string, at: string, route: "execute" | "signature" | "none", tier: Tier): DecisionEntry {
+  const record = {
+    id,
+    outcome: route === "none" ? "held" : route === "signature" ? "signature-requested" : "handed-over",
+    candidates: [
+      { id: "hold", priceLower: { value: 1 }, priceUpper: { value: 2 } },
+      { id: "spot", priceLower: { value: 3 }, priceUpper: { value: 4 } },
+    ],
+    facts: [{ label: "vault value", value: 1000 }],
+    decision: {
+      route,
+      action: route === "none" ? "hold" : "move",
+      candidate: route === "none" ? "hold" : "spot",
+      tier,
+      decidedAt: at,
+    },
+  } as unknown as MeetingRecord;
+  return { kind: "decision", record } as DecisionEntry;
+}
+
+function logged<E extends HcsEntry>(entry: E, seq: number[]) {
+  return {
+    entry,
+    topicId: "0.0.11718992",
+    transactionId: `0.0.11716147@${seq[0]}.0`,
+    sequenceNumbers: seq,
+    consensusTimestamp: "0",
+  };
+}
+
+function tierChange(at: string, from: Tier, to: Tier, by: "scorer" | "owner"): TierChangeEntry {
+  return {
+    kind: "tier-change",
+    change: { chain: "unichain-sepolia", vault: VAULT, from, to, by, at, reason: by === "scorer" ? "worse" : null },
+  } as unknown as TierChangeEntry;
+}
+
+const LOG: VaultLog = {
+  decisions: [
+    logged(meeting("m1", "2026-12-04T01:00:00Z", "execute", 2), [1, 2, 3]),
+    logged(meeting("m2", "2026-12-04T03:00:00Z", "signature", 2), [10]),
+    logged(meeting("m3", "2026-12-04T05:00:00Z", "none", 2), [20]),
+  ],
+  tierChanges: [logged(tierChange("2026-12-04T02:00:00Z", 3, 2, "scorer"), [5])],
+};
+
+const LOCAL: LocalTierChange[] = [
+  { chain: "unichain-sepolia", vault: VAULT, from: 2, to: 1, signed: false, at: "2026-12-04T04:00:00Z" },
+];
+
+test("parseTierCommand reads English and Korean tier requests and ignores the rest", () => {
+  assert.equal(parseTierCommand("tier 0"), 0);
+  assert.equal(parseTierCommand("Drop to Tier 1 please"), 1);
+  assert.equal(parseTierCommand("raise to tier3"), 3);
+  assert.equal(parseTierCommand("단계 0으로"), 0);
+  assert.equal(parseTierCommand("2단계로 올려 줘"), 2);
+  for (const no of ["why this range?", "tier 4", "tier", "attier 1", "", "move 3%"]) {
+    assert.equal(parseTierCommand(no), null, no);
+  }
+});
+
+test("tierMove: lowering is instant, raising needs a signature", () => {
+  assert.equal(tierMove(2, 0), "lower");
+  assert.equal(tierMove(1, 3), "raise");
+  assert.equal(tierMove(2, 2), "same");
+});
+
+test("hcsLabel shows a single sequence or the chunk range", () => {
+  assert.equal(hcsLabel([64]), "HCS #64");
+  assert.equal(hcsLabel([3, 1, 2]), "HCS #1–3");
+  assert.equal(hcsLabel([]), "HCS");
+});
+
+test("currentTier takes the newest change from the topic or this browser", () => {
+  assert.equal(currentTier(LOG, LOCAL, 3), 1);
+  assert.equal(currentTier(LOG, [], 3), 2);
+  assert.equal(currentTier({ decisions: LOG.decisions, tierChanges: [] }, [], 3), 2, "last decision's tier");
+  assert.equal(currentTier(null, [], 3), 3, "fallback");
+});
+
+test("ledgerRows puts newest first and tells alone, signed and tier changes apart", () => {
+  const rows = ledgerRows("unichain-sepolia", LOG, LOCAL, fmt);
+  assert.deepEqual(
+    rows.map((r) => [r.kind, r.by]),
+    [
+      ["alone", "agents"],
+      ["tier", "owner"],
+      ["signed", "owner"],
+      ["tier", "scorer"],
+      ["alone", "agents"],
+    ],
+  );
+  assert.equal(rows[0]?.what, "Held the range");
+  assert.equal(rows[0]?.unscored, "Held · not scored");
+  assert.equal(rows[2]?.what, "Asked you to sign · move to 3–4");
+  assert.equal(rows[4]?.hcs?.label, "HCS #1–3");
+  assert.equal(rows[4]?.hcs?.url, "https://hashscan.io/testnet/transaction/0.0.11716147@1.0");
+  assert.equal(rows[1]?.hcs, null, "a browser-only change has no proof link");
+  assert.equal(rows[3]?.what, "Tier 3 → 2 · by results");
+});
+
+test("filterRows keeps only the asked kind", () => {
+  const rows = ledgerRows("unichain-sepolia", LOG, LOCAL, fmt);
+  assert.equal(filterRows(rows, "all").length, 5);
+  assert.deepEqual(
+    filterRows(rows, "alone").map((r) => r.meetingId),
+    ["m3", "m1"],
+  );
+  assert.deepEqual(
+    filterRows(rows, "signed").map((r) => r.meetingId),
+    ["m2"],
+  );
+  assert.equal(filterRows(rows, "tier").length, 2);
+});
+
+test("tierEventText names who changed the tier", () => {
+  assert.equal(tierEventText({ from: 2, to: 3, by: "owner", signed: true }), "Tier 2 → 3 · you signed");
+  assert.equal(tierEventText({ from: 2, to: 1, by: "owner", signed: false }), "Tier 2 → 1 · you");
+});
+
+test("aloneLimit gives dollars when the value is known, else the share", () => {
+  assert.equal(aloneLimit(0, 1000), "You sign every move");
+  assert.equal(aloneLimit(2, 1000), "up to $250");
+  assert.equal(aloneLimit(3, null), "up to 50% of the vault");
+});

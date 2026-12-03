@@ -1,0 +1,514 @@
+/* Screen ② (council chat) and the track record. Shares the tokens and parts in app/globals.css. */
+
+.toptail {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.toptail .seg a {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.toptail .seg a.on {
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--line2);
+}
+.top .sub .pill {
+  height: 22px;
+  font-size: 11px;
+}
+.tierchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line2);
+  background: var(--raised);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.tierchip:hover {
+  border-color: var(--ember);
+}
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.dim {
+  color: var(--dim);
+  font-weight: 500;
+}
+.lognote {
+  font-size: 13px;
+  color: var(--dim);
+  text-align: center;
+  padding: 8px 0;
+}
+.hmark {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  font-size: 9px;
+  font-weight: 800;
+  color: var(--text);
+  background: #222;
+  box-shadow: inset 0 0 0 1px var(--line2);
+  flex: none;
+}
+.link.pending {
+  color: var(--dim);
+  cursor: default;
+}
+
+/* A meeting from the log */
+.meeting {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.mtoggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--raised);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+  cursor: pointer;
+}
+.mtoggle:hover {
+  border-color: var(--ember);
+}
+.mtoggle .chev {
+  display: inline-flex;
+  transition: transform 0.15s;
+}
+.mtoggle .chev.up {
+  transform: rotate(180deg);
+}
+.mtoggle svg {
+  width: 13px;
+  height: 13px;
+}
+.tools {
+  display: inline;
+  margin-left: 4px;
+}
+
+.t {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.t th {
+  text-align: left;
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--dim);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.t td {
+  padding: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.t.log td {
+  padding: 12px 10px;
+}
+.t tr:last-child td {
+  border-bottom: 0;
+}
+.t .r {
+  text-align: right;
+}
+.t tr.cur td {
+  background: var(--ember-soft);
+}
+.t .sm {
+  font-size: 12px;
+}
+.scard {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.scard .hd,
+.ocard .hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.scard tr.pick td {
+  color: var(--text);
+  font-weight: 650;
+}
+.scard tr.pick td:first-child {
+  box-shadow: inset 2px 0 0 var(--mint);
+  padding-left: 12px;
+}
+.scard .foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.scard .foot b {
+  color: var(--text);
+}
+
+.checks {
+  padding: 8px 16px;
+  display: flex;
+  flex-direction: column;
+}
+.chk {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 8px;
+  padding: 7px 0;
+  font-size: 13px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+.chk:last-child {
+  border-bottom: 0;
+}
+.chk .ic {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--mint-soft);
+  color: var(--mint);
+  font-size: 11px;
+  font-weight: 800;
+}
+.chk .ic svg {
+  width: 11px;
+  height: 11px;
+}
+.chk.bad {
+  color: var(--text);
+}
+.chk.bad .ic {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.ocard {
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ocard .when {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--dim);
+}
+.ocard .kv .v .dim {
+  color: var(--dim);
+  font-weight: 500;
+}
+.ocard .kv.why .v {
+  font-weight: 500;
+  color: var(--amber);
+  text-align: right;
+  max-width: 70%;
+}
+.ocard .links {
+  display: flex;
+  gap: 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.ocard .acts3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 10px;
+}
+.tierline {
+  flex-wrap: wrap;
+}
+
+/* Tier sheet */
+.tiersheet {
+  width: 420px;
+}
+.tiersheet .opt {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  text-align: left;
+  cursor: pointer;
+}
+.tiersheet .opt.on {
+  border-color: var(--ember);
+  box-shadow: 0 0 0 3px rgba(255, 138, 61, 0.12);
+}
+.tiersheet .lb {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tiersheet .lb b {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tiersheet .sm {
+  font-size: 12px;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.tiersheet .sm svg {
+  width: 12px;
+  height: 12px;
+}
+.capover {
+  height: 20px;
+  font-size: 11px;
+}
+.acts2 {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+/* Right column */
+.tierc {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tierc .row,
+.agentc .row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.tierc .big {
+  font-family: var(--serif);
+  font-size: 40px;
+  font-weight: 650;
+  line-height: 1;
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.tierc .big:hover {
+  color: var(--ember);
+}
+.tierc .btn {
+  margin-top: 10px;
+}
+.tierc .note {
+  text-align: center;
+}
+.agentc {
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.agentc .sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+.agentc .row.wrap {
+  flex-wrap: wrap;
+}
+.rt2 {
+  display: flex;
+  justify-content: space-between;
+}
+.res {
+  padding: 6px 16px;
+}
+.res .r {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  font-size: 13px;
+  border-bottom: 1px solid var(--line);
+}
+.res .r:last-child {
+  border-bottom: 0;
+}
+.res .r i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--line2);
+}
+
+/* Track record */
+.wrap {
+  padding: 24px 32px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.tile {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tile .l {
+  font-size: 13px;
+  color: var(--muted);
+}
+.tile .n {
+  font-size: 30px;
+  font-weight: 750;
+  line-height: 1.1;
+}
+.tile .n .sm {
+  font-size: 18px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.tile .n.dimn {
+  color: var(--dim);
+}
+.tile .s {
+  font-size: 12px;
+  color: var(--dim);
+}
+.tilet {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.grid2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.sec {
+  padding: 18px 20px;
+}
+.sec h3 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.legend {
+  margin-left: auto;
+  display: flex;
+  gap: 14px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.chart {
+  display: block;
+}
+.tcell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pillrow {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+.filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.filters h3 {
+  margin: 0;
+}
+.filters .chip .link {
+  font-size: 12px;
+}
+.sec .foot {
+  margin: 12px 0 0;
+  font-size: 13px;
+  color: var(--dim);
+}
+
+.meeting .council .wake {
+  height: 24px;
+}
+.meeting .council .wake svg {
+  width: 13px;
+  height: 13px;
+}
+
+@media (max-width: 900px) {
+  .toptail .tierchip {
+    display: none;
+  }
+  .wrap {
+    padding: 16px 14px 32px;
+  }
+  .tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .grid2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sec {
+    overflow-x: auto;
+  }
+  .tiersheet {
+    width: 100%;
+  }
+}
