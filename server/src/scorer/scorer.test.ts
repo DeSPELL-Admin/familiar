@@ -13,8 +13,8 @@ import { priceToSqrtPriceX96 } from "../replayer/pool-math.ts";
 import { TierMoved } from "./chain.ts";
 import { executorExecutions } from "./index.ts";
 import { ladderStep } from "./ladder.ts";
+import { MemoryReputation } from "./memory-reputation.ts";
 import { compare, positionFromValue, runPosition } from "./model.ts";
-import { MemoryReputation } from "./reputation-port.ts";
 import {
   type MoveExecution,
   type MoveFacts,
@@ -109,10 +109,15 @@ class FakeChain implements ScorerChain {
     return txHash;
   }
 
+  /** The chain's latest block: every transaction here is one block. */
+  get block(): bigint {
+    return BigInt(this.#n);
+  }
+
   ownerSetTier(vault: Hex, to: Tier): Hex {
     const v = this.v(vault);
     const txHash = hash(++this.#n);
-    this.ownerTxs.set(txHash, { txHash, from: v.tier, to, source: "owner" });
+    this.ownerTxs.set(txHash, { txHash, from: v.tier, to, source: "owner", block: this.block });
     v.tier = to;
     v.source = "owner";
     return txHash;
@@ -124,7 +129,7 @@ class FakeChain implements ScorerChain {
 
   async tiers(_chain: ChainKey, vault: Hex): Promise<TierState> {
     const v = this.v(vault);
-    return { tier: v.tier, ceiling: v.ceiling, source: v.source, owner: v.owner };
+    return { tier: v.tier, ceiling: v.ceiling, source: v.source, owner: v.owner, block: this.block };
   }
 
   async position(_chain: ChainKey, vault: Hex): Promise<VaultPosition> {
@@ -141,11 +146,11 @@ class FakeChain implements ScorerChain {
     const v = this.#write(vault, from);
     this.writes.push({ fn: "setTierByScore", from: v.tier, to });
     const current = v.tier;
-    if (to === current) return { txHash: hash(++this.#n), from: to, to, source: "score" };
+    if (to === current) return { txHash: hash(++this.#n), from: to, to, source: "score", block: this.block };
     if (to > current && (to !== current + 1 || to > v.ceiling)) throw new Error("TierRaiseNotAllowed");
     v.tier = to;
     v.source = "score";
-    return { txHash: hash(++this.#n), from: current, to, source: "score" };
+    return { txHash: hash(++this.#n), from: current, to, source: "score", block: this.block };
   }
 
   async lowerTierForOwner(_chain: ChainKey, vault: Hex, from: Tier, to: Tier): Promise<TierTx> {
@@ -155,7 +160,7 @@ class FakeChain implements ScorerChain {
     const current = v.tier;
     v.tier = to;
     v.source = "owner-request";
-    return { txHash: hash(++this.#n), from: current, to, source: "owner-request" };
+    return { txHash: hash(++this.#n), from: current, to, source: "owner-request", block: this.block };
   }
 
   #write(vault: Hex, from: Tier): FakeVault {
@@ -229,7 +234,12 @@ async function harness(tier: Tier, ceiling: Tier) {
   const executions = new Map<string, MoveExecution>();
   const topic = new MemoryTopic({ payer: PAYER });
   const log = new HcsLog({ topicId: TOPIC, submitter: topic, log: () => {} });
-  const reader = new MirrorTopicReader({ mirrorUrl: "https://mirror.test/", topicId: TOPIC, payer: PAYER, fetch: topic.fetch });
+  const reader = new MirrorTopicReader({
+    mirrorUrl: "https://mirror.test/",
+    topicId: TOPIC,
+    payer: PAYER,
+    fetch: topic.fetch,
+  });
   const reputation = new MemoryReputation();
   const notices: string[] = [];
   const clock = { now: NOW };
@@ -263,7 +273,20 @@ async function harness(tier: Tier, ceiling: Tier) {
     clock.now += 60_000;
     return record;
   };
-  return { base, chain, history, executions, log, reader, reputation, notices, clock, scorer, scoredMove, vault: d.vault };
+  return {
+    base,
+    chain,
+    history,
+    executions,
+    log,
+    reader,
+    reputation,
+    notices,
+    clock,
+    scorer,
+    scoredMove,
+    vault: d.vault,
+  };
 }
 
 async function tierEntries(reader: MirrorTopicReader) {
@@ -458,6 +481,48 @@ test("the owner lowers in chat (logged as the owner, never with their words) and
   assert.equal(entries[1]?.txHash, sent);
   assert.ok(!JSON.stringify(entries).includes("1234"), "the chat text never reaches the public log");
   assert.ok(!h.chain.writes.some((w) => w.fn === "setTierByScore"), "raising is the owner's own transaction");
+});
+
+test("a reported owner transaction the scorer already knows past is refused (a replay); a found change gets its hash", async () => {
+  const h = await harness(1, 3);
+  // Two owner changes before the scorer ever looked at the vault.
+  const oldUp = h.chain.ownerSetTier(h.vault, 2);
+  const oldDown = h.chain.ownerSetTier(h.vault, 1);
+  await assert.rejects(h.scorer.ownerTierChange("unichain-sepolia", h.vault, oldUp), /had not read/);
+
+  // The signature card asks for the raise transaction: the scorer reads the tier, then the owner sends it.
+  await h.scorer.raiseTransaction("unichain-sepolia", h.vault, 2);
+  await assert.rejects(h.scorer.ownerTierChange("unichain-sepolia", h.vault, oldUp), /not newer/);
+  const up = h.chain.ownerSetTier(h.vault, 2);
+  assert.equal((await h.scorer.ownerTierChange("unichain-sepolia", h.vault, up))?.txHash, up);
+
+  // The owner lowers from their wallet; a score finds it first, and the owner's app reports it after.
+  const down = h.chain.ownerSetTier(h.vault, 1);
+  await h.scoredMove(FLAT);
+  const found = await h.scorer.ownerTierChange("unichain-sepolia", h.vault, down);
+  assert.equal(found?.kind, "owner-chain");
+  assert.equal(found?.txHash, down);
+  // The same step (2 -> 1) from before the scorer looked does not take that place.
+  await assert.rejects(h.scorer.ownerTierChange("unichain-sepolia", h.vault, oldDown), /not newer/);
+
+  const view = h.scorer.vault("unichain-sepolia", h.vault);
+  assert.deepEqual(
+    view.changes.map((c) => [c.kind, c.from, c.to, c.txHash]),
+    [
+      ["owner-chain", 2, 1, down],
+      ["owner-signature", 1, 2, up],
+    ],
+  );
+  assert.equal(view.tier, 1);
+  const entries = await tierEntries(h.reader);
+  assert.deepEqual(
+    entries.map((c) => [c.by, c.from, c.to]),
+    [
+      ["owner", 1, 2],
+      ["owner", 2, 1],
+    ],
+    "replays write nothing to the log",
+  );
 });
 
 test("a tier the owner changed from their wallet without telling is found at the next score; the count restarts", async () => {

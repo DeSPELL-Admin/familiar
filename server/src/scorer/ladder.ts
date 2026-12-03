@@ -26,7 +26,12 @@ export type LadderStep =
   | { kind: "up" | "down"; from: Tier; to: Tier; reason: string; meetings: string[] };
 
 /** `window`: the scored moves since the last tier change, oldest first, ending with `latest`. */
-export function ladderStep(input: { tier: Tier; ceiling: Tier; latest: LadderResult; window: LadderResult[] }): LadderStep {
+export function ladderStep(input: {
+  tier: Tier;
+  ceiling: Tier;
+  latest: LadderResult;
+  window: LadderResult[];
+}): LadderStep {
   const { tier, ceiling, latest } = input;
   if (latest.vsHold < -DEMOTION_LOSS) {
     if (tier === 0) return { kind: "stay", reason: `${lost(latest)}, but the vault is already at Tier 0` };

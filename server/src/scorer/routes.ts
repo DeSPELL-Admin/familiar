@@ -6,7 +6,9 @@
  *                                         decision with its score, and every tier change with who made it
  *   GET  /scorer/raise?chain&vault&tier   the `setTier` transaction the owner signs to raise the tier
  *   POST /scorer/owner-tier               body {"chain","vault","txHash"}: the owner sent a tier change from their
- *                                         wallet; the scorer checks the transaction on chain and logs it
+ *                                         wallet; the scorer checks the transaction on chain and logs it. Only a
+ *                                         change newer than the scorer's last look at the tier is taken (409 for an
+ *                                         older one), so replaying an old hash logs nothing
  *
  * Lowering in chat goes through the council (`Actuators.lowerTier`), never over HTTP: these routes cannot change a
  * tier, only report one the owner already changed on chain.
@@ -67,7 +69,8 @@ function chainParam(raw: unknown): ChainKey {
 }
 
 function vaultParam(raw: unknown): Hex {
-  if (typeof raw !== "string" || !isAddress(raw, { strict: false })) throw new HttpError(400, "vault is not an address");
+  if (typeof raw !== "string" || !isAddress(raw, { strict: false }))
+    throw new HttpError(400, "vault is not an address");
   return getAddress(raw);
 }
 

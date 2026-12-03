@@ -76,6 +76,8 @@ if (scorerSettings.state === "on") {
     executions: executor ? executorExecutions(executor) : { move: async () => ({ status: "pending" }) },
     horizonMs: scorerSettings.horizonMs,
     log: tierLog,
+    // Each score's three agent results go to ERC-8004 under the owner's agent wallet identity (looked up, never made).
+    reputation: reputation.state === "on" ? reputation.writer : null,
     ...(executor ? { identity: executorIdentity(executor, async (c, v) => (await chain.tiers(c, v)).owner) } : {}),
     // The owner's chat comes with the council; until then the notice is only logged.
     notify: async (c, v, text) => console.log(`[scorer:chat] ${c} ${v}: ${text}`),

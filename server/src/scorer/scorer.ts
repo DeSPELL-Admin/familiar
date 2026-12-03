@@ -31,10 +31,10 @@ import {
 } from "@familiar/shared";
 import { humanLiquidity, type QuoteToken, tickToPrice, usdPerToken1 } from "../agents/math.ts";
 import type { ScoredResult, TierChangeLog, TrackRecord } from "../agents/ports.ts";
+import type { FeedbackReceipt, ReputationWriter } from "../erc8004/reputation.ts";
 import { sqrtPriceX96ToPrice } from "../replayer/pool-math.ts";
 import { type LadderResult, ladderStep, PROMOTION_WINDOW, PROMOTION_WINS, percent, signedPercent } from "./ladder.ts";
 import { compare, type PathPoint, type Position, type PricePath, positionFromValue, valueToken1 } from "./model.ts";
-import type { FeedbackReceipt, ReputationWriter } from "./reputation-port.ts";
 
 // ------------------------------------------------------------------------------------------------------------- ports
 
@@ -57,6 +57,8 @@ export interface TierState {
   /** Who changed the tier last, as the vault records it. */
   source: TierSource;
   owner: Hex;
+  /** The block these were read at. */
+  block: bigint;
 }
 
 /** A vault's position and idle tokens, raw, with the pool price, at one block. */
@@ -91,6 +93,8 @@ export interface TierTx {
   from: Tier;
   to: Tier;
   source: TierSource;
+  /** The block the transaction is in. */
+  block: bigint;
 }
 
 /** The transaction the owner sends from their wallet to raise the tier (`setTier`). */
@@ -150,6 +154,9 @@ export interface ExecutionLookup {
 /** The ERC-8004 agent id of the vault owner's agent wallet on a chain, or null when it has none yet. */
 export type IdentityLookup = (chain: ChainKey, vault: Hex) => Promise<string | null>;
 
+/** Where each agent's score goes on chain: DES-831's `ReputationWriter` (ERC-8004 reputation), or a fake in tests. */
+export type ScoreWriter = Pick<ReputationWriter, "give">;
+
 /** A line to the owner's chat. */
 export type Notify = (chain: ChainKey, vault: Hex, text: string) => Promise<void>;
 
@@ -160,7 +167,7 @@ export interface ScorerOptions {
   /** Scoring time after a move, per chain, ms. A chain without one is not scored. */
   horizonMs: Partial<Record<ChainKey, number>>;
   log?: TierChangeLog | null;
-  reputation?: ReputationWriter | null;
+  reputation?: ScoreWriter | null;
   identity?: IdentityLookup;
   notify?: Notify;
   /** How long a move decision may wait for its transaction before it counts as not executed (default 45 min). */
@@ -255,6 +262,13 @@ interface Ladder {
   changes: TierChangeRecord[];
   /** A score whose tier step could not be written yet. */
   retry: DecisionRecord | null;
+  /** The latest block whose tier the scorer knows (a read, or a tier transaction of its own or the owner's). */
+  tierBlock: bigint;
+  /**
+   * Owner changes found by a read, not yet matched to the owner's transaction: the change happened after block `after`
+   * and by block `upTo`. A reported transaction in that span fills in the hash.
+   */
+  unreported: Map<TierChangeRecord, { after: bigint; upTo: bigint }>;
 }
 
 export interface VaultView {
@@ -278,7 +292,7 @@ export class Scorer implements TrackRecord {
   readonly #executions: ExecutionLookup;
   readonly #horizon: Partial<Record<ChainKey, number>>;
   readonly #log: TierChangeLog | null;
-  readonly #reputation: ReputationWriter | null;
+  readonly #reputation: ScoreWriter | null;
   readonly #identity: IdentityLookup;
   readonly #notify: Notify;
   readonly #executionWaitMs: number;
@@ -287,7 +301,6 @@ export class Scorer implements TrackRecord {
   readonly #pending = new Map<string, Pending>();
   readonly #records = new Map<string, DecisionRecord>();
   readonly #ladders = new Map<string, Ladder>();
-  readonly #ownerTxs = new Set<string>();
   readonly #queues = new Map<string, Promise<unknown>>();
   #ticking: Promise<void> | null = null;
   #timer: NodeJS.Timeout | null = null;
@@ -517,7 +530,9 @@ export class Scorer implements TrackRecord {
       if (meeting.nyx.verdict === "pass") {
         agents.push(agentResult("nyx", vault.difference, "passed the move: follows the vault's result"));
       } else if (original && original.id === meeting.decision.candidate) {
-        agents.push(agentResult("nyx", -vault.difference, "opposed the move the council made anyway: holding against it"));
+        agents.push(
+          agentResult("nyx", -vault.difference, "opposed the move the council made anyway: holding against it"),
+        );
       } else if (original) {
         const proposed = hypothetical(original, V0, P0, terms.quote, range(original.range));
         const nyx = compare(moved, proposed, startUsd, path, terms, moved);
@@ -567,7 +582,10 @@ export class Scorer implements TrackRecord {
     const window = this.#vaultRecords(chain, vault)
       .filter(
         (r) =>
-          r.status === "scored" && r.vsHold !== null && r.movedAt !== null && Date.parse(r.movedAt) >= ladder.lastChangeAt,
+          r.status === "scored" &&
+          r.vsHold !== null &&
+          r.movedAt !== null &&
+          Date.parse(r.movedAt) >= ladder.lastChangeAt,
       )
       .sort((a, b) => Date.parse(a.movedAt ?? "") - Date.parse(b.movedAt ?? ""))
       .map((r): LadderResult => ({ meetingId: r.meetingId, vsHold: r.vsHold ?? 0 }));
@@ -583,7 +601,7 @@ export class Scorer implements TrackRecord {
     }
     let tx: TierTx;
     try {
-      tx = await this.#chain.setTierByScore(chain, vault, step.from, step.to);
+      tx = await this.#send(chain, () => this.#chain.setTierByScore(chain, vault, step.from, step.to));
     } catch (error) {
       if (error instanceof Error && error.name === "TierMoved") {
         // The owner changed the tier since it was read: their change stands and the count starts again.
@@ -608,7 +626,9 @@ export class Scorer implements TrackRecord {
     if (tx.from !== step.from && tx.to > tx.from) {
       // The owner lowered the tier in the moment between the scorer's check and its transaction, and the scorer's step
       // raised it from there. Down is always allowed: put back the owner's tier.
-      const back = await this.#chain.setTierByScore(chain, vault, tx.to, tx.from).catch(() => null);
+      const back = await this.#send(chain, () => this.#chain.setTierByScore(chain, vault, tx.to, tx.from)).catch(
+        () => null,
+      );
       if (back && back.from !== back.to) {
         change = await this.#recordChange(chain, vault, back, {
           by: "scorer",
@@ -632,24 +652,35 @@ export class Scorer implements TrackRecord {
       return;
     }
     const evidence = parseHcsRef(record.hcsRef);
-    const why = !evidence ? "the decision has no HCS record" : null;
-    const agentId = why ? null : await this.#identity(record.chain, record.vault).catch(() => null);
+    let why = !evidence ? "the decision has no HCS record" : null;
+    let agentId: string | null = null;
+    if (!why) {
+      try {
+        agentId = await this.#identity(record.chain, record.vault);
+        if (agentId === null) why = "the owner's agent wallet has no ERC-8004 identity on this chain";
+      } catch (error) {
+        why = `the agent identity could not be read: ${errorText(error)}`;
+      }
+    }
     for (const a of record.agents) {
       if (why || agentId === null) {
-        a.feedbackError = why ?? "the owner's agent wallet has no ERC-8004 identity on this chain";
+        a.feedbackError = why ?? "no agent identity";
         continue;
       }
       try {
-        a.feedback = await this.#reputation.give({
-          chain: record.chain,
-          agentId,
-          agent: a.agent,
-          vault: record.vault,
-          value: BigInt(Math.round(a.value * 10 ** FIXED_DECIMALS)),
-          decimals: FIXED_DECIMALS,
-          record: evidence as { topicId: string; sequenceNumber: number },
-          snapshotHash: record.snapshotHash,
-        });
+        const writer = this.#reputation;
+        a.feedback = await this.#send(record.chain, () =>
+          writer.give({
+            chain: record.chain,
+            agentId,
+            agent: a.agent,
+            vault: record.vault,
+            value: BigInt(Math.round(a.value * 10 ** FIXED_DECIMALS)),
+            decimals: FIXED_DECIMALS,
+            record: evidence as { topicId: string; sequenceNumber: number },
+            snapshotHash: record.snapshotHash,
+          }),
+        );
       } catch (error) {
         a.feedbackError = errorText(error);
       }
@@ -671,7 +702,7 @@ export class Scorer implements TrackRecord {
         if (toTier >= from) throw new Error(`Tier ${toTier} is not below the current Tier ${from}`);
         let tx: TierTx;
         try {
-          tx = await this.#chain.lowerTierForOwner(chain, vault, from, toTier);
+          tx = await this.#send(chain, () => this.#chain.lowerTierForOwner(chain, vault, from, toTier));
         } catch (error) {
           if (error instanceof Error && error.name === "TierMoved" && attempt === 0) continue;
           throw error;
@@ -688,16 +719,26 @@ export class Scorer implements TrackRecord {
     });
   }
 
-  /** The `setTier` transaction the owner signs and sends to raise the tier (the signature card, DES-829). */
-  async raiseTransaction(chain: ChainKey, vault: Hex, toTier: Tier): Promise<OwnerTransaction> {
-    const state = await this.#chain.tiers(chain, vault);
-    if (toTier <= state.tier) throw new Error(`Tier ${toTier} is not above the current Tier ${state.tier}`);
-    return this.#chain.raiseTransaction(chain, vault, toTier);
+  /**
+   * The `setTier` transaction the owner signs and sends to raise the tier (the signature card, DES-829). Reading the
+   * tier here also starts the vault's ladder, so the transaction the owner then reports is newer than the scorer's look.
+   */
+  raiseTransaction(chain: ChainKey, vault: Hex, toTier: Tier): Promise<OwnerTransaction> {
+    return this.#serial(vaultKey(chain, vault), async () => {
+      const current = (await this.#ladderFor(chain, vault, true)).knownTier;
+      if (current === null) throw new Error("the vault's tier could not be read");
+      if (toTier <= current) throw new Error(`Tier ${toTier} is not above the current Tier ${current}`);
+      return this.#chain.raiseTransaction(chain, vault, toTier);
+    });
   }
 
   /**
    * The owner sent a tier change from their wallet (raising takes their signature): checks the transaction and logs it
    * with its hash. Idempotent per transaction; null when it set the tier it already had.
+   *
+   * Anyone can report a hash, so only a change the scorer has not counted yet is taken: a transaction after the latest
+   * block whose tier the scorer knows, or one inside the span where a read found an owner change without its hash. An
+   * older transaction (a replay) is refused; it would log a stale change and restart the count toward the next step.
    */
   ownerTierChange(chain: ChainKey, vault: Hex, txHash: Hex): Promise<TierChangeRecord | null> {
     return this.#serial(vaultKey(chain, vault), async () => {
@@ -706,14 +747,23 @@ export class Scorer implements TrackRecord {
       const known = this.#ladders.get(key)?.changes.find((c) => c.txHash?.toLowerCase() === tx.txHash.toLowerCase());
       if (known) return known;
       if (tx.from === tx.to) return null;
+      if (!this.#ladders.has(key)) {
+        throw new Error(
+          "the scorer had not read this vault's tier before the transaction, so it cannot tell a new change from an old one",
+        );
+      }
       const ladder = await this.#ladderFor(chain, vault);
-      // Seen at a score before the owner's app reported it: already counted, so only add the transaction.
-      const seen = ladder.changes.find(
-        (c) => c.kind === "owner-chain" && c.txHash === null && c.from === tx.from && c.to === tx.to,
-      );
-      if (seen) {
+      // Found by a read before the owner's app reported it: already counted, so only add the transaction.
+      for (const [seen, span] of ladder.unreported) {
+        if (seen.from !== tx.from || seen.to !== tx.to || tx.block <= span.after || tx.block > span.upTo) continue;
         seen.txHash = tx.txHash;
+        ladder.unreported.delete(seen);
         return seen;
+      }
+      if (tx.block <= ladder.tierBlock) {
+        throw new Error(
+          `transaction ${tx.txHash} (block ${tx.block}) is not newer than the tier the scorer knows (block ${ladder.tierBlock})`,
+        );
       }
       const change = await this.#recordChange(chain, vault, tx, {
         by: "owner",
@@ -724,7 +774,7 @@ export class Scorer implements TrackRecord {
             : `The owner set the tier to Tier ${tx.to} with a signed transaction`,
         meetings: [],
       });
-      // The transaction may be older than the scorer's last look: take the tier the vault has now.
+      // The owner may have changed it again since: take the tier the vault has now.
       await this.#ladderFor(chain, vault, true);
       return change;
     });
@@ -787,12 +837,14 @@ export class Scorer implements TrackRecord {
     const key = vaultKey(chain, vault);
     let ladder = this.#ladders.get(key);
     if (!ladder) {
-      ladder = { knownTier: null, ceiling: null, lastChangeAt: 0, changes: [], retry: null };
+      ladder = emptyLadder();
       this.#ladders.set(key, ladder);
       refresh = true;
     }
     if (!refresh) return ladder;
     const state = await this.#chain.tiers(chain, vault);
+    // A read older than what the scorer already knows (a lagging RPC node) changes nothing.
+    if (ladder.knownTier !== null && state.block < ladder.tierBlock) return ladder;
     ladder.ceiling = state.ceiling;
     if (ladder.knownTier !== null && state.tier !== ladder.knownTier) {
       const from = ladder.knownTier;
@@ -801,10 +853,11 @@ export class Scorer implements TrackRecord {
         ladder.knownTier = state.tier;
         ladder.lastChangeAt = this.#now();
       } else {
-        await this.#recordChange(
+        const after = ladder.tierBlock;
+        const change = await this.#recordChange(
           chain,
           vault,
-          { txHash: null, from, to: state.tier, source: state.source },
+          { txHash: null, from, to: state.tier, source: state.source, block: state.block },
           {
             by: "owner",
             kind: "owner-chain",
@@ -812,25 +865,21 @@ export class Scorer implements TrackRecord {
             meetings: [],
           },
         );
+        ladder.unreported.set(change, { after, upTo: state.block });
       }
     }
     ladder.knownTier = state.tier;
+    if (state.block > ladder.tierBlock) ladder.tierBlock = state.block;
     return ladder;
   }
 
   async #recordChange(
     chain: ChainKey,
     vault: Hex,
-    tx: { txHash: Hex | null; from: Tier; to: Tier; source: TierSource },
+    tx: { txHash: Hex | null; from: Tier; to: Tier; source: TierSource; block: bigint },
     what: { by: TierChangeBy; kind: TierChangeKind; reason: string; meetings: string[] },
   ): Promise<TierChangeRecord> {
-    const ladder = this.#ladders.get(vaultKey(chain, vault)) ?? {
-      knownTier: null,
-      ceiling: null,
-      lastChangeAt: 0,
-      changes: [],
-      retry: null,
-    };
+    const ladder = this.#ladders.get(vaultKey(chain, vault)) ?? emptyLadder();
     this.#ladders.set(vaultKey(chain, vault), ladder);
     // Two changes in the same millisecond (a step and its restore) keep distinct times: the HCS entry id carries it.
     const last = ladder.changes.at(-1);
@@ -850,7 +899,7 @@ export class Scorer implements TrackRecord {
     ladder.changes.push(record);
     ladder.knownTier = tx.to;
     ladder.lastChangeAt = now;
-    if (tx.txHash) this.#ownerTxs.add(`${chain}:${tx.txHash.toLowerCase()}`);
+    if (tx.block > ladder.tierBlock) ladder.tierBlock = tx.block;
     this.#line(`${chain} ${vault}: Tier ${tx.from} -> Tier ${tx.to} by ${what.by} (${what.reason})`);
     if (!this.#log) {
       record.hcsError = "the HCS log is off";
@@ -865,6 +914,14 @@ export class Scorer implements TrackRecord {
     return record;
   }
 
+  /**
+   * One scorer-key transaction per chain at a time. Tier writes (the chain port) and ERC-8004 feedback (the reputation
+   * writer) are sent by the same key from two places, each waiting for its receipt; one lane keeps their nonces apart.
+   */
+  #send<T>(chain: ChainKey, run: () => Promise<T>): Promise<T> {
+    return this.#serial(`send:${chain}`, run);
+  }
+
   #serial<T>(key: string, run: () => Promise<T>): Promise<T> {
     const previous = this.#queues.get(key) ?? Promise.resolve();
     const next = previous.then(run, run);
@@ -877,6 +934,18 @@ export class Scorer implements TrackRecord {
 }
 
 // ---------------------------------------------------------------------------------------------------------- pure bits
+
+function emptyLadder(): Ladder {
+  return {
+    knownTier: null,
+    ceiling: null,
+    lastChangeAt: 0,
+    changes: [],
+    retry: null,
+    tierBlock: 0n,
+    unreported: new Map(),
+  };
+}
 
 /** The move the council would have made on the numbers alone: the best move whose gain cleared its threshold. */
 export function originalProposal(meeting: MeetingRecord): CandidateScore | null {
@@ -955,4 +1024,3 @@ export function errorText(error: unknown): string {
 export function shortReason(error: unknown): string {
   return error instanceof Error ? (error.message.split("\n")[0] ?? "error") : String(error);
 }
-

@@ -2,13 +2,14 @@
  * The scorer's settings from the server environment (names in .env.example):
  *
  * - SCORER_PRIVATE_KEY: the scorer key, the `scorer` the vault factory gives every vault (DeployFamiliar's
- *   SCORER_ADDRESS). It writes tier changes, and ERC-8004 results once DES-831 is connected. Unset = the scorer is off.
+ *   SCORER_ADDRESS). It writes tier changes, and the same key writes ERC-8004 results (DES-831's writer reads it too).
+ *   Unset = the scorer is off.
  * - UNICHAIN_VAULT_FACTORY / HEDERA_VAULT_FACTORY and UNICHAIN_SEPOLIA_RPC_URL / HEDERA_RPC_URL: as for the executor.
  * - SCORER_UNICHAIN_MINUTES (default 8: four pool hours of the 30x replay) and SCORER_HEDERA_MINUTES (default 30): how
  *   long after a move it is scored, in wall-clock minutes.
  */
 import type { ChainKey, Hex } from "@familiar/shared";
-import { getAddress, http, isAddress, isHex } from "viem";
+import { getAddress, http, isAddress } from "viem";
 import { type LocalAccount, privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import type { BaseCurrency } from "../replayer/pool-math.ts";
@@ -49,12 +50,20 @@ export function loadScorerSettings(
   bases: Partial<Record<ChainKey, BaseCurrency>>,
   env: NodeJS.ProcessEnv = process.env,
 ): ScorerSettings {
-  const raw = env.SCORER_PRIVATE_KEY?.trim();
-  if (!raw) return { state: "off", reason: "SCORER_PRIVATE_KEY is not set" };
-  const key = raw.startsWith("0x") ? raw : `0x${raw}`;
-  // Never put the value in the message.
-  if (!isHex(key) || key.length !== 66) return { state: "off", reason: "SCORER_PRIVATE_KEY is not a 32-byte hex key" };
-  const account = privateKeyToAccount(key as Hex);
+  const key = env.SCORER_PRIVATE_KEY?.trim();
+  if (!key) return { state: "off", reason: "SCORER_PRIVATE_KEY is not set" };
+  // The same rule as the reputation writer's (erc8004/config.ts), so the two are on or off together. Never put the value
+  // in a message.
+  if (!/^0x[0-9a-fA-F]{64}$/.test(key)) {
+    return { state: "off", reason: "SCORER_PRIVATE_KEY must be 32 bytes of 0x-prefixed hex" };
+  }
+  let account: LocalAccount;
+  try {
+    account = privateKeyToAccount(key as Hex);
+  } catch {
+    // The library error may echo the key; say only what is wrong with it.
+    return { state: "off", reason: "SCORER_PRIVATE_KEY is not a valid secp256k1 private key" };
+  }
   const chains: Partial<Record<ChainKey, ScorerChainLink>> = {};
   const horizonMs: Partial<Record<ChainKey, number>> = {};
   const off: { chain: ChainKey; reason: string }[] = [];

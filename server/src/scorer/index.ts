@@ -9,7 +9,6 @@ import type { ExecutionLookup, IdentityLookup, MoveExecution } from "./scorer.ts
 export { type ScorerChainLink, TierMoved, ViemScorerChain } from "./chain.ts";
 export { loadScorerSettings, type ScorerSettings } from "./config.ts";
 export { DEMOTION_LOSS, ladderStep, PROMOTION_WINDOW, PROMOTION_WINS } from "./ladder.ts";
-export { type FeedbackReceipt, MemoryReputation, type ReputationWriter, type ScoreFeedback } from "./reputation-port.ts";
 export { handleScorerRoute, type ScorerView } from "./routes.ts";
 export * from "./scorer.ts";
 
@@ -44,14 +43,10 @@ export function executorExecutions(executor: ExecutorRecords): ExecutionLookup {
   };
 }
 
-/** The owner's agent wallet's ERC-8004 agent id on the chain, as the executor knows it (null until registered). */
+/** The owner's agent wallet's ERC-8004 agent id on the vault's chain, from the executor (never registers). */
 export function executorIdentity(
-  executor: { agentStatus(owner: Hex): Promise<{ chains: ({ chain: ChainKey; agentId?: string | null } | object)[] }> },
+  executor: { identityOf(chain: ChainKey, owner: Hex): Promise<string | null> },
   owner: (chain: ChainKey, vault: Hex) => Promise<Hex>,
 ): IdentityLookup {
-  return async (chain, vault) => {
-    const status = await executor.agentStatus(await owner(chain, vault));
-    const entry = status.chains.find((c) => "chain" in c && c.chain === chain);
-    return entry && "agentId" in entry ? (entry.agentId ?? null) : null;
-  };
+  return async (chain, vault) => executor.identityOf(chain, await owner(chain, vault));
 }

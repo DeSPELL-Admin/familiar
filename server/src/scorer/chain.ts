@@ -184,6 +184,7 @@ export class ViemScorerChain implements ScorerChain {
       ceiling: Number(ceiling) as Tier,
       source: SOURCES[Number(source)] ?? "owner",
       owner: owner as Hex,
+      block: blockNumber,
     };
   }
 
@@ -269,7 +270,7 @@ export class ViemScorerChain implements ScorerChain {
     const receipt = await client.waitForTransactionReceipt({ hash, timeout: this.#timeout });
     if (receipt.status !== "success") throw new Error(`${functionName}(${to}) reverted (${hash})`);
     // No event: the vault was already at `to` when the transaction ran, so nothing changed.
-    return tierChangeIn(receipt, vault) ?? { txHash: hash, from: to, to, source: "score" };
+    return tierChangeIn(receipt, vault) ?? { txHash: hash, from: to, to, source: "score", block: receipt.blockNumber };
   }
 
   async ownerTierTx(chain: ChainKey, vault: Hex, txHash: Hex): Promise<TierTx> {
@@ -284,7 +285,7 @@ export class ViemScorerChain implements ScorerChain {
     const owner = (await client.readContract({ address: vault, abi: SCORER_VAULT_ABI, functionName: "owner" })) as Hex;
     if (!isAddressEqual(tx.from, owner)) throw new Error(`transaction ${txHash} was not sent by the vault's owner`);
     const change = tierChangeIn(receipt, vault);
-    if (!change || change.source !== "owner") throw new Error(`transaction ${txHash} did not change the tier`);
+    if (change?.source !== "owner") throw new Error(`transaction ${txHash} did not change the tier`);
     return change;
   }
 
@@ -318,6 +319,7 @@ export function tierChangeIn(receipt: TransactionReceipt, vault: Hex): TierTx | 
     from: Number(first.args.from) as Tier,
     to: Number(last.args.to) as Tier,
     source: SOURCES[Number(last.args.source)] ?? "owner",
+    block: receipt.blockNumber,
   };
 }
 
