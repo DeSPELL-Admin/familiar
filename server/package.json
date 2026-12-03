@@ -10,6 +10,7 @@
     "test": "node --test \"src/**/*.test.ts\""
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.16.0",
     "@familiar/shared": "workspace:*",
     "viem": "2.58.8"
   },

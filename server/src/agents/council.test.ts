@@ -1,0 +1,371 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { AGENT_TOOLS, type Fact, type MeetingRecord, type SourcedNumber, TOOL_KINDS } from "@familiar/shared";
+import { Council } from "./council.ts";
+import { templateProblems } from "./facts.ts";
+import { callsBy, demoAnswer, demoModel } from "./fake.ts";
+import { type ModelRequest, ScriptedModel } from "./model.ts";
+import {
+  buildWorld,
+  cooldown,
+  NOW,
+  overLimit,
+  request,
+  type Scenario,
+  SECOND_VAULT,
+  smallGain,
+  spike,
+  stalePyth,
+  trendMove,
+  VAULT,
+  WIDTH,
+} from "./scenarios.ts";
+
+function council(s: Pick<Scenario, "world">, model = demoModel()) {
+  return { model, council: new Council({ ports: s.world.ports(), model, now: () => NOW }) };
+}
+
+function allSourced(record: MeetingRecord): SourcedNumber[] {
+  const n = record.decision.numbers;
+  const fromDecision = [n.inRangeRatio, n.feeMultiple, n.moveAmount, n.limit, n.scoreGain, n.threshold];
+  const fromCandidates = record.candidates.flatMap((c) => [
+    c.priceLower,
+    c.priceUpper,
+    c.inRangeRatio,
+    c.feeMultiple,
+    c.expectedFees,
+    c.expectedLvr,
+    c.moveCost,
+    c.score,
+    c.swapAmount,
+    c.gainOverHold,
+    c.threshold,
+  ]);
+  const fromStatements = record.statements.flatMap((s) => s.citations);
+  return [...fromDecision, ...fromCandidates, ...fromStatements].filter((x): x is SourcedNumber => x !== null);
+}
+
+test("Lumen proposes, Nyx objects, Kit emits one decision JSON (move, new range, reasons)", async () => {
+  const s = overLimit();
+  const { council: c } = council(s);
+  const record = await c.meet(s.request);
+  const d = record.decision;
+
+  assert.ok(record.analysis.proposed.length > 0, "Lumen proposes centers");
+  assert.ok(
+    record.candidates.some((x) => x.id !== "hold"),
+    "the proposals are scored",
+  );
+  assert.equal(record.nyx.verdict, "oppose", "Nyx objects");
+  assert.deepEqual(
+    record.statements.map((x) => x.agent),
+    ["lumen", "nyx", "kit"],
+  );
+  assert.equal(d.action, "move");
+  assert.ok(d.to && d.to.tickUpper - d.to.tickLower === WIDTH);
+  assert.ok(d.reasons.lumen && d.reasons.nyx && d.reasons.kit);
+  assert.deepEqual(JSON.parse(JSON.stringify(d)), d, "the decision is plain JSON");
+  assert.equal(s.world.logged.length, 1, "one decision written to the log");
+  assert.equal(s.world.logged[0]?.decision.meetingId, d.meetingId);
+});
+
+test("the same pool and snapshot is analysed once and shared by every vault on it", async () => {
+  const { world, poolId } = buildWorld();
+  world.addVault({
+    chain: "unichain-sepolia",
+    poolId,
+    address: SECOND_VAULT,
+    tier: 3,
+    center: 2950,
+    widthTicks: WIDTH,
+    valueUsd: 4000,
+  });
+  const { model, council: c } = council({ world });
+  const first = request(world, poolId);
+  const second = { ...first, vault: SECOND_VAULT };
+  const [a, b] = await Promise.all([c.meet(first), c.meet(second)]);
+  assert.equal(callsBy(model).lumen, 1, "Lumen's model ran once");
+  assert.equal(a.analysis.key, b.analysis.key);
+  assert.deepEqual([a.analysis.reused, b.analysis.reused], [false, true]);
+  const poolStateCalls = (r: MeetingRecord) => r.toolCalls.filter((t) => t.tool === "pool_state").map((t) => t.id);
+  assert.deepEqual(poolStateCalls(a), poolStateCalls(b), "both records point at the same pool_state call");
+  assert.equal(callsBy(model).nyx, 2, "risk and decision still run per vault");
+
+  // A new snapshot is a new analysis.
+  world.now += 60_000;
+  await c.meet(request(world, poolId));
+  assert.equal(callsBy(model).lumen, 2);
+});
+
+test("questions are answered by Kit alone; 'move now' opens a meeting", async () => {
+  const s = trendMove();
+  const { model, council: c } = council(s);
+  await c.meet(s.request);
+  const meetingsBefore = s.world.meetings.length;
+  const before = model.calls.length;
+
+  const context = { snapshot: s.request.snapshot, preset: s.request.preset, widthTicks: s.request.widthTicks };
+  const answer = await c.handleMessage({ chain: "unichain-sepolia", vault: VAULT, text: "왜 옮겼어?", context });
+  assert.equal(answer.kind, "question");
+  const asked = model.calls.slice(before);
+  assert.deepEqual(
+    asked.map((x) => x.agent),
+    ["kit"],
+    "only Kit's model is asked",
+  );
+  assert.ok(answer.kind === "question" && answer.toolCalls.every((t) => t.agent === "kit" && t.tool === "reply"));
+  assert.equal(s.world.meetings.length, meetingsBefore, "a question opens no meeting");
+  assert.match(s.world.replies.at(-1)?.text ?? "", /gained \$[\d.,]+ over holding/);
+
+  const act = await c.handleMessage({ chain: "unichain-sepolia", vault: VAULT, text: "지금 옮겨", context });
+  assert.equal(act.kind, "action");
+  assert.ok(act.kind === "action" && act.meeting.wake === "user-request" && act.meeting.userMessage === "지금 옮겨");
+  assert.equal(s.world.meetings.length, meetingsBefore + 1);
+  assert.ok(act.kind === "action" && act.meeting.toolCalls.some((t) => t.tool === "reply" && t.agent === "kit"));
+});
+
+test("tier changes in chat never open a meeting: lowering goes to the scorer, raising asks for a signature", async () => {
+  const s = trendMove(); // Tier 3
+  const { model, council: c } = council(s);
+  const context = { snapshot: s.request.snapshot, preset: s.request.preset, widthTicks: s.request.widthTicks };
+  const lower = await c.handleMessage({ chain: "unichain-sepolia", vault: VAULT, text: "단계 내려", context });
+  assert.equal(lower.kind, "lower-tier");
+  assert.deepEqual(
+    s.world.lowered.map((x) => x.toTier),
+    [2],
+  );
+  const raise = await c.handleMessage({ chain: "unichain-sepolia", vault: VAULT, text: "raise my tier", context });
+  assert.equal(raise.kind, "raise-tier");
+  assert.equal(raise.kind === "raise-tier" && raise.reply.text, "The vault is already at Tier 3.");
+  s.world.vault("unichain-sepolia", VAULT).tier = 1;
+  await c.handleMessage({ chain: "unichain-sepolia", vault: VAULT, text: "단계 올려", context });
+  assert.deepEqual(
+    s.world.signatures.map((x) => [x.kind, x.toTier]),
+    [["raise-tier", 2]],
+  );
+  assert.equal(model.calls.length, 0, "no model call and no meeting for tier changes");
+  assert.equal(s.world.meetings.length, 0);
+});
+
+test("the preset and the owner's width are taken in, and every move keeps that width", async () => {
+  const { world, poolId } = buildWorld({ dayChange: 0.045 }, { tier: 3, center: 2800 });
+  const { council: c } = council({ world });
+  const wider = 1200;
+  const record = await c.meet(request(world, poolId, { widthTicks: wider, preset: 2 }));
+  assert.equal(record.decision.preset, 2);
+  assert.equal(record.decision.tier, 3, "limits follow the tier the contract holds");
+  assert.equal(record.decision.widthTicks, wider);
+  for (const cand of record.candidates.filter((x) => x.id !== "hold")) {
+    assert.equal(cand.range.tickUpper - cand.range.tickLower, wider, cand.id);
+  }
+  assert.equal(record.decision.action, "move");
+  assert.equal((record.decision.to?.tickUpper ?? 0) - (record.decision.to?.tickLower ?? 0), wider);
+  await assert.rejects(c.meet(request(world, poolId, { widthTicks: 1000 })), /multiple of the tick spacing/);
+});
+
+test("every number in the decision comes from a recorded tool call, and the record names the tool", async () => {
+  for (const make of [trendMove, overLimit, spike, stalePyth, smallGain, cooldown]) {
+    const s = make();
+    const { council: c } = council(s);
+    const record = await c.meet(s.request);
+    const facts = new Map<string, Fact>(record.facts.map((f) => [f.id, f]));
+    const calls = new Map(record.toolCalls.map((t) => [t.id, t]));
+    const n = record.decision.numbers;
+    assert.ok(n.inRangeRatio && n.feeMultiple && n.scoreGain && n.threshold, s.name);
+    if (record.decision.action === "move") assert.ok(n.moveAmount && n.limit, s.name);
+    for (const num of allSourced(record)) {
+      const fact = facts.get(num.fact);
+      assert.ok(fact, `${s.name}: ${num.fact} is a recorded fact`);
+      assert.equal(fact.value, num.value);
+      assert.equal(fact.tool, num.tool);
+      const call = calls.get(fact.call);
+      assert.ok(
+        call?.ok && call.tool === fact.tool && call.facts.includes(fact.id),
+        `${s.name}: ${num.fact} has its call`,
+      );
+    }
+    assert.equal(n.inRangeRatio?.tool, "backtest_range");
+    assert.equal(n.feeMultiple?.tool, "backtest_range");
+    if (n.moveAmount) assert.equal(n.moveAmount.tool, "move_economics");
+    if (n.limit) assert.equal(n.limit.tool, "check_limits");
+    for (const statement of record.statements) {
+      assert.equal(statement.fallback, undefined, `${s.name}: ${statement.agent} used its own words`);
+      assert.deepEqual(
+        templateProblems(statement.template, (id) => facts.get(id)),
+        [],
+        `${s.name}: ${statement.agent}`,
+      );
+      for (const cited of statement.citations) assert.ok(statement.annotated.includes(`[${cited.tool}]`));
+    }
+    for (const t of record.toolCalls) {
+      assert.ok((AGENT_TOOLS[t.agent] as readonly string[]).includes(t.tool), `${t.agent} used ${t.tool}`);
+      if (TOOL_KINDS[t.tool] === "act") assert.equal(t.agent, "kit");
+    }
+  }
+});
+
+test("a statement with numbers the model wrote itself is rejected, retried once, then replaced", async () => {
+  const s = trendMove();
+  let lumenTries = 0;
+  const retried = new ScriptedModel((req: ModelRequest) => {
+    if (req.agent === "lumen" && lumenTries++ === 0)
+      return { read: "trend-up", proposed: ["spot"], statement: "Up 7% today." };
+    return demoAnswer(req);
+  });
+  const ok = await council(s, retried).council.meet(s.request);
+  assert.equal(lumenTries, 2);
+  assert.match(retried.calls[1]?.prompt ?? "", /rejected: numbers not taken from a fact: 7/);
+  assert.equal(ok.statements[0]?.fallback, undefined);
+
+  const s2 = trendMove();
+  const stubborn = new ScriptedModel((req: ModelRequest) =>
+    req.agent === "kit" ? { choice: "spot", statement: "Move: gain is $38.88." } : demoAnswer(req),
+  );
+  const replaced = await council(s2, stubborn).council.meet(s2.request);
+  const kit = replaced.statements[2];
+  assert.match(kit?.fallback ?? "", /numbers not taken from a fact/);
+  assert.equal(kit?.model, "code");
+  assert.doesNotMatch(kit?.template ?? "", /38\.88/);
+  assert.equal(callsBy(stubborn).kit, 2);
+});
+
+test("Kit cannot pick outside its options, and a model failure falls back to the formula", async () => {
+  const s = spike();
+  const rogue = new ScriptedModel((req: ModelRequest) =>
+    req.agent === "kit" ? { choice: "spot", statement: "Moving anyway." } : demoAnswer(req),
+  );
+  const record = await council(s, rogue).council.meet(s.request);
+  assert.equal(record.decision.action, "hold");
+  assert.match(record.kit.override ?? "", /not an option/);
+
+  const s2 = overLimit();
+  const down = new ScriptedModel(() => {
+    throw new Error("529 overloaded");
+  });
+  const fallback = await council(s2, down).council.meet(s2.request);
+  assert.equal(fallback.decision.action, "move", "the formula still decides");
+  assert.equal(fallback.decision.route, "signature");
+  assert.ok(fallback.statements.every((x) => x.fallback?.startsWith("model error: 529")));
+});
+
+test("Nyx simulates the exact move first; an out-of-limit revert is decoded onto the signature card as-is", async () => {
+  const s = overLimit();
+  const { council: c } = council(s);
+  const record = await c.meet(s.request);
+  const d = record.decision;
+  assert.equal(d.route, "signature");
+  const simulate = record.toolCalls.filter((t) => t.tool === "simulate_move");
+  assert.ok(simulate.length > 0 && simulate.every((t) => t.agent === "nyx"));
+  const kitActs = record.toolCalls.filter((t) => t.agent === "kit").map((t) => t.tool);
+  assert.ok(
+    record.toolCalls.findIndex((t) => t.tool === "simulate_move") <
+      record.toolCalls.findIndex((t) => t.agent === "kit"),
+  );
+  assert.deepEqual(kitActs, ["log_decision", "request_signature"]);
+  assert.deepEqual(s.world.simulated.at(-1), {
+    chain: "unichain-sepolia",
+    vault: VAULT,
+    from: s.world.vault("unichain-sepolia", VAULT).agent,
+    to: d.to,
+  });
+  assert.equal(d.revert?.error, "TierShareExceeded");
+  assert.equal(d.revert?.origin, "hook");
+  const card = s.world.signatures[0];
+  assert.equal(card?.reasons[0], d.revert?.reason, "the decoded reason is the card's first line, unchanged");
+  assert.match(
+    card?.reasons[0] ?? "",
+    /^Hook blocked the move \(beforeAddLiquidity\): The rebalancing swap is \d+\.\d\d% of the vault; this tier may move 10\.00% alone$/,
+  );
+  assert.equal(card?.revert?.data, d.revert?.data);
+  assert.equal(s.world.executed.length, 0);
+});
+
+test("an in-limit move is simulated, then executed", async () => {
+  const s = trendMove();
+  const record = await council(s).council.meet(s.request);
+  assert.equal(record.decision.route, "execute");
+  assert.equal(s.world.executed.length, 1);
+  assert.deepEqual(s.world.executed[0]?.intent.to, record.decision.to);
+  assert.deepEqual(
+    record.toolCalls.filter((t) => t.agent === "kit").map((t) => t.tool),
+    ["log_decision", "execute_move"],
+  );
+});
+
+test("a replayed swap far from the reference is blocked as possible manipulation", async () => {
+  const s = spike();
+  const record = await council(s).council.meet(s.request);
+  assert.equal(record.decision.action, "hold");
+  assert.equal(record.reference?.source, "mainnet-replay", "Unichain's reference is the replay source price");
+  const block = record.decision.blocks.find((g) => g.id === "reference-deviation");
+  assert.match(block?.reason ?? "", /^Pool price deviates 8\.0% from the reference \(3,000\.00\)/);
+  assert.equal(record.nyx.verdict, "oppose");
+  assert.deepEqual(record.kit.options, ["hold"]);
+  assert.equal(s.world.simulated.length + s.world.executed.length + s.world.signatures.length, 0);
+});
+
+test("Hedera with a Pyth price older than 60 s has no reference: no auto-execution, the move goes to the owner", async () => {
+  const s = stalePyth();
+  const record = await council(s).council.meet(s.request);
+  assert.equal(record.decision.action, "move");
+  assert.equal(record.decision.route, "signature");
+  const block = record.decision.blocks.find((g) => g.id === "reference-missing");
+  assert.match(block?.reason ?? "", /^The Pyth price is 95 s old \(limit 60 s\)/);
+  assert.equal(s.world.executed.length, 0);
+  assert.equal(s.world.signatures[0]?.reasons[0], block?.reason);
+
+  // A fresh Pyth price executes; the Unichain replay price is historic by design and never "stale".
+  const fresh = buildWorld(
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 20 } },
+    { tier: 3, center: 2870 },
+  );
+  const ok = await council(fresh).council.meet(request(fresh.world, fresh.poolId));
+  assert.equal(ok.decision.route, "execute");
+  const replay = buildWorld(
+    { dayChange: 0.045, reference: { price: 3000, ageSec: 3 * 86_400 } },
+    { tier: 3, center: 2870 },
+  );
+  const old = await council(replay).council.meet(request(replay.world, replay.poolId));
+  assert.equal(old.decision.route, "execute");
+});
+
+test("the record shows every candidate, hold included, with its score parts", async () => {
+  const s = trendMove();
+  const record = await council(s).council.meet(s.request);
+  const ids = record.candidates.map((x) => x.id);
+  assert.equal(ids[0], "hold");
+  assert.ok(ids.length >= 3);
+  for (const cand of record.candidates) {
+    const parts = cand.expectedFees.value - cand.expectedLvr.value - cand.moveCost.value;
+    assert.ok(Math.abs(parts - cand.score.value) < 1e-9, `${cand.id}: score = fees - LVR - move cost`);
+    assert.equal(cand.expectedFees.tool, "move_economics");
+  }
+  const hold = record.candidates[0];
+  assert.equal(hold?.moveCost.value, 0);
+  assert.equal(hold?.gainOverHold.value, 0);
+});
+
+test("a gain under the threshold holds even out of range, and so does a running cooldown", async () => {
+  const s = smallGain();
+  const record = await council(s).council.meet(s.request);
+  const price = s.request.snapshot.price;
+  const hold = record.candidates[0];
+  assert.ok(hold && price > hold.priceUpper.value, "the price is above the range");
+  assert.equal(record.decision.action, "hold");
+  assert.ok(record.decision.numbers.scoreGain && record.decision.numbers.threshold);
+  assert.ok(record.decision.numbers.scoreGain.value <= record.decision.numbers.threshold.value);
+  assert.ok(record.decision.blocks.some((g) => g.id === "economics"));
+
+  const c = cooldown();
+  const waiting = await council(c).council.meet(c.request);
+  assert.ok(
+    waiting.candidates.some((x) => x.id !== "hold" && x.gainOverHold.value > x.threshold.value),
+    "a move would pay",
+  );
+  assert.equal(waiting.decision.action, "hold");
+  assert.match(
+    waiting.decision.blocks.find((g) => g.id === "cooldown")?.reason ?? "",
+    /^The cooldown after the last move runs until/,
+  );
+  assert.equal(c.world.simulated.length, 0);
+});

@@ -1,0 +1,466 @@
+/**
+ * In-memory stand-ins for the council's ports, used by the tests and the demo until the collector, replayer, contracts,
+ * executor, HCS log and signature flow are wired in. The fake vault enforces the tier limits the way FamiliarLimits
+ * (DES-816) does and reverts through a v4 hook, so the simulation path decodes real revert bytes.
+ */
+import {
+  type AgentName,
+  type ChainKey,
+  type CouncilDecision,
+  type Fact,
+  type Hex,
+  type MeetingRecord,
+  type PoolSnapshot,
+  type SignatureRequestDraft,
+  type Tier,
+  tierPolicy,
+} from "@familiar/shared";
+import { encodeErrorResult, keccak256, toFunctionSelector, toHex } from "viem";
+import {
+  centeredRange,
+  positionAmounts,
+  priceToTick,
+  realizedVolatility,
+  rebalanceSwap,
+  slippageUsd,
+  tickToPrice,
+  valuePerLiquidity,
+} from "./math.ts";
+import { type ModelRequest, ScriptedModel } from "./model.ts";
+import type {
+  CouncilPorts,
+  HourlyBar,
+  MoveIntent,
+  PoolInfo,
+  ReferenceQuote,
+  ScoredResult,
+  SimulationResult,
+  VaultState,
+} from "./ports.ts";
+import { FAMILIAR_ERRORS, V4_ERRORS } from "./revert.ts";
+
+export const DEMO_POOL: PoolInfo = {
+  decimals0: 18,
+  decimals1: 6,
+  symbol0: "tWETH",
+  symbol1: "tUSDC",
+  feePips: 3000,
+  tickSpacing: 60,
+};
+
+/** Human liquidity -> raw v4 liquidity for an 18/6 pool. */
+const LIQUIDITY_SCALE = (info: PoolInfo) => 10 ** ((info.decimals0 + info.decimals1) / 2);
+
+export function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export interface HistoryOptions {
+  hours: number;
+  endPrice: number;
+  /** ISO time of the last bar. */
+  endTime: string;
+  hourlyVol: number;
+  /** Log drift per hour over the last `trendHours` hours. */
+  drift?: number;
+  trendHours?: number;
+  volumeUsd: number;
+  seed?: number;
+  /** Replaces the last hour's move (a spike), as a fraction. */
+  lastHourMove?: number;
+}
+
+/** Deterministic hourly bars ending at `endPrice`. */
+export function syntheticHistory(o: HistoryOptions): HourlyBar[] {
+  const rand = mulberry32(o.seed ?? 7);
+  const normal = () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+  const trendFrom = o.hours - (o.trendHours ?? 24);
+  const prices: number[] = [1];
+  for (let i = 1; i < o.hours; i++) {
+    const drift = i >= trendFrom ? (o.drift ?? 0) : 0;
+    prices.push((prices[i - 1] as number) * Math.exp(drift + o.hourlyVol * normal()));
+  }
+  if (o.lastHourMove !== undefined && prices.length >= 2) {
+    prices[prices.length - 1] = (prices.at(-2) as number) * (1 + o.lastHourMove);
+  }
+  const scale = o.endPrice / (prices.at(-1) as number);
+  const end = Date.parse(o.endTime);
+  return prices.map((p, i) => ({
+    t: new Date(end - (o.hours - 1 - i) * 3_600_000).toISOString(),
+    price: p * scale,
+    volumeUsd: o.volumeUsd * (0.7 + 0.6 * rand()),
+  }));
+}
+
+interface FakePool {
+  chain: ChainKey;
+  poolId: Hex;
+  info: PoolInfo;
+  price: number;
+  bars: HourlyBar[];
+  reference: ReferenceQuote | null;
+  /** Other LPs' active liquidity at the current price, human units. */
+  othersLiquidity: number;
+}
+
+interface FakeVault extends VaultState {
+  chain: ChainKey;
+  poolId: Hex;
+}
+
+export interface AddVault {
+  chain: ChainKey;
+  poolId: Hex;
+  address: Hex;
+  tier: Tier;
+  /** Center price of the current range. */
+  center: number;
+  widthTicks: number;
+  valueUsd: number;
+  lastMoveAt?: string | null;
+}
+
+const key = (chain: ChainKey, id: Hex) => `${chain}:${id.toLowerCase()}`;
+const HOOK: Hex = "0x0000000000000000000000000000000000000a80";
+const BEFORE_ADD = toFunctionSelector(
+  "beforeAddLiquidity(address,(address,address,uint24,int24,address),(int24,int24,int256,bytes32),bytes)",
+);
+
+/** Wrap a FamiliarLimits error the way the v4 PoolManager wraps a reverting hook. */
+export function hookRevert(errorName: string, args: readonly bigint[]): Hex {
+  const inner = encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName, args } as Parameters<typeof encodeErrorResult>[0]);
+  return encodeErrorResult({
+    abi: V4_ERRORS,
+    errorName: "WrappedError",
+    args: [HOOK, BEFORE_ADD, inner, encodeErrorResult({ abi: V4_ERRORS, errorName: "HookCallFailed" })],
+  });
+}
+
+/** One fake world: pools, vaults, a fake vault contract and recorders for Kit's side effects. */
+export class FakeWorld {
+  now: number;
+  gasUsd = 0.4;
+  /** Set to quote slippage as this multiple of the constant-liquidity estimate; null = no quoter. */
+  quoterFactor: number | null = null;
+  readonly pools = new Map<string, FakePool>();
+  readonly vaults = new Map<string, FakeVault>();
+  readonly scored = new Map<string, ScoredResult[]>();
+  readonly executed: { decision: CouncilDecision; intent: MoveIntent }[] = [];
+  readonly signatures: SignatureRequestDraft[] = [];
+  readonly logged: MeetingRecord[] = [];
+  readonly lowered: { vault: Hex; toTier: Tier; reason: string }[] = [];
+  readonly replies: { vault: Hex; text: string }[] = [];
+  readonly meetings: MeetingRecord[] = [];
+  readonly simulated: MoveIntent[] = [];
+
+  constructor(now: number) {
+    this.now = now;
+  }
+
+  addPool(pool: FakePool): void {
+    this.pools.set(key(pool.chain, pool.poolId), pool);
+  }
+
+  pool(chain: ChainKey, poolId: Hex): FakePool {
+    const pool = this.pools.get(key(chain, poolId));
+    if (!pool) throw new Error(`no pool ${poolId}`);
+    return pool;
+  }
+
+  vault(chain: ChainKey, address: Hex): FakeVault {
+    const vault = this.vaults.get(key(chain, address));
+    if (!vault) throw new Error(`no vault ${address}`);
+    return vault;
+  }
+
+  addVault(v: AddVault): FakeVault {
+    const pool = this.pool(v.chain, v.poolId);
+    const range = centeredRange(priceToTick(v.center, pool.info), v.widthTicks, pool.info.tickSpacing);
+    const perL = valuePerLiquidity(
+      pool.price,
+      tickToPrice(range.tickLower, pool.info),
+      tickToPrice(range.tickUpper, pool.info),
+    );
+    const L = v.valueUsd / perL;
+    const policy = tierPolicy(v.tier);
+    const vault: FakeVault = {
+      chain: v.chain,
+      poolId: v.poolId,
+      owner: "0x00000000000000000000000000000000000000a1",
+      agent: "0x00000000000000000000000000000000000000b2",
+      range,
+      liquidity: BigInt(Math.round(L * LIQUIDITY_SCALE(pool.info))).toString(),
+      tier: v.tier,
+      limits: {
+        shareBps: Math.round(policy.share * 10_000),
+        maxShift: policy.maxShift,
+        cooldownSec: policy.cooldownMin === null ? null : policy.cooldownMin * 60,
+      },
+      lastMoveAt: v.lastMoveAt ?? null,
+    };
+    this.vaults.set(key(v.chain, v.address), vault);
+    return vault;
+  }
+
+  /** The pool as the collector would snapshot it now. */
+  snapshot(chain: ChainKey, poolId: Hex, hash?: Hex): PoolSnapshot {
+    const pool = this.pool(chain, poolId);
+    const { info, price } = pool;
+    let ours = 0;
+    for (const v of this.vaults.values()) {
+      if (v.chain !== chain || v.poolId.toLowerCase() !== poolId.toLowerCase()) continue;
+      const Pa = tickToPrice(v.range.tickLower, info);
+      const Pb = tickToPrice(v.range.tickUpper, info);
+      if (price > Pa && price < Pb) ours += Number(BigInt(v.liquidity)) / LIQUIDITY_SCALE(info);
+    }
+    const prices = pool.bars.map((b) => b.price);
+    const day = pool.bars.slice(-24);
+    const usual = day.reduce((s, b) => s + b.volumeUsd, 0) / Math.max(1, day.length);
+    const rawPrice = price * 10 ** (info.decimals1 - info.decimals0);
+    const body = {
+      chain,
+      poolId,
+      blockNumber: 1_000_000,
+      observedAt: new Date(this.now).toISOString(),
+      sqrtPriceX96: BigInt(Math.round(Math.sqrt(rawPrice) * 2 ** 96)).toString(),
+      tick: Math.floor(priceToTick(price, info)),
+      liquidity: BigInt(Math.round((pool.othersLiquidity + ours) * LIQUIDITY_SCALE(info))).toString(),
+      price,
+      reference: pool.reference ?? {
+        source: chain === "hedera-testnet" ? ("pyth" as const) : ("mainnet-replay" as const),
+        price,
+        at: new Date(this.now).toISOString(),
+      },
+      volume1hRatio: usual > 0 ? (pool.bars.at(-1)?.volumeUsd ?? 0) / usual : 0,
+      volatility24h: realizedVolatility(prices.slice(-25)) * Math.sqrt(24),
+    };
+    return { ...body, hash: hash ?? keccak256(toHex(JSON.stringify(body))) };
+  }
+
+  /** The fake vault contract: FamiliarLimits checks in the library's order, reverting through the hook. */
+  simulate(intent: MoveIntent): SimulationResult {
+    this.simulated.push(intent);
+    const v = this.vault(intent.chain, intent.vault);
+    const pool = this.pool(v.chain, v.poolId);
+    const { info, price } = pool;
+    const oldWidth = v.range.tickUpper - v.range.tickLower;
+    const newWidth = intent.to.tickUpper - intent.to.tickLower;
+    if (v.tier === 0) return { ok: false, data: hookRevert("SignatureRequired", []) };
+    if (v.lastMoveAt && v.limits.cooldownSec !== null) {
+      const readyAt = Math.floor(Date.parse(v.lastMoveAt) / 1000) + v.limits.cooldownSec;
+      if (this.now / 1000 < readyAt) return { ok: false, data: hookRevert("CooldownActive", [BigInt(readyAt)]) };
+    }
+    if (newWidth < oldWidth)
+      return { ok: false, data: hookRevert("RangeNarrowed", [BigInt(newWidth), BigInt(oldWidth)]) };
+    const shift = Math.max(
+      Math.abs(intent.to.tickLower - v.range.tickLower),
+      Math.abs(intent.to.tickUpper - v.range.tickUpper),
+    );
+    if (v.limits.maxShift !== null && shift > v.limits.maxShift * oldWidth) {
+      return {
+        ok: false,
+        data: hookRevert("MoveWidthExceeded", [BigInt(shift), BigInt(v.limits.maxShift * oldWidth)]),
+      };
+    }
+    const L = Number(BigInt(v.liquidity)) / LIQUIDITY_SCALE(info);
+    const Pa = tickToPrice(v.range.tickLower, info);
+    const Pb = tickToPrice(v.range.tickUpper, info);
+    const holdings = positionAmounts(L, price, Pa, Pb);
+    const value = holdings.amount0 * price + holdings.amount1;
+    const swap = rebalanceSwap(
+      holdings,
+      price,
+      tickToPrice(intent.to.tickLower, info),
+      tickToPrice(intent.to.tickUpper, info),
+    );
+    const shareBps = Math.ceil((swap.amountUsd / value) * 10_000 - 1e-9);
+    if (shareBps > v.limits.shareBps) {
+      return { ok: false, data: hookRevert("TierShareExceeded", [BigInt(shareBps), BigInt(v.limits.shareBps)]) };
+    }
+    return { ok: true, gasUsed: 412_000 };
+  }
+
+  ports(): CouncilPorts {
+    return {
+      pools: {
+        info: async (chain, poolId) => this.pool(chain, poolId).info,
+        hourly: async (chain, poolId, hours) => this.pool(chain, poolId).bars.slice(-hours),
+      },
+      vaults: {
+        read: async (chain, vault) => {
+          const { chain: _c, poolId: _p, ...state } = this.vault(chain, vault);
+          return structuredClone(state);
+        },
+      },
+      reference: { read: async (chain, poolId) => this.pool(chain, poolId).reference },
+      simulator: { simulate: async (intent) => this.simulate(intent) },
+      quoter:
+        this.quoterFactor === null
+          ? null
+          : {
+              slippageUsd: async (chain, poolId, swap, price) =>
+                slippageUsd(swap, price, this.pool(chain, poolId).othersLiquidity) * (this.quoterFactor ?? 1),
+            },
+      costs: { moveGasUsd: async () => this.gasUsd },
+      record: { recent: async (chain, vault, count) => (this.scored.get(key(chain, vault)) ?? []).slice(-count) },
+      act: {
+        execute: async (decision, intent) => {
+          this.executed.push({ decision, intent });
+          return { txHash: keccak256(toHex(`tx:${decision.meetingId}`)) };
+        },
+        requestSignature: async (draft) => {
+          this.signatures.push(draft);
+          return { requestId: `sig-${this.signatures.length}` };
+        },
+        logDecision: async (record) => {
+          this.logged.push(record);
+          return { ref: `0.0.5001@${this.logged.length}` };
+        },
+        lowerTier: async (_chain, vault, toTier, reason) => {
+          this.lowered.push({ vault, toTier, reason });
+        },
+        reply: async (_chain, vault, text) => {
+          this.replies.push({ vault, text });
+        },
+      },
+      meetings: {
+        latest: async (chain, vault) =>
+          this.meetings.findLast((m) => m.chain === chain && m.vault.toLowerCase() === vault.toLowerCase()) ?? null,
+        save: async (record) => {
+          this.meetings.push(record);
+        },
+      },
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A scripted model for the demo and tests: plausible statements that cite facts by id, chosen from the facts' labels.
+
+const byLabel = (facts: readonly Fact[], label: string) => facts.find((f) => f.label === label);
+const ref = (fact: Fact | undefined) => (fact ? `{${fact.id}}` : "");
+
+function failedGates(prompt: string): { id: string; candidate: string | null }[] {
+  return [...prompt.matchAll(/^FAILED ([a-z-]+)(?: \(([a-z]+)\))?:/gm)].map((m) => ({
+    id: m[1] as string,
+    candidate: m[2] ?? null,
+  }));
+}
+
+export function demoAnswer(request: ModelRequest): unknown {
+  const { facts, prompt } = request;
+  const f = (label: string) => byLabel(facts, label);
+  switch (request.task) {
+    case "analysis": {
+      const change = f("24h price change");
+      const lastHour = f("last-hour price move");
+      const hourly = f("hourly volatility");
+      const spike = lastHour && hourly && Math.abs(lastHour.value) > 3 * hourly.value;
+      if (spike) {
+        return {
+          read: "spike",
+          proposed: ["twap", "reference"],
+          statement: `The price jumped ${ref(lastHour)} in the last hour against hourly volatility of ${ref(hourly)}. I would not chase it: scoring ranges centered on the TWAP ${ref(f("24h TWAP"))} and the reference ${ref(f("reference price in the snapshot"))}.`,
+        };
+      }
+      const daily = f("daily volatility");
+      const trending = change && daily && Math.abs(change.value) > daily.value;
+      return {
+        read: trending ? (change.value > 0 ? "trend-up" : "trend-down") : "range-bound",
+        proposed: ["spot", "twap", "reference"],
+        statement: `The price moved ${ref(change)} over the last day against daily volatility of ${ref(daily)}, and trades at ${ref(f("pool price"))}. I propose re-centering on spot, the TWAP ${ref(f("24h TWAP"))} or the reference.`,
+      };
+    }
+    case "risk": {
+      const failed = failedGates(prompt);
+      const has = (id: string) => failed.find((g) => g.id === id);
+      const worthIt = [...prompt.matchAll(/^passed economics \(([a-z]+)\)/gm)].map((m) => m[1] as string);
+      if (has("reference-deviation")) {
+        return {
+          verdict: "oppose",
+          statement: `The pool sits ${ref(f("pool price vs reference"))} away from the reference; that looks like a pushed price, not a market move. Hold.`,
+        };
+      }
+      if (has("reference-missing")) {
+        return {
+          verdict: "oppose",
+          statement: `The Pyth price is ${ref(f("Pyth price age"))} old, so we have no fresh reference. The owner should sign any move.`,
+        };
+      }
+      if (has("cooldown")) {
+        return {
+          verdict: "oppose",
+          statement: `The last move was too recent; the cooldown has ${ref(f("cooldown left"))} left.`,
+        };
+      }
+      const blocked =
+        failed.find((g) => g.id === "simulation") ??
+        failed.find((g) => g.id === "limits" && g.candidate !== null && worthIt.includes(g.candidate));
+      if (blocked?.candidate) {
+        const tierLimit = facts.find((x) => / share limit$/.test(x.label));
+        return {
+          verdict: "oppose",
+          statement: `Moving to ${blocked.candidate} swaps ${ref(f(`${blocked.candidate}: swap share of the vault`))} of the vault, over the ${ref(tierLimit)} this tier may move alone, and the simulation reverted. The owner has to sign it.`,
+        };
+      }
+      if (worthIt.length === 0) {
+        const gains = facts.filter((x) => x.label.endsWith(": gain over hold") && !x.label.startsWith("hold"));
+        const best = gains.sort((a, b) => b.value - a.value)[0];
+        const id = best?.label.split(":")[0] ?? "spot";
+        return {
+          verdict: "oppose",
+          statement: `The best move gains only ${ref(best)} against a ${ref(f(`${id}: move threshold`))} threshold. Being out of range alone is no reason to pay for a swap.`,
+        };
+      }
+      const pick = worthIt[0] as string;
+      return {
+        verdict: "pass",
+        statement: `Moving to ${pick} costs ${ref(f(`${pick}: move cost`))}; if the ${ref(f("24h price change"))} run reverses we pay to re-center again, but the gain clears the bar and the simulation went through.`,
+      };
+    }
+    case "decision": {
+      const choice = request.options?.[0] ?? "hold";
+      if (choice === "hold") {
+        return { choice, statement: "Holding the range: the checks above rule out a move this time." };
+      }
+      const signing = failedGates(prompt).some(
+        (g) =>
+          (g.id === "limits" || g.id === "simulation" || g.id === "reference-missing") &&
+          (g.candidate === choice || g.candidate === null),
+      );
+      return {
+        choice,
+        statement: signing
+          ? `Re-centering on ${choice} gains ${ref(f(`${choice}: gain over hold`))} over holding, well above the ${ref(f(`${choice}: move threshold`))} threshold, but it is outside what the agents may do alone, so I am asking you to sign.`
+          : `Re-centering on ${choice}: it gains ${ref(f(`${choice}: gain over hold`))} over holding against a ${ref(f(`${choice}: move threshold`))} threshold, with ${ref(f(`${choice}: in-range ratio`))} expected time in range.`,
+      };
+    }
+    case "answer": {
+      const gain = facts.find((x) => x.label.endsWith(": gain over hold") && !x.label.startsWith("hold"));
+      const threshold = gain ? f(gain.label.replace("gain over hold", "move threshold")) : undefined;
+      return {
+        reply: gain
+          ? `In the last meeting the best move gained ${ref(gain)} over holding, against a ${ref(threshold)} threshold.`
+          : `The last meeting found the pool at ${ref(f("pool price"))} and held.`,
+      };
+    }
+  }
+}
+
+export function demoModel(): ScriptedModel {
+  return new ScriptedModel(demoAnswer);
+}
+
+/** Model calls per agent, for tests. */
+export function callsBy(model: ScriptedModel): Record<AgentName, number> {
+  const counts: Record<AgentName, number> = { lumen: 0, nyx: 0, kit: 0 };
+  for (const call of model.calls) counts[call.agent]++;
+  return counts;
+}

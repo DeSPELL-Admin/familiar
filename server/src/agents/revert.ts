@@ -1,0 +1,166 @@
+/**
+ * Turns `eth_call` revert data into a plain-English reason for the signature card.
+ *
+ * Uniswap v4 wraps a reverting hook as `WrappedError(address target, bytes4 selector, bytes reason, bytes details)`
+ * (v4-core CustomRevert.sol): `target` is the hook, `selector` the hook function, `reason` our hook's own error and
+ * `details` `HookCallFailed()`. Our limit errors come from the FamiliarLimits library (DES-816), used by both the hook
+ * and the vault, which checks in this order: SignatureRequired -> CooldownActive -> RangeNarrowed -> MoveWidthExceeded
+ * -> TierShareExceeded.
+ */
+import type { DecodedRevert, Hex } from "@familiar/shared";
+import { type Abi, decodeErrorResult, parseAbi, size, slice, toFunctionSelector } from "viem";
+
+export const FAMILIAR_ERRORS = parseAbi([
+  "error SignatureRequired()",
+  "error CooldownActive(uint64 readyAt)",
+  "error RangeNarrowed(int24 widthTicks, int24 minWidthTicks)",
+  "error MoveWidthExceeded(int24 shiftTicks, int24 limitTicks)",
+  "error TierShareExceeded(uint256 shareBps, uint256 limitBps)",
+  "error SignatureExpired(uint256 deadline)",
+]);
+
+export const V4_ERRORS = parseAbi([
+  "error WrappedError(address target, bytes4 selector, bytes reason, bytes details)",
+  "error HookCallFailed()",
+  "error PriceLimitAlreadyExceeded(uint160 sqrtPriceCurrentX96, uint160 sqrtPriceLimitX96)",
+  "error TicksMisordered(int24 tickLower, int24 tickUpper)",
+  "error TickMisaligned(int24 tick, int24 tickSpacing)",
+  "error TickLowerOutOfBounds(int24 tickLower)",
+  "error TickUpperOutOfBounds(int24 tickUpper)",
+  "error PoolNotInitialized()",
+  "error CurrencyNotSettled()",
+  "error ManagerLocked()",
+  "error MaximumAmountExceeded(uint128 maximumAmount, uint128 amountRequested)",
+  "error MinimumAmountInsufficient(uint128 minimumAmount, uint128 amountReceived)",
+]);
+
+const POOL_KEY = "(address,address,uint24,int24,address)";
+const MODIFY_PARAMS = "(int24,int24,int256,bytes32)";
+const HOOK_FUNCTIONS: Record<string, string> = {
+  [toFunctionSelector(`beforeAddLiquidity(address,${POOL_KEY},${MODIFY_PARAMS},bytes)`)]: "beforeAddLiquidity",
+  [toFunctionSelector(`beforeRemoveLiquidity(address,${POOL_KEY},${MODIFY_PARAMS},bytes)`)]: "beforeRemoveLiquidity",
+};
+
+const DEFAULT_ABI: Abi = [...FAMILIAR_ERRORS, ...V4_ERRORS];
+
+const pct = (bps: bigint) => `${(Number(bps) / 100).toFixed(2)}%`;
+const utc = (seconds: bigint) => `${new Date(Number(seconds) * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC`;
+
+/**
+ * Plain-English sentence for one error. `check_limits` uses it too, so the server's own limit check and the chain's
+ * revert read the same.
+ */
+export function explainError(name: string, args: readonly unknown[]): string {
+  const a = args as readonly bigint[];
+  switch (name) {
+    case "SignatureRequired":
+      return "At Tier 0 every move needs the owner's signature";
+    case "CooldownActive":
+      return `The cooldown after the last move runs until ${utc(a[0] as bigint)}`;
+    case "RangeNarrowed":
+      return `The new range is ${a[0]} ticks wide, narrower than ${a[1]}; only the owner can narrow the range`;
+    case "MoveWidthExceeded":
+      return `The range would shift ${a[0]} ticks; this tier allows ${a[1]} ticks per move`;
+    case "TierShareExceeded":
+      return `The rebalancing swap is ${pct(a[0] as bigint)} of the vault; this tier may move ${pct(a[1] as bigint)} alone`;
+    case "SignatureExpired":
+      return `The owner's signature expired at ${utc(a[0] as bigint)}`;
+    case "PriceLimitAlreadyExceeded":
+      return "The pool price is already past the swap's price limit";
+    case "MaximumAmountExceeded":
+      return `Slippage limit hit: the swap needs ${a[1]} but may spend at most ${a[0]}`;
+    case "MinimumAmountInsufficient":
+      return `Slippage limit hit: the swap returns ${a[1]} but needs at least ${a[0]}`;
+    case "TicksMisordered":
+      return `Invalid range: lower tick ${a[0]} is not below upper tick ${a[1]}`;
+    case "TickMisaligned":
+      return `Invalid range: tick ${a[0]} is not on the tick spacing ${a[1]}`;
+    case "Error":
+      return String(args[0]);
+    case "Panic":
+      return `Contract panic (code ${a[0]})`;
+    default:
+      return `The contract reverted with ${name}`;
+  }
+}
+
+const ORIGIN_PREFIX: Record<DecodedRevert["origin"], string> = {
+  hook: "Hook blocked the move",
+  vault: "Vault blocked the move",
+  "pool-manager": "Pool manager rejected the move",
+  unknown: "The move reverted",
+};
+
+const FAMILIAR_NAMES = new Set<string>(FAMILIAR_ERRORS.map((e) => e.name));
+
+/**
+ * Decode revert data from simulating a move. `abi` defaults to our limit errors plus the v4 errors above; pass the
+ * compiled FamiliarVault / FamiliarHook ABIs once deployed to pick up any error added there.
+ */
+export function decodeRevert(data: Hex, abi: Abi = DEFAULT_ABI): DecodedRevert {
+  let current = data;
+  let hookFunction: string | null = null;
+  let wrapped = false;
+  for (let depth = 0; depth < 4; depth++) {
+    let decoded: { errorName: string; args: readonly unknown[] | undefined };
+    try {
+      decoded = decodeErrorResult({ abi, data: current });
+    } catch {
+      const selector = size(current) >= 4 ? slice(current, 0, 4) : current;
+      const origin = wrapped ? "hook" : "unknown";
+      return {
+        error: "Unknown",
+        args: { selector },
+        origin,
+        reason: `${ORIGIN_PREFIX[origin]}: unknown error ${selector}`,
+        data,
+      };
+    }
+    const args = decoded.args ?? [];
+    if (decoded.errorName === "WrappedError") {
+      wrapped = true;
+      hookFunction = HOOK_FUNCTIONS[String(args[1])] ?? hookFunction;
+      current = args[2] as Hex;
+      continue;
+    }
+    const origin: DecodedRevert["origin"] = wrapped
+      ? "hook"
+      : FAMILIAR_NAMES.has(decoded.errorName)
+        ? "vault"
+        : decoded.errorName === "Error" || decoded.errorName === "Panic"
+          ? "unknown"
+          : "pool-manager";
+    const named: Record<string, string> = {};
+    const item = abi.find((x) => x.type === "error" && x.name === decoded.errorName);
+    const inputs = item && item.type === "error" ? item.inputs : [];
+    args.forEach((value, i) => {
+      named[inputs[i]?.name || `arg${i}`] = String(value);
+    });
+    const where = origin === "hook" && hookFunction ? ` (${hookFunction})` : "";
+    return {
+      error: decoded.errorName,
+      args: named,
+      origin,
+      reason: `${ORIGIN_PREFIX[origin]}${where}: ${explainError(decoded.errorName, args)}`,
+      data,
+    };
+  }
+  return { error: "Unknown", args: {}, origin: "unknown", reason: `${ORIGIN_PREFIX.unknown}: nested too deep`, data };
+}
+
+/** Finds revert data inside a viem (or JSON-RPC) error thrown by eth_call. */
+export function revertDataFromError(error: unknown): Hex | null {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const data = (current as { data?: unknown }).data;
+    if (typeof data === "string" && data.startsWith("0x")) return data as Hex;
+    if (data && typeof data === "object") {
+      const inner = (data as { data?: unknown }).data;
+      if (typeof inner === "string" && inner.startsWith("0x")) return inner as Hex;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}

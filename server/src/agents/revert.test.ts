@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createPublicClient, custom, encodeErrorResult, parseAbi, toFunctionSelector } from "viem";
+import { decodeRevert, FAMILIAR_ERRORS, revertDataFromError, V4_ERRORS } from "./revert.ts";
+
+const HOOK = "0x00000000000000000000000000000000000a0a00";
+const beforeAdd = toFunctionSelector(
+  "beforeAddLiquidity(address,(address,address,uint24,int24,address),(int24,int24,int256,bytes32),bytes)",
+);
+
+function wrapped(inner: `0x${string}`) {
+  return encodeErrorResult({
+    abi: V4_ERRORS,
+    errorName: "WrappedError",
+    args: [HOOK, beforeAdd, inner, encodeErrorResult({ abi: V4_ERRORS, errorName: "HookCallFailed" })],
+  });
+}
+
+test("a hook's tier-share error inside v4 WrappedError becomes a plain reason", () => {
+  const inner = encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "TierShareExceeded", args: [3120n, 1000n] });
+  const decoded = decodeRevert(wrapped(inner));
+  assert.equal(decoded.error, "TierShareExceeded");
+  assert.equal(decoded.origin, "hook");
+  assert.deepEqual(decoded.args, { shareBps: "3120", limitBps: "1000" });
+  assert.equal(
+    decoded.reason,
+    "Hook blocked the move (beforeAddLiquidity): The rebalancing swap is 31.20% of the vault; this tier may move 10.00% alone",
+  );
+});
+
+test("vault errors decode without the wrapper", () => {
+  const cooldown = encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "CooldownActive", args: [1796000000n] });
+  const decoded = decodeRevert(cooldown);
+  assert.equal(decoded.origin, "vault");
+  assert.match(decoded.reason, /^Vault blocked the move: The cooldown after the last move runs until \d{4}-/);
+  const width = encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "MoveWidthExceeded", args: [1200, 960] });
+  assert.equal(
+    decodeRevert(width).reason,
+    "Vault blocked the move: The range would shift 1200 ticks; this tier allows 960 ticks per move",
+  );
+  assert.equal(
+    decodeRevert(encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "SignatureRequired" })).reason,
+    "Vault blocked the move: At Tier 0 every move needs the owner's signature",
+  );
+});
+
+test("Error(string) and unknown selectors still give a reason", () => {
+  const revert = encodeErrorResult({ abi: parseAbi(["error Error(string)"]), errorName: "Error", args: ["paused"] });
+  assert.equal(decodeRevert(revert).reason, "The move reverted: paused");
+  const unknown = decodeRevert(wrapped("0xdeadbeef"));
+  assert.equal(unknown.origin, "hook");
+  assert.equal(unknown.reason, "Hook blocked the move: unknown error 0xdeadbeef");
+});
+
+test("revert data is found inside a viem eth_call error", async () => {
+  const inner = encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "TierShareExceeded", args: [3120n, 1000n] });
+  const data = wrapped(inner);
+  const client = createPublicClient({
+    transport: custom({
+      async request({ method }) {
+        if (method === "eth_call") {
+          throw Object.assign(new Error("execution reverted"), { code: 3, data });
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    }),
+  });
+  const error = await client.call({ to: "0x0000000000000000000000000000000000000001", data: "0x" }).then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(error, "eth_call should throw");
+  assert.equal(revertDataFromError(error), data);
+});
