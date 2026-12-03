@@ -24,6 +24,7 @@ import {
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "../executor/vault.ts";
 import type { BaseCurrency } from "../replayer/pool-math.ts";
 import { erc20Abi } from "../replayer/v4.ts";
+import { uncollectedFees } from "./fees.ts";
 import type {
   MoveFacts,
   OwnerTransaction,
@@ -189,7 +190,15 @@ export class ViemScorerChain implements ScorerChain {
   }
 
   async position(chain: ChainKey, vault: Hex): Promise<VaultPosition> {
-    return positionOf(await this.#read(chain, vault));
+    return this.#withFees(chain, await this.#read(chain, vault));
+  }
+
+  /** The position with the fees it earned and has not collected, counted as tokens the vault holds (fees.ts). */
+  async #withFees(chain: ChainKey, v: VaultSnapshot): Promise<VaultPosition> {
+    const p = positionOf(v);
+    if (!v.hasRange || v.liquidity === 0n) return p;
+    const fees = await uncollectedFees(this.client(chain), v.pool.manager, v.pool.id, v.vault, v.range, v.blockNumber);
+    return { ...p, idle0: p.idle0 + fees.amount0, idle1: p.idle1 + fees.amount1 };
   }
 
   async moveFacts(chain: ChainKey, vault: Hex, txHash: Hex): Promise<MoveFacts> {
@@ -210,7 +219,8 @@ export class ViemScorerChain implements ScorerChain {
       from: { tickLower: Number(a.fromLower), tickUpper: Number(a.fromUpper) },
       to: { tickLower: Number(a.toLower), tickUpper: Number(a.toUpper) },
       valueBefore: a.vaultValue,
-      before: positionOf(before),
+      // The move collected the old position's fees; holding would have kept them.
+      before: await this.#withFees(chain, before),
       after: positionOf(after),
     };
   }

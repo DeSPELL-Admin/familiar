@@ -383,7 +383,8 @@ export class ChainCollector {
       return { status: "wait", reason: `${this.chain} swaps read up to ${new Date(this.#readThrough).toISOString()}` };
     }
     const span = pool.history.between(this.poolTime(from), this.poolTime(to));
-    if (!span) return { status: "missing", reason: `${this.chain} swap history starts after ${new Date(from).toISOString()}` };
+    if (!span)
+      return { status: "missing", reason: `${this.chain} swap history starts after ${new Date(from).toISOString()}` };
     const scale = this.#o.timeScale;
     return {
       status: "ok",

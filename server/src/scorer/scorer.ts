@@ -65,6 +65,7 @@ export interface TierState {
 export interface VaultPosition {
   range: TickRange;
   liquidity: bigint;
+  /** Tokens outside the position, including the fees it earned and has not collected (a move collects them). */
   idle0: bigint;
   idle1: bigint;
   sqrtPriceX96: bigint;

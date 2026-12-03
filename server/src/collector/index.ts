@@ -216,7 +216,8 @@ export function replayerReference(replayer: {
 const RPC_LOG_RANGE = 1000;
 
 /** eth_getLogs with raw topic filters (viem's getLogs only takes event ABIs). */
-function logClient(client: ReturnType<typeof createPublicClient>): LogClient {
+/** A viem client as the log feed's client (`eth_getLogs` with the topics as given). */
+export function logClient(client: ReturnType<typeof createPublicClient>): LogClient {
   return {
     getBlockNumber: () => client.getBlockNumber(),
     getBlock: ({ blockNumber }) => client.getBlock({ blockNumber }),

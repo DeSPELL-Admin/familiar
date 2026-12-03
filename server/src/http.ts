@@ -113,7 +113,16 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
     ) {
       return;
     }
-    if (handleScorerRoute(deps.scorer ?? null, deps.scorerOff ?? "the scorer is not running", req, res, path ?? "/", query)) {
+    if (
+      handleScorerRoute(
+        deps.scorer ?? null,
+        deps.scorerOff ?? "the scorer is not running",
+        req,
+        res,
+        path ?? "/",
+        query,
+      )
+    ) {
       return;
     }
     sendJson(res, 404, { error: "not_found" });
