@@ -546,7 +546,7 @@ export function trackRecord(
 }
 
 export interface LimitFailure {
-  error: "SignatureRequired" | "CooldownActive" | "RangeNarrowed" | "MoveWidthExceeded" | "TierShareExceeded";
+  error: "SignatureRequired" | "CooldownActive" | "WidthChanged" | "MoveWidthExceeded" | "TierShareExceeded";
   args: string[];
   reason: string;
 }
@@ -561,14 +561,14 @@ export interface LimitCheck {
   shiftLimit: Fact | null;
   /** Unix ms the cooldown ends, or null when no cooldown applies. */
   readyAt: number | null;
-  /** The tier limits (signature, narrowing, shift, share). Cooldown is the separate `cooldown` gate. */
+  /** The tier limits (signature, width, shift, share). Cooldown is the separate `cooldown` gate. */
   gate: Gate;
   cooldown: Gate;
 }
 
 /**
  * The same checks as the FamiliarLimits library (DES-816), in its order: SignatureRequired -> CooldownActive ->
- * RangeNarrowed -> MoveWidthExceeded -> TierShareExceeded. The share is rounded up to a basis point like the contract.
+ * WidthChanged -> MoveWidthExceeded -> TierShareExceeded. The share is rounded up to a basis point like the contract.
  * The chain stays the authority: `simulate_move` runs the real transaction.
  */
 export function checkLimits(
@@ -605,7 +605,7 @@ export function checkLimits(
     if (vault.tier === 0) fail("SignatureRequired", []);
     const cooling = readyAt !== null && now < readyAt;
     if (cooling) fail("CooldownActive", [BigInt(Math.ceil(readyAt / 1000))]);
-    if (newWidth < oldWidth) fail("RangeNarrowed", [BigInt(newWidth), BigInt(oldWidth)]);
+    if (newWidth !== oldWidth) fail("WidthChanged", [BigInt(newWidth), BigInt(oldWidth)]);
     if (shiftLimitTicks !== null && shiftTicks > shiftLimitTicks) {
       fail("MoveWidthExceeded", [BigInt(shiftTicks), BigInt(shiftLimitTicks)]);
     }

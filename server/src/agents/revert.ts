@@ -4,7 +4,7 @@
  * Uniswap v4 wraps a reverting hook as `WrappedError(address target, bytes4 selector, bytes reason, bytes details)`
  * (v4-core CustomRevert.sol): `target` is the hook, `selector` the hook function, `reason` our hook's own error and
  * `details` `HookCallFailed()`. Our limit errors come from the FamiliarLimits library (DES-816), used by both the hook
- * and the vault, which checks in this order: SignatureRequired -> CooldownActive -> RangeNarrowed -> MoveWidthExceeded
+ * and the vault, which checks in this order: SignatureRequired -> CooldownActive -> WidthChanged -> MoveWidthExceeded
  * -> TierShareExceeded.
  */
 import type { DecodedRevert, Hex } from "@familiar/shared";
@@ -13,10 +13,11 @@ import { type Abi, decodeErrorResult, parseAbi, size, slice, toFunctionSelector 
 export const FAMILIAR_ERRORS = parseAbi([
   "error SignatureRequired()",
   "error CooldownActive(uint64 readyAt)",
-  "error RangeNarrowed(int24 widthTicks, int24 minWidthTicks)",
+  "error WidthChanged(int24 widthTicks, int24 expectedTicks)",
   "error MoveWidthExceeded(int24 shiftTicks, int24 limitTicks)",
   "error TierShareExceeded(uint256 shareBps, uint256 limitBps)",
   "error SignatureExpired(uint256 deadline)",
+  "error PriceOutsideWindow(uint160 sqrtPriceX96, uint160 minSqrtPriceX96, uint160 maxSqrtPriceX96)",
 ]);
 
 export const V4_ERRORS = parseAbi([
@@ -44,6 +45,8 @@ const HOOK_FUNCTIONS: Record<string, string> = {
 const DEFAULT_ABI: Abi = [...FAMILIAR_ERRORS, ...V4_ERRORS];
 
 const pct = (bps: bigint) => `${(Number(bps) / 100).toFixed(2)}%`;
+/** Latest time a Date can print (year 9999). The vault reports "never" as uint64 max (readyAt at Tier 0). */
+const LAST_PRINTABLE = 253_402_300_799n;
 const utc = (seconds: bigint) => `${new Date(Number(seconds) * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC`;
 
 /**
@@ -56,15 +59,21 @@ export function explainError(name: string, args: readonly unknown[]): string {
     case "SignatureRequired":
       return "At Tier 0 every move needs the owner's signature";
     case "CooldownActive":
-      return `The cooldown after the last move runs until ${utc(a[0] as bigint)}`;
-    case "RangeNarrowed":
-      return `The new range is ${a[0]} ticks wide, narrower than ${a[1]}; only the owner can narrow the range`;
+      return (a[0] as bigint) > LAST_PRINTABLE
+        ? "At this tier the agents never move the vault alone"
+        : `The cooldown after the last move runs until ${utc(a[0] as bigint)}`;
+    case "WidthChanged":
+      return `The new range is ${a[0]} ticks wide but must stay ${a[1]}; the agents keep the owner's width`;
+    case "PriceOutsideWindow":
+      return "The pool price left the move's price window before it was sent";
     case "MoveWidthExceeded":
       return `The range would shift ${a[0]} ticks; this tier allows ${a[1]} ticks per move`;
     case "TierShareExceeded":
       return `The rebalancing swap is ${pct(a[0] as bigint)} of the vault; this tier may move ${pct(a[1] as bigint)} alone`;
     case "SignatureExpired":
-      return `The owner's signature expired at ${utc(a[0] as bigint)}`;
+      return (a[0] as bigint) > LAST_PRINTABLE
+        ? "The owner's signature expired"
+        : `The owner's signature expired at ${utc(a[0] as bigint)}`;
     case "PriceLimitAlreadyExceeded":
       return "The pool price is already past the swap's price limit";
     case "MaximumAmountExceeded":

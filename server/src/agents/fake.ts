@@ -257,8 +257,8 @@ export class FakeWorld {
       const readyAt = Math.floor(Date.parse(v.lastMoveAt) / 1000) + v.limits.cooldownSec;
       if (this.now / 1000 < readyAt) return { ok: false, data: hookRevert("CooldownActive", [BigInt(readyAt)]) };
     }
-    if (newWidth < oldWidth)
-      return { ok: false, data: hookRevert("RangeNarrowed", [BigInt(newWidth), BigInt(oldWidth)]) };
+    if (newWidth !== oldWidth)
+      return { ok: false, data: hookRevert("WidthChanged", [BigInt(newWidth), BigInt(oldWidth)]) };
     const shift = Math.max(
       Math.abs(intent.to.tickLower - v.range.tickLower),
       Math.abs(intent.to.tickUpper - v.range.tickUpper),

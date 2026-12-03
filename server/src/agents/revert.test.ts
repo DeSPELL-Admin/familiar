@@ -44,6 +44,24 @@ test("vault errors decode without the wrapper", () => {
   );
 });
 
+test("the vault's width, price-window and never-ready errors read plainly", () => {
+  const reason = (errorName: string, args: readonly unknown[]) =>
+    decodeRevert(encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName, args } as never)).reason;
+  assert.equal(
+    reason("WidthChanged", [900, 960]),
+    "Vault blocked the move: The new range is 900 ticks wide but must stay 960; the agents keep the owner's width",
+  );
+  assert.equal(
+    reason("PriceOutsideWindow", [2n ** 96n, 2n ** 95n, 2n ** 97n]),
+    "Vault blocked the move: The pool price left the move's price window before it was sent",
+  );
+  // readyAt() is uint64 max at Tier 0: no date to print.
+  assert.equal(
+    reason("CooldownActive", [2n ** 64n - 1n]),
+    "Vault blocked the move: At this tier the agents never move the vault alone",
+  );
+});
+
 test("Error(string) and unknown selectors still give a reason", () => {
   const revert = encodeErrorResult({ abi: parseAbi(["error Error(string)"]), errorName: "Error", args: ["paused"] });
   assert.equal(decodeRevert(revert).reason, 'The move reverted: contract message "paused"');
