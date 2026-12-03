@@ -215,13 +215,17 @@ chains. Anyone can read the topic from the Mirror Node and recompute the scores 
   `submit_topic_message_tool` keeps the SDK default of 20 chunks and returns only the first chunk's receipt, so the log
   uses the SDK directly.
 - **Writing** (`log.ts`, `sdk.ts`): `HcsLog` implements the council's `logDecision` and the `TierChangeLog` port. Entries
-  go out one at a time; the ref is `<topicId>@<first sequence>-<last>`. The topic's submit key is our account's key and
+  go out one at a time; the ref is `<topicId>@<lowest sequence>-<highest>` (chunks can reach consensus out of order, so
+  the first transaction id is what names an entry exactly). The topic's submit key is our account's key and
   it has no admin key, so only we can write and nobody can delete it.
 - **Reading** (`mirror.ts`): `MirrorTopicReader` pages through `GET /api/v1/topics/{id}/messages`, keeps only messages
   our account paid for, joins chunks that share a first transaction id in number order, and skips anything that is not
-  a Familiar entry. A chunk set still missing a part waits for the next read. `vault(chain, vault)` returns a vault's
+  a Familiar entry. A chunk set still missing a part waits for the next read, and is dropped once the topic is 1000
+  messages past its first chunk (a write that failed half way). `vault(chain, vault)` returns a vault's
   decisions and tier changes: the scorecard's data. The server reads the topic every `HCS_POLL_SECONDS` and serves
-  `GET /hcs` (status) and `GET /hcs/vault?chain=&vault=`.
+  `GET /hcs` (status) and `GET /hcs/vault?chain=&vault=`. Reading needs `HEDERA_TOPIC_ID` and `HEDERA_ACCOUNT_ID`; a
+  malformed setting (or a non-testnet `HEDERA_MIRROR_NODE_URL`) turns HCS off with the reason and leaves the rest of the
+  server running.
 - **Scripts:** `create-topic.ts` (once, with the key through `scripts/with-key.mjs`), `pnpm hcs:demo` (council demo
   meetings written to an in-memory topic and read back; `--live` writes to the real topic), `pnpm hcs:read` (prints the
   joined entries).

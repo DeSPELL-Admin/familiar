@@ -69,7 +69,11 @@ export class HcsLog {
     return this.write(tierChangeEntry(change));
   }
 
-  /** Writes one entry. The ref is `<topicId>@<first sequence>` or `<topicId>@<first>-<last>` for a chunked entry. */
+  /**
+   * Writes one entry. The ref is `<topicId>@<sequence>`, or `<topicId>@<lowest>-<highest>` for a chunked entry: chunks
+   * can reach consensus out of order and another writer's messages can land between them, so the range only says
+   * where to look; the first transaction id in `submitted` names the entry exactly.
+   */
   write(entry: HcsEntry): Promise<{ ref: string; submitted: Submitted }> {
     const bytes = encodeEntry(entry);
     const chunks = chunkCount(bytes);
@@ -81,7 +85,9 @@ export class HcsLog {
     const run = this.#queue.then(async () => {
       const submitted = await this.#submitter.submit(this.topicId, bytes, this.#maxChunks);
       const seq = submitted.sequenceNumbers;
-      const ref = seq.length > 1 ? `${this.topicId}@${seq[0]}-${seq.at(-1)}` : `${this.topicId}@${seq[0]}`;
+      const low = Math.min(...seq);
+      const high = Math.max(...seq);
+      const ref = low === high ? `${this.topicId}@${low}` : `${this.topicId}@${low}-${high}`;
       this.#log(`[hcs] ${entry.kind} ${entry.id}: ${bytes.length} bytes in ${seq.length} chunk(s), ${ref}`);
       return { ref, submitted };
     });

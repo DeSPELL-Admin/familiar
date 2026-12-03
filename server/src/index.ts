@@ -1,6 +1,6 @@
 import { CollectorService, loadCollectorSettings, replayerReference } from "./collector/index.ts";
 import { loadConfig } from "./config.ts";
-import { loadHcsSettings, TopicFollower, topicReader } from "./hcs/index.ts";
+import { loadHcsSettingsOrOff, TopicFollower, topicReader } from "./hcs/index.ts";
 import { createHttpServer } from "./http.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
 
@@ -25,10 +25,12 @@ const collector = new CollectorService({
 collector.start();
 // HCS decision log (DES-820): read back from the Mirror Node for the scorecard. Writing starts once the council is
 // connected (it gets `hcsLogFromEnv` as its `logDecision`).
-const hcsSettings = loadHcsSettings();
-const hcs = hcsSettings ? new TopicFollower(topicReader(hcsSettings), hcsSettings.pollSeconds) : null;
+const hcsSettings = loadHcsSettingsOrOff();
+const hcs = hcsSettings.settings
+  ? new TopicFollower(topicReader(hcsSettings.settings), hcsSettings.settings.pollSeconds)
+  : null;
 if (hcs) hcs.start();
-else console.log("[hcs] off: HEDERA_TOPIC_ID is not set");
+else if ("reason" in hcsSettings) console.log(`[hcs] off: ${hcsSettings.reason}`);
 const server = createHttpServer({
   replayer,
   collector,

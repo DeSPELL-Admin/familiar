@@ -9,11 +9,11 @@ import { loadHcsSettings, topicReader } from "./index.ts";
 
 const settings = loadHcsSettings();
 if (!settings) {
-  console.error("hcs:read: set HEDERA_TOPIC_ID");
+  console.error("hcs:read: set HEDERA_TOPIC_ID and HEDERA_ACCOUNT_ID");
   process.exit(2);
 }
 const reader = topicReader(settings);
-const entries = await reader.poll();
+const entries = await reader.catchUp();
 for (const e of entries) console.log(describeEntry(e));
 console.log(JSON.stringify(reader.status()));
 const at = process.argv.indexOf("--json");

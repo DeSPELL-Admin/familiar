@@ -31,14 +31,14 @@ let reader: MirrorTopicReader;
 let close = () => {};
 if (live) {
   const settings = loadHcsSettings();
-  if (!settings?.accountId) {
+  if (!settings) {
     console.error("hcs:demo --live: set HEDERA_TOPIC_ID and HEDERA_ACCOUNT_ID, and pass the key through with-key");
     process.exit(2);
   }
   log = hcsLogFromEnv(settings);
   reader = topicReader(settings);
   // Start after what is already on the topic, so the check below only sees this run's entries.
-  await reader.poll();
+  await reader.catchUp();
   close = () => log.close();
 } else {
   const topic = new MemoryTopic();

@@ -71,11 +71,11 @@ export class MemoryTopic implements TopicSubmitter {
       const body = { _status: { messages: [{ message: "Invalid parameter: sequencenumber" }] } };
       return new Response(JSON.stringify(body), { status: 400, headers: { "content-type": "application/json" } });
     }
-    const gt = op === "gt" ? n : n - 1;
+    const matches = (seq: number) => (op === "eq" ? seq === n : op === "gt" ? seq > n : seq >= n);
     const limit = Math.min(Number(url.searchParams.get("limit") ?? 25), this.#pageSize);
     const after = url.searchParams.get("timestamp")?.replace(/^gt:/, "") ?? null;
     const rest = this.messages.filter(
-      (m) => m.sequence_number > gt && (after === null || m.consensus_timestamp > after),
+      (m) => matches(m.sequence_number) && (after === null || m.consensus_timestamp > after),
     );
     const page = rest.slice(0, limit);
     const last = page.at(-1);

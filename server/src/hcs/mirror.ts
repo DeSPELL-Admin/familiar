@@ -5,7 +5,8 @@
  *
  * Mirror Node returns every chunk as its own message with `chunk_info` (first transaction id, number, total). Chunks of
  * one entry share the first transaction id; they are joined in number order once all of them have arrived. A chunk set
- * still missing a part stays pending (the rest may land on the next read).
+ * still missing a part stays pending (the rest may land on the next read) until the topic has moved
+ * `PENDING_WINDOW` messages past its first chunk; then it is dropped as a write that will not finish.
  */
 import { type ChainKey, type HcsEntry, parseEntry, type TierChange } from "@familiar/shared";
 
@@ -60,7 +61,7 @@ export interface TopicReaderOptions {
    * Only entries every chunk of which this account paid for count (our operator). The topic's submit key already
    * limits writers; this also keeps a reader pointed at the wrong topic from trusting someone else's entries.
    */
-  payer: string | null;
+  payer: string;
   fetch?: typeof fetch;
   /** Pages per read (100 messages each). Default 50. */
   maxPages?: number;
@@ -79,6 +80,19 @@ export interface TopicReaderStatus {
 
 type Chunk = MirrorTopicMessage & { bytes: Uint8Array };
 
+/** How many messages past its first chunk an incomplete chunk set may wait for the rest. */
+export const PENDING_WINDOW = 1000;
+
+/** A read that failed part way. `entries` are the ones completed before the failure (already in `entries()`). */
+export class MirrorReadError extends Error {
+  readonly entries: LoggedEntry[];
+  constructor(message: string, entries: LoggedEntry[]) {
+    super(message);
+    this.name = "MirrorReadError";
+    this.entries = entries;
+  }
+}
+
 export class MirrorTopicReader {
   readonly topicId: string;
   readonly #o: TopicReaderOptions;
@@ -95,26 +109,45 @@ export class MirrorTopicReader {
     this.#fetch = options.fetch ?? fetch;
   }
 
-  /** Reads every message after the last one read and returns the entries this read completed. */
+  /**
+   * Reads messages after the last one read, up to `maxPages` pages, and returns the entries this read completed. A
+   * failed page throws `MirrorReadError` carrying the entries completed before it.
+   */
   async poll(): Promise<LoggedEntry[]> {
     const base = this.#o.mirrorUrl.replace(/\/+$/, "");
     // `gte:` with the next number: the Mirror Node answers 400 to `sequencenumber=gt:0`.
     let path: string | null =
       `/api/v1/topics/${this.topicId}/messages?sequencenumber=gte:${this.#lastSequence + 1}&order=asc&limit=100`;
     const done: LoggedEntry[] = [];
-    for (let page = 0; path && page < (this.#o.maxPages ?? 50); page++) {
-      const res = await this.#fetch(`${base}${path}`, { headers: { accept: "application/json" } });
-      if (!res.ok) throw new Error(`mirror node ${res.status} for topic ${this.topicId} messages`);
-      const body = (await res.json()) as { messages?: MirrorTopicMessage[]; links?: { next?: string | null } };
-      for (const message of body.messages ?? []) {
-        if (message.sequence_number <= this.#lastSequence) continue;
-        this.#lastSequence = message.sequence_number;
-        const entry = this.#add(message);
-        if (entry) done.push(entry);
+    try {
+      for (let page = 0; path && page < (this.#o.maxPages ?? 50); page++) {
+        const res = await this.#fetch(`${base}${path}`, { headers: { accept: "application/json" } });
+        if (!res.ok) throw new Error(`mirror node ${res.status} for topic ${this.topicId} messages`);
+        const body = (await res.json()) as { messages?: MirrorTopicMessage[]; links?: { next?: string | null } };
+        for (const message of body.messages ?? []) {
+          if (message.sequence_number <= this.#lastSequence) continue;
+          this.#lastSequence = message.sequence_number;
+          const entry = this.#add(message);
+          if (entry) done.push(entry);
+        }
+        path = body.links?.next ?? null;
       }
-      path = body.links?.next ?? null;
+    } catch (error) {
+      throw new MirrorReadError(error instanceof Error ? error.message : String(error), done);
+    } finally {
+      this.#dropStale();
     }
     return done;
+  }
+
+  /** Polls until a read brings nothing new: the whole topic, however many pages `poll()` stops at. */
+  async catchUp(): Promise<LoggedEntry[]> {
+    const done: LoggedEntry[] = [];
+    for (;;) {
+      const before = this.#lastSequence;
+      done.push(...(await this.poll()));
+      if (this.#lastSequence === before) return done;
+    }
   }
 
   /** Every entry read so far, in topic order. */
@@ -149,8 +182,18 @@ export class MirrorTopicReader {
     };
   }
 
+  /** Drops chunk sets whose first chunk is more than `PENDING_WINDOW` messages behind: a write that will not finish. */
+  #dropStale(): void {
+    for (const [key, chunks] of this.#pending) {
+      const first = Math.min(...chunks.map((c) => c.sequence_number));
+      if (this.#lastSequence - first <= PENDING_WINDOW) continue;
+      this.#skipped.chunks += chunks.length;
+      this.#pending.delete(key);
+    }
+  }
+
   #add(message: MirrorTopicMessage): LoggedEntry | null {
-    if (this.#o.payer && message.payer_account_id !== this.#o.payer) {
+    if (message.payer_account_id !== this.#o.payer) {
       this.#skipped.payer++;
       return null;
     }

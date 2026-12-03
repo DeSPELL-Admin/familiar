@@ -12,9 +12,10 @@ import {
 import { Council } from "../agents/council.ts";
 import { demoModel } from "../agents/fake.ts";
 import { NOW, overLimit, trendMove, VAULT } from "../agents/scenarios.ts";
-import { HcsLog } from "./log.ts";
+import { loadHcsSettings, loadHcsSettingsOrOff, TopicFollower } from "./index.ts";
+import { HcsLog, type TopicSubmitter } from "./log.ts";
 import { MemoryTopic } from "./memory.ts";
-import { MirrorTopicReader } from "./mirror.ts";
+import { MirrorReadError, MirrorTopicReader, PENDING_WINDOW } from "./mirror.ts";
 
 const TOPIC = "0.0.7001";
 const PAYER = "0.0.11716147";
@@ -271,4 +272,140 @@ test("parseEntry refuses a decision whose header does not match its record", asy
     parseEntry(encodeEntry({ ...good, kind: "tier-change", change: { ...tierChange(), to: 7 } } as never)),
     null,
   );
+});
+
+test("settings: HEDERA_ACCOUNT_ID is required with a topic, other networks are refused, and a bad value turns HCS off", () => {
+  assert.equal(loadHcsSettings({}), null);
+  assert.deepEqual(loadHcsSettings({ HEDERA_TOPIC_ID: TOPIC, HEDERA_ACCOUNT_ID: PAYER }), {
+    topicId: TOPIC,
+    mirrorUrl: "https://testnet.mirrornode.hedera.com",
+    accountId: PAYER,
+    pollSeconds: 10,
+  });
+  assert.throws(() => loadHcsSettings({ HEDERA_TOPIC_ID: TOPIC }), /HEDERA_ACCOUNT_ID is not set/);
+  assert.throws(
+    () =>
+      loadHcsSettings({
+        HEDERA_TOPIC_ID: TOPIC,
+        HEDERA_ACCOUNT_ID: PAYER,
+        HEDERA_MIRROR_NODE_URL: "https://mainnet.mirrornode.hedera.com",
+      }),
+    /testnet/,
+  );
+  assert.deepEqual(loadHcsSettingsOrOff({}), { settings: null, reason: "HEDERA_TOPIC_ID is not set" });
+  const off = loadHcsSettingsOrOff({ HEDERA_TOPIC_ID: TOPIC, HEDERA_ACCOUNT_ID: "0xabc" });
+  assert.equal(off.settings, null);
+  assert.ok("reason" in off && /HEDERA_ACCOUNT_ID must look like/.test(off.reason));
+  const poll = loadHcsSettingsOrOff({ HEDERA_TOPIC_ID: TOPIC, HEDERA_ACCOUNT_ID: PAYER, HCS_POLL_SECONDS: "0.5" });
+  assert.ok("reason" in poll && /HCS_POLL_SECONDS/.test(poll.reason));
+});
+
+test("the ref spans the lowest to highest chunk sequence even when chunks reach consensus out of order", async () => {
+  const backwards: TopicSubmitter = {
+    submit: async () => ({ transactionId: `${PAYER}@1796300000.000000001`, sequenceNumbers: [105, 104, 103] }),
+  };
+  const log = new HcsLog({ topicId: TOPIC, submitter: backwards, log: () => {} });
+  assert.equal((await log.logTierChange(tierChange())).ref, `${TOPIC}@103-105`);
+});
+
+test("catchUp reads past the page limit of one poll", async () => {
+  const topic = new MemoryTopic({ payer: PAYER, pageSize: 1 });
+  const log = new HcsLog({ topicId: TOPIC, submitter: topic, log: () => {} });
+  const reader = new MirrorTopicReader({
+    mirrorUrl: "https://mirror.test",
+    topicId: TOPIC,
+    payer: PAYER,
+    fetch: topic.fetch,
+    maxPages: 2,
+  });
+  for (let i = 0; i < 5; i++) await log.logTierChange(tierChange({ at: `2026-12-05T0${i}:00:00.000Z` }));
+  assert.equal((await reader.catchUp()).length, 5);
+  assert.equal(reader.status().lastSequence, 5);
+  assert.deepEqual(await reader.catchUp(), []);
+});
+
+test("a chunk set that never completes is dropped once the topic has moved PENDING_WINDOW messages past it", async () => {
+  const { topic, log, reader } = setup();
+  const initial = { account_id: PAYER, transaction_valid_start: "1796300000.000000001" };
+  topic.push({
+    message: "e30=",
+    payer_account_id: PAYER,
+    chunk_info: { initial_transaction_id: initial, number: 1, total: 2 },
+  });
+  await reader.poll();
+  assert.equal(reader.status().pendingChunks, 1);
+  for (let i = 0; i <= PENDING_WINDOW; i++) topic.push({ message: "e30=", payer_account_id: PAYER });
+  await reader.catchUp();
+  assert.equal(reader.status().pendingChunks, 0);
+  assert.equal(reader.status().skipped.chunks, 1);
+  await log.logTierChange(tierChange());
+  assert.equal((await reader.poll()).length, 1);
+});
+
+test("a page that fails part way still hands back the entries finished before it", async () => {
+  const topic = new MemoryTopic({ payer: PAYER, pageSize: 1 });
+  const log = new HcsLog({ topicId: TOPIC, submitter: topic, log: () => {} });
+  await log.logTierChange(tierChange());
+  await log.logTierChange(tierChange({ at: "2026-12-05T05:00:00.000Z" }));
+  let calls = 0;
+  const flaky: typeof fetch = async (input, init) =>
+    ++calls === 2 ? new Response("busy", { status: 503 }) : topic.fetch(input, init);
+  const reader = new MirrorTopicReader({
+    mirrorUrl: "https://mirror.test",
+    topicId: TOPIC,
+    payer: PAYER,
+    fetch: flaky,
+  });
+  const error = await reader.poll().then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(error instanceof MirrorReadError);
+  assert.match(error.message, /503/);
+  assert.equal(error.entries.length, 1);
+  assert.equal((await reader.poll()).length, 1);
+  assert.equal(reader.entries().length, 2);
+});
+
+test("the in-memory mirror answers eq:N with message N only", async () => {
+  const { topic, log } = setup();
+  await log.logTierChange(tierChange());
+  await log.logTierChange(tierChange({ at: "2026-12-05T05:00:00.000Z" }));
+  const res = await topic.fetch(`https://mirror.test/api/v1/topics/${TOPIC}/messages?sequencenumber=eq:1`);
+  const body = (await res.json()) as { messages: { sequence_number: number }[] };
+  assert.deepEqual(
+    body.messages.map((m) => m.sequence_number),
+    [1],
+  );
+});
+
+test("TopicFollower stopped and started again while a read is in flight runs one loop", async () => {
+  const topic = new MemoryTopic({ payer: PAYER });
+  let reads = 0;
+  let release = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const counting: typeof fetch = async (input, init) => {
+    reads++;
+    if (reads === 1) await gate;
+    return topic.fetch(input, init);
+  };
+  const reader = new MirrorTopicReader({
+    mirrorUrl: "https://mirror.test",
+    topicId: TOPIC,
+    payer: PAYER,
+    fetch: counting,
+  });
+  const follower = new TopicFollower(reader, 1);
+  follower.start();
+  await new Promise((r) => setTimeout(r, 5));
+  const stopped = follower.stop();
+  follower.start();
+  release();
+  await stopped;
+  await new Promise((r) => setTimeout(r, 1100));
+  await follower.stop();
+  // First loop: 1 read, stopped. Second loop: 1 read at start, 1 a second later. Two loops would read more often.
+  assert.ok(reads <= 3, `reads ${reads}`);
 });
