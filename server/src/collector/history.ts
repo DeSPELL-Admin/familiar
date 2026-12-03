@@ -24,6 +24,8 @@ export interface SwapPoint {
   /** Swap size in USD (the quote token side). */
   volumeUsd: number;
   block: number;
+  /** The pool's active liquidity after the swap, raw (the Swap event's). */
+  liquidity?: bigint;
 }
 
 export interface MarketStats {
@@ -109,6 +111,29 @@ export class PoolHistory {
     let sum = 0;
     for (const p of this.#points) if (p.t > from && p.t <= to) sum += p.volumeUsd;
     return sum;
+  }
+
+  /**
+   * The prices that passed in (from, to]: the price at `from` and every swap after it up to `to`, oldest first. null
+   * when `from` is before the history's coverage (pruned, or before the collector started).
+   *
+   * With `afterBlock`, swaps in that block or earlier are part of the start, not the path, whatever their time: a
+   * block's time is whole seconds while Hedera's log times are consensus milliseconds a little later, so a swap inside
+   * the block that `from` came from would otherwise count as after it.
+   */
+  between(from: number, to: number, afterBlock?: number): { startPrice: number; points: SwapPoint[] } | null {
+    if (from < this.#coveredFrom) return null;
+    if (afterBlock === undefined) {
+      return { startPrice: this.priceAt(from), points: this.#points.filter((p) => p.t > from && p.t <= to) };
+    }
+    let startPrice = this.#anchor;
+    const points: SwapPoint[] = [];
+    for (const p of this.#points) {
+      if (p.t > to) break;
+      if (p.t <= from || p.block <= afterBlock) startPrice = p.price;
+      else points.push(p);
+    }
+    return { startPrice, points };
   }
 
   /** Pool price at `t`: the last swap at or before it, else the anchor. */
