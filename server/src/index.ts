@@ -1,5 +1,6 @@
 import { CollectorService, loadCollectorSettings, replayerReference } from "./collector/index.ts";
 import { loadConfig } from "./config.ts";
+import { loadReputationSettings } from "./erc8004/config.ts";
 import { loadExecutorSettingsOrOff } from "./executor/config.ts";
 import { Executor } from "./executor/executor.ts";
 import { loadHcsSettingsOrOff, TopicFollower, topicReader } from "./hcs/index.ts";
@@ -19,6 +20,10 @@ const executor =
     : null;
 if (executorSettings.state === "off") console.log(`[executor] off: ${executorSettings.reason}`);
 else for (const off of executorSettings.off) console.log(`[executor:${off.chain}] off: ${off.reason}`);
+// ERC-8004 reputation writer (DES-831): the scorer (DES-828) hands each score to `reputation.writer.give`.
+const reputation = loadReputationSettings();
+if (reputation.state === "off") console.log(`[reputation] off: ${reputation.reason}`);
+else for (const off of reputation.off) console.log(`[reputation:${off.chain}] off: ${off.reason}`);
 // Collector, snapshots, wake check and queue (DES-825). Read-only; on for every chain with a pool line.
 const collector = new CollectorService({
   settings: loadCollectorSettings(),

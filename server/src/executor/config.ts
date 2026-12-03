@@ -4,15 +4,15 @@
  * - AGENT_WALLET_MNEMONIC: the agent wallets' master mnemonic. Unset = the executor is off.
  * - UNICHAIN_VAULT_FACTORY / HEDERA_VAULT_FACTORY: the FamiliarVaultFactory whose vaults the executor serves on that
  *   chain (the `factory` of contracts/deployments/<chainId>.json). A chain without one is off.
- * - UNICHAIN_ERC8004_IDENTITY / HEDERA_ERC8004_IDENTITY: the ERC-8004 Identity registry. Hedera testnet defaults to the
- *   official registry; Unichain Sepolia has none until ours is deployed (DES-831).
+ * - <CHAIN>_ERC8004_IDENTITY and _REPUTATION: the ERC-8004 registries (both or neither); unset = the chain's default in
+ *   erc8004/registries.ts (Hedera testnet: the official ones; Unichain Sepolia: ours, DES-831).
  * - UNICHAIN_SEPOLIA_RPC_URL / HEDERA_RPC_URL: the chains' RPC, as for the replayer (public RPC when unset).
  */
 import type { ChainKey, Hex } from "@familiar/shared";
 import { getAddress, http, isAddress } from "viem";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
+import { registriesFromEnv } from "../erc8004/registries.ts";
 import type { ExecutorChain } from "./executor.ts";
-import { OFFICIAL_IDENTITY_REGISTRY } from "./identity.ts";
 import { type AgentWallets, agentWalletsFromEnv } from "./wallets.ts";
 
 export type ExecutorSettings =
@@ -30,15 +30,11 @@ const CHAIN_ENV = {
     chain: unichainSepolia,
     rpc: "UNICHAIN_SEPOLIA_RPC_URL",
     factory: "UNICHAIN_VAULT_FACTORY",
-    identity: "UNICHAIN_ERC8004_IDENTITY",
-    defaultIdentity: null,
   },
   "hedera-testnet": {
     chain: hederaTestnet,
     rpc: "HEDERA_RPC_URL",
     factory: "HEDERA_VAULT_FACTORY",
-    identity: "HEDERA_ERC8004_IDENTITY",
-    defaultIdentity: OFFICIAL_IDENTITY_REGISTRY,
   },
 } as const;
 
@@ -63,7 +59,7 @@ export function loadExecutorSettings(env: NodeJS.ProcessEnv = process.env): Exec
     let identity: Hex | null;
     try {
       factory = address(env, spec.factory);
-      identity = address(env, spec.identity);
+      identity = registriesFromEnv(key, env)?.identity ?? null;
     } catch (error) {
       off.push({ chain: key, reason: (error as Error).message });
       continue;
@@ -77,7 +73,7 @@ export function loadExecutorSettings(env: NodeJS.ProcessEnv = process.env): Exec
       chain: spec.chain,
       transport: http(rpc),
       factory,
-      identityRegistry: identity ?? spec.defaultIdentity,
+      identityRegistry: identity,
     };
   }
   if (Object.keys(chains).length === 0) {
