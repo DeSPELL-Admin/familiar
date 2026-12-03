@@ -67,7 +67,7 @@ function Ledger({ vref }: { vref: VaultRef }) {
       <Side active={vref.id} />
       <main className="main">
         <VaultTop vref={vref} tab="ledger" />
-        <div className="wrap">
+        <div className="ledger">
           <div className="tiles">
             <div className="card tile">
               <div className="l">Council decisions</div>
@@ -111,7 +111,7 @@ function Ledger({ vref }: { vref: VaultRef }) {
                   </span>
                 </span>
               </h3>
-              <TierChart events={events} start={events[0]?.from ?? vref.startTier} cap={cap} />
+              <TierChart events={events} start={events[0]?.from ?? tier} cap={cap} />
             </div>
             <div className="card sec">
               <h3>Tiers</h3>
@@ -243,7 +243,8 @@ function TierChart({ events, start, cap }: { events: TierEvent[]; start: Tier; c
   const W = 640;
   const H = 230;
   const P = { l: 34, r: 16, t: 14, b: 30 };
-  const n = Math.max(events.length, 1);
+  // One slot past the last change so its label and the "now" stretch fit inside the chart.
+  const n = events.length + 1;
   const x = (i: number) => P.l + (i / n) * (W - P.l - P.r);
   const y = (s: number) => P.t + (3 - s) * ((H - P.t - P.b) / 3);
   let path = `M${x(0)},${y(start)}`;

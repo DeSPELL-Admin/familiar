@@ -237,6 +237,15 @@ export function filterRows(rows: readonly LedgerRow[], filter: LedgerFilter): Le
   return filter === "all" ? [...rows] : rows.filter((r) => r.kind === filter);
 }
 
+/**
+ * ISO time for something said or changed now, `offset` ms apart so a user line sorts before the change it caused.
+ * The demo log runs on the mainnet replay clock, which can be ahead of this one: anything new lands after the newest
+ * logged entry so the chat stays in order and the newest tier change wins.
+ */
+export function stampAfter(floorMs: number, now: number, offset = 0): string {
+  return new Date(Math.max(now, floorMs + 1000) + offset).toISOString();
+}
+
 export type TierMove = "lower" | "raise" | "same";
 
 /** Lowering is instant; raising needs the owner's signature (plan: "the owner can change the tier at any time"). */

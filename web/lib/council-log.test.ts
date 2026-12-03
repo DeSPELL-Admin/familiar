@@ -9,6 +9,7 @@ import {
   type LocalTierChange,
   ledgerRows,
   parseTierCommand,
+  stampAfter,
   tierEventText,
   tierMove,
   type VaultLog,
@@ -145,4 +146,12 @@ test("aloneLimit gives dollars when the value is known, else the share", () => {
   assert.equal(aloneLimit(0, 1000), "You sign every move");
   assert.equal(aloneLimit(2, 1000), "up to $250");
   assert.equal(aloneLimit(3, null), "up to 50% of the vault");
+});
+
+test("stampAfter puts new chat after a log that runs ahead of the wall clock", () => {
+  const now = Date.parse("2026-12-04T00:00:00Z");
+  const ahead = Date.parse("2026-12-05T03:00:00Z");
+  assert.equal(stampAfter(ahead, now), "2026-12-05T03:00:01.000Z");
+  assert.equal(stampAfter(ahead, now, 2), "2026-12-05T03:00:01.002Z");
+  assert.equal(stampAfter(0, now), "2026-12-04T00:00:00.000Z", "a log behind the clock changes nothing");
 });

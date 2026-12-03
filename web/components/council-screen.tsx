@@ -7,6 +7,7 @@ import {
   currentTier,
   type Logged,
   parseTierCommand,
+  stampAfter,
   type TierEvent,
   tierEvents,
   tierMove,
@@ -56,8 +57,6 @@ export function CouncilScreen({ id }: { id: string }) {
 
 let seq = 0;
 const nextKey = () => `s${++seq}`;
-/** ISO time `offset` ms from now, so a user line always sorts before the change it caused. */
-const stamp = (offset = 0) => new Date(Date.now() + offset).toISOString();
 
 function Council({ vref }: { vref: VaultRef }) {
   const logState = useVaultLog(vref.chain, vref.vault);
@@ -83,6 +82,13 @@ function Council({ vref }: { vref: VaultRef }) {
   const [sheet, setSheet] = useState(false);
   const [signing, setSigning] = useState<string | null>(null);
   const [text, setText] = useState("");
+  const floor = Math.max(
+    0,
+    ...decisions.map((d) => Date.parse(d.entry.record.decision.decidedAt)),
+    ...events.map((e) => Date.parse(e.at)),
+    ...session.map((x) => Date.parse(x.at)),
+  );
+  const stamp = (offset = 0) => stampAfter(floor, Date.now(), offset);
 
   const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
   const setRaise = (key: string, status: RaiseStatus) =>

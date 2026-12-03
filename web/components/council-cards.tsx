@@ -160,7 +160,7 @@ function ChecksCard({ record }: { record: MeetingRecord }) {
   return (
     <div className="card checks" data-card="checks">
       {gates.map((g) => (
-        <div key={`${g.id}:${g.candidate}`} className={`chk${g.passed ? "" : " bad"}`}>
+        <div key={`${g.id}:${g.candidate}:${g.reason}`} className={`chk${g.passed ? "" : " bad"}`}>
           <span className="ic">{g.passed ? <Icon.check /> : "!"}</span>
           <span>{g.reason}</span>
         </div>
@@ -222,7 +222,7 @@ export function OutcomeCard({ logged }: { logged: Logged<Extract<Logged["entry"]
           </div>
         )}
         {d.blocks.map((b) => (
-          <div key={`${b.id}:${b.candidate}`} className="kv why">
+          <div key={`${b.id}:${b.candidate}:${b.reason}`} className="kv why">
             <span className="k">Why it needs you</span>
             <span className="v">{b.reason}</span>
           </div>
