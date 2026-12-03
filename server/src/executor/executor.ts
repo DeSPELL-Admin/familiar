@@ -753,6 +753,33 @@ export class Executor {
     });
   }
 
+  /**
+   * The owner's agent wallet's ERC-8004 agent id on the chain, read only: the cached identity, or a lookup of the
+   * wallet's registration in the registry. Null when it holds none; throws when the registry cannot say which it holds.
+   * Never registers; the scorer (DES-828) asks this before writing a score.
+   */
+  async identityOf(chain: ChainKey, owner: Hex): Promise<string | null> {
+    const registry = this.#chains[chain]?.identityRegistry;
+    if (!registry) return null;
+    const agent = this.#wallets.of(owner);
+    const key = `${chain}:${agent.address.toLowerCase()}`;
+    const known = this.#identities.get(key);
+    if (known) return known.agentId;
+    const client = this.client(chain);
+    const held = (await client.readContract({
+      address: registry,
+      abi: IDENTITY_ABI,
+      functionName: "balanceOf",
+      args: [agent.address],
+    })) as bigint;
+    if (held === 0n) return null;
+    const agentId = await this.#findAgentId(client, registry, agent.address);
+    if (agentId === null)
+      throw new Error("the agent wallet holds an ERC-8004 identity whose id the RPC's logs do not show");
+    this.#identities.set(key, { chain, registry, address: agent.address, agentId, txHash: null });
+    return agentId;
+  }
+
   /** The identity a registration's receipt shows (cached), or why it shows none. */
   #registered(chain: ChainKey, registry: Hex, address: Hex, hash: Hex, receipt: TransactionReceipt): AgentIdentity {
     const key = `${chain}:${address.toLowerCase()}`;

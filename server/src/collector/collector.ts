@@ -95,6 +95,22 @@ export interface CollectorStatus {
 /** Calls `start` makes to read a long backfill before it gives up and lets `poll` read the rest. */
 const MAX_BACKFILL_PARTS = 20;
 
+/**
+ * How far behind the start of a caught-up read its swaps are taken to be complete: blocks carry whole-second times and
+ * the Mirror Node lists a transaction a few seconds after consensus.
+ */
+export const READ_SLACK_MS = 15_000;
+
+/** A pool's swaps between two wall-clock times, for the scorer (DES-828). Times in wall ms. */
+export type PoolPath =
+  | {
+      status: "ok";
+      startPrice: number;
+      points: { t: number; price: number; volumeUsd: number; liquidity: bigint | null }[];
+    }
+  | { status: "wait"; reason: string }
+  | { status: "missing"; reason: string };
+
 export class ChainCollector {
   readonly chain: ChainKey;
   readonly #o: ChainCollectorOptions;
@@ -113,6 +129,8 @@ export class ChainCollector {
   #started = false;
   /** Backfill parts read so far: the feed's cursor moved past them, so a failed `start` keeps them for its retry. */
   #backfill: ChainLog[] = [];
+  /** Wall ms up to which every swap has been applied (0 until the backfill is read). */
+  #readThrough = 0;
 
   constructor(options: ChainCollectorOptions) {
     this.chain = options.chain;
@@ -139,6 +157,7 @@ export class ChainCollector {
    */
   async start(pools: WatchedPool[]): Promise<void> {
     const now = this.#now();
+    const readStart = now;
     for (const watch of pools) {
       const key = watch.poolId.toLowerCase();
       if (this.#pools.has(key)) continue;
@@ -178,6 +197,7 @@ export class ChainCollector {
     }
     for (const [poolId, price] of firstSwap) this.#pools.get(poolId)?.history.setAnchor(price);
     this.#apply(logs, { backfill: true });
+    if (this.#o.source.caughtUp) this.#readThrough = readStart - READ_SLACK_MS;
     this.#started = true;
     this.#state = "running";
     this.#reason = undefined;
@@ -185,10 +205,12 @@ export class ChainCollector {
 
   /** Reads new logs and updates snapshots of pools that swapped; then a part of the older vault scan, if any is left. */
   async poll(): Promise<number> {
+    const readStart = this.#now();
     const logs = await this.#o.source.next();
     this.#state = "running";
     this.#reason = undefined;
     this.#apply(logs, { backfill: false });
+    if (this.#o.source.caughtUp) this.#readThrough = Math.max(this.#readThrough, readStart - READ_SLACK_MS);
     await this.#discover();
     return logs.length;
   }
@@ -263,7 +285,13 @@ export class ChainCollector {
     const quoteRaw = watch.base === "currency0" ? swap.amount1 : swap.amount0;
     const quoteDecimals = watch.base === "currency0" ? watch.decimals1 : watch.decimals0;
     const volumeUsd = Number(quoteRaw < 0n ? -quoteRaw : quoteRaw) / 10 ** quoteDecimals;
-    pool.history.add({ t: this.poolTime(swap.log.timestampMs), price, volumeUsd, block: swap.log.blockNumber });
+    pool.history.add({
+      t: this.poolTime(swap.log.timestampMs),
+      price,
+      volumeUsd,
+      block: swap.log.blockNumber,
+      liquidity: swap.liquidity,
+    });
     if (swap.log.blockNumber >= pool.block) {
       pool.sqrtPriceX96 = swap.sqrtPriceX96;
       pool.tick = swap.tick;
@@ -341,6 +369,38 @@ export class ChainCollector {
     }
     this.#rebuild(pool);
     return pool.snapshot;
+  }
+
+  /**
+   * The pool's swaps in the wall-clock span (from, to] and the price at `from`, for scoring a decision against the
+   * prices that actually passed. "wait" until the feed has read past `to`; "missing" when the history no longer (or
+   * never did) cover `from` (it keeps about a day of pool time). Swaps in blocks up to `afterBlock` count only toward
+   * the starting price (see `PoolHistory.between`).
+   */
+  swapPath(poolId: Hex, from: number, to: number, afterBlock?: bigint): PoolPath {
+    const pool = this.#pools.get(poolId.toLowerCase());
+    if (!pool) return { status: "missing", reason: `pool ${poolId} is not watched on ${this.chain}` };
+    if (this.#readThrough < to) {
+      return { status: "wait", reason: `${this.chain} swaps read up to ${new Date(this.#readThrough).toISOString()}` };
+    }
+    const span = pool.history.between(
+      this.poolTime(from),
+      this.poolTime(to),
+      afterBlock === undefined ? undefined : Number(afterBlock),
+    );
+    if (!span)
+      return { status: "missing", reason: `${this.chain} swap history starts after ${new Date(from).toISOString()}` };
+    const scale = this.#o.timeScale;
+    return {
+      status: "ok",
+      startPrice: span.startPrice,
+      points: span.points.map((p) => ({
+        t: p.t / scale,
+        price: p.price,
+        volumeUsd: p.volumeUsd,
+        liquidity: p.liquidity ?? null,
+      })),
+    };
   }
 
   snapshot(poolId: Hex): PoolSnapshot | null {
