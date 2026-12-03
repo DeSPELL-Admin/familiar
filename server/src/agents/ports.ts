@@ -176,11 +176,13 @@ export interface HandoffTerms {
 
 /**
  * The executor's answer. `refused` is definite: nothing was sent. `expired` means `notAfter` had passed when the
- * executor checked; the move then goes to the owner.
+ * executor checked; `limit` means the vault's tier limits, read again from the contract right before sending, no
+ * longer let the agent send it alone (the owner lowered the tier, another move started the cooldown). Either way the
+ * move then goes to the owner; `detail` says why in plain English.
  */
 export type HandoffResult =
   | { status: "accepted"; txHash: Hex | null }
-  | { status: "refused"; reason: "expired" | "other"; detail: string };
+  | { status: "refused"; reason: "expired" | "limit" | "other"; detail: string };
 
 /** Kit's side effects. */
 export interface Actuators {

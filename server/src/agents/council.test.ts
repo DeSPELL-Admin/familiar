@@ -329,6 +329,31 @@ test("an in-limit move is simulated, then the same prepared transaction is execu
   assert.equal(s.world.previewed.at(-1)?.data, sent?.move.data);
 });
 
+test("a move the executor finds over the limits right before sending goes to the owner with the same swap", async () => {
+  const s = trendMove();
+  s.world.executorLimit = "At Tier 1 the agents may move at most 10.00% of the vault, and this swap is 12.00%";
+  const record = await council(s).council.meet(s.request);
+  assert.equal(s.world.executed.length, 0, "nothing was sent");
+  assert.equal(record.decision.action, "move");
+  assert.equal(record.decision.route, "signature");
+  assert.equal(record.outcome, "signature-requested");
+  const gate = record.decision.blocks.find((g) => g.reason.startsWith("Checked again by the executor"));
+  assert.equal(gate?.id, "limits");
+  assert.match(gate?.reason ?? "", /this swap is 12\.00%/);
+  // Nyx's gates hold one limit check for the chosen move: the executor's, in place of the ones that passed before.
+  const limits = record.nyx.gates.filter((g) => g.id === "limits" && g.candidate === gate?.candidate);
+  assert.deepEqual(limits, [gate]);
+  const draft = s.world.signatures[0];
+  assert.ok(draft?.reasons.includes(gate?.reason ?? ""), "the card says why");
+  // The owner is asked to sign the swap the council priced and simulated, not a new one.
+  const simulated = s.world.simulated.at(-1);
+  assert.ok(draft?.swap && simulated);
+  assert.equal(draft.swap.amountIn, simulated.intent.swap.amountIn);
+  assert.equal(draft.swap.zeroForOne, simulated.intent.swap.zeroForOne);
+  assert.deepEqual(draft.to, record.decision.to);
+  assert.equal(s.world.logged.at(-1)?.decision.route, "signature", "the HCS log agrees with the card");
+});
+
 test("a replayed swap far from the reference is blocked as possible manipulation", async () => {
   const s = spike();
   const record = await council(s).council.meet(s.request);

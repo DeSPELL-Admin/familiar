@@ -579,16 +579,42 @@ export class Council {
       if (!askOwner && sim) {
         // The same prepared transaction Nyx simulated, never sent after the re-checked reference expires.
         const notAfter = finalReference.validUntil === null ? null : new Date(finalReference.validUntil).toISOString();
+        let overLimit: string | null = null;
         const handed = await executeMove(kit, ports, decision, sim.move, { notAfter }, this.#now).then(
-          (): MeetingOutcome | "expired" => "handed-over",
-          (error: unknown): MeetingOutcome | "expired" =>
-            error instanceof HandoffRefused && error.expired
-              ? "expired"
-              : error instanceof HandoffUnknown
-                ? "handoff-unknown"
-                : "not-sent",
+          (): MeetingOutcome | "expired" | "over-limit" => "handed-over",
+          (error: unknown): MeetingOutcome | "expired" | "over-limit" => {
+            if (error instanceof HandoffRefused && error.expired) return "expired";
+            if (error instanceof HandoffRefused && error.limit !== null) {
+              overLimit = error.limit;
+              return "over-limit";
+            }
+            return error instanceof HandoffUnknown ? "handoff-unknown" : "not-sent";
+          },
         );
-        if (handed === "expired") {
+        if (handed === "over-limit") {
+          // The executor read the vault again right before sending and its limits no longer let the agent send the
+          // move alone (the owner lowered the tier, or another move started the cooldown): nothing was sent, and the
+          // move goes to the owner with the executor's reason.
+          const limit: Gate = {
+            id: "limits",
+            candidate: choice,
+            passed: false,
+            effect: "signature",
+            reason: `Checked again by the executor right before sending: ${overLimit}`,
+            facts: [],
+          };
+          // It takes the place of the limit checks that passed for this candidate on the earlier read (range and share),
+          // so no gate in the record still says the move is within the limits.
+          const stale = (g: Gate) => g.id === "limits" && g.candidate === choice && g.passed;
+          const at = gates.findIndex(stale);
+          const kept = gates.filter((g) => !stale(g));
+          kept.splice(at >= 0 ? at : kept.length, 0, limit);
+          gates.splice(0, gates.length, ...kept);
+          signatureGates.push(limit);
+          decision.route = "signature";
+          decision.blocks = [...decision.blocks, limit];
+          askOwner = true;
+        } else if (handed === "expired") {
           // The reference ran out between the last check and the sending (refused here or by the executor): nothing
           // was sent, and the record, the card and the HCS log all say the move went to the owner.
           const expired: Gate = {
@@ -620,6 +646,8 @@ export class Council {
           vault: vaultAddress,
           to: chosen.range,
           toTier: null,
+          // The swap the council priced for this range, so the owner signs the same move.
+          swap: sim?.move.intent.swap ?? economics.get(choice)?.plan ?? null,
           reasons: ordered.map((g) => g.reason),
           revert: sim?.revert ?? null,
         };
@@ -775,6 +803,7 @@ export class Council {
       vault,
       to: null,
       toTier: target,
+      swap: null,
       reasons: [`The owner asked to raise the vault from Tier ${state.tier} to Tier ${target}`],
       revert: null,
     });

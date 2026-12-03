@@ -1,6 +1,7 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { CHAIN_KEYS, type ChainKey, hashscanTopicUrl, type ReplayerChainStatus } from "@familiar/shared";
 import type { CollectorView } from "./collector/index.ts";
+import { type ExecutorView, handleExecutorRoute } from "./executor/routes.ts";
 import type { TopicReaderStatus, VaultLog } from "./hcs/index.ts";
 import type { ReferenceHistory } from "./replayer/index.ts";
 
@@ -26,6 +27,9 @@ export interface HcsView {
 export interface HttpDeps {
   replayer?: ReplayerView;
   collector?: CollectorView;
+  /** The executor (DES-826); its routes answer 503 with `executorOff` when it is not running. */
+  executor?: ExecutorView | null;
+  executorOff?: string;
   hcs?: HcsView;
 }
 
@@ -91,6 +95,18 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
         return;
       }
       sendJson(res, 200, { chain, vault, ...deps.hcs.vault(chain, vault) });
+      return;
+    }
+    if (
+      handleExecutorRoute(
+        deps.executor ?? null,
+        deps.executorOff ?? "the executor is not running",
+        req,
+        res,
+        path ?? "/",
+        query,
+      )
+    ) {
       return;
     }
     sendJson(res, 404, { error: "not_found" });

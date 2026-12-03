@@ -1,5 +1,7 @@
 import { CollectorService, loadCollectorSettings, replayerReference } from "./collector/index.ts";
 import { loadConfig } from "./config.ts";
+import { loadExecutorSettingsOrOff } from "./executor/config.ts";
+import { Executor } from "./executor/executor.ts";
 import { loadHcsSettingsOrOff, TopicFollower, topicReader } from "./hcs/index.ts";
 import { createHttpServer } from "./http.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
@@ -10,6 +12,13 @@ replayer.start();
 for (const status of replayer.status()) {
   if (status.state === "off") console.log(`[replayer:${status.chain}] off: ${status.reason}`);
 }
+const executorSettings = loadExecutorSettingsOrOff();
+const executor =
+  executorSettings.state === "on"
+    ? new Executor({ wallets: executorSettings.wallets, chains: executorSettings.chains })
+    : null;
+if (executorSettings.state === "off") console.log(`[executor] off: ${executorSettings.reason}`);
+else for (const off of executorSettings.off) console.log(`[executor:${off.chain}] off: ${off.reason}`);
 // Collector, snapshots, wake check and queue (DES-825). Read-only; on for every chain with a pool line.
 const collector = new CollectorService({
   settings: loadCollectorSettings(),
@@ -34,6 +43,8 @@ else if ("reason" in hcsSettings) console.log(`[hcs] off: ${hcsSettings.reason}`
 const server = createHttpServer({
   replayer,
   collector,
+  executor,
+  executorOff: executorSettings.state === "off" ? executorSettings.reason : "",
   ...(hcs ? { hcs: { status: () => hcs.status(), vault: (chain, vault) => hcs.reader.vault(chain, vault) } } : {}),
 });
 
