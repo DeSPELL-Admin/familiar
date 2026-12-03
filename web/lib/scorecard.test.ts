@@ -112,6 +112,14 @@ test("resultCell shows the score or why there is none", () => {
   assert.deepEqual(resultCell(by("m3"), time), ["Scored at 05:08", "dim"]);
   assert.deepEqual(resultCell(by("m0"), time), ["Held · not scored", "dim"]);
   assert.equal(resultCell(undefined, time), null);
+  const even = readScorerVault({
+    decisions: [{ meetingId: "z", status: "scored", decidedAt: "2026-12-04T00:00:00Z", vsHold: 0, agents: [] }],
+  });
+  assert.deepEqual(
+    resultCell(even?.decisions[0], time),
+    ["+0.00%", "dim"],
+    "even with holding is neither gain nor loss",
+  );
 });
 
 test("agentCards: wins for Kit and Nyx, average accuracy for Lumen, newest entry linked", () => {

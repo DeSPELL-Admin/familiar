@@ -81,7 +81,8 @@ export function readScorerVault(body: unknown): ScorerVault | null {
   };
 }
 
-const pct = (share: number, digits = 2) => `${share >= 0 ? "+" : "−"}${Math.abs(share * 100).toFixed(digits)}%`;
+/** A share of the vault as a signed percent: 0.0042 → "+0.42%". */
+export const pct = (share: number, digits = 2) => `${share >= 0 ? "+" : "−"}${Math.abs(share * 100).toFixed(digits)}%`;
 
 /** Moves scored against holding: how many, how many beat it, and the results added up. */
 export function beatHolding(view: ScorerVault | null): { scored: number; beat: number; total: number | null } {
@@ -95,12 +96,14 @@ export function beatHolding(view: ScorerVault | null): { scored: number; beat: n
 
 export type ResultTone = "mint" | "coral" | "dim";
 
+const toneOf = (share: number): ResultTone => (share > 0 ? "mint" : share < 0 ? "coral" : "dim");
+
 /** The "vs. holding" cell of a decision row: the score, or why there is none yet. */
 export function resultCell(d: ScoredDecision | undefined, time: (iso: string) => string): [string, ResultTone] | null {
   if (!d) return null;
   switch (d.status) {
     case "scored":
-      return d.vsHold === null ? ["Scored", "dim"] : [pct(d.vsHold), d.vsHold > 0 ? "mint" : "coral"];
+      return d.vsHold === null ? ["Scored", "dim"] : [pct(d.vsHold), toneOf(d.vsHold)];
     case "hold":
       return ["Held · not scored", "dim"];
     case "pending":
@@ -161,7 +164,7 @@ export function agentCards(view: ScorerVault | null): AgentCard[] {
       agent,
       role: ROLES[agent],
       headline: `${wins} / ${results.length}`,
-      tone: total > 0 ? "mint" : total < 0 ? "coral" : "dim",
+      tone: toneOf(total),
       line:
         agent === "kit"
           ? `Scored calls that beat just holding, ${pct(total)} added up.`

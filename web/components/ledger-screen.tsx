@@ -14,7 +14,7 @@ import {
   vaultValue,
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
-import { type AgentCard, agentCards, beatHolding, resultCell } from "../lib/scorecard.ts";
+import { type AgentCard, agentCards, beatHolding, pct, resultCell } from "../lib/scorecard.ts";
 import { useLocalTierChanges } from "../lib/tier-port.ts";
 import { useScorer } from "../lib/use-scorer.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
@@ -96,8 +96,8 @@ function Ledger({ vref }: { vref: VaultRef }) {
                     {beat.beat}
                     <span className="sm"> / {beat.scored}</span>
                   </div>
-                  <div className={`s num ${(beat.total ?? 0) >= 0 ? "up" : "down"}`}>
-                    {pctText(beat.total ?? 0)} vs. holding, added up
+                  <div className={`s num ${(beat.total ?? 0) > 0 ? "up" : (beat.total ?? 0) < 0 ? "down" : ""}`}>
+                    {pct(beat.total ?? 0)} vs. holding, added up
                   </div>
                 </>
               ) : (
@@ -269,8 +269,6 @@ function Ledger({ vref }: { vref: VaultRef }) {
     </div>
   );
 }
-
-const pctText = (share: number) => `${share >= 0 ? "+" : "−"}${Math.abs(share * 100).toFixed(2)}%`;
 
 /** The three agents scored side by side: only Kit's vault result moves the tier; every result goes to ERC-8004. */
 function ByAgent({ cards, note }: { cards: AgentCard[]; note: string | null }) {
