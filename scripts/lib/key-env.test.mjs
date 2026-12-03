@@ -58,10 +58,10 @@ test("keyFileNames fails when a loaded file cannot be read again", () => {
     () => keyFileNames([{ path: "/key", optional: false }], "CAPTURE_PRIVATE_KEY", unreadable("EACCES")),
     /cannot re-read env file \/key: EACCES/,
   );
-  // --env-file-if-exists with a missing file was skipped by Node too.
-  assert.deepEqual(
-    keyFileNames([{ path: "/missing", optional: true }], "CAPTURE_PRIVATE_KEY", unreadable("ENOENT")),
-    new Set(["CAPTURE_PRIVATE_KEY"]),
+  // A missing --env-file-if-exists file may have been loaded and then removed, so it fails closed too.
+  assert.throws(
+    () => keyFileNames([{ path: "/gone", optional: true }], "CAPTURE_PRIVATE_KEY", unreadable("ENOENT")),
+    /cannot re-read env file \/gone: ENOENT/,
   );
 });
 

@@ -31,16 +31,16 @@ export function envNames(text) {
 /**
  * Names to remove from the child: every variable of each env file that defines `keyVar` (the key file).
  * Other env files, e.g. the project's .env.local with RPC URLs, pass through.
- * Throws if a file Node loaded cannot be read again, because then its variables cannot be accounted for.
+ * Throws if any env file cannot be read again, because then its variables cannot be accounted for. This includes
+ * a missing --env-file-if-exists file: it may have been loaded by Node and removed since, so fail closed.
  */
 export function keyFileNames(files, keyVar, readFile) {
   const names = new Set([keyVar]);
-  for (const { path, optional } of files) {
+  for (const { path } of files) {
     let text;
     try {
       text = readFile(path);
     } catch (error) {
-      if (optional && error?.code === "ENOENT") continue; // Node skipped it too
       throw new Error(`cannot re-read env file ${path}: ${error?.code ?? error}`);
     }
     const fileNames = envNames(text);
