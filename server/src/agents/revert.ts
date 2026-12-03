@@ -88,14 +88,25 @@ export function explainError(name: string, args: readonly unknown[]): string {
  * `Error(string)` text is whatever the reverting contract chose to say (a token or another hook can say anything), and
  * it lands on the signature card. Keep it short, one line and free of links, and show it quoted as the contract's words.
  */
-function untrustedText(text: string): string {
+export function untrustedText(text: string): string {
   const clean = text
     // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
     .replace(/\b(?:https?:\/\/|www\.)\S+/gi, "[link removed]")
+    // Bare domains ("claim-refund.xyz/abc") too; this also drops dotted names such as "SafeERC20.safeTransfer".
+    .replace(/\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b(?:\/\S*)?/gi, "[link removed]")
     .replace(/\s+/g, " ")
     .trim();
   return clean.length > 120 ? `${clean.slice(0, 119)}…` : clean;
+}
+
+/**
+ * An error message fit for the meeting record, which is published to HCS: first line only, no links (RPC URLs can carry
+ * API keys), short.
+ */
+export function errorSummary(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return untrustedText(message.split("\n")[0] ?? "") || "failed";
 }
 
 const ORIGIN_PREFIX: Record<DecodedRevert["origin"], string> = {

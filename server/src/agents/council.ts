@@ -39,6 +39,7 @@ import { centeredRange, priceToTick } from "./math.ts";
 import { type AgentModel, DEFAULT_MODELS, type ModelRequest, type ModelTask } from "./model.ts";
 import type { CouncilPorts } from "./ports.ts";
 import { factsTable, SCHEMA, SYSTEM } from "./prompts.ts";
+import { errorSummary } from "./revert.ts";
 import {
   backtestRange,
   type CandidateEconomics,
@@ -126,7 +127,6 @@ const MOVE_IDS: readonly MoveId[] = ["spot", "twap", "reference"];
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const sameRange = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
 const fmt = (f: Fact) => formatValue(f.value, f.unit);
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export class Council {
   readonly #ports: CouncilPorts;
@@ -228,7 +228,8 @@ export class Council {
     const ranges: CandidateRange[] = [{ id: "hold", range: vault.range }];
     for (const id of analysis.proposed) {
       const center = centers[id];
-      if (!center) continue;
+      // No center, or a price of 0 (for example a reference that has not been posted yet): no candidate.
+      if (!center || !(center.value > 0) || !Number.isFinite(center.value)) continue;
       const range = centeredRange(priceToTick(center.value, pool.info), width, pool.info.tickSpacing);
       if (ranges.some((r) => sameRange(r.range, range))) continue;
       ranges.push({ id, range });
@@ -264,10 +265,22 @@ export class Council {
       let gain = e.gainOverHold;
       let threshold = e.threshold;
       if (ports.quoter && !vaultHold() && gain.value > threshold.value) {
-        const quote = await quoteSlippage(nyx, ports, pool, e);
-        quotes.set(c.id, quote);
-        gain = quote.gainOverHold;
-        threshold = quote.threshold;
+        const quote = await quoteSlippage(nyx, ports, pool, e).catch(() => null);
+        if (quote) {
+          quotes.set(c.id, quote);
+          gain = quote.gainOverHold;
+          threshold = quote.threshold;
+        } else {
+          // The failed call stays in the record; the move keeps the estimated slippage but goes to the owner.
+          gates.push({
+            id: "simulation",
+            candidate: c.id,
+            passed: false,
+            effect: "signature",
+            reason: `The rebalancing swap for ${c.id} could not be quoted, so the agents will not send this move alone`,
+            facts: [],
+          });
+        }
       }
       const passed = gain.value > threshold.value;
       const gate: Gate = {
@@ -288,9 +301,22 @@ export class Council {
     const allowed = vaultHold() ? [] : moves.filter((c) => need(economicsGates, c.id).passed);
     const simulations = new Map<CandidateId, Simulation>();
     for (const c of allowed) {
-      const sim = await simulateMove(nyx, ports, c.id, { chain, vault: vaultAddress, from: vault.agent, to: c.range });
-      simulations.set(c.id, sim);
-      gates.push(sim.gate);
+      const intent = { chain, vault: vaultAddress, from: vault.agent, to: c.range };
+      const sim = await simulateMove(nyx, ports, c.id, intent).catch(() => null);
+      if (sim) {
+        simulations.set(c.id, sim);
+        gates.push(sim.gate);
+      } else {
+        // An RPC failure is not a revert: nothing is known about the move, so it is never sent without the owner.
+        gates.push({
+          id: "simulation",
+          candidate: c.id,
+          passed: false,
+          effect: "signature",
+          reason: `The move to ${c.id} could not be simulated (the RPC call failed), so the agents will not send it alone`,
+          facts: [],
+        });
+      }
     }
 
     const sessionFacts = () => [...analysis.session.book.facts, ...session.book.facts];
@@ -363,7 +389,7 @@ export class Council {
       "decision",
       SYSTEM.kit,
       kitPrompt,
-      SCHEMA.kit,
+      kitSchema(options),
       factsNow,
       {
         parse: parseKit,
@@ -376,9 +402,9 @@ export class Council {
     let kitStatement = kitAnswer.statement;
     let override: string | null = null;
     if (!options.includes(choice)) {
-      const fallbackChoice = options[0] as CandidateId;
-      override = `Kit chose ${choice}, which was not an option; the council took ${fallbackChoice}`;
-      choice = fallbackChoice;
+      // Outside the options is never turned into a move: the safe answer is to hold.
+      override = `Kit chose ${choice}, which was not an option; the council holds`;
+      choice = "hold";
       const fb = kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics));
       kitStatement = {
         ...renderStatement("kit", "code", fb.statement, (id) => factsNow.find((f) => f.id === id)),
@@ -488,7 +514,7 @@ export class Council {
         const sim = simulations.get(choice);
         // The chain's own revert reason comes first and replaces our limit check, which says the same thing.
         const ordered = sim?.revert
-          ? [sim.gate, ...signatureGates.filter((g) => g.id !== "simulation" && g.id !== "limits")]
+          ? [sim.gate, ...signatureGates.filter((g) => g !== sim.gate && g.id !== "limits")]
           : signatureGates;
         const draft: SignatureRequestDraft = {
           kind: "move",
@@ -625,7 +651,7 @@ export class Council {
       try {
         raw = await this.#model.complete(request);
       } catch (error) {
-        problem = `model error: ${errorText(error)}`;
+        problem = `model error: ${errorSummary(error)}`;
         break;
       }
       const parsed = handlers.parse(raw);
@@ -729,6 +755,14 @@ function nyxFallback(gates: Gate[], facts: readonly Fact[]): { verdict: "pass" |
     return first ? `${name} ({${first}})` : name;
   };
   return { verdict: "oppose", statement: `I object: these checks failed: ${failed.map(cite).join(", ")}.` };
+}
+
+/** Kit's output schema with the choice limited to this meeting's options. */
+function kitSchema(options: readonly CandidateId[]): Record<string, unknown> {
+  return {
+    ...SCHEMA.kit,
+    properties: { ...SCHEMA.kit.properties, choice: { type: "string", enum: [...options] } },
+  };
 }
 
 function kitFallback(

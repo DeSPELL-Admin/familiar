@@ -56,6 +56,15 @@ test("Error(string) and unknown selectors still give a reason", () => {
   assert.match(shown, /^The move reverted: contract message "Sign again at \[link removed\] now pad/);
   assert.doesNotMatch(shown, /evil|\u202e/);
   assert.ok(shown.length < 180);
+  const bare = encodeErrorResult({
+    abi: parseAbi(["error Error(string)"]),
+    errorName: "Error",
+    args: ["Funds stuck, visit claim-refund.xyz/abc or Sub.Domain.io to recover"],
+  });
+  assert.equal(
+    decodeRevert(bare).reason,
+    'The move reverted: contract message "Funds stuck, visit [link removed] or [link removed] to recover"',
+  );
   const unknown = decodeRevert(wrapped("0xdeadbeef"));
   assert.equal(unknown.origin, "hook");
   assert.equal(unknown.reason, "Hook blocked the move: unknown error 0xdeadbeef");

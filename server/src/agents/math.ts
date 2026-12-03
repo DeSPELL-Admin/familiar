@@ -181,9 +181,10 @@ export function expectedExitHours(lowerRatio: number, upperRatio: number, hourly
 
 /** Fees per dollar of a range relative to a wide ±10% range, both weighted by their in-range ratio. */
 export function feeMultipleVsWide(P: number, Pa: number, Pb: number, inRange: number, wideInRange: number): number {
+  if (inRange <= 0) return 0;
   const concentration = 1 / valuePerLiquidity(P, Pa, Pb);
   const wideConcentration = 1 / valuePerLiquidity(P, P * 0.9, P * 1.1);
-  if (wideInRange <= 0) return inRange > 0 ? Number.POSITIVE_INFINITY : 0;
+  if (wideInRange <= 0) return Number.POSITIVE_INFINITY;
   return (concentration * inRange) / (wideConcentration * wideInRange);
 }
 

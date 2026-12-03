@@ -47,7 +47,7 @@ import type {
   ScoredResult,
   VaultState,
 } from "./ports.ts";
-import { decodeRevert, explainError } from "./revert.ts";
+import { decodeRevert, errorSummary, explainError } from "./revert.ts";
 
 export class ToolNotGranted extends Error {
   readonly agent: AgentName;
@@ -131,7 +131,7 @@ export class Hand<A extends AgentName> {
       record.ok = true;
       return output;
     } catch (error) {
-      record.error = error instanceof Error ? error.message : String(error);
+      record.error = errorSummary(error);
       throw error;
     }
   }
@@ -406,6 +406,9 @@ export interface ReferenceCheck {
   gates: Gate[];
 }
 
+/** A Pyth publish time this far ahead of our clock is still taken as fresh (clock skew between hosts). */
+const CLOCK_SKEW_SEC = 5;
+
 export function referencePrice(
   hand: Hand<"nyx">,
   ports: CouncilPorts,
@@ -438,7 +441,29 @@ export function referencePrice(
     const price = fact(`reference price (${quote.source})`, quote.price, "price");
     let ageSec: Fact | null = null;
     if (quote.source === "pyth") {
-      ageSec = fact("Pyth price age", (now - Date.parse(quote.at)) / 1000, "seconds");
+      // An unreadable timestamp, or one ahead of our clock by more than a little skew, counts as no reference.
+      const age = (now - Date.parse(quote.at)) / 1000;
+      if (!Number.isFinite(age) || age < -CLOCK_SKEW_SEC) {
+        return {
+          quote,
+          price,
+          deviation: null,
+          ageSec: null,
+          status: "stale",
+          gates: [
+            {
+              id: "reference-missing",
+              candidate: null,
+              passed: false,
+              effect: "signature",
+              reason:
+                "The Pyth price has no usable publish time, so there is no fresh reference and the agents will not move alone",
+              facts: [price.id],
+            },
+          ],
+        };
+      }
+      ageSec = fact("Pyth price age", Math.max(0, age), "seconds");
       const maxAge = fact("oldest Pyth price allowed", limits.maxAgeSec, "seconds");
       if (!(ageSec.value <= limits.maxAgeSec)) {
         return {

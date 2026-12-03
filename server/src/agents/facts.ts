@@ -17,6 +17,8 @@ export class FactBook {
   }
 
   add(label: string, value: number, unit: FactUnit, tool: ToolName, call: string): Fact {
+    // NaN is a tool bug, not a number to show or decide on.
+    if (Number.isNaN(value)) throw new Error(`${tool} produced no number for "${label}"`);
     const finite = Number.isFinite(value) ? value : value > 0 ? INFINITE : -INFINITE;
     const fact: Fact = { id: `${this.prefix}${this.#next++}`, label, value: finite, unit, tool, call };
     this.facts.push(fact);

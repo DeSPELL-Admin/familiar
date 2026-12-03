@@ -231,7 +231,7 @@ test("a statement with numbers the model wrote itself is rejected, retried once,
   assert.equal(callsBy(stubborn).kit, 2);
 });
 
-test("Kit cannot pick outside its options, and a model failure falls back to the formula", async () => {
+test("Kit cannot pick outside its options (that holds), and a model failure falls back to the formula", async () => {
   const s = spike();
   const rogue = new ScriptedModel((req: ModelRequest) =>
     req.agent === "kit" ? { choice: "spot", statement: "Moving anyway." } : demoAnswer(req),
@@ -239,6 +239,19 @@ test("Kit cannot pick outside its options, and a model failure falls back to the
   const record = await council(s, rogue).council.meet(s.request);
   assert.equal(record.decision.action, "hold");
   assert.match(record.kit.override ?? "", /not an option/);
+
+  // Hold outside the options is honoured as hold too, never turned into a move.
+  const t = trendMove();
+  const declines = new ScriptedModel((req: ModelRequest) =>
+    req.agent === "kit" ? { choice: "hold", statement: "Not today." } : demoAnswer(req),
+  );
+  const held = await council(t, declines).council.meet(t.request);
+  assert.ok(!held.kit.options.includes("hold"));
+  assert.equal(held.decision.action, "hold");
+  assert.equal(t.world.executed.length, 0);
+  const kitCall = declines.calls.find((c) => c.agent === "kit");
+  const schema = kitCall?.schema as { properties: { choice: { enum: string[] } } };
+  assert.deepEqual(schema.properties.choice.enum, held.kit.options, "the model is only offered the options");
 
   const s2 = overLimit();
   const down = new ScriptedModel(() => {
@@ -370,4 +383,82 @@ test("a gain under the threshold holds even out of range, and so does a running 
     /^The cooldown after the last move runs until/,
   );
   assert.equal(c.world.simulated.length, 0);
+});
+
+test("a Pyth price with an unreadable or future publish time counts as no reference", async () => {
+  for (const at of ["1733270400", new Date(NOW + 60_000).toISOString()]) {
+    const s = buildWorld(
+      { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 20 } },
+      { tier: 3, center: 2870 },
+    );
+    const ports = s.world.ports();
+    const c = new Council({
+      ports: { ...ports, reference: { read: async () => ({ source: "pyth", price: 3000, at }) } },
+      model: demoModel(),
+      now: () => NOW,
+    });
+    const record = await c.meet(request(s.world, s.poolId));
+    assert.equal(record.decision.route, "signature", at);
+    const block = record.decision.blocks.find((g) => g.id === "reference-missing");
+    assert.match(block?.reason ?? "", /no usable publish time/, at);
+    assert.equal(s.world.executed.length, 0);
+  }
+});
+
+test("a reference price of 0 gives no reference candidate, and the meeting still ends in a decision", async () => {
+  const s = buildWorld(
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 0, ageSec: 5 } },
+    { tier: 3, center: 2870 },
+  );
+  const record = await council(s).council.meet(request(s.world, s.poolId));
+  assert.ok(!record.candidates.some((c) => c.id === "reference"));
+  assert.ok(record.decision.blocks.some((g) => g.id === "reference-missing"));
+  assert.notEqual(record.decision.route, "execute");
+  assert.equal(s.world.logged.length, 1);
+});
+
+test("an RPC failure while simulating or quoting sends the move to the owner instead of aborting the meeting", async () => {
+  const rpcDown = new Error("HTTP request failed.\nURL: https://rpc.example/v2/secret-key\nDetails: timeout");
+  const s = trendMove();
+  const ports = s.world.ports();
+  const c = new Council({
+    ports: {
+      ...ports,
+      simulator: {
+        simulate: async () => {
+          throw rpcDown;
+        },
+      },
+    },
+    model: demoModel(),
+    now: () => NOW,
+  });
+  const record = await c.meet(s.request);
+  assert.equal(record.decision.action, "move");
+  assert.equal(record.decision.route, "signature");
+  assert.match(s.world.signatures[0]?.reasons[0] ?? "", /could not be simulated/);
+  assert.equal(s.world.executed.length, 0);
+  assert.equal(s.world.logged.length, 1, "the meeting is still logged");
+  const failed = record.toolCalls.find((t) => t.tool === "simulate_move" && !t.ok);
+  assert.equal(failed?.error, "HTTP request failed.", "only the first line, so no RPC URL reaches the public log");
+  assert.doesNotMatch(JSON.stringify(s.world.logged), /secret-key/);
+
+  const q = trendMove();
+  q.world.quoterFactor = 1;
+  const qPorts = q.world.ports();
+  const quoted = await new Council({
+    ports: {
+      ...qPorts,
+      quoter: {
+        slippageUsd: async () => {
+          throw rpcDown;
+        },
+      },
+    },
+    model: demoModel(),
+    now: () => NOW,
+  }).meet(q.request);
+  assert.equal(quoted.decision.route, "signature");
+  assert.ok(quoted.decision.blocks.some((g) => /could not be quoted/.test(g.reason)));
+  assert.equal(q.world.executed.length, 0);
 });

@@ -10,6 +10,17 @@ export type ChatRoute =
   | { kind: "lower-tier"; toTier: Tier | null }
   | { kind: "raise-tier"; toTier: Tier | null };
 
+/**
+ * Questions are recognised first, so asking about the tier ("Why did my tier go down?", "티어를 낮추면 어떻게 돼") or
+ * about a move ("왜 옮겨") never changes anything. Polite requests phrased as questions ("Can you lower my tier?") are
+ * answered, not acted on; the owner can then say it as an instruction.
+ */
+const QUESTION = [
+  /[?？]\s*$/,
+  /^\s*(why|what|how|when|where|which|who|whose|should|shall|can|could|would|will|is|are|am|was|were|do|does|did|may|might|has|have)\b/i,
+  /(왜|뭐|뭘|무엇|무슨|어떻게|어때|언제|얼마|어디|몇)/,
+  /(까|나요|니|냐|는지|도 ?돼|도 ?되나|도 ?될까)\s*[.!~]*\s*$/,
+];
 const LOWER = [
   /\b(lower|reduce|decrease|drop)\b.*\btier\b/i,
   /\btier\b.*\bdown\b/i,
@@ -23,17 +34,37 @@ const ACT = [
   /(옮겨|이동해|재조정해|리밸런싱해)\s*(줘|주세요|주라|라)?\s*[.!]*\s*$/,
 ];
 
-function targetTier(text: string): Tier | null {
-  const match = text.match(/\btier\s*([0-3])\b/i) ?? text.match(/([0-3])\s*단계/) ?? text.match(/티어\s*([0-3])/);
-  const n = match ? Number(match[1]) : null;
-  return isTier(n) ? n : null;
+const WORDS: Record<string, Tier> = { zero: 0, one: 1, two: 2, three: 3 };
+const TIER_PATTERNS = [
+  /\btier\s*([0-3]|zero|one|two|three)\b/i,
+  /\bto\s+([0-3]|zero|one|two|three)\b/i,
+  /([0-3])\s*(?:단계|티어)/,
+  /(?:단계|티어)\s*([0-3])/,
+  /([0-3])\s*(?:으로|로)/,
+];
+
+/** The tier the owner named; `undefined` when they wrote a number that is not a tier (so nothing is changed). */
+function targetTier(text: string): Tier | null | undefined {
+  for (const re of TIER_PATTERNS) {
+    const word = text.match(re)?.[1]?.toLowerCase();
+    if (word === undefined) continue;
+    const n = WORDS[word] ?? Number(word);
+    return isTier(n) ? n : undefined;
+  }
+  return /\d/.test(text) ? undefined : null;
 }
 
 export function routeMessage(text: string): ChatRoute {
-  if (LOWER.some((re) => re.test(text))) return { kind: "lower-tier", toTier: targetTier(text) };
-  if (RAISE.some((re) => re.test(text))) return { kind: "raise-tier", toTier: targetTier(text) };
-  // A question mark wins: "should you move now?" asks, it does not order.
-  if (/[?？]\s*$/.test(text)) return { kind: "question" };
+  if (QUESTION.some((re) => re.test(text))) return { kind: "question" };
+  for (const [kind, patterns] of [
+    ["lower-tier", LOWER],
+    ["raise-tier", RAISE],
+  ] as const) {
+    if (!patterns.some((re) => re.test(text))) continue;
+    const toTier = targetTier(text);
+    // A number we could not read as a tier is answered as a question rather than guessed.
+    return toTier === undefined ? { kind: "question" } : { kind, toTier };
+  }
   if (ACT.some((re) => re.test(text))) return { kind: "action" };
   return { kind: "question" };
 }
