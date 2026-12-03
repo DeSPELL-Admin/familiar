@@ -45,8 +45,9 @@ export interface CollectorSettings {
   /** Swap history the first log read backfills, in pool hours (24: enough for volatility24h at once). */
   lookbackPoolHours: number;
   /**
-   * Most vaults watched per chain. Anyone can create a vault through the factory, and each watched vault costs reads
-   * every minute and possibly LLM meetings, so vaults past the cap are logged and left out.
+   * Most vaults learned from the factory per chain. Anyone can create a vault, and each watched vault costs reads every
+   * minute and possibly LLM meetings, so vaults past the cap are logged and left out. Configured vaults (*_VAULTS and
+   * the deploy record's demoVault) are always watched.
    */
   maxVaults: number;
 }

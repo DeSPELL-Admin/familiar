@@ -416,7 +416,7 @@ test("collector: swaps on other pools or contracts, and vaults from other factor
   assert.deepEqual(collector.vaults().sort(), [VAULT_A, VAULT_B].sort());
 });
 
-test("collector: vaults past the cap are not watched", async () => {
+test("collector: new vaults past the cap are not watched; configured ones always are", async () => {
   const source = new FakeSource();
   const { client } = makeCollector(new FakeSource(), { t: T0 });
   const logs: string[] = [];
@@ -425,7 +425,7 @@ test("collector: vaults past the cap are not watched", async () => {
     poolManager: PM,
     factory: FACTORY,
     vaults: [VAULT_A],
-    maxVaults: 2,
+    maxVaults: 1,
     source,
     client,
     reference: REFERENCE,
@@ -730,7 +730,7 @@ test("wake loop: reads vaults, logs wakes and ignored signals, queues out-of-ran
     log: () => {},
     readVault: async (_client, vault) => views[vault.toLowerCase()] as VaultView,
   });
-  // Vault B is first in the vault list order but A's out-of-range goes ahead of B's near-edge in the queue.
+  // Checked in the order A, B, C; A's out-of-range goes ahead of B's near-edge in the queue.
   await loop.tick();
   const records = loop.records();
   assert.deepEqual(
@@ -792,4 +792,35 @@ test("settings: pools from the deploy record lines, factory and demo vault inclu
     loadCollectorSettings({ COLLECTOR_ENABLED: "false", UNICHAIN_REPLAY_POOL: JSON.stringify(record) }).chains.length,
     0,
   );
+});
+
+test("wake loop: vaults woken in one pass start in priority order, not check order", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 };
+  const { collector, client } = makeCollector(source, now, { price: 2150, block: 100 });
+  source.queue.push([vaultCreatedLog(VAULT_B, POOL_ID, 99)]);
+  await collector.start([WATCH]);
+  const views: Record<string, VaultView> = {
+    // A is checked first and is only near the edge; B, checked second, is out of range.
+    [VAULT_A]: vaultView({ vault: VAULT_A, tickLower: priceToTick(2000, 18, 6), tickUpper: priceToTick(2160, 18, 6) }),
+    [VAULT_B]: vaultView({ vault: VAULT_B }),
+  };
+  const started: string[] = [];
+  const queue = new MeetingQueue({
+    concurrency: 1,
+    log: () => {},
+    run: async (job) => {
+      started.push(`${job.vault}:${job.reasons[0]}`);
+    },
+  });
+  const loop = new WakeLoop({
+    chains: [{ collector, client }],
+    queue,
+    now: () => now.t,
+    log: () => {},
+    readVault: async (_client, vault) => views[vault.toLowerCase()] as VaultView,
+  });
+  await loop.tick();
+  await queue.idle();
+  assert.deepEqual(started, [`${VAULT_B}:out-of-range`, `${VAULT_A}:near-edge`]);
 });

@@ -57,6 +57,15 @@ export class WakeLoop {
 
   /** One pass over every vault on every chain. */
   async tick(): Promise<void> {
+    this.#o.queue.hold();
+    try {
+      await this.#tick();
+    } finally {
+      this.#o.queue.release();
+    }
+  }
+
+  async #tick(): Promise<void> {
     for (const { collector, client } of this.#o.chains) {
       if (!collector.started) continue;
       const snapshots = new Map<string, PoolSnapshot | null>();

@@ -45,6 +45,7 @@ export class MeetingQueue {
   /** Wakes that arrived while their vault was in a meeting. */
   readonly #next = new Map<string, MeetingJob>();
   readonly #inflight = new Set<Promise<void>>();
+  #held = 0;
 
   constructor(options: MeetingQueueOptions) {
     this.#run = options.run;
@@ -71,6 +72,19 @@ export class MeetingQueue {
     return result;
   }
 
+  /**
+   * Holds meetings from starting until `release`. The wake loop holds the queue for one pass over every vault, so
+   * vaults woken by the same price move start in priority order even when a meeting slot is free.
+   */
+  hold(): void {
+    this.#held++;
+  }
+
+  release(): void {
+    this.#held = Math.max(0, this.#held - 1);
+    this.#pump();
+  }
+
   /** Waiting jobs in the order they will start. */
   order(): MeetingJob[] {
     return [...this.#waiting.values()].sort(compareJobs);
@@ -91,7 +105,7 @@ export class MeetingQueue {
   }
 
   #pump(): void {
-    while (this.#running.size < this.#concurrency) {
+    while (this.#held === 0 && this.#running.size < this.#concurrency) {
       const job = this.order()[0];
       if (!job) return;
       const key = keyOf(job.chain, job.vault);

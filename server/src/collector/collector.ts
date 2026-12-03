@@ -32,7 +32,10 @@ export interface ChainCollectorOptions {
   factory?: Address;
   /** Vaults to watch from the start (deploy record demoVault, configured list). */
   vaults?: Address[];
-  /** Cap on watched vaults; VaultCreated events past it are logged and ignored. Default 50. */
+  /**
+   * Cap on vaults learned from VaultCreated events; past it they are logged and ignored. Default 50. Configured vaults
+   * (`vaults`) do not count and are always watched, so a flood of new vaults cannot push them out.
+   */
   maxVaults?: number;
   source: LogSource;
   client: ReadClient;
@@ -91,6 +94,7 @@ export class ChainCollector {
   readonly #log: (message: string) => void;
   readonly #pools = new Map<string, PoolState>();
   readonly #vaults = new Set<string>();
+  #discovered = 0;
   #state: CollectorStatus["state"] = "starting";
   #reason: string | undefined;
   #lastSwapLagSec = new Map<string, number>();
@@ -178,10 +182,11 @@ export class ChainCollector {
         if (log.address.toLowerCase() !== this.#o.factory?.toLowerCase()) continue;
         if (!this.#pools.has(event.poolId)) continue;
         if (this.#vaults.has(event.vault.toLowerCase())) continue;
-        if (this.#vaults.size >= (this.#o.maxVaults ?? 50)) {
-          this.#log(`vault ${event.vault} not watched: already watching ${this.#vaults.size} (COLLECTOR_MAX_VAULTS)`);
+        if (this.#discovered >= (this.#o.maxVaults ?? 50)) {
+          this.#log(`vault ${event.vault} not watched: ${this.#discovered} new vaults already (COLLECTOR_MAX_VAULTS)`);
           continue;
         }
+        this.#discovered++;
         this.#vaults.add(event.vault.toLowerCase());
         this.#log(`new vault ${event.vault} on pool ${event.poolId} (preset ${event.tierCeiling})`);
         continue;
