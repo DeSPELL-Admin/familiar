@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createPublicClient, custom } from "viem";
+import {
+  createPublicClient,
+  custom,
+  decodeFunctionData,
+  encodeErrorResult,
+  encodeFunctionData,
+  encodeFunctionResult,
+} from "viem";
 import { hookRevert } from "./fake.ts";
 import type { MoveIntent } from "./ports.ts";
-import { decodeRevert } from "./revert.ts";
-import { chainSimulator } from "./simulate.ts";
+import { decodeRevert, FAMILIAR_ERRORS } from "./revert.ts";
+import { chainSimulator, VAULT_MOVE_ABI } from "./simulate.ts";
 
 const VAULT = "0x000000000000000000000000000000000000fa01";
 const AGENT = "0x00000000000000000000000000000000000000b2";
@@ -13,7 +20,7 @@ const intent: MoveIntent = {
   vault: VAULT,
   from: AGENT,
   to: { tickLower: -197_280, tickUpper: -196_320 },
-  swap: { zeroForOne: true, amountUsd: 512 },
+  swap: { zeroForOne: true, amountIn: "0", amountUsd: 512 },
 };
 const encodeMove = (i: MoveIntent) => ({ to: i.vault, data: `0x1234${(i.to.tickLower >>> 0).toString(16)}` as const });
 
@@ -70,4 +77,39 @@ test("an RPC failure is not mistaken for a revert", async () => {
   await assert.rejects(sim.simulate(await sim.prepare(intent)));
   const none = chainSimulator({ clients: {}, encodeMove });
   await assert.rejects(none.simulate(await none.prepare(intent)), /no RPC client for unichain-sepolia/);
+});
+
+test("the vault's preview gets the same MoveRequest the move carries, and its answer is decoded", async () => {
+  const request = {
+    tickLower: -197_280,
+    tickUpper: -196_320,
+    swap: { zeroForOne: true, amountIn: 5n * 10n ** 17n, minAmountOut: 1_400_000_000n },
+    minSqrtPriceX96: 1n << 95n,
+    maxSqrtPriceX96: 1n << 97n,
+  };
+  const encodeRebalance = (i: MoveIntent) => ({
+    to: i.vault,
+    data: encodeFunctionData({ abi: VAULT_MOVE_ABI, functionName: "rebalance", args: [request] }),
+  });
+  const violation = encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "TierShareExceeded", args: [1001n, 1000n] });
+  const { c, seen } = client(() =>
+    encodeFunctionResult({
+      abi: VAULT_MOVE_ABI,
+      functionName: "previewRebalance",
+      result: [violation, 1001n, 10_000n],
+    }),
+  );
+  const sim = chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove: encodeRebalance });
+  const preview = await sim.preview(intent);
+  assert.deepEqual(preview, { violation, swapValue: "1001", vaultValue: "10000" });
+  const call = seen[0] as { from: string; to: string; data: `0x${string}` };
+  assert.equal(call.from.toLowerCase(), AGENT);
+  assert.equal(call.to.toLowerCase(), VAULT);
+  const asked = decodeFunctionData({ abi: VAULT_MOVE_ABI, data: call.data });
+  assert.equal(asked.functionName, "previewRebalance");
+  assert.deepEqual(asked.args, [request]);
+  // Bytes that are not the vault's rebalance are never previewed as if they were.
+  const other = chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove });
+  await assert.rejects(other.preview(intent), /not FamiliarVault\.rebalance/);
+  assert.equal(seen.length, 1);
 });

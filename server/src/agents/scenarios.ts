@@ -3,8 +3,10 @@
  * world around one tWETH/tUSDC pool and one vault, then says what the council is asked.
  */
 import type { Hex, PresetId, Tier, WakeReason } from "@familiar/shared";
+import { poolToReferencePrice } from "../replayer/pool-math.ts";
 import type { MeetingRequest } from "./council.ts";
 import { DEMO_POOL, FakeWorld, syntheticHistory } from "./fake.ts";
+import type { PoolInfo } from "./ports.ts";
 
 export const NOW = Date.parse("2026-12-05T03:00:00.000Z");
 export const UNICHAIN_POOL: Hex = `0x${"11".repeat(32)}`;
@@ -22,11 +24,15 @@ export interface Scenario {
 
 interface PoolSetup {
   chain?: "unichain-sepolia" | "hedera-testnet";
+  /** Defaults to tWETH/tUSDC with tWETH as currency0. */
+  info?: PoolInfo;
+  /** Pool price, token1 per token0. */
   price?: number;
   /** 24h change that led to `price`. */
   dayChange?: number;
   lastHourMove?: number;
   volumeUsd?: number;
+  /** Quote per base, as the replayer reports it. Defaults to the pool price in that unit. */
   reference?: { price: number; ageSec: number } | null;
   othersLiquidity?: number;
 }
@@ -56,11 +62,13 @@ export function buildWorld(pool: PoolSetup = {}, vault: VaultSetup = {}): { worl
     seed: 11,
     ...(pool.lastHourMove === undefined ? {} : { lastHourMove: pool.lastHourMove }),
   });
-  const reference = pool.reference === undefined ? { price, ageSec: 4 } : pool.reference;
+  const info = pool.info ?? DEMO_POOL;
+  const reference =
+    pool.reference === undefined ? { price: poolToReferencePrice(price, info.base), ageSec: 4 } : pool.reference;
   world.addPool({
     chain,
     poolId,
-    info: DEMO_POOL,
+    info,
     price,
     bars,
     reference: reference && {

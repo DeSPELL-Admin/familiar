@@ -21,16 +21,18 @@ import {
   positionAmounts,
   priceToTick,
   realizedVolatility,
-  rebalanceSwap,
-  slippageUsd,
+  slippageToken1,
   tickToPrice,
+  usdPerToken1,
   valuePerLiquidity,
 } from "./math.ts";
 import { type ModelRequest, ScriptedModel } from "./model.ts";
 import type {
   CouncilPorts,
+  HandoffTerms,
   HourlyBar,
   MoveIntent,
+  MovePreview,
   PoolInfo,
   PreparedMove,
   ReferenceQuote,
@@ -39,6 +41,7 @@ import type {
   VaultState,
 } from "./ports.ts";
 import { FAMILIAR_ERRORS, V4_ERRORS } from "./revert.ts";
+import { quoteToken } from "./tools.ts";
 
 export const DEMO_POOL: PoolInfo = {
   decimals0: 18,
@@ -47,7 +50,59 @@ export const DEMO_POOL: PoolInfo = {
   symbol1: "tUSDC",
   feePips: 3000,
   tickSpacing: 60,
+  base: "currency0",
 };
+
+const Q64 = 2n ** 64n;
+
+/** a * b / d rounded down or up (FullMath.mulDiv / mulDivRoundingUp). */
+function mulDiv(a: bigint, b: bigint, d: bigint, roundUp: boolean): bigint {
+  const q = (a * b) / d;
+  return roundUp && (a * b) % d !== 0n ? q + 1n : q;
+}
+
+/**
+ * DES-816 `_token0ValueX64`: amount0 in token1 times 2^64 at a sqrt price, rounded once below sqrt price 2^128 and
+ * twice in the same direction above it.
+ */
+function token0ValueX64(amount0: bigint, sqrtPriceX96: bigint, roundUp: boolean): bigint {
+  const s = sqrtPriceX96;
+  if (s < 2n ** 128n) return mulDiv(amount0, s * s, Q64 * Q64, roundUp);
+  return mulDiv(amount0, mulDiv(s, s, Q64, roundUp), Q64, roundUp);
+}
+
+/** DES-816 `_valuation`: the swap input (rounded up) and the vault (rounded down) in token1 times 2^64. */
+export function vaultValuation(
+  holdings: { amount0: bigint; amount1: bigint },
+  sqrtPriceX96: bigint,
+  swap: { zeroForOne: boolean; amountIn: bigint },
+): { swapX64: bigint; vaultX64: bigint } {
+  return {
+    vaultX64: token0ValueX64(holdings.amount0, sqrtPriceX96, false) + holdings.amount1 * Q64,
+    swapX64: swap.zeroForOne ? token0ValueX64(swap.amountIn, sqrtPriceX96, true) : swap.amountIn * Q64,
+  };
+}
+
+/**
+ * The tier share as FamiliarVault (DES-816) computes it: the swap input valued in token1 rounded up, the vault (position
+ * plus idle, raw amounts) rounded down, the share in basis points rounded up (`FamiliarLimits.checkShare`).
+ */
+export function vaultShareBps(
+  holdings: { amount0: bigint; amount1: bigint },
+  sqrtPriceX96: bigint,
+  swap: { zeroForOne: boolean; amountIn: bigint },
+): bigint {
+  if (swap.amountIn === 0n) return 0n;
+  const { swapX64, vaultX64 } = vaultValuation(holdings, sqrtPriceX96, swap);
+  return vaultX64 === 0n ? BigInt(Number.MAX_SAFE_INTEGER) : mulDiv(swapX64, 10_000n, vaultX64, true);
+}
+
+/** sqrtPriceX96 for a human price (token1 per token0), as the fake snapshot reports it. */
+function sqrtPriceX96(price: number, info: PoolInfo): bigint {
+  return BigInt(Math.round(Math.sqrt(price * 10 ** (info.decimals1 - info.decimals0)) * 2 ** 96));
+}
+
+const raw = (amount: number, decimals: number) => BigInt(Math.floor(Math.max(0, amount) * 10 ** decimals));
 
 /** Human liquidity -> raw v4 liquidity for an 18/6 pool. */
 const LIQUIDITY_SCALE = (info: PoolInfo) => 10 ** ((info.decimals0 + info.decimals1) / 2);
@@ -133,7 +188,7 @@ export interface AddVault {
   center: number;
   widthTicks: number;
   valueUsd: number;
-  /** Extra token1 (USD) the vault holds outside the position. */
+  /** Extra quote tokens (USD) the vault holds outside the position. */
   idleUsd?: number;
   lastMoveAt?: string | null;
 }
@@ -163,13 +218,24 @@ export class FakeWorld {
   readonly pools = new Map<string, FakePool>();
   readonly vaults = new Map<string, FakeVault>();
   readonly scored = new Map<string, ScoredResult[]>();
-  readonly executed: { decision: CouncilDecision; intent: MoveIntent; move: PreparedMove }[] = [];
+  readonly executed: { decision: CouncilDecision; intent: MoveIntent; move: PreparedMove; terms: HandoffTerms }[] = [];
+  /**
+   * Make the executor call fail: "before" it took the move, or "after" (it took the move but the answer was lost).
+   * `statusFails` makes the follow-up status question fail too.
+   */
+  executeFails: "before" | "after" | null = null;
+  statusFails = false;
+  /** Runs inside `execute` before anything else (for example to move the clock). */
+  onExecute: (() => void) | null = null;
   readonly signatures: SignatureRequestDraft[] = [];
   readonly logged: MeetingRecord[] = [];
   readonly lowered: { vault: Hex; toTier: Tier; reason: string }[] = [];
   readonly replies: { vault: Hex; text: string }[] = [];
   readonly meetings: MeetingRecord[] = [];
   readonly simulated: MoveIntent[] = [];
+  readonly previewed: MoveIntent[] = [];
+  /** The vault's sqrt price for its own checks, when a test needs one the human price cannot express. */
+  sqrtPriceOverride: bigint | null = null;
 
   constructor(now: number) {
     this.now = now;
@@ -199,7 +265,9 @@ export class FakeWorld {
       tickToPrice(range.tickLower, pool.info),
       tickToPrice(range.tickUpper, pool.info),
     );
-    const L = v.valueUsd / perL;
+    const quote = quoteToken(pool.info);
+    const L = v.valueUsd / (perL * usdPerToken1(pool.price, quote));
+    const idleRaw = raw(v.idleUsd ?? 0, quote === "token1" ? pool.info.decimals1 : pool.info.decimals0).toString();
     const policy = tierPolicy(v.tier);
     const vault: FakeVault = {
       chain: v.chain,
@@ -208,7 +276,7 @@ export class FakeWorld {
       agent: "0x00000000000000000000000000000000000000b2",
       range,
       liquidity: BigInt(Math.round(L * LIQUIDITY_SCALE(pool.info))).toString(),
-      idle: { amount0: "0", amount1: BigInt(Math.round((v.idleUsd ?? 0) * 10 ** pool.info.decimals1)).toString() },
+      idle: quote === "token1" ? { amount0: "0", amount1: idleRaw } : { amount0: idleRaw, amount1: "0" },
       tier: v.tier,
       limits: {
         shareBps: Math.round(policy.share * 10_000),
@@ -235,19 +303,19 @@ export class FakeWorld {
     const prices = pool.bars.map((b) => b.price);
     const day = pool.bars.slice(-24);
     const usual = day.reduce((s, b) => s + b.volumeUsd, 0) / Math.max(1, day.length);
-    const rawPrice = price * 10 ** (info.decimals1 - info.decimals0);
     const body = {
       chain,
       poolId,
       blockNumber: SNAPSHOT_BLOCK,
       observedAt: new Date(this.now).toISOString(),
-      sqrtPriceX96: BigInt(Math.round(Math.sqrt(rawPrice) * 2 ** 96)).toString(),
+      sqrtPriceX96: sqrtPriceX96(price, info).toString(),
       tick: Math.floor(priceToTick(price, info)),
       liquidity: BigInt(Math.round((pool.othersLiquidity + ours) * LIQUIDITY_SCALE(info))).toString(),
       price,
       reference: pool.reference ?? {
         source: chain === "hedera-testnet" ? ("pyth" as const) : ("mainnet-replay" as const),
-        price,
+        // Quote per base, like the replayer.
+        price: info.base === "currency0" ? price : 1 / price,
         at: new Date(this.now).toISOString(),
       },
       volume1hRatio: usual > 0 ? (pool.bars.at(-1)?.volumeUsd ?? 0) / usual : 0,
@@ -266,49 +334,69 @@ export class FakeWorld {
     const { intent } = move;
     if (move.data !== this.prepare(intent).data) throw new Error("calldata does not match the intent");
     this.simulated.push(intent);
+    const { violation } = this.#check(intent);
+    return violation ? { ok: false, data: hookRevert(violation.name, violation.args) } : { ok: true, gasUsed: 412_000 };
+  }
+
+  /** FamiliarVault.previewRebalance: the limit error (unwrapped, as the vault returns it) and its own valuation. */
+  preview(intent: MoveIntent): MovePreview {
+    this.previewed.push(intent);
+    const { violation, swapX64, vaultX64 } = this.#check(intent);
+    return {
+      violation: violation
+        ? encodeErrorResult({
+            abi: FAMILIAR_ERRORS,
+            errorName: violation.name,
+            args: violation.args,
+          } as Parameters<typeof encodeErrorResult>[0])
+        : "0x",
+      // `_inToken1`: the swap rounded up, the vault down.
+      swapValue: (swapX64 / Q64 + (swapX64 % Q64 === 0n ? 0n : 1n)).toString(),
+      vaultValue: (vaultX64 / Q64).toString(),
+    };
+  }
+
+  /** FamiliarLimits.check for the agent's move, in its order, with the vault's integer valuation. */
+  #check(intent: MoveIntent): {
+    violation: { name: string; args: bigint[] } | null;
+    swapX64: bigint;
+    vaultX64: bigint;
+  } {
     const v = this.vault(intent.chain, intent.vault);
     const pool = this.pool(v.chain, v.poolId);
     const { info, price } = pool;
-    const oldWidth = v.range.tickUpper - v.range.tickLower;
-    const newWidth = intent.to.tickUpper - intent.to.tickLower;
-    if (v.tier === 0) return { ok: false, data: hookRevert("SignatureRequired", []) };
-    if (v.lastMoveAt && v.limits.cooldownSec !== null) {
-      const readyAt = Math.floor(Date.parse(v.lastMoveAt) / 1000) + v.limits.cooldownSec;
-      if (this.now / 1000 < readyAt) return { ok: false, data: hookRevert("CooldownActive", [BigInt(readyAt)]) };
-    }
-    if (newWidth !== oldWidth)
-      return { ok: false, data: hookRevert("WidthChanged", [BigInt(newWidth), BigInt(oldWidth)]) };
-    const shift = Math.max(
-      Math.abs(intent.to.tickLower - v.range.tickLower),
-      Math.abs(intent.to.tickUpper - v.range.tickUpper),
-    );
-    if (v.limits.maxShift !== null && shift > v.limits.maxShift * oldWidth) {
-      return {
-        ok: false,
-        data: hookRevert("MoveWidthExceeded", [BigInt(shift), BigInt(v.limits.maxShift * oldWidth)]),
-      };
-    }
     const L = Number(BigInt(v.liquidity)) / LIQUIDITY_SCALE(info);
     const Pa = tickToPrice(v.range.tickLower, info);
     const Pb = tickToPrice(v.range.tickUpper, info);
     const inPosition = positionAmounts(L, price, Pa, Pb);
     // Like FamiliarVault: the value counts the idle balances too.
     const holdings = {
-      amount0: inPosition.amount0 + Number(BigInt(v.idle.amount0)) / 10 ** info.decimals0,
-      amount1: inPosition.amount1 + Number(BigInt(v.idle.amount1)) / 10 ** info.decimals1,
+      amount0: raw(inPosition.amount0, info.decimals0) + BigInt(v.idle.amount0),
+      amount1: raw(inPosition.amount1, info.decimals1) + BigInt(v.idle.amount1),
     };
-    const value = holdings.amount0 * price + holdings.amount1;
-    const swap = rebalanceSwap(
-      holdings,
-      price,
-      tickToPrice(intent.to.tickLower, info),
-      tickToPrice(intent.to.tickUpper, info),
-    );
-    const shareBps = Math.ceil((swap.amountUsd / value) * 10_000 - 1e-9);
-    if (shareBps > v.limits.shareBps) {
-      return { ok: false, data: hookRevert("TierShareExceeded", [BigInt(shareBps), BigInt(v.limits.shareBps)]) };
+    const sqrtPrice = this.sqrtPriceOverride ?? sqrtPriceX96(price, info);
+    const swap = { zeroForOne: intent.swap.zeroForOne, amountIn: BigInt(intent.swap.amountIn) };
+    const { swapX64, vaultX64 } = vaultValuation(holdings, sqrtPrice, swap);
+    const found = (name: string, args: bigint[]) => ({ violation: { name, args }, swapX64, vaultX64 });
+
+    const oldWidth = v.range.tickUpper - v.range.tickLower;
+    const newWidth = intent.to.tickUpper - intent.to.tickLower;
+    if (v.tier === 0) return found("SignatureRequired", []);
+    if (v.lastMoveAt && v.limits.cooldownSec !== null) {
+      const readyAt = Math.floor(Date.parse(v.lastMoveAt) / 1000) + v.limits.cooldownSec;
+      if (this.now / 1000 < readyAt) return found("CooldownActive", [BigInt(readyAt)]);
     }
-    return { ok: true, gasUsed: 412_000 };
+    if (newWidth !== oldWidth) return found("WidthChanged", [BigInt(newWidth), BigInt(oldWidth)]);
+    const shift = Math.max(
+      Math.abs(intent.to.tickLower - v.range.tickLower),
+      Math.abs(intent.to.tickUpper - v.range.tickUpper),
+    );
+    if (v.limits.maxShift !== null && shift > v.limits.maxShift * oldWidth) {
+      return found("MoveWidthExceeded", [BigInt(shift), BigInt(v.limits.maxShift * oldWidth)]);
+    }
+    const shareBps = vaultShareBps(holdings, sqrtPrice, swap);
+    if (shareBps > BigInt(v.limits.shareBps)) return found("TierShareExceeded", [shareBps, BigInt(v.limits.shareBps)]);
+    return { violation: null, swapX64, vaultX64 };
   }
 
   ports(): CouncilPorts {
@@ -330,20 +418,36 @@ export class FakeWorld {
       simulator: {
         prepare: async (intent) => this.prepare(intent),
         simulate: async (move) => this.simulate(move),
+        preview: async (intent) => this.preview(intent),
       },
       quoter:
         this.quoterFactor === null
           ? null
           : {
-              slippageUsd: async (chain, poolId, swap, price) =>
-                slippageUsd(swap, price, this.pool(chain, poolId).othersLiquidity) * (this.quoterFactor ?? 1),
+              slippageUsd: async (chain, poolId, swap, price) => {
+                const pool = this.pool(chain, poolId);
+                const usd = usdPerToken1(price, quoteToken(pool.info));
+                const amount1 = swap.amountUsd / usd;
+                const lost = slippageToken1({ ...swap, amount1, amountIn: 0 }, price, pool.othersLiquidity);
+                return lost * usd * (this.quoterFactor ?? 1);
+              },
             },
       costs: { moveGasUsd: async () => this.gasUsd },
       record: { recent: async (chain, vault, count) => (this.scored.get(key(chain, vault)) ?? []).slice(-count) },
       act: {
-        execute: async (decision, move) => {
-          this.executed.push({ decision, intent: move.intent, move });
+        execute: async (decision, move, terms) => {
+          this.onExecute?.();
+          if (this.executeFails === "before") throw new Error("executor unreachable");
+          if (terms.notAfter !== null && this.now > Date.parse(terms.notAfter)) {
+            throw new Error("the move's reference expired");
+          }
+          this.executed.push({ decision, intent: move.intent, move, terms });
+          if (this.executeFails === "after") throw new Error("connection reset");
           return { txHash: keccak256(toHex(`tx:${decision.meetingId}`)) };
+        },
+        handoffStatus: async (_chain, meetingId) => {
+          if (this.statusFails) throw new Error("executor unreachable");
+          return this.executed.some((e) => e.decision.meetingId === meetingId) ? "accepted" : "not-found";
         },
         requestSignature: async (draft) => {
           this.signatures.push(draft);
@@ -397,7 +501,7 @@ export function demoAnswer(request: ModelRequest): unknown {
         return {
           read: "spike",
           proposed: ["twap", "reference"],
-          statement: `The price jumped ${ref(lastHour)} in the last hour against hourly volatility of ${ref(hourly)}. I would not chase it: scoring ranges centered on the TWAP ${ref(f("24h TWAP"))} and the reference ${ref(f("reference price in the snapshot"))}.`,
+          statement: `The price jumped ${ref(lastHour)} in the last hour against hourly volatility of ${ref(hourly)}. I would not chase it: scoring ranges centered on the TWAP ${ref(f("24h TWAP"))} and the reference ${ref(f("reference price in the snapshot (token1 per token0)"))}.`,
         };
       }
       const daily = f("daily volatility");

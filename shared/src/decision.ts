@@ -22,7 +22,7 @@ export type AgentName = (typeof AGENT_NAMES)[number];
  */
 export const AGENT_TOOLS = {
   lumen: ["pool_state", "price_history", "market_stats", "backtest_range", "move_economics"],
-  nyx: ["reference_price", "track_record", "check_limits", "quote_slippage", "simulate_move"],
+  nyx: ["reference_price", "track_record", "check_limits", "quote_slippage", "preview_move", "simulate_move"],
   kit: ["execute_move", "request_signature", "log_decision", "lower_tier", "reply"],
 } as const satisfies Record<AgentName, readonly string[]>;
 
@@ -41,6 +41,7 @@ export const TOOL_KINDS: Record<ToolName, ToolKind> = {
   track_record: "read",
   check_limits: "read",
   quote_slippage: "simulate",
+  preview_move: "simulate",
   simulate_move: "simulate",
   execute_move: "act",
   request_signature: "act",
@@ -237,6 +238,23 @@ export interface SignatureRequestDraft {
   revert: DecodedRevert | null;
 }
 
+/**
+ * What Kit's action after the decision came to. A move decision is not a move: it may wait for a signature, and a
+ * failed hand-off may or may not have reached the executor.
+ * - held: hold, nothing sent.
+ * - handed-over: the executor took the prepared move (whether it confirmed on chain is the executor's to report).
+ * - handoff-unknown: the hand-off failed and the executor could not be asked whether it took the move.
+ * - not-sent: the executor did not take the move (it refused, or the reference expired before the hand-off).
+ * - signature-requested / signature-failed: the move went to the owner, or asking the owner failed.
+ */
+export type MeetingOutcome =
+  | "held"
+  | "handed-over"
+  | "handoff-unknown"
+  | "not-sent"
+  | "signature-requested"
+  | "signature-failed";
+
 /** Full record of one meeting: what each agent said, every tool call and number, and the decision. */
 export interface MeetingRecord {
   id: string;
@@ -255,8 +273,18 @@ export interface MeetingRecord {
   nyx: { verdict: "pass" | "oppose"; gates: Gate[] };
   kit: { choice: CandidateId; options: CandidateId[]; override: string | null };
   candidates: CandidateScore[];
-  reference: { source: ReferencePriceSource; price: SourcedNumber | null; deviation: SourcedNumber | null } | null;
+  /**
+   * The reference check the decision rests on: the re-check right before sending when there was one (earlier reads
+   * stay in `toolCalls`). Price in the reference's unit (quote per base), age only for Pyth.
+   */
+  reference: {
+    source: ReferencePriceSource;
+    price: SourcedNumber | null;
+    deviation: SourcedNumber | null;
+    age: SourcedNumber | null;
+  } | null;
   toolCalls: ToolCallRecord[];
   facts: Fact[];
   decision: CouncilDecision;
+  outcome: MeetingOutcome;
 }

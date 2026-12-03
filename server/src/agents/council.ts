@@ -25,6 +25,7 @@ import {
   type Hex,
   isTier,
   type MarketRead,
+  type MeetingOutcome,
   type MeetingRecord,
   type PoolSnapshot,
   type PresetId,
@@ -46,6 +47,8 @@ import {
   type CandidateRange,
   checkLimits,
   executeMove,
+  HandoffRefused,
+  HandoffUnknown,
   type LimitCheck,
   logDecision,
   lowerTier,
@@ -55,6 +58,7 @@ import {
   type PoolState,
   type PriceHistory,
   poolState,
+  previewMove,
   priceHistory,
   quoteSlippage,
   type RangeBacktest,
@@ -64,6 +68,7 @@ import {
   requestSignature,
   type Simulation,
   type SlippageQuote,
+  type SwapSizing,
   simulateMove,
   ToolSession,
   trackRecord,
@@ -303,9 +308,14 @@ export class Council {
 
     const allowed = vaultHold() ? [] : moves.filter((c) => need(economicsGates, c.id).passed);
     const simulations = new Map<CandidateId, Simulation>();
+    const sizings = new Map<CandidateId, SwapSizing>();
     for (const c of allowed) {
-      const { swap } = need(economics, c.id).raw;
-      const intent = { chain, vault: vaultAddress, from: vault.agent, to: c.range, swap };
+      const planned = { chain, vault: vaultAddress, from: vault.agent, to: c.range, swap: need(economics, c.id).plan };
+      // The vault's own check sizes the swap first (trimmed when its rounding refuses a swap right at the tier share).
+      // A failed preview leaves the swap as planned: the simulation below is the check that decides.
+      const sizing = await previewMove(nyx, ports, c.id, planned, vault.limits.shareBps).catch(() => null);
+      if (sizing) sizings.set(c.id, sizing);
+      const intent = { ...planned, swap: sizing?.plan ?? planned.swap };
       const sim = await simulateMove(nyx, ports, c.id, intent).catch(() => null);
       if (sim) {
         simulations.set(c.id, sim);
@@ -321,6 +331,20 @@ export class Council {
           facts: [],
         });
       }
+    }
+    // The share is our estimate from the snapshot price. When the vault's own check accepted the move in simulation,
+    // the estimate stays in the record but does not block the move; otherwise a failed estimate asks the owner.
+    for (const c of moves) {
+      const share = need(limits, c.id).shareGate;
+      gates.push(
+        !share.passed && simulations.get(c.id)?.ok
+          ? {
+              ...share,
+              effect: "none",
+              reason: `${share.reason}. The vault's own check accepted the move in simulation, so this estimate does not block it`,
+            }
+          : share,
+      );
     }
 
     const sessionFacts = () => [...analysis.session.book.facts, ...session.book.facts];
@@ -417,6 +441,8 @@ export class Council {
     // Last checks before a move could go out alone. The models took time: read the reference again (a Pyth price
     // fresh at the start may be stale now, and the gap may have opened), and never send a move that was not simulated.
     const blocksChoice = (g: Gate) => !g.passed && (g.candidate === null || g.candidate === choice);
+    // The reference the decision rests on: the re-check when there is one.
+    let finalReference = reference;
     if (choice !== "hold" && !gates.some((g) => blocksChoice(g) && g.effect === "signature")) {
       if (!simulations.get(choice)?.ok) {
         gates.push({
@@ -429,6 +455,7 @@ export class Council {
         });
       }
       const again = await referencePrice(nyx, ports, pool, this.#now, this.#referenceLimits);
+      finalReference = again;
       for (const g of again.gates) {
         if (!g.passed) gates.push({ ...g, reason: `Checked again before sending: ${g.reason}` });
       }
@@ -443,7 +470,8 @@ export class Council {
     // The decision.
     const action = choice === "hold" ? "hold" : "move";
     const chosen = ranges.find((r) => r.id === choice) ?? holdRange;
-    const failed = gates.filter((g) => !g.passed);
+    // A failed gate with effect "none" (an estimate the chain overruled) is kept in Nyx's gates but blocks nothing.
+    const failed = gates.filter((g) => !g.passed && g.effect !== "none");
     const signatureGates =
       action === "move"
         ? failed.filter((g) => g.effect === "signature" && (g.candidate === null || g.candidate === choice))
@@ -470,7 +498,8 @@ export class Council {
       numbers: {
         inRangeRatio: sourced(chosenTest.inRange),
         feeMultiple: sourced(chosenTest.feeMultiple),
-        moveAmount: action === "move" ? sourced(need(economics, choice).swapAmount) : null,
+        moveAmount:
+          action === "move" ? sourced(sizings.get(choice)?.amount ?? need(economics, choice).swapAmount) : null,
         limit: action === "move" ? sourced(need(limits, choice).shareLimit) : null,
         scoreGain: pick ? sourced(gainOf(pick)) : null,
         threshold: pick ? sourced(thresholdOf(pick)) : null,
@@ -501,6 +530,66 @@ export class Council {
       };
     });
 
+    // Kit acts first and then writes the record to HCS, so the public log says what actually happened. A failed side
+    // effect stays in the record: the tool call has ok: false and `outcome` says what it means.
+    let outcome: MeetingOutcome = "held";
+    if (action === "move") {
+      const sim = simulations.get(choice);
+      let askOwner = !(route === "execute" && sim?.ok);
+      if (!askOwner && sim) {
+        // The same prepared transaction Nyx simulated, never sent after the re-checked reference expires.
+        const notAfter = finalReference.validUntil === null ? null : new Date(finalReference.validUntil).toISOString();
+        const handed = await executeMove(kit, ports, decision, sim.move, { notAfter }, this.#now).then(
+          (): MeetingOutcome | "expired" => "handed-over",
+          (error: unknown): MeetingOutcome | "expired" =>
+            error instanceof HandoffRefused && error.expired
+              ? "expired"
+              : error instanceof HandoffUnknown
+                ? "handoff-unknown"
+                : "not-sent",
+        );
+        if (handed === "expired") {
+          // The reference ran out between the last check and the hand-off: nothing reached the executor, and the
+          // record, the card and the HCS log all say the move went to the owner.
+          const expired: Gate = {
+            id: "reference-missing",
+            candidate: null,
+            passed: false,
+            effect: "signature",
+            reason: `Checked again at the hand-off: the Pyth price expired at ${notAfter}, before the move reached the executor, so the agents will not send it alone`,
+            facts: [],
+          };
+          gates.push(expired);
+          signatureGates.push(expired);
+          decision.route = "signature";
+          decision.blocks = [...decision.blocks, expired];
+          askOwner = true;
+        } else {
+          outcome = handed;
+        }
+      }
+      if (askOwner) {
+        // The chain's own revert reason comes first and replaces our limit check, which says the same thing.
+        const ordered = sim?.revert
+          ? [sim.gate, ...signatureGates.filter((g) => g !== sim.gate && g.id !== "limits")]
+          : signatureGates;
+        const draft: SignatureRequestDraft = {
+          kind: "move",
+          meetingId,
+          chain,
+          vault: vaultAddress,
+          to: chosen.range,
+          toTier: null,
+          reasons: ordered.map((g) => g.reason),
+          revert: sim?.revert ?? null,
+        };
+        outcome = await requestSignature(kit, ports, draft).then(
+          (): MeetingOutcome => "signature-requested",
+          (): MeetingOutcome => "signature-failed",
+        );
+      }
+    }
+
     const meeting: MeetingRecord = {
       id: meetingId,
       chain,
@@ -522,16 +611,17 @@ export class Council {
       kit: { choice, options, override },
       candidates,
       reference: {
-        source: reference.quote?.source ?? snapshot.reference.source,
-        price: reference.price ? sourced(reference.price) : null,
-        deviation: reference.deviation ? sourced(reference.deviation) : null,
+        source: finalReference.quote?.source ?? snapshot.reference.source,
+        price: finalReference.price ? sourced(finalReference.price) : null,
+        deviation: finalReference.deviation ? sourced(finalReference.deviation) : null,
+        age: finalReference.ageSec ? sourced(finalReference.ageSec) : null,
       },
       toolCalls: [...analysis.session.calls, ...session.calls],
       facts: sessionFacts(),
       decision,
+      outcome,
     };
 
-    // Kit acts: log first, then send or ask. A failed side effect stays in the record (the tool call has ok: false).
     await logDecision(
       kit,
       ports,
@@ -539,30 +629,9 @@ export class Council {
         kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics)),
       ),
     ).catch(() => null);
-    if (action === "move") {
-      const sim = simulations.get(choice);
-      if (route === "execute" && sim?.ok) {
-        // The same prepared transaction Nyx simulated.
-        await executeMove(kit, ports, decision, sim.move).catch(() => null);
-      } else {
-        // The chain's own revert reason comes first and replaces our limit check, which says the same thing.
-        const ordered = sim?.revert
-          ? [sim.gate, ...signatureGates.filter((g) => g !== sim.gate && g.id !== "limits")]
-          : signatureGates;
-        const draft: SignatureRequestDraft = {
-          kind: "move",
-          meetingId,
-          chain,
-          vault: vaultAddress,
-          to: chosen.range,
-          toTier: null,
-          reasons: ordered.map((g) => g.reason),
-          revert: sim?.revert ?? null,
-        };
-        await requestSignature(kit, ports, draft).catch(() => null);
-      }
+    if (wake === "user-request") {
+      await reply(kit, ports, chain, vaultAddress, `${kitStatement.text} ${OUTCOME_TEXT[outcome]}`).catch(() => null);
     }
-    if (wake === "user-request") await reply(kit, ports, chain, vaultAddress, kitStatement.text).catch(() => null);
 
     meeting.toolCalls = [...analysis.session.calls, ...session.calls];
     meeting.facts = sessionFacts();
@@ -731,25 +800,25 @@ export class Council {
   }
 }
 
+/** What happened after a meeting's decision, in words for the owner. */
+const OUTCOME_TEXT: Record<MeetingOutcome, string> = {
+  held: "The council held the range; nothing was sent.",
+  "handed-over": "The council handed the move to the executor; nothing here confirms it on chain yet.",
+  "handoff-unknown":
+    "The council handed the move to the executor, but the hand-off failed and the executor could not confirm whether it took the move. Check the vault before asking for another move.",
+  "not-sent": "The council decided to move, but the executor did not take the move, so nothing was sent.",
+  "signature-requested": "The council asked for your signature; nothing moves until you sign.",
+  "signature-failed":
+    "The council wanted to move with your signature, but the signature request failed, so nothing was sent.",
+};
+
 /**
- * What actually happened after a meeting's decision, from Kit's recorded tool calls. A move decision is not a move:
- * it may wait for a signature, or the hand-off may have failed. Whether a sent move confirmed on chain is the
- * executor's to report (T8), so this says "handed to the executor", not "moved".
+ * What actually happened after a meeting's decision. A move decision is not a move: it may wait for a signature, or
+ * the hand-off may have failed. Whether a sent move confirmed on chain is the executor's to report (T8), so this says
+ * "handed to the executor", not "moved".
  */
 export function meetingOutcome(record: MeetingRecord): string {
-  const d = record.decision;
-  if (d.action === "hold") return "The council held the range; nothing was sent.";
-  const call = (tool: string) => record.toolCalls.find((t) => t.agent === "kit" && t.tool === tool);
-  if (d.route === "execute") {
-    const exec = call("execute_move");
-    return exec?.ok
-      ? "The council handed the move to the executor; nothing here confirms it on chain yet."
-      : "The council decided to move, but handing the move to the executor failed, so nothing was sent.";
-  }
-  const sig = call("request_signature");
-  return sig?.ok
-    ? "The council asked for your signature; nothing moves until you sign."
-    : "The council wanted to move with your signature, but the signature request failed, so nothing was sent.";
+  return OUTCOME_TEXT[record.outcome];
 }
 
 function need<K, V>(map: Map<K, V>, key: K): V {

@@ -2,7 +2,14 @@
  * A plain HTML view of a meeting record, with the tool that produced each number next to it. Used by the demo and for
  * checking meetings by eye until the meeting screen (T13) exists.
  */
-import type { CandidateScore, Fact, MeetingRecord, SignatureRequestDraft, SourcedNumber } from "@familiar/shared";
+import type {
+  CandidateScore,
+  Fact,
+  MeetingOutcome,
+  MeetingRecord,
+  SignatureRequestDraft,
+  SourcedNumber,
+} from "@familiar/shared";
 import { formatValue } from "./facts.ts";
 
 const esc = (s: string) =>
@@ -23,6 +30,15 @@ function statementHtml(template: string, facts: Map<string, Fact>): string {
 }
 
 const AGENT_ROLE = { lumen: "Analysis", nyx: "Risk", kit: "Decision" } as const;
+
+const OUTCOME_LABEL: Record<MeetingOutcome, string> = {
+  held: "nothing sent",
+  "handed-over": "handed to the executor",
+  "handoff-unknown": "hand-off unconfirmed",
+  "not-sent": "not sent",
+  "signature-requested": "signature requested",
+  "signature-failed": "signature request failed",
+};
 
 function candidateRow(c: CandidateScore, chosen: boolean): string {
   return `<tr class="${chosen ? "chosen" : ""}">
@@ -47,6 +63,7 @@ export function renderMeetingHtml(record: MeetingRecord, extras: RenderExtras): 
       : d.route === "execute"
         ? `<span class="badge go">MOVE · agent executes</span>`
         : `<span class="badge sign">MOVE · owner signs</span>`;
+  const happened = `<span class="sub">${esc(OUTCOME_LABEL[record.outcome])}</span>`;
   const range = (r: { tickLower: number; tickUpper: number } | null) => (r ? `${r.tickLower} … ${r.tickUpper}` : "–");
   const statements = record.statements
     .map(
@@ -62,8 +79,12 @@ export function renderMeetingHtml(record: MeetingRecord, extras: RenderExtras): 
   const gates = record.nyx.gates
     .map(
       (g) =>
-        `<li class="${g.passed ? "ok" : "bad"}"><b>${g.passed ? "✓" : "✕"} ${esc(g.id)}${g.candidate ? ` · ${esc(g.candidate)}` : ""}</b>${
-          g.passed ? "" : ` <span class="tag">forces ${esc(g.effect)}</span>`
+        `<li class="${g.passed ? "ok" : g.effect === "none" ? "note" : "bad"}"><b>${g.passed ? "✓" : g.effect === "none" ? "!" : "✕"} ${esc(g.id)}${g.candidate ? ` · ${esc(g.candidate)}` : ""}</b>${
+          g.passed
+            ? ""
+            : g.effect === "none"
+              ? ` <span class="tag">note only</span>`
+              : ` <span class="tag">forces ${esc(g.effect)}</span>`
         }<div>${esc(g.reason)}</div></li>`,
     )
     .join("");
@@ -91,7 +112,7 @@ export function renderMeetingHtml(record: MeetingRecord, extras: RenderExtras): 
 <title>${esc(extras.title)}</title><style>${CSS}</style></head><body><main>
 <header><div class="eyebrow">Agent council · meeting ${esc(record.id.slice(0, 8))}</div><h1>${esc(extras.title)}</h1>
 <div class="meta">${esc(record.chain)} · vault <code>${esc(record.vault.slice(0, 10))}…</code> · woken by <b>${esc(record.wake)}</b> · Tier ${d.tier} (preset ${d.preset}) · width ${d.widthTicks} ticks</div>
-<div class="outcome">${outcome}<span>candidate <b>${esc(d.candidate)}</b> · from ${range(d.from)} → ${range(d.to)}</span>${extras.txHash ? `<span class="sub">tx <code>${esc(extras.txHash.slice(0, 12))}…</code></span>` : ""}</div></header>
+<div class="outcome">${outcome}${happened}<span>candidate <b>${esc(d.candidate)}</b> · from ${range(d.from)} → ${range(d.to)}</span>${extras.txHash ? `<span class="sub">tx <code>${esc(extras.txHash.slice(0, 12))}…</code></span>` : ""}</div></header>
 ${card}
 <section><h2>Meeting</h2>${statements}</section>
 <section><h2>Candidates <span class="h2sub">score = expected fees − expected LVR − move cost over the scoring horizon (pool hours)</span></h2>
@@ -127,7 +148,7 @@ section{background:#fff;border:1px solid var(--line);border-radius:12px;padding:
 table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;color:var(--mute);font-weight:500;font-size:12px;border-bottom:1px solid var(--line);padding:6px}
 td{padding:7px 6px;border-bottom:1px solid var(--line);vertical-align:top}tr.chosen td{background:#f1f8f4}.sub{color:var(--mute);font-size:12px;margin-top:3px}
 .tag{font-size:11px;background:#ececf1;border-radius:5px;padding:1px 6px;color:var(--mute);font-weight:500}
-.gates{list-style:none;margin:0;padding:0}.gates li{padding:6px 0;border-bottom:1px solid var(--line)}.gates li.ok b{color:var(--kit)}.gates li.bad b{color:var(--nyx)}.gates li div{color:#3a3a3c}
+.gates{list-style:none;margin:0;padding:0}.gates li{padding:6px 0;border-bottom:1px solid var(--line)}.gates li.ok b{color:var(--kit)}.gates li.bad b{color:var(--nyx)}.gates li.note b{color:var(--mute)}.gates li div{color:#3a3a3c}
 dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:0}dt{color:var(--mute)}dd{margin:0}
 .calls td.lumen{color:var(--lumen)}.calls td.nyx{color:var(--nyx)}.calls td.kit{color:var(--kit)}.calls tr.bad td{color:var(--nyx)}
 .cands td{padding:8px 5px}.cands .v{display:inline-flex;flex-direction:column;line-height:1.25;padding:2px 5px}.cands .v i{margin:0}

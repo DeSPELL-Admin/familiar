@@ -277,7 +277,7 @@ test("Nyx simulates the exact move first; an out-of-limit revert is decoded onto
     record.toolCalls.findIndex((t) => t.tool === "simulate_move") <
       record.toolCalls.findIndex((t) => t.agent === "kit"),
   );
-  assert.deepEqual(kitActs, ["log_decision", "request_signature"]);
+  assert.deepEqual(kitActs, ["request_signature", "log_decision"], "Kit acts first, then logs what happened");
   const { swap, ...sent } = s.world.simulated.at(-1) ?? {};
   assert.deepEqual(sent, {
     chain: "unichain-sepolia",
@@ -308,8 +308,15 @@ test("an in-limit move is simulated, then the same prepared transaction is execu
   assert.equal(sent?.move.data, s.world.prepare(s.world.simulated.at(-1) as MoveIntent).data, "simulated bytes = sent");
   assert.deepEqual(
     record.toolCalls.filter((t) => t.agent === "kit").map((t) => t.tool),
-    ["log_decision", "execute_move"],
+    ["execute_move", "log_decision"],
   );
+  assert.equal(record.outcome, "handed-over");
+  assert.equal(s.world.logged.at(-1)?.outcome, "handed-over", "the HCS log says the move was handed over");
+  // Nyx asks the vault's own check (previewRebalance) before simulating, with the swap that is then simulated.
+  const nyxTools = record.toolCalls.filter((t) => t.agent === "nyx").map((t) => t.tool);
+  assert.ok(nyxTools.indexOf("preview_move") < nyxTools.indexOf("simulate_move"));
+  assert.ok(s.world.previewed.length > 0);
+  assert.deepEqual(s.world.previewed.at(-1)?.swap, s.world.simulated.at(-1)?.swap);
 });
 
 test("a replayed swap far from the reference is blocked as possible manipulation", async () => {
@@ -318,7 +325,10 @@ test("a replayed swap far from the reference is blocked as possible manipulation
   assert.equal(record.decision.action, "hold");
   assert.equal(record.reference?.source, "mainnet-replay", "Unichain's reference is the replay source price");
   const block = record.decision.blocks.find((g) => g.id === "reference-deviation");
-  assert.match(block?.reason ?? "", /^Pool price deviates 8\.0% from the reference \(3,000\.00\)/);
+  assert.match(
+    block?.reason ?? "",
+    /^Pool price \(3,240\.00\) deviates 8\.0% from the reference \(3,000\.00\), more than 2\.0%/,
+  );
   assert.equal(record.nyx.verdict, "oppose");
   assert.deepEqual(record.kit.options, ["hold"]);
   assert.equal(s.world.simulated.length + s.world.executed.length + s.world.signatures.length, 0);
@@ -434,6 +444,9 @@ test("an RPC failure while simulating or quoting sends the move to the owner ins
         simulate: async () => {
           throw rpcDown;
         },
+        preview: async () => {
+          throw rpcDown;
+        },
       },
     },
     model: demoModel(),
@@ -527,8 +540,9 @@ test("the public HCS copy never carries the owner's chat, even when a model quot
       : demoAnswer(req),
   );
   const c = new Council({ ports: s.world.ports(), model: quoting, now: () => NOW });
-  const result = await c.handleMessage({ chain: "unichain-sepolia", vault: VAULT, text: secret, context: s.request });
-  assert.equal(result.kind, "action");
+  // Chat only opens a meeting for a plain "move now"; the meeting itself must still never publish whatever it was given.
+  const record = await c.meet({ ...s.request, wake: "user-request", userMessage: secret });
+  assert.equal(record.userMessage, secret);
   const stored = s.world.meetings.at(-1);
   assert.match(JSON.stringify(stored), /apple banana/, "the private record keeps the conversation");
   const logged = JSON.stringify(s.world.logged.at(-1));
@@ -626,4 +640,144 @@ test("price history stops at the snapshot's block, even when the collector is al
   const high = (r: MeetingRecord) => r.facts.find((f) => f.label === "history high")?.value;
   assert.equal(high(after), high(before));
   assert.ok((high(after) ?? 0) < 9_999);
+});
+
+test("a Pyth price that expires between the last check and the hand-off never goes out: the owner is asked", async () => {
+  const s = buildWorld(
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 30 } },
+    { tier: 3, center: 2870 },
+  );
+  // The re-check reads the clock once (the price is 30 s old); the next read, when Kit writes the decision, is 40 s
+  // later, so the hand-off comes 10 s after the price expired.
+  let clock = NOW;
+  let readsUntilJump = Number.POSITIVE_INFINITY;
+  const now = () => {
+    if (readsUntilJump-- === 0) clock += 40_000;
+    return clock;
+  };
+  const ports = s.world.ports();
+  let reads = 0;
+  const read: typeof ports.reference.read = async (chain, poolId) => {
+    reads += 1;
+    if (reads === 2) readsUntilJump = 1;
+    return ports.reference.read(chain, poolId);
+  };
+  const c = new Council({ ports: { ...ports, reference: { read } }, model: demoModel(), now });
+  const record = await c.meet({ ...request(s.world, s.poolId), wake: "user-request", userMessage: "Move now." });
+  assert.equal(reads, 2);
+  assert.equal(record.decision.action, "move");
+  assert.equal(record.decision.route, "signature");
+  assert.equal(record.outcome, "signature-requested");
+  assert.equal(s.world.executed.length, 0, "nothing reached the executor");
+  const expired = record.decision.blocks.find((g) => g.reason.startsWith("Checked again at the hand-off"));
+  assert.match(expired?.reason ?? "", /the Pyth price expired at 2026-12-05T03:00:30\.000Z/);
+  assert.ok(s.world.signatures[0]?.reasons.includes(expired?.reason ?? ""), "the card says why");
+  const logged = s.world.logged.at(-1);
+  assert.equal(logged?.decision.route, "signature", "the HCS log agrees with the card");
+  assert.equal(logged?.outcome, "signature-requested");
+  assert.match(s.world.replies.at(-1)?.text ?? "", /asked for your signature/);
+  assert.doesNotMatch(s.world.replies.at(-1)?.text ?? "", /moved|handed/);
+});
+
+test("a hand-off whose answer is lost is checked with the executor, and an unconfirmed one is never called sent", async () => {
+  const cases = [
+    { fails: "after", statusFails: false, outcome: "handed-over", executed: 1 },
+    { fails: "before", statusFails: false, outcome: "not-sent", executed: 0 },
+    { fails: "after", statusFails: true, outcome: "handoff-unknown", executed: 1 },
+  ] as const;
+  for (const k of cases) {
+    const s = trendMove();
+    s.world.executeFails = k.fails;
+    s.world.statusFails = k.statusFails;
+    const record = await council(s).council.meet({ ...s.request, wake: "user-request", userMessage: "Move now." });
+    assert.equal(record.decision.route, "execute", k.outcome);
+    assert.equal(record.outcome, k.outcome);
+    assert.equal(s.world.executed.length, k.executed, k.outcome);
+    assert.equal(s.world.logged.at(-1)?.outcome, k.outcome);
+    assert.equal(s.world.replies.at(-1)?.text.endsWith(meetingOutcome(record)), true, k.outcome);
+  }
+  const unknown = meetingOutcome({ outcome: "handoff-unknown" } as MeetingRecord);
+  assert.match(unknown, /could not confirm/);
+  assert.match(unknown, /Check the vault/);
+});
+
+test("the record keeps the reference the decision rests on: the re-check right before sending", async () => {
+  const s = buildWorld({ dayChange: 0.045, reference: { price: 3000, ageSec: 4 } }, { tier: 3, center: 2870 });
+  const ports = s.world.ports();
+  let reads = 0;
+  const read: typeof ports.reference.read = async (chain, poolId) => {
+    const quote = await ports.reference.read(chain, poolId);
+    reads += 1;
+    return quote && reads === 2 ? { ...quote, price: 3030 } : quote;
+  };
+  const c = new Council({ ports: { ...ports, reference: { read } }, model: demoModel(), now: () => NOW });
+  const record = await c.meet(request(s.world, s.poolId));
+  assert.equal(reads, 2);
+  assert.equal(record.decision.route, "execute", "1% off is inside the 2% limit");
+  assert.equal(record.reference?.price?.value, 3030);
+  assert.ok(Math.abs((record.reference?.deviation?.value ?? 0) - 30 / 3030) < 1e-9);
+  assert.equal(s.world.logged.at(-1)?.reference?.price?.value, 3030);
+});
+
+test("our share estimate yields to the vault's own check: a simulation that passes is not blocked by the estimate", async () => {
+  const s = overLimit();
+  const ports = s.world.ports();
+  // The chain accepts the move the server estimated over the Tier 1 share (as when idle balances or rounding differ).
+  const simulator = { ...ports.simulator, simulate: async () => ({ ok: true as const, gasUsed: 210_000 }) };
+  const c = new Council({ ports: { ...ports, simulator }, model: demoModel(), now: () => NOW });
+  const record = await c.meet(s.request);
+  const estimate = record.nyx.gates.find(
+    (g) => g.candidate === record.decision.candidate && g.reason.startsWith("By our estimate"),
+  );
+  assert.equal(estimate?.passed, false);
+  assert.equal(estimate?.effect, "none");
+  assert.match(estimate?.reason ?? "", /accepted the move in simulation, so this estimate does not block it$/);
+  assert.equal(record.decision.route, "execute");
+  assert.ok(!record.decision.blocks.includes(estimate as never));
+  assert.equal(s.world.executed.length, 1);
+});
+
+test("a pool with the dollar token as currency0 reads the reference and values the vault the same way", async () => {
+  const flipped = {
+    decimals0: 6,
+    decimals1: 18,
+    symbol0: "tUSDC",
+    symbol1: "tWETH",
+    feePips: 3000,
+    tickSpacing: 60,
+    base: "currency1" as const,
+  };
+  const plain = buildWorld({ dayChange: 0.045 }, { tier: 3, center: 2870 });
+  const mirror = buildWorld(
+    { info: flipped, price: 1 / 3000, dayChange: 1 / 1.045 - 1, reference: { price: 3000, ageSec: 4 } },
+    { tier: 3, center: 1 / 2870 },
+  );
+  const a = await council(plain).council.meet(request(plain.world, plain.poolId));
+  const b = await council(mirror).council.meet(request(mirror.world, mirror.poolId));
+  assert.ok(
+    !b.nyx.gates.some((g) => g.id === "reference-deviation" && !g.passed),
+    "3000 USDC/WETH is 1/3000 WETH/USDC",
+  );
+  assert.ok((b.reference?.deviation?.value ?? 1) < 1e-9);
+  const value = (r: MeetingRecord) => r.facts.find((f) => f.label === "vault value")?.value ?? 0;
+  assert.ok(Math.abs(value(b) - 10_000) < 1, `vault value ${value(b)}`);
+  assert.equal(b.decision.action, a.decision.action);
+  assert.equal(b.decision.route, a.decision.route);
+  // The candidate centered on the current price is the same range in both pools (the histories differ, so the
+  // others may not be): the same swap in dollars.
+  const spot = (r: MeetingRecord) => r.candidates.find((c) => c.id === "spot");
+  const [sa, sb] = [spot(a), spot(b)];
+  assert.ok(sa && sb);
+  assert.ok(Math.abs(1 / sb.priceUpper.value - sa.priceLower.value) < 1e-6 * sa.priceLower.value);
+  assert.ok(sb.swapAmount.value > 0);
+  assert.ok(
+    Math.abs(sb.swapAmount.value / sa.swapAmount.value - 1) < 1e-6,
+    `${sa.swapAmount.value} vs ${sb.swapAmount.value}`,
+  );
+  const sent = mirror.world.executed[0]?.intent.swap;
+  assert.equal(
+    sent?.zeroForOne,
+    !plain.world.executed[0]?.intent.swap.zeroForOne,
+    "the same trade, the other direction",
+  );
 });

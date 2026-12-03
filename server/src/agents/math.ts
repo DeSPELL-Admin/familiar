@@ -3,7 +3,9 @@
  * (DES-819 "decision formula"), realized volatility and the in-range backtest.
  *
  * Everything works in human units: price = token1 per token0 after decimals, liquidity scaled so that
- * value = L * (2*sqrt(P) - sqrt(Pa) - P/sqrt(Pb)) is in token1 (USD for our pools). Time is in pool-time hours.
+ * value = L * (2*sqrt(P) - sqrt(Pa) - P/sqrt(Pb)) is in token1. Money the agents talk about is in USD: the pool's quote
+ * token (USDC, or the replayer's USD-like test token), which can be either token0 or token1 depending on the address
+ * order. `scoreCandidate` works in token1 and converts at the edges. Time is in pool-time hours.
  *
  * Formula (issue DES-819):
  *   1. position value     V = L(2 sqrt(P) - sqrt(Pa) - P/sqrt(Pb))
@@ -62,47 +64,58 @@ export function positionValue(L: number, P: number, Pa: number, Pb: number): num
 }
 
 export interface RebalanceSwap {
-  /** Size of the swap in token1 (USD). */
-  amountUsd: number;
+  /** Size of the swap valued in token1 at price P. */
+  amount1: number;
+  /**
+   * What the vault sells, in the sold token (token0 when `zeroForOne`): the excess of that token over the new range's
+   * mix. DES-816 `SwapIntent.amountIn`; the vault values it in token1 at the pool price for the tier share.
+   */
+  amountIn: number;
   /** true: sell token0 for token1. */
   zeroForOne: boolean;
 }
 
-/**
- * The swap that turns the current holdings into the token mix a new range needs at price P, keeping the value.
- * DES-816 uses this swap divided by the vault value as the "tier share".
- */
+/** The swap that turns the current holdings into the token mix a new range needs at price P, keeping the value. */
 export function rebalanceSwap(holdings: Amounts, P: number, Pa: number, Pb: number): RebalanceSwap {
   const value = holdings.amount0 * P + holdings.amount1;
   const perL = valuePerLiquidity(P, Pa, Pb);
-  if (value <= 0 || perL <= 0) return { amountUsd: 0, zeroForOne: false };
+  if (value <= 0 || perL <= 0) return { amount1: 0, amountIn: 0, zeroForOne: false };
   const target = positionAmounts(value / perL, P, Pa, Pb);
   const delta1 = target.amount1 - holdings.amount1;
-  return { amountUsd: Math.abs(delta1), zeroForOne: delta1 > 0 };
+  const zeroForOne = delta1 > 0;
+  return { amount1: Math.abs(delta1), amountIn: zeroForOne ? delta1 / P : -delta1, zeroForOne };
 }
 
 /**
- * Price-impact loss (USD, excluding the pool fee) of an exact-output swap against constant liquidity L at price P.
- * Assumes the swap stays inside the current liquidity band; if L cannot fill it, the whole amount counts as lost.
+ * Price-impact loss in token1 (excluding the pool fee) of the rebalancing swap against constant liquidity L at price
+ * P. Assumes the swap stays inside the current liquidity band; if L cannot fill it, the whole amount counts as lost.
  */
-export function slippageUsd(swap: RebalanceSwap, P: number, L: number): number {
-  if (swap.amountUsd <= 0) return 0;
-  if (L <= 0) return swap.amountUsd;
+export function slippageToken1(swap: RebalanceSwap, P: number, L: number): number {
+  if (swap.amount1 <= 0) return 0;
+  if (L <= 0) return swap.amount1;
   const sp = Math.sqrt(P);
   if (swap.zeroForOne) {
     // Need +dy of token1 out; the price falls.
-    const dy = swap.amountUsd;
+    const dy = swap.amount1;
     const spAfter = sp - dy / L;
-    if (spAfter <= 0) return swap.amountUsd;
+    if (spAfter <= 0) return swap.amount1;
     const xIn = L * (1 / spAfter - 1 / sp);
     return Math.max(0, xIn * P - dy);
   }
   // Need +dx of token0 out; the price rises.
-  const dx = swap.amountUsd / P;
+  const dx = swap.amount1 / P;
   const invAfter = 1 / sp - dx / L;
-  if (invAfter <= 0) return swap.amountUsd;
+  if (invAfter <= 0) return swap.amount1;
   const yIn = L * (1 / invAfter - sp);
   return Math.max(0, yIn - dx * P);
+}
+
+/** Which pool token is the USD-like quote. */
+export type QuoteToken = "token0" | "token1";
+
+/** USD per token1 at price P (token1 per token0), taking the quote token as one dollar. */
+export function usdPerToken1(P: number, quote: QuoteToken): number {
+  return quote === "token1" ? 1 : 1 / P;
 }
 
 /** Hourly realized volatility: sample standard deviation of hourly log returns. */
@@ -190,6 +203,8 @@ export function feeMultipleVsWide(P: number, Pa: number, Pb: number, inRange: nu
 
 export interface EconomicsInput {
   price: number;
+  /** Which token is the USD-like quote; amounts in token1 are converted to USD with it. */
+  quote: QuoteToken;
   /** Current position. */
   liquidity: number;
   /** Tokens held outside the position (human units). Part of the vault value; a move puts them to work. */
@@ -206,13 +221,14 @@ export interface EconomicsInput {
   hourlyVol: number;
   horizonHours: number;
   gasUsd: number;
-  /** Overrides the constant-liquidity slippage estimate (for example with a V4Quoter result). */
+  /** Overrides the constant-liquidity slippage estimate (for example with a V4Quoter result), USD. */
   slippageUsd?: number;
 }
 
 export interface Economics {
+  /** Vault value, USD. */
   vaultValue: number;
-  swap: RebalanceSwap;
+  swap: RebalanceSwap & { amountUsd: number };
   gasUsd: number;
   swapFeeUsd: number;
   slippageUsd: number;
@@ -226,39 +242,45 @@ export interface Economics {
   expectedExitHours: number;
 }
 
-/** Score one candidate (formula 1-4). The swap fee and slippage are paid from the vault; gas is paid by the agent wallet. */
+/**
+ * Score one candidate (formula 1-4), in USD. The swap fee and slippage are paid from the vault; gas is paid by the
+ * agent wallet. The position math runs in token1; `usd` converts at the end.
+ */
 export function scoreCandidate(input: EconomicsInput): Economics {
   const { price: P, liquidity: L, current, candidate } = input;
+  const usd = usdPerToken1(P, input.quote);
   const idle = input.idle ?? { amount0: 0, amount1: 0 };
   const inPosition = positionAmounts(L, P, current.Pa, current.Pb);
   const holdings = { amount0: inPosition.amount0 + idle.amount0, amount1: inPosition.amount1 + idle.amount1 };
   // Like the vault contract: position plus idle balances.
-  const vaultValue = holdings.amount0 * P + holdings.amount1;
+  const vaultValue1 = holdings.amount0 * P + holdings.amount1;
   const currentInRange = P > current.Pa && P < current.Pb;
   const others = Math.max(0, input.activeLiquidity - (currentInRange ? L : 0));
 
-  let swap: RebalanceSwap = { amountUsd: 0, zeroForOne: false };
+  let swap: RebalanceSwap = { amount1: 0, amountIn: 0, zeroForOne: false };
   let gasUsd = 0;
-  let swapFeeUsd = 0;
-  let slippage = 0;
+  let swapFee1 = 0;
+  let slippage1 = 0;
   let newLiquidity = L;
   if (!input.hold) {
     swap = rebalanceSwap(holdings, P, candidate.Pa, candidate.Pb);
     gasUsd = input.gasUsd;
-    swapFeeUsd = swap.amountUsd * input.feeRate;
-    slippage = input.slippageUsd ?? slippageUsd(swap, P, others);
-    const remaining = Math.max(0, vaultValue - swapFeeUsd - slippage);
+    swapFee1 = swap.amount1 * input.feeRate;
+    slippage1 = input.slippageUsd === undefined ? slippageToken1(swap, P, others) : input.slippageUsd / usd;
+    const remaining = Math.max(0, vaultValue1 - swapFee1 - slippage1);
     const perL = valuePerLiquidity(P, candidate.Pa, candidate.Pb);
     newLiquidity = perL > 0 ? remaining / perL : 0;
   }
+  const swapFeeUsd = swapFee1 * usd;
+  const slippage = slippage1 * usd;
   const moveCost = gasUsd + swapFeeUsd + slippage;
   const poolShare = others + newLiquidity > 0 ? newLiquidity / (others + newLiquidity) : 0;
   const H = input.horizonHours;
   const expectedFees = input.volumePerHourUsd * input.feeRate * poolShare * input.inRangeRatio * H;
-  const expectedLvr = (input.hourlyVol ** 2 / 4) * newLiquidity * Math.sqrt(P) * input.inRangeRatio * H;
+  const expectedLvr = (input.hourlyVol ** 2 / 4) * newLiquidity * Math.sqrt(P) * input.inRangeRatio * H * usd;
   return {
-    vaultValue,
-    swap,
+    vaultValue: vaultValue1 * usd,
+    swap: { ...swap, amountUsd: swap.amount1 * usd },
     gasUsd,
     swapFeeUsd,
     slippageUsd: slippage,

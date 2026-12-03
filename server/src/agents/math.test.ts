@@ -14,7 +14,7 @@ import {
   realizedVolatility,
   rebalanceSwap,
   scoreCandidate,
-  slippageUsd,
+  slippageToken1,
   tickToPrice,
   valuePerLiquidity,
 } from "./math.ts";
@@ -49,21 +49,26 @@ test("outside the range the position holds one token", () => {
 test("rebalance swap is zero for the same range and about half the value from one-sided holdings", () => {
   const P = 2000;
   const same = rebalanceSwap(positionAmounts(10, P, 1900, 2100), P, 1900, 2100);
-  close(same.amountUsd, 0, 1e-9);
+  close(same.amount1, 0, 1e-9);
   const allUsd = { amount0: 0, amount1: 10_000 };
   const centered = rebalanceSwap(allUsd, P, P / 1.05, P * 1.05);
   assert.equal(centered.zeroForOne, false, "needs token0, so buys it with token1");
-  assert.ok(centered.amountUsd > 4_500 && centered.amountUsd < 5_500, `${centered.amountUsd}`);
+  assert.ok(centered.amount1 > 4_500 && centered.amount1 < 5_500, `${centered.amount1}`);
+  close(centered.amountIn, centered.amount1, 1e-9);
+  const allEth = rebalanceSwap({ amount0: 5, amount1: 0 }, P, P / 1.05, P * 1.05);
+  assert.equal(allEth.zeroForOne, true, "sells token0");
+  close(allEth.amountIn, allEth.amount1 / P, 1e-9);
 });
 
 test("slippage grows with size and vanishes for small swaps in deep liquidity", () => {
   const P = 2000;
-  const small = slippageUsd({ amountUsd: 10, zeroForOne: true }, P, 1e9);
-  const big = slippageUsd({ amountUsd: 10_000, zeroForOne: true }, P, 1e4);
+  const swap = (amount1: number, zeroForOne: boolean) => ({ amount1, amountIn: 0, zeroForOne });
+  const small = slippageToken1(swap(10, true), P, 1e9);
+  const big = slippageToken1(swap(10_000, true), P, 1e4);
   assert.ok(small < 1e-3, `${small}`);
   assert.ok(big > small);
-  assert.equal(slippageUsd({ amountUsd: 0, zeroForOne: false }, P, 1), 0);
-  assert.equal(slippageUsd({ amountUsd: 100, zeroForOne: false }, P, 0), 100, "no liquidity: all lost");
+  assert.equal(slippageToken1(swap(0, false), P, 1), 0);
+  assert.equal(slippageToken1(swap(100, false), P, 0), 100, "no liquidity: all lost");
 });
 
 test("realized volatility and TWAP", () => {
@@ -97,6 +102,7 @@ test("a narrower range has a higher fee multiple than wide", () => {
 
 test("hold out of range earns nothing and costs nothing; a move pays its costs", () => {
   const base = {
+    quote: "token1" as const,
     price: 2100,
     liquidity: 100,
     current: { Pa: 1900, Pb: 2050 },
@@ -116,6 +122,44 @@ test("hold out of range earns nothing and costs nothing; a move pays its costs",
   close(move.moveCost, move.gasUsd + move.swapFeeUsd + move.slippageUsd);
   assert.ok(move.expectedFees > 0 && move.expectedLvr > 0);
   close(move.score, move.expectedFees - move.expectedLvr - move.moveCost);
+});
+
+test("the same vault scores the same in USD whether the quote token is token1 or token0", () => {
+  // ETH/USDC with USDC as token1 (price 2000), and the same market with USDC as token0 (price 1/2000 ETH per USDC).
+  const common = {
+    liquidity: 0,
+    activeLiquidity: 0,
+    volumePerHourUsd: 50_000,
+    feeRate: 0.003,
+    hourlyVol: 0.006,
+    horizonHours: 24,
+    gasUsd: 0.5,
+    hold: false,
+    inRangeRatio: 0.8,
+  };
+  const usdcIsToken1 = scoreCandidate({
+    ...common,
+    quote: "token1",
+    price: 2000,
+    idle: { amount0: 2, amount1: 1000 },
+    current: { Pa: 1800, Pb: 2200 },
+    candidate: { Pa: 1900, Pb: 2100 },
+  });
+  const usdcIsToken0 = scoreCandidate({
+    ...common,
+    quote: "token0",
+    price: 1 / 2000,
+    idle: { amount0: 1000, amount1: 2 },
+    current: { Pa: 1 / 2200, Pb: 1 / 1800 },
+    candidate: { Pa: 1 / 2100, Pb: 1 / 1900 },
+  });
+  close(usdcIsToken1.vaultValue, 5000, 1e-9);
+  close(usdcIsToken0.vaultValue, 5000, 1e-9);
+  close(usdcIsToken0.swap.amountUsd, usdcIsToken1.swap.amountUsd, 1e-9);
+  assert.notEqual(usdcIsToken0.swap.zeroForOne, usdcIsToken1.swap.zeroForOne, "the sold token is the other index");
+  close(usdcIsToken0.swapFeeUsd, usdcIsToken1.swapFeeUsd, 1e-9);
+  close(usdcIsToken0.expectedLvr, usdcIsToken1.expectedLvr, 1e-9);
+  close(usdcIsToken0.score, usdcIsToken1.score, 1e-9);
 });
 
 test("threshold is the larger of twice the move cost and 0.1% of the vault", () => {

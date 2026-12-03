@@ -28,6 +28,17 @@ test("questions stay questions", () => {
     "안 옮겨도 돼",
     'He said "move now" earlier',
     "「지금 옮겨」라고 하면 뭐가 돼",
+    // Not instructions: a maybe, a suggestion, a curly apostrophe, a full-width question mark, extra words.
+    "I might move now.",
+    "We should move now",
+    "Don\u2019t move now.",
+    "maybe move it later",
+    "move it after the cooldown",
+    "지금 옮겨？",
+    "나중에 옮겨",
+    "lower my tier when the price calms down",
+    "단계를 내릴지 고민 중",
+    "1로 내려",
   ]) {
     assert.deepEqual(routeMessage(text), { kind: "question" }, text);
   }
@@ -42,6 +53,10 @@ test("requests to act open a meeting", () => {
     "move now",
     "Rebalance now please",
     "move it",
+    "Move now.",
+    "please rebalance the range now!",
+    "지금 구간 옮겨줘",
+    "바로 이동해 주세요",
   ]) {
     assert.deepEqual(routeMessage(text), { kind: "action" }, text);
   }
@@ -56,4 +71,6 @@ test("tier changes are routed without a meeting, with the target tier when given
   assert.deepEqual(routeMessage("티어를 0으로 내려"), { kind: "lower-tier", toTier: 0 });
   assert.deepEqual(routeMessage("단계 올려"), { kind: "raise-tier", toTier: null });
   assert.deepEqual(routeMessage("raise the tier to Tier 3"), { kind: "raise-tier", toTier: 3 });
+  assert.deepEqual(routeMessage("단계를 1로 낮춰 주세요"), { kind: "lower-tier", toTier: 1 });
+  assert.deepEqual(routeMessage("Lower my tier."), { kind: "lower-tier", toTier: null });
 });

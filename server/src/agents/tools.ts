@@ -9,6 +9,7 @@
 import {
   AGENT_TOOLS,
   type AgentName,
+  type BigIntString,
   type CandidateId,
   CHAINS,
   type ChainKey,
@@ -27,6 +28,7 @@ import {
   type ToolCallRecord,
   type ToolName,
 } from "@familiar/shared";
+import { poolToReferencePrice, referenceToPoolPrice } from "../replayer/pool-math.ts";
 import { FactBook, formatValue } from "./facts.ts";
 import {
   backtestInRange,
@@ -35,18 +37,22 @@ import {
   geometricTwap,
   humanLiquidity,
   moveThreshold,
+  type QuoteToken,
   realizedVolatility,
   scoreCandidate,
   tickToPrice,
 } from "./math.ts";
 import type {
   CouncilPorts,
+  HandoffTerms,
   HourlyBar,
   MoveIntent,
+  MovePreview,
   PoolInfo,
   PreparedMove,
   ReferenceQuote,
   ScoredResult,
+  SwapPlan,
   VaultState,
 } from "./ports.ts";
 import { decodeRevert, errorSummary, explainError } from "./revert.ts";
@@ -149,8 +155,12 @@ export interface PoolState {
   tick: number;
   /** Active liquidity at the current tick, human units (see math.ts). */
   activeLiquidity: number;
+  /** Pool price, token1 per token0. */
   price: Fact;
-  /** The reference price recorded in the snapshot (Pyth on Hedera, mainnet replay on Unichain). */
+  /**
+   * The reference price recorded in the snapshot (Pyth on Hedera, mainnet replay on Unichain), turned into the pool's
+   * unit (token1 per token0) so it can center a range.
+   */
   snapshotReference: Fact;
   feeRate: Fact;
   volume1hRatio: Fact;
@@ -170,7 +180,11 @@ export function poolState(hand: Hand<"lumen">, ports: CouncilPorts, snapshot: Po
         tick: snapshot.tick,
         activeLiquidity: humanLiquidity(snapshot.liquidity, info),
         price: fact("pool price", snapshot.price, "price"),
-        snapshotReference: fact("reference price in the snapshot", snapshot.reference.price, "price"),
+        snapshotReference: fact(
+          "reference price in the snapshot (token1 per token0)",
+          referenceToPoolPrice(snapshot.reference.price, info.base),
+          "price",
+        ),
         feeRate: fact("pool fee rate", info.feePips / 1_000_000, "ratio"),
         volume1hRatio: fact("last-hour volume vs usual", snapshot.volume1hRatio, "multiple"),
       };
@@ -304,9 +318,16 @@ export function backtestRange(
   });
 }
 
+/** The USD-like quote token of a pool: the currency that is not the reference's base. */
+export function quoteToken(info: PoolInfo): QuoteToken {
+  return info.base === "currency0" ? "token1" : "token0";
+}
+
 export interface CandidateEconomics {
   id: CandidateId;
   raw: Economics;
+  /** The rebalancing swap as the vault takes it: raw amount of the sold token. */
+  plan: SwapPlan;
   vaultValue: Fact;
   expectedFees: Fact;
   expectedLvr: Fact;
@@ -340,6 +361,7 @@ export function moveEconomics(
     { candidate: id, horizonHours },
     async (fact) => {
       const raw = scoreCandidate({
+        quote: quoteToken(pool.info),
         price: pool.price.value,
         liquidity: humanLiquidity(vault.liquidity, pool.info),
         idle: {
@@ -362,9 +384,16 @@ export function moveEconomics(
       });
       const gain = hold ? raw.score - hold.raw.score : 0;
       const threshold = isHold ? 0 : moveThreshold(raw.moveCost, raw.vaultValue);
+      const soldDecimals = raw.swap.zeroForOne ? pool.info.decimals0 : pool.info.decimals1;
+      const amountIn = raw.swap.amountIn * 10 ** soldDecimals;
       return {
         id,
         raw,
+        plan: {
+          zeroForOne: raw.swap.zeroForOne,
+          amountIn: Number.isFinite(amountIn) && amountIn > 0 ? BigInt(Math.floor(amountIn)).toString() : "0",
+          amountUsd: raw.swap.amountUsd,
+        },
         vaultValue: fact(isHold ? "vault value" : `${id}: vault value`, raw.vaultValue, "usd"),
         expectedFees: fact(`${id}: expected fees`, raw.expectedFees, "usd"),
         expectedLvr: fact(`${id}: expected LVR`, raw.expectedLvr, "usd"),
@@ -406,10 +435,13 @@ export interface ReferenceLimits {
 
 export interface ReferenceCheck {
   quote: ReferenceQuote | null;
+  /** The reference, quote per base (USD per ETH). */
   price: Fact | null;
-  /** |pool price / reference - 1|. null when there is no usable reference. */
+  /** |pool price / reference - 1|, both as quote per base. null when there is no usable reference. */
   deviation: Fact | null;
   ageSec: Fact | null;
+  /** Unix ms after which this reference no longer counts (Pyth publish time + the age limit); null if it never expires. */
+  validUntil: number | null;
   status: "ok" | "missing" | "stale" | "deviates";
   /** reference-missing (forces a signature) and, with a usable reference, reference-deviation (forces hold). */
   gates: Gate[];
@@ -432,6 +464,7 @@ export function referencePrice(
     price: null,
     deviation: null,
     ageSec: null,
+    validUntil: null,
     status: "missing",
     gates: [{ id: "reference-missing", candidate: null, passed: false, effect: "signature", reason, facts: [] }],
   });
@@ -463,6 +496,7 @@ export function referencePrice(
           price,
           deviation: null,
           ageSec: null,
+          validUntil: null,
           status: "stale",
           gates: [
             {
@@ -485,6 +519,7 @@ export function referencePrice(
           price,
           deviation: null,
           ageSec,
+          validUntil: null,
           status: "stale",
           gates: [
             {
@@ -499,7 +534,13 @@ export function referencePrice(
         };
       }
     }
-    const deviation = fact("pool price vs reference", Math.abs(pool.price.value / quote.price - 1), "ratio");
+    // The reference is quote per base; the pool price is token1 per token0. Compare in the reference's unit.
+    const poolInReference = fact(
+      "pool price in the reference's unit",
+      poolToReferencePrice(pool.price.value, pool.info.base),
+      "price",
+    );
+    const deviation = fact("pool price vs reference", Math.abs(poolInReference.value / quote.price - 1), "ratio");
     const maxDeviation = fact("largest gap allowed", limits.maxDeviation, "ratio");
     const deviates = deviation.value > limits.maxDeviation;
     return {
@@ -507,6 +548,7 @@ export function referencePrice(
       price,
       deviation,
       ageSec,
+      validUntil: quote.source === "pyth" ? Date.parse(quote.at) + limits.maxAgeSec * 1000 : null,
       status: deviates ? "deviates" : "ok",
       gates: [
         {
@@ -523,9 +565,9 @@ export function referencePrice(
           passed: !deviates,
           effect: "hold",
           reason: deviates
-            ? `Pool price deviates ${formatFact(deviation)} from the reference (${formatFact(price)}), more than ${formatFact(maxDeviation)}; possible manipulation, so the agents hold`
+            ? `Pool price (${formatFact(poolInReference)}) deviates ${formatFact(deviation)} from the reference (${formatFact(price)}), more than ${formatFact(maxDeviation)}; possible manipulation, so the agents hold`
             : `Pool price is within ${formatFact(deviation)} of the reference`,
-          facts: [deviation.id, maxDeviation.id, price.id],
+          facts: [deviation.id, maxDeviation.id, price.id, poolInReference.id],
         },
       ],
     };
@@ -569,21 +611,30 @@ export interface LimitCheck {
   id: CandidateId;
   /** What the vault would revert with, in the contract's order; the first one is the revert. */
   failures: LimitFailure[];
+  /** Estimated swap share of the vault (see `shareGate`). */
   share: Fact;
   shareLimit: Fact;
   shift: Fact;
   shiftLimit: Fact | null;
   /** Unix ms the cooldown ends, or null when no cooldown applies. */
   readyAt: number | null;
-  /** The tier limits (signature, width, shift, share). Cooldown is the separate `cooldown` gate. */
+  /** The exact tier checks: Tier 0 needs a signature, the width stays, the shift. Cooldown is the `cooldown` gate. */
   gate: Gate;
+  /**
+   * The tier share, estimated. The vault values the swap at the pool price when the move runs, with its own integer
+   * rounding, so a move close to the limit can land on either side. A failed estimate forces a signature unless the
+   * vault's own check accepts the move in simulation; the council relaxes it then.
+   */
+  shareGate: Gate;
   cooldown: Gate;
 }
 
 /**
  * The same checks as the FamiliarLimits library (DES-816), in its order: SignatureRequired -> CooldownActive ->
- * WidthChanged -> MoveWidthExceeded -> TierShareExceeded. The share is rounded up to a basis point like the contract.
- * The chain stays the authority: `simulate_move` runs the real transaction.
+ * WidthChanged -> MoveWidthExceeded -> TierShareExceeded. Tier, cooldown, width and shift are exact (same vault state,
+ * same integers). The share is an estimate: the swap's USD value over the vault's, both from the snapshot price,
+ * rounded up to a basis point like the contract. The chain stays the authority: `simulate_move` runs the real
+ * transaction.
  */
 export function checkLimits(
   hand: Hand<"nyx">,
@@ -602,12 +653,18 @@ export function checkLimits(
     );
     const shiftLimitTicks = vault.limits.maxShift === null ? null : vault.limits.maxShift * oldWidth;
     const vaultValue = economics.raw.vaultValue;
-    const shareBps = vaultValue > 0 ? Math.ceil((economics.raw.swap.amountUsd / vaultValue) * 10_000 - 1e-9) : 0;
+    const swapValue = economics.plan.amountUsd;
+    const shareBps =
+      swapValue <= 0
+        ? 0
+        : vaultValue > 0
+          ? Math.ceil((swapValue / vaultValue) * 10_000 - 1e-9)
+          : Number.MAX_SAFE_INTEGER;
     const lastMove = vault.lastMoveAt ? Date.parse(vault.lastMoveAt) : null;
     const readyAt =
       lastMove !== null && vault.limits.cooldownSec !== null ? lastMove + vault.limits.cooldownSec * 1000 : null;
 
-    const share = fact(`${id}: swap share of the vault`, shareBps / 10_000, "ratio");
+    const share = fact(`${id}: estimated swap share of the vault`, shareBps / 10_000, "ratio");
     const shareLimit = fact(`Tier ${vault.tier} share limit`, vault.limits.shareBps / 10_000, "ratio");
     const shift = fact(`${id}: range shift`, shiftTicks, "ticks");
     const shiftLimit =
@@ -627,7 +684,8 @@ export function checkLimits(
       fail("TierShareExceeded", [BigInt(shareBps), BigInt(vault.limits.shareBps)]);
     }
 
-    const tierFailures = failures.filter((f) => f.error !== "CooldownActive");
+    const tierFailures = failures.filter((f) => f.error !== "CooldownActive" && f.error !== "TierShareExceeded");
+    const shareFailure = failures.find((f) => f.error === "TierShareExceeded");
     const cooldownFacts: string[] = [];
     if (cooling) cooldownFacts.push(fact("cooldown left", (readyAt - now) / 1000, "seconds").id);
     const cooldownFailure = failures.find((f) => f.error === "CooldownActive");
@@ -647,8 +705,18 @@ export function checkLimits(
         reason:
           tierFailures.length > 0
             ? tierFailures.map((f) => f.reason).join("; ")
-            : `Within Tier ${vault.tier} limits: swap ${formatFact(share)} of the vault (limit ${formatFact(shareLimit)})`,
-        facts: [share.id, shareLimit.id, shift.id, ...(shiftLimit ? [shiftLimit.id] : [])],
+            : `Within Tier ${vault.tier} range limits: same width, shift ${formatFact(shift)}${shiftLimit ? ` (limit ${formatFact(shiftLimit)})` : ""}`,
+        facts: [shift.id, ...(shiftLimit ? [shiftLimit.id] : [])],
+      },
+      shareGate: {
+        id: "limits",
+        candidate: id,
+        passed: !shareFailure,
+        effect: "signature",
+        reason: shareFailure
+          ? `By our estimate: ${shareFailure.reason}`
+          : `The swap is about ${formatFact(share)} of the vault (Tier ${vault.tier} limit ${formatFact(shareLimit)})`,
+        facts: [share.id, shareLimit.id],
       },
       cooldown: {
         id: "cooldown",
@@ -660,6 +728,87 @@ export function checkLimits(
       },
     };
   });
+}
+
+export interface SwapSizing {
+  id: CandidateId;
+  /** The swap to send: the planned one, or trimmed until the vault's own check accepted it. */
+  plan: SwapPlan;
+  /** The planned raw amount when it was trimmed, else null. */
+  trimmedFrom: BigIntString | null;
+  /** The trimmed swap in USD, when it was trimmed. */
+  amount: Fact | null;
+  /** The limit error the vault reports for `plan`, or null when it passes. */
+  violation: DecodedRevert | null;
+  /** The swap's share of the vault by the vault's own valuation (token1, its rounding). */
+  share: Fact | null;
+}
+
+/** A swap is trimmed by at most this share of itself to fit the vault's rounding; a larger gap is not rounding. */
+export const MAX_TRIM_BPS = 100n;
+/** Previews per candidate, the first one included. */
+export const MAX_PREVIEWS = 4;
+
+/**
+ * Sizes the rebalancing swap with the vault's own check (`previewRebalance`). The vault values the swap at the pool
+ * price now, in integers rounded against the swap, so a swap the economics sized right at the tier share can be refused
+ * by a few units, more at extreme prices or large raw amounts. When the vault refuses the share, the swap is trimmed to
+ * the amount its own numbers allow, one unit less, and previewed again. A swap that would need more than
+ * `MAX_TRIM_BPS` of trimming, or any other limit error, is left as planned: the simulation shows the vault's revert and
+ * the owner decides.
+ */
+export function previewMove(
+  hand: Hand<"nyx">,
+  ports: CouncilPorts,
+  id: CandidateId,
+  intent: MoveIntent,
+  shareLimitBps: number,
+): Promise<SwapSizing> {
+  return hand.use(
+    "preview_move",
+    { candidate: id, ...intent.to, zeroForOne: intent.swap.zeroForOne, amountIn: intent.swap.amountIn },
+    async (fact) => {
+      const planned = BigInt(intent.swap.amountIn);
+      const floor = planned - (planned * MAX_TRIM_BPS) / 10_000n;
+      const first = await ports.simulator.preview(intent);
+      let plan = intent.swap;
+      let preview = first;
+      for (let n = 1; n < MAX_PREVIEWS && shareRefused(preview); n++) {
+        const current = BigInt(plan.amountIn);
+        const swapValue = BigInt(preview.swapValue);
+        const vaultValue = BigInt(preview.vaultValue);
+        if (current <= 0n || swapValue <= 0n) break;
+        // The amount the vault's own numbers allow, one unit less, and always less than the last try.
+        let next = (current * BigInt(shareLimitBps) * vaultValue) / (10_000n * swapValue) - 1n;
+        if (next >= current) next = current - 1n;
+        if (next < floor || next < 0n) break;
+        plan = { ...plan, amountIn: next.toString(), amountUsd: (plan.amountUsd * Number(next)) / Number(current) };
+        preview = await ports.simulator.preview({ ...intent, swap: plan });
+      }
+      if (shareRefused(preview)) {
+        plan = intent.swap;
+        preview = first;
+      }
+      const swapValue = Number(BigInt(preview.swapValue));
+      const vaultValue = Number(BigInt(preview.vaultValue));
+      const trimmed = plan !== intent.swap;
+      return {
+        id,
+        plan,
+        trimmedFrom: trimmed ? intent.swap.amountIn : null,
+        amount: trimmed ? fact(`${id}: swap amount, trimmed to the vault's check`, plan.amountUsd, "usd") : null,
+        violation: preview.violation === "0x" ? null : decodeRevert(preview.violation),
+        share:
+          vaultValue > 0
+            ? fact(`${id}: swap share of the vault, by the vault's preview`, swapValue / vaultValue, "ratio")
+            : null,
+      };
+    },
+  );
+}
+
+function shareRefused(preview: MovePreview): boolean {
+  return preview.violation !== "0x" && decodeRevert(preview.violation).error === "TierShareExceeded";
 }
 
 export interface SlippageQuote {
@@ -679,28 +828,24 @@ export function quoteSlippage(
   pool: PoolState,
   economics: CandidateEconomics,
 ): Promise<SlippageQuote> {
-  const { id, raw } = economics;
-  return hand.use(
-    "quote_slippage",
-    { candidate: id, amountUsd: raw.swap.amountUsd, zeroForOne: raw.swap.zeroForOne },
-    async (fact) => {
-      if (!ports.quoter) throw new Error("no quoter configured");
-      const quoted = await ports.quoter.slippageUsd(pool.chain, pool.poolId, raw.swap, pool.price.value);
-      const moveCost = raw.gasUsd + raw.swapFeeUsd + quoted;
-      return {
-        id,
-        slippage: fact(`${id}: quoted slippage`, quoted, "usd"),
-        moveCost: fact(`${id}: move cost with quoted slippage`, moveCost, "usd"),
-        score: fact(`${id}: score with quoted slippage`, raw.expectedFees - raw.expectedLvr - moveCost, "usd"),
-        gainOverHold: fact(
-          `${id}: gain over hold with quoted slippage`,
-          economics.gainOverHold.value - (quoted - raw.slippageUsd),
-          "usd",
-        ),
-        threshold: fact(`${id}: move threshold with quoted slippage`, moveThreshold(moveCost, raw.vaultValue), "usd"),
-      };
-    },
-  );
+  const { id, raw, plan } = economics;
+  return hand.use("quote_slippage", { candidate: id, ...plan }, async (fact) => {
+    if (!ports.quoter) throw new Error("no quoter configured");
+    const quoted = await ports.quoter.slippageUsd(pool.chain, pool.poolId, plan, pool.price.value);
+    const moveCost = raw.gasUsd + raw.swapFeeUsd + quoted;
+    return {
+      id,
+      slippage: fact(`${id}: quoted slippage`, quoted, "usd"),
+      moveCost: fact(`${id}: move cost with quoted slippage`, moveCost, "usd"),
+      score: fact(`${id}: score with quoted slippage`, raw.expectedFees - raw.expectedLvr - moveCost, "usd"),
+      gainOverHold: fact(
+        `${id}: gain over hold with quoted slippage`,
+        economics.gainOverHold.value - (quoted - raw.slippageUsd),
+        "usd",
+      ),
+      threshold: fact(`${id}: move threshold with quoted slippage`, moveThreshold(moveCost, raw.vaultValue), "usd"),
+    };
+  });
 }
 
 export interface Simulation {
@@ -725,6 +870,26 @@ export function simulateMove(
     { candidate: id, vault: intent.vault, from: intent.from, ...intent.to },
     async (fact) => {
       const move = await ports.simulator.prepare(intent);
+      const wrong = preparedMismatch(move, intent);
+      if (wrong) {
+        // Never simulate (or later send) bytes that are not the vault's move: a call that succeeds elsewhere proves
+        // nothing about the vault.
+        return {
+          id,
+          move,
+          ok: false,
+          gasUsed: null,
+          revert: null,
+          gate: {
+            id: "simulation",
+            candidate: id,
+            passed: false,
+            effect: "signature",
+            reason: `The prepared move ${wrong}, so it is not simulated and the agents will not send it alone`,
+            facts: [],
+          },
+        };
+      }
       const result = await ports.simulator.simulate(move);
       if (result.ok) {
         const gasUsed = result.gasUsed === null ? null : fact(`${id}: simulated gas`, result.gasUsed, "count");
@@ -757,6 +922,21 @@ export function simulateMove(
   );
 }
 
+/** Why a prepared transaction is not the move that was asked for, or null when it is. */
+function preparedMismatch(move: PreparedMove, intent: MoveIntent): string | null {
+  if (move.to.toLowerCase() !== intent.vault.toLowerCase()) return `is addressed to ${move.to}, not to the vault`;
+  const i = move.intent;
+  const same =
+    i.chain === intent.chain &&
+    i.vault.toLowerCase() === intent.vault.toLowerCase() &&
+    i.from.toLowerCase() === intent.from.toLowerCase() &&
+    i.to.tickLower === intent.to.tickLower &&
+    i.to.tickUpper === intent.to.tickUpper &&
+    i.swap.zeroForOne === intent.swap.zeroForOne &&
+    i.swap.amountIn === intent.swap.amountIn;
+  return same ? null : "describes a different move than the one asked for";
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Kit (decision): the only agent that acts.
 
@@ -773,29 +953,71 @@ export function logDecision(
   );
 }
 
+/** The hand-off was refused before reaching the executor: nothing was sent. */
+export class HandoffRefused extends Error {
+  readonly expired: boolean;
+
+  constructor(message: string, expired = false) {
+    super(message);
+    this.name = "HandoffRefused";
+    this.expired = expired;
+  }
+}
+
+/** The executor call failed and the executor could not say whether it took the move. */
+export class HandoffUnknown extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HandoffUnknown";
+  }
+}
+
 /**
  * Hands an in-limit move to the executor (T8): the same prepared transaction Nyx simulated, which the executor
- * simulates once more right before sending.
+ * simulates once more right before sending. Refused here (nothing reaches the executor) when the transaction is not
+ * the decision's move or the reference has expired. When the executor call fails, the executor is asked whether it
+ * took the move: a lost answer is not "nothing was sent". Throws `HandoffRefused` or `HandoffUnknown`.
  */
 export function executeMove(
   hand: Hand<"kit">,
   ports: CouncilPorts,
   decision: CouncilDecision,
   move: PreparedMove,
-): Promise<{ txHash: Hex | null }> {
+  terms: HandoffTerms,
+  now: () => number,
+): Promise<{ status: "accepted"; txHash: Hex | null }> {
   const { intent } = move;
-  return hand.use("execute_move", { meetingId: decision.meetingId, vault: intent.vault, ...intent.to }, () => {
-    if (decision.action !== "move" || decision.route !== "execute" || !decision.to) {
-      throw new Error("execute_move only takes a move decision routed to execute");
-    }
-    const same =
-      intent.chain === decision.chain &&
-      intent.vault.toLowerCase() === decision.vault.toLowerCase() &&
-      intent.to.tickLower === decision.to.tickLower &&
-      intent.to.tickUpper === decision.to.tickUpper;
-    if (!same) throw new Error("execute_move got a transaction for a different vault or range than the decision");
-    return ports.act.execute(decision, move);
-  });
+  return hand.use(
+    "execute_move",
+    { meetingId: decision.meetingId, vault: intent.vault, to: move.to, ...intent.to, notAfter: terms.notAfter },
+    async () => {
+      if (decision.action !== "move" || decision.route !== "execute" || !decision.to) {
+        throw new HandoffRefused("execute_move only takes a move decision routed to execute");
+      }
+      const same =
+        intent.chain === decision.chain &&
+        intent.vault.toLowerCase() === decision.vault.toLowerCase() &&
+        move.to.toLowerCase() === decision.vault.toLowerCase() &&
+        intent.to.tickLower === decision.to.tickLower &&
+        intent.to.tickUpper === decision.to.tickUpper;
+      if (!same) {
+        throw new HandoffRefused("execute_move got a transaction for a different vault, recipient or range");
+      }
+      if (terms.notAfter !== null && !(now() <= Date.parse(terms.notAfter))) {
+        throw new HandoffRefused(`the reference price expired at ${terms.notAfter}, before the hand-off`, true);
+      }
+      try {
+        const { txHash } = await ports.act.execute(decision, move, terms);
+        return { status: "accepted" as const, txHash };
+      } catch (error) {
+        const known = await ports.act.handoffStatus(decision.chain, decision.meetingId).catch(() => null);
+        if (known === "accepted") return { status: "accepted" as const, txHash: null };
+        if (known === "not-found")
+          throw new HandoffRefused(`the executor did not take the move: ${errorSummary(error)}`);
+        throw new HandoffUnknown(`the hand-off failed and the executor could not confirm it: ${errorSummary(error)}`);
+      }
+    },
+  );
 }
 
 export function requestSignature(

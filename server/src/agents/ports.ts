@@ -24,6 +24,11 @@ export interface PoolInfo {
   /** Pool fee in hundredths of a bip (3000 = 0.30%). Our hook pools use a fixed fee. */
   feePips: number;
   tickSpacing: number;
+  /**
+   * Which currency is the base asset of the reference price (ETH in ETH/USD), as in the replayer's pool config. The
+   * other one is the USD-like quote. Addresses decide the order, so USDC can be token0.
+   */
+  base: "currency0" | "currency1";
 }
 
 /** One pool-time hour. Unichain replays mainnet at 1 minute -> 2 seconds, so 24 pool hours pass in 48 real minutes. */
@@ -69,7 +74,7 @@ export interface VaultReader {
   read(chain: ChainKey, vault: Hex): Promise<VaultState>;
 }
 
-/** The replayer's reference price (DES-821 `ReferencePrice`, served in `GET /replay`). */
+/** The replayer's reference price (DES-821 `ReferencePrice`, served in `GET /replay`): quote per base. */
 export type ReferenceQuote = ReferencePrice;
 
 /**
@@ -88,7 +93,16 @@ export interface MoveIntent {
   from: Hex;
   to: TickRange;
   /** The rebalancing swap the economics priced; the DES-816 `SwapIntent` is built from it. */
-  swap: { zeroForOne: boolean; amountUsd: number };
+  swap: SwapPlan;
+}
+
+export interface SwapPlan {
+  /** true: the vault sells token0. */
+  zeroForOne: boolean;
+  /** Raw amount of the sold token (DES-816 `SwapIntent.amountIn`). */
+  amountIn: BigIntString;
+  /** The same swap in USD, for the record and the quoter. */
+  amountUsd: number;
 }
 
 /**
@@ -104,21 +118,31 @@ export interface PreparedMove {
 
 export type SimulationResult = { ok: true; gasUsed: number | null } | { ok: false; data: Hex };
 
+/**
+ * DES-816 `FamiliarVault.previewRebalance(MoveRequest)` (a view call): the limit the agent's move would run into and the
+ * vault's own valuation, at the pool price now.
+ */
+export interface MovePreview {
+  /** The ABI-encoded limit error the move would revert with, or "0x" when it passes. */
+  violation: Hex;
+  /** The swap input in raw token1, rounded up as the vault's check rounds it. */
+  swapValue: BigIntString;
+  /** The vault (position plus idle balances) in raw token1, rounded down. */
+  vaultValue: BigIntString;
+}
+
 /** Builds the move transaction and runs it with eth_call. */
 export interface MoveSimulator {
   prepare(intent: MoveIntent): Promise<PreparedMove>;
   simulate(move: PreparedMove): Promise<SimulationResult>;
+  /** The vault's own limit check for a move, without sending anything (`previewRebalance`). */
+  preview(intent: MoveIntent): Promise<MovePreview>;
 }
 
 /** V4Quoter (eth_call). Optional: without it the slippage is estimated from the active liquidity. */
 export interface SlippageQuoter {
-  /** Price-impact loss in USD for an exact-output rebalancing swap, excluding the pool fee. */
-  slippageUsd(
-    chain: ChainKey,
-    poolId: Hex,
-    swap: { amountUsd: number; zeroForOne: boolean },
-    price: number,
-  ): Promise<number>;
+  /** Price-impact loss in USD for the rebalancing swap, excluding the pool fee. */
+  slippageUsd(chain: ChainKey, poolId: Hex, swap: SwapPlan, price: number): Promise<number>;
 }
 
 export interface CostModel {
@@ -137,10 +161,27 @@ export interface TrackRecord {
   recent(chain: ChainKey, vault: Hex, count: number): Promise<ScoredResult[]>;
 }
 
+/** What the executor must hold to when it sends a handed-over move. */
+export interface HandoffTerms {
+  /**
+   * ISO time after which the move must not be sent: the reference price it was checked against (Pyth, 60 s) expires
+   * then. null when the reference does not expire (the Unichain replay price).
+   */
+  notAfter: string | null;
+}
+
 /** Kit's side effects. */
 export interface Actuators {
-  /** Sends the prepared (and simulated) move transaction as it is. */
-  execute(decision: CouncilDecision, move: PreparedMove): Promise<{ txHash: Hex | null }>;
+  /**
+   * Hands the prepared (and simulated) move transaction to the executor (T8), which sends it as it is, never after
+   * `terms.notAfter`. The meeting id is the idempotency key: the same meeting never sends twice.
+   */
+  execute(decision: CouncilDecision, move: PreparedMove, terms: HandoffTerms): Promise<{ txHash: Hex | null }>;
+  /**
+   * Whether the executor took the move for this meeting. Asked when `execute` failed, since a lost answer does not
+   * mean nothing was sent.
+   */
+  handoffStatus(chain: ChainKey, meetingId: string): Promise<"accepted" | "not-found">;
   requestSignature(draft: SignatureRequestDraft): Promise<{ requestId: string }>;
   logDecision(record: MeetingRecord): Promise<{ ref: string | null }>;
   lowerTier(chain: ChainKey, vault: Hex, toTier: Tier, reason: string): Promise<void>;

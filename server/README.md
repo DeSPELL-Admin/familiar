@@ -68,11 +68,11 @@ pnpm --filter @familiar/server council:demo [out-dir]   # scripted model, fake c
 | File | What it holds |
 |---|---|
 | `council.ts` | `Council.meet()` (one meeting → one decision), `Council.handleMessage()` (chat routing), shared analysis cache |
-| `tools.ts` | The 15 tools; each runs through an agent's `Hand`, which refuses tools outside that agent's set and records every call |
+| `tools.ts` | The 16 tools; each runs through an agent's `Hand`, which refuses tools outside that agent's set and records every call |
 | `math.ts` | Position math, LVR, exit time, backtest and the move score |
 | `facts.ts` | Fact book (`A#` analysis, `F#` meeting, `Q#` chat), placeholder checks and rendering |
 | `revert.ts` | Decodes `eth_call` revert data (FamiliarLimits errors, v4 `WrappedError`) into the sentence on the signature card |
-| `simulate.ts` | `simulate_move` against a real chain: the same move transaction, sent with `eth_call` from the agent wallet |
+| `simulate.ts` | `simulate_move` and `preview_move` against a real chain: the same move transaction (and its `previewRebalance` twin), sent with `eth_call` from the agent wallet |
 | `chat.ts` | Routes a chat line: question (Kit answers), act now (opens a meeting), lower / raise tier |
 | `model.ts`, `prompts.ts` | Claude client (structured JSON output), a scripted model for tests, system prompts and output schemas |
 | `ports.ts` | What the council needs from other parts (collector, replayer, vault reader, executor, HCS, store) |
@@ -84,7 +84,7 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
 |---|---|---|
 | Lumen | `pool_state`, `price_history`, `market_stats`, `backtest_range`, `move_economics` | read |
 | Nyx | `reference_price`, `track_record`, `check_limits` | read |
-| Nyx | `quote_slippage`, `simulate_move` | simulate (`eth_call`, no state change) |
+| Nyx | `quote_slippage`, `preview_move`, `simulate_move` | simulate (`eth_call`, no state change) |
 | Kit | `execute_move`, `request_signature`, `log_decision`, `lower_tier`, `reply` | act |
 
 ### How a meeting decides
@@ -107,8 +107,16 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    | `reference-missing` | no reference, unreadable, from the wrong source for the chain, or a Pyth price older than 60 s | signature |
    | `cooldown` | the vault moved within its tier's cooldown | hold |
    | `economics` | gain over hold ≤ threshold, threshold = max(2 × move cost, 0.1% of vault value) | hold (that candidate) |
-   | `limits` | the move breaks the tier's share or width limit (FamiliarLimits order) | signature |
+   | `limits` | the move breaks the tier's width or shift limit (FamiliarLimits order) | signature |
+   | `limits` (share) | our estimate of the swap's share of the vault is over the tier's share | signature, or a note only when the vault's own check passes in simulation |
    | `simulation` | the same move reverts in `eth_call`; the decoded revert is shown verbatim on the signature card | signature |
+
+   The share is an estimate from the snapshot price; the vault values the swap at the pool price when the move runs,
+   in integers rounded against the swap. Before simulating, Nyx asks the vault itself (`preview_move`, the vault's
+   `previewRebalance`). When the vault refuses a swap right at the tier share, the swap is trimmed to the amount the
+   vault's own numbers allow, one unit less, and previewed again (at most 4 previews, at most 1% trimmed). A swap
+   further over the share, or blocked by another limit, is not shrunk: the simulation shows the vault's revert and the
+   owner decides.
 
    Being out of range is not a reason to move on its own: with no candidate clearing the threshold, the vault holds.
 5. **Kit chooses** among the moves within one threshold of the best gain (and hold, when Nyx objects and the best gain
@@ -116,14 +124,24 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    If the model is unavailable, the formula decides (the first option).
 6. **Last checks.** Right before a move could go out alone, Nyx reads the reference again (the models take time; a
    Pyth price fresh at the start can be stale by now), and a move without a passing simulation never goes out alone.
-7. **Kit acts.** The meeting is logged to HCS through `log_decision`, then Kit either hands the move to the executor or
-   files a signature request with the reasons. The move transaction is prepared once per candidate: Nyx simulates
-   those bytes and the executor gets the same bytes. The HCS copy is public, so it never carries the owner's chat
-   text; when Nyx and Kit read a chat message, the public copy holds code-written statements from the same facts and
-   their own words stay in the private meeting store.
+7. **Kit acts, then logs.** Kit hands the move to the executor or files a signature request with the reasons, and
+   only then logs the meeting to HCS through `log_decision`, so the public log says what happened (`outcome`: held,
+   handed-over, handoff-unknown, not-sent, signature-requested, signature-failed). The move transaction is prepared
+   once per candidate: Nyx simulates those bytes and the executor gets the same bytes, with a deadline (`notAfter`)
+   at the re-checked Pyth price's expiry. If that deadline has passed when Kit hands the move over, nothing is sent
+   and the move goes to the owner's signature instead. When the executor's answer is lost, Kit asks it about the
+   meeting (`handoffStatus`) rather than assume either way; with no answer the outcome is `handoff-unknown`. The
+   record keeps the reference the decision rests on (the re-check, when there was one). The HCS copy is public, so it
+   never carries the owner's chat text; when Nyx and Kit read a chat message, the public copy holds code-written
+   statements from the same facts and their own words stay in the private meeting store.
 
 Chat: only Kit answers questions, from the latest meeting's facts and what actually happened after it (sent, waiting
-for a signature, failed). "Move now" / "지금 옮겨" opens a meeting. Anything that reads as a question ("Why did my tier
+for a signature, failed). Only a whole message that is a plain instruction acts: "Move now" / "지금 옮겨" opens a
+meeting, "I might move now" or "maybe move it later" does not. Anything that reads as a question ("Why did my tier
 go down?", "왜 옮겨"), a negation ("Don't move now", "옮기지 마") or a quote is answered and never changes the tier or
 the range.
-A failed `simulate_move` or `quote_slippage` call (RPC error, not a revert) sends the move to the owner's signature.
+A failed `simulate_move` or `quote_slippage` call (RPC error, not a revert) sends the move to the owner's signature;
+a failed `preview_move` leaves the swap as planned and the simulation decides.
+
+Prices: the pool price is token1 per token0; the replayer's reference is quote per base (`ReferencePrice`), so a pool
+with the dollar token as currency0 compares 1 / pool price with the reference. USD values use the quote token.
