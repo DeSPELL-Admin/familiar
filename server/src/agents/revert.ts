@@ -10,15 +10,52 @@
 import type { DecodedRevert, Hex } from "@familiar/shared";
 import { type Abi, decodeErrorResult, parseAbi, size, slice, toFunctionSelector } from "viem";
 
+/**
+ * Every custom error in the compiled FamiliarVault, FamiliarHook and factory ABIs (DES-816): our own declarations in
+ * `contracts/src` plus the ones they inherit (OpenZeppelin, v4-periphery BaseHook).
+ */
 export const FAMILIAR_ERRORS = parseAbi([
+  // FamiliarLimits
   "error SignatureRequired()",
   "error UnknownRange()",
   "error CooldownActive(uint64 readyAt)",
   "error WidthChanged(int24 widthTicks, int24 expectedTicks)",
   "error MoveWidthExceeded(int24 shiftTicks, int24 limitTicks)",
   "error TierShareExceeded(uint256 shareBps, uint256 limitBps)",
+  "error InvalidTier(uint8 tier)",
+  // FamiliarVault
+  "error NotOwner()",
+  "error NotAgent()",
+  "error NotScorer()",
+  "error NotFactory()",
   "error SignatureExpired(uint256 deadline)",
+  "error InvalidSignature()",
+  "error InvalidShare(uint256 shareBps)",
+  "error TierRaiseNotAllowed(uint8 tier, uint8 ceiling)",
+  "error TierNotLowered(uint8 newTier, uint8 tier)",
+  "error CeilingNotLowered(uint8 newCeiling, uint8 ceiling)",
   "error PriceOutsideWindow(uint160 sqrtPriceX96, uint160 minSqrtPriceX96, uint160 maxSqrtPriceX96)",
+  // V4PoolAdapter
+  "error NotPoolManager()",
+  "error NativeCurrencyNotSupported()",
+  "error InvalidRange(int24 tickLower, int24 tickUpper)",
+  "error SlippageExceeded(uint256 amountOut, uint256 minAmountOut)",
+  "error InsufficientBalance()",
+  "error NothingToMove()",
+  // FamiliarHook, FamiliarVaultFactory
+  "error DynamicFeeNotAllowed()",
+  "error UnsupportedHook(address hooks)",
+  "error HookAlreadyDeployed(address hook)",
+  "error VaultExists(address vault)",
+  // Inherited: OpenZeppelin SafeERC20, Address, ReentrancyGuard, ShortStrings; v4-periphery BaseHook
+  "error SafeERC20FailedOperation(address token)",
+  "error AddressEmptyCode(address target)",
+  "error AddressInsufficientBalance(address account)",
+  "error FailedInnerCall()",
+  "error ReentrancyGuardReentrantCall()",
+  "error InvalidShortString()",
+  "error StringTooLong(string str)",
+  "error HookNotImplemented()",
 ]);
 
 export const V4_ERRORS = parseAbi([
@@ -77,6 +114,32 @@ export function explainError(name: string, args: readonly unknown[]): string {
       return (a[0] as bigint) > LAST_PRINTABLE
         ? "The owner's signature expired"
         : `The owner's signature expired at ${utc(a[0] as bigint)}`;
+    case "NotAgent":
+      return "The sender is not the vault's agent wallet";
+    case "InvalidSignature":
+      return "The owner's signature does not match this move";
+    case "InvalidRange":
+      return `Invalid range: ticks ${a[0]} to ${a[1]} are not a range this pool accepts`;
+    case "SlippageExceeded":
+      return `Slippage limit hit: the swap returns ${a[0]} but needs at least ${a[1]}`;
+    case "InsufficientBalance":
+      return "The vault does not hold enough of the token the swap sells";
+    case "NothingToMove":
+      return "The vault has no liquidity to move";
+    case "NativeCurrencyNotSupported":
+      return "The pool uses the chain's native currency, which the vault does not support";
+    case "DynamicFeeNotAllowed":
+      return "The pool has a dynamic fee, which Familiar does not allow";
+    case "SafeERC20FailedOperation":
+      return `A token transfer failed (token ${String(args[0])})`;
+    case "ReentrancyGuardReentrantCall":
+      return "The vault was called again in the middle of a move";
+    case "InvalidTier":
+      return `Tier ${a[0]} does not exist`;
+    case "TierRaiseNotAllowed":
+      return `Tier ${a[0]} is above the owner's ceiling, Tier ${a[1]}`;
+    case "TierNotLowered":
+      return `Tier ${a[0]} is not lower than the current Tier ${a[1]}`;
     case "PriceLimitAlreadyExceeded":
       return "The pool price is already past the swap's price limit";
     case "MaximumAmountExceeded":

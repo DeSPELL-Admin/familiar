@@ -71,7 +71,7 @@ pnpm --filter @familiar/server council:demo [out-dir]   # scripted model, fake c
 | `tools.ts` | The 16 tools; each runs through an agent's `Hand`, which refuses tools outside that agent's set and records every call |
 | `math.ts` | Position math, LVR, exit time, backtest and the move score |
 | `facts.ts` | Fact book (`A#` analysis, `F#` meeting, `Q#` chat), placeholder checks and rendering |
-| `revert.ts` | Decodes `eth_call` revert data (FamiliarLimits errors, v4 `WrappedError`) into the sentence on the signature card |
+| `revert.ts` | Decodes `eth_call` revert data (every FamiliarVault, FamiliarHook and factory error, v4 `WrappedError`) into the sentence on the signature card |
 | `simulate.ts` | `simulate_move` and `preview_move` against a real chain: the same move transaction (and its `previewRebalance` twin), sent with `eth_call` from the agent wallet |
 | `chat.ts` | Routes a chat line: question (Kit answers), act now (opens a meeting), lower / raise tier |
 | `model.ts`, `prompts.ts` | Claude client (structured JSON output), a scripted model for tests, system prompts and output schemas |

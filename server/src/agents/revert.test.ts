@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
-import { createPublicClient, custom, encodeErrorResult, parseAbi, toFunctionSelector } from "viem";
-import { decodeRevert, FAMILIAR_ERRORS, revertDataFromError, V4_ERRORS } from "./revert.ts";
+import { fileURLToPath } from "node:url";
+import { type Abi, createPublicClient, custom, encodeErrorResult, parseAbi, toFunctionSelector } from "viem";
+import { decodeRevert, explainError, FAMILIAR_ERRORS, revertDataFromError, V4_ERRORS } from "./revert.ts";
 
 const HOOK = "0x00000000000000000000000000000000000a0a00";
 const beforeAdd = toFunctionSelector(
@@ -114,4 +117,27 @@ test("revert data is found inside a viem eth_call error", async () => {
   );
   assert.ok(error, "eth_call should throw");
   assert.equal(revertDataFromError(error), data);
+});
+
+test("every custom error declared in the contracts decodes by name, with the same signature", () => {
+  const root = fileURLToPath(new URL("../../../contracts/src", import.meta.url));
+  const sources = readdirSync(root, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".sol"));
+  const declared = new Set<string>();
+  for (const file of sources) {
+    for (const m of readFileSync(join(root, file), "utf8").matchAll(/^\s*(error\s+\w+\([^)]*\));/gm)) {
+      if (m[1]) declared.add(m[1].replace(/\s+/g, " "));
+    }
+  }
+  assert.ok(declared.size >= 28, `found ${declared.size} errors`);
+  const ours = new Map<string, string>(FAMILIAR_ERRORS.map((e) => [e.name, toFunctionSelector(e as never)]));
+  for (const line of declared) {
+    const [item] = parseAbi([line] as string[]) as unknown as Abi;
+    assert.ok(item?.type === "error", line);
+    assert.equal(ours.get(item.name), toFunctionSelector(item as never), `${line} is missing or differs`);
+  }
+  // The errors a move can run into read as sentences, not "reverted with <name>".
+  const movePath = ["NotAgent", "InvalidRange", "SlippageExceeded", "InsufficientBalance", "NothingToMove"];
+  for (const name of [...movePath, "DynamicFeeNotAllowed", "UnknownRange", "PriceOutsideWindow"]) {
+    assert.doesNotMatch(explainError(name, [1n, 2n, 3n]), /reverted with/, name);
+  }
 });
