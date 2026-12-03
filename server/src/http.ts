@@ -4,6 +4,7 @@ import type { CollectorView } from "./collector/index.ts";
 import { type ExecutorView, handleExecutorRoute } from "./executor/routes.ts";
 import type { TopicReaderStatus, VaultLog } from "./hcs/index.ts";
 import type { ReferenceHistory } from "./replayer/index.ts";
+import { handleScorerRoute, type ScorerView } from "./scorer/routes.ts";
 
 const startedAt = Date.now();
 
@@ -31,6 +32,9 @@ export interface HttpDeps {
   executor?: ExecutorView | null;
   executorOff?: string;
   hcs?: HcsView;
+  /** The scorer (DES-828); its routes answer 503 with `scorerOff` when it is not running. */
+  scorer?: ScorerView | null;
+  scorerOff?: string;
 }
 
 const MAX_HISTORY_MINUTES = 7 * 24 * 60;
@@ -101,6 +105,18 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
       handleExecutorRoute(
         deps.executor ?? null,
         deps.executorOff ?? "the executor is not running",
+        req,
+        res,
+        path ?? "/",
+        query,
+      )
+    ) {
+      return;
+    }
+    if (
+      handleScorerRoute(
+        deps.scorer ?? null,
+        deps.scorerOff ?? "the scorer is not running",
         req,
         res,
         path ?? "/",

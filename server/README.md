@@ -301,3 +301,44 @@ chains. Anyone can read the topic from the Mirror Node and recompute the scores 
 - **Scripts:** `create-topic.ts` (once, with the key through `scripts/with-key.mjs`), `pnpm hcs:demo` (council demo
   meetings written to an in-memory topic and read back; `--live` writes to the real topic), `pnpm hcs:read` (prints the
   joined entries).
+
+## Scorer and the Tier ladder (`src/scorer/`)
+
+Scores every executed move against "had we held" and moves the vault's Tier (0–3, `FamiliarVault.tier`) by results,
+up to the ceiling the owner chose. It is off unless `SCORER_PRIVATE_KEY` is set; that key must be the `scorer` the vault
+factory was deployed with (DeployFamiliar's `SCORER_ADDRESS`), and the same key writes the ERC-8004 results (DES-831).
+
+```sh
+pnpm --filter @familiar/server test:anvil     # includes src/scorer/anvil.e2e.ts: the whole ladder on anvil
+```
+
+- **When:** a move is scored `SCORER_UNICHAIN_MINUTES` (default 8, four pool hours of the 30x replay) or
+  `SCORER_HEDERA_MINUTES` (default 30) after its block, once the collector has read the pool's swaps that far. A hold is
+  recorded and never scored; a move that never ran (signature refused, expired, refused) is not scored.
+- **How:** the position the move left and the position it replaced are run through the same model over the prices
+  that actually passed (`model.ts`): the end value at the last price plus fees (volume in range × fee rate × our share
+  of the active liquidity). The held side includes the fees it had earned and not collected (read from PoolManager
+  storage as v4's StateLibrary does, `fees.ts`): the vault's own `totalValue` leaves them out, and the move collected
+  them. Gas is left out (the agent wallet pays it).
+- **Ladder** (`ladder.ts`), per vault: 4 of the last 5 moves scored since the last tier change beat holding → one step
+  up, never above the ceiling. Any move more than 1% worse than holding → one step down at once, and the owner is told
+  in chat. Both go through `setTierByScore`.
+- **The owner decides.** Lowering in chat is immediate: the scorer key sends `lowerTierForOwner` (the contract lets it
+  only lower). Raising is the owner's own `setTier` (`GET /scorer/raise` gives the transaction, the web's signature card
+  sends it, `POST /scorer/owner-tier` reports the hash). Every change is on the vault (`tier`, `tierSource`) and in the
+  HCS log (`tier-change`, `by` scorer or owner); the owner's chat words never reach the log.
+- **Agent results** (ERC-8004, not used for the tier): three entries per scored move on the owner's agent wallet
+  identity, `tag1` Kit, Lumen or Nyx and `tag2` the vault, integer values with 6 decimals. Kit = the vault's result;
+  Lumen = 1 − |forecast − actual time in range|; Nyx = what was done − the plan it opposed or cut, and the vault's
+  result when it let the plan through.
+
+| Route | |
+|---|---|
+| `GET /scorer` | decisions waiting, pending and scored; the chains served |
+| `GET /scorer/vault?chain&vault` | the ladder: tier, ceiling, count toward the next step, every score and tier change |
+| `GET /scorer/raise?chain&vault&tier` | the `setTier` transaction the owner signs |
+| `POST /scorer/owner-tier` | `{"chain","vault","txHash"}`: logs a tier change the owner sent (only one newer than the scorer's last look) |
+
+Hackathon limits: one scorer key writes tiers and ERC-8004 results on both chains (one send lane per chain keeps its
+nonces apart); scores, progress and records live in memory, so a restart counts from zero (the vault keeps its tier);
+the council hands decisions over with `scorer.observe` once it is connected to the server.
