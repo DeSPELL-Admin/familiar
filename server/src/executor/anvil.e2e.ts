@@ -38,7 +38,7 @@ import {
   type Transport,
   zeroAddress,
 } from "viem";
-import { english, generateMnemonic, generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { english, generateMnemonic, generatePrivateKey, type LocalAccount, privateKeyToAccount } from "viem/accounts";
 import type { MoveIntent } from "../agents/ports.ts";
 import { decodeRevert, FAMILIAR_ERRORS } from "../agents/revert.ts";
 import { chainSimulator } from "../agents/simulate.ts";
@@ -215,9 +215,12 @@ function decisionFor(intent: MoveIntent): CouncilDecision {
   } as CouncilDecision;
 }
 
-/** What MetaMask does with the request's eth_signTypedData_v4 JSON, here with the owner's key. */
-function signApproval(typed: NonNullable<SignatureRequestRecord["move"]>["typedData"]): Promise<Hex> {
-  return owner.signTypedData({
+/** What MetaMask does with the request's eth_signTypedData_v4 JSON, here with the owner's key (or `by`'s). */
+function signApproval(
+  typed: NonNullable<SignatureRequestRecord["move"]>["typedData"],
+  by: LocalAccount = owner,
+): Promise<Hex> {
+  return by.signTypedData({
     domain: typed.domain,
     types: { Rebalance: typed.types.Rebalance },
     primaryType: "Rebalance",
@@ -770,6 +773,65 @@ test("the owner raises the tier from the card: their own setTier, checked on cha
     server.close();
     await ownerSends("setTier", [1]);
   }
+});
+
+test("past the limit only the owner's own signature or transaction counts: not a stranger's, the agent's, or the no-signature routes", async () => {
+  await recentre();
+  await passCooldown();
+  const request = await overLimitRequest(150, 2_000n);
+  const typed = request.move?.typedData;
+  assert.ok(typed && request.move);
+  const nonce = await agentNonce();
+  const range = (await read()).range;
+  const stranger = privateKeyToAccount(generatePrivateKey());
+  const post = (path: string, body: unknown) =>
+    fetch(`${api}/signatures/${request.id}${path}`, { method: "POST", body: JSON.stringify(body) });
+
+  // The exact typed data, validly signed, by anyone but the owner: refused, nothing sent.
+  for (const [who, by] of [
+    ["a stranger", stranger],
+    ["the agent wallet", wallets.signer(owner.address)],
+  ] as const) {
+    const answer = await post("", { signature: await signApproval(typed, by) });
+    assert.equal(answer.status, 409, who);
+    assert.match(((await answer.json()) as { error: string }).error, /not the vault owner's/, who);
+  }
+  // "Do it · no signature" takes only the move that fits the tier, never the plan past it.
+  const plan = await post("/fit", {
+    to: { tickLower: request.move.to.tickLower, tickUpper: request.move.to.tickUpper },
+  });
+  assert.equal(plan.status, 409);
+  assert.equal(executor.signatureRequest(request.id)?.status, "pending", "the request still waits for the owner");
+  assert.equal(await agentNonce(), nonce, "nothing left the agent wallet");
+  assert.deepEqual((await read()).range, range, "the vault did not move");
+  assert.equal((await post("/reject", {})).status, 200);
+
+  // A tier raise is answered only by the owner's own setTier: a stranger's call of it (the vault reverts it) is not one.
+  const from = (await read()).tier;
+  const { requestId } = await executor.requestSignature({
+    kind: "raise-tier",
+    meetingId: null,
+    chain: CHAIN,
+    vault,
+    to: null,
+    toTier: (from + 1) as 1,
+    swap: null,
+    reasons: [],
+    revert: null,
+  });
+  const raise = executor.signatureRequest(requestId);
+  assert.ok(raise?.tierCall);
+  await rpc("anvil_setBalance", [stranger.address, `0x${parseEther("1").toString(16)}`]);
+  const strangers = createWalletClient({ account: stranger, chain: anvilChain, transport: http(RPC) });
+  const hash = await strangers.sendTransaction({ to: raise.tierCall.to, data: raise.tierCall.data, gas: 200_000n });
+  assert.equal((await client.waitForTransactionReceipt({ hash })).status, "reverted", "setTier is the owner's only");
+  await assert.rejects(executor.confirmTier(requestId, hash), /not the owner's setTier/);
+  assert.equal(executor.signatureRequest(requestId)?.status, "pending");
+  assert.equal((await read()).tier, from);
+  await executor.rejectSignature(requestId);
+  say(
+    `owner only: ${request.id} refused a stranger's and the agent's signature and the plan through the no-signature route; ${requestId} refused a stranger's setTier (tx ${hash}, reverted)`,
+  );
 });
 
 test("the executor sends only for the owner's own agent wallet, and only with gas to pay", async () => {
