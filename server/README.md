@@ -110,8 +110,11 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
 
    Being out of range is not a reason to move on its own: with no candidate clearing the threshold, the vault holds.
 5. **Kit chooses** among the moves within one threshold of the best gain (and hold, when Nyx objects and the best gain
-   is under twice the threshold). A choice outside that list is replaced by the first option.
+   is under twice the threshold). The model's output schema only offers those options; a choice outside them holds.
+   If the model is unavailable, the formula decides (the first option).
 6. **Kit acts.** The meeting is logged (to HCS through `log_decision`, without the chat text), then Kit either executes
    (the move is within limits and simulated cleanly) or files a signature request with the reasons.
 
-Chat: only Kit answers questions, from the latest meeting's facts. "Move now" / "지금 옮겨" opens a meeting.
+Chat: only Kit answers questions, from the latest meeting's facts. "Move now" / "지금 옮겨" opens a meeting. Anything
+that reads as a question ("Why did my tier go down?", "왜 옮겨") is answered and never changes the tier or the range.
+A failed `simulate_move` or `quote_slippage` call (RPC error, not a revert) sends the move to the owner's signature.
