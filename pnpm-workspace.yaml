@@ -1,0 +1,5 @@
+packages:
+  - contracts
+  - shared
+  - server
+  - web

@@ -1,0 +1,23 @@
+# Secrets: only the example file is committed
+.env*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Foundry
+contracts/out/
+contracts/cache/
+contracts/broadcast/*/31337/
+
+# Next.js
+.next/
+web/next-env.d.ts
+
+# Misc
+.DS_Store
+*.log
+coverage/
+
+# TypeScript incremental build info
+*.tsbuildinfo

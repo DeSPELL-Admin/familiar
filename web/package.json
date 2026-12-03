@@ -1,0 +1,23 @@
+{
+  "name": "@familiar/web",
+  "private": true,
+  "description": "Next.js web app: vaults, chat with the agent council, signature cards and the ledger.",
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1 --port 3401",
+    "build": "next build",
+    "start": "next start --hostname 127.0.0.1 --port 3401",
+    "typecheck": "next typegen && tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@familiar/shared": "workspace:*",
+    "next": "16.5.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0"
+  }
+}
