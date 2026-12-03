@@ -59,6 +59,10 @@ contract StepsHarness is PoolSteps {
         _smokeSwap(r);
     }
 
+    function sellBase(Record memory r, int256 amountIn) external {
+        _sellBase(r, amountIn);
+    }
+
     function save(Record memory r) external {
         _save(r);
     }
@@ -152,6 +156,31 @@ contract PoolScriptsTest is Test {
         PoolSteps.Record memory again = steps.createPool(r, INIT_TICK);
         assertEq(again.poolId, r.poolId);
         assertEq(IPoolManager(r.poolManager).getLiquidity(PoolId.wrap(r.poolId)), liquidity, "no second deposit");
+
+        // No recorded range (e.g. the record was lost): the position around the unchanged price is found.
+        (int24 lower, int24 upper) = (r.backgroundTickLower, r.backgroundTickUpper);
+        r.backgroundTickLower = 0;
+        r.backgroundTickUpper = 0;
+        r = steps.createPool(r, INIT_TICK);
+        assertEq(r.backgroundTickLower, lower);
+        assertEq(r.backgroundTickUpper, upper);
+        assertEq(IPoolManager(r.poolManager).getLiquidity(PoolId.wrap(r.poolId)), liquidity, "no second deposit");
+    }
+
+    function test_createPoolRerunAfterPriceLeftRange() public {
+        PoolSteps.Record memory r = _fullPool();
+        IPoolManager manager = IPoolManager(r.poolManager);
+        PoolId id = PoolId.wrap(r.poolId);
+        // Sell more base than the whole background range holds: the price leaves it and no liquidity is active.
+        steps.sellBase(r, 1e24);
+        (, int24 tick,,) = manager.getSlot0(id);
+        assertTrue(tick < r.backgroundTickLower || tick >= r.backgroundTickUpper, "price left the range");
+        assertEq(manager.getLiquidity(id), 0);
+
+        PoolSteps.Record memory again = steps.createPool(r, INIT_TICK);
+        assertEq(again.backgroundTickLower, r.backgroundTickLower, "recorded range kept");
+        assertEq(again.backgroundTickUpper, r.backgroundTickUpper, "recorded range kept");
+        assertEq(manager.getLiquidity(id), 0, "no second deposit");
     }
 
     function test_factoryAndHookFollowDes816Order() public {
@@ -205,21 +234,25 @@ contract PoolScriptsTest is Test {
         assertEq(r.backgroundTickLower, 0);
     }
 
-    /// @dev The whole order with the real contracts: DeployV4 -> DeployFamiliar -> CreatePool -> CreateVault.
-    function test_familiarFlowOpensDemoVault() public {
-        vm.chainId(424_243);
-        PoolSteps.Record memory r;
+    /// @dev DeployV4 -> DeployFamiliar -> CreatePool with the real contracts.
+    function _familiarPool(int24 initTick) internal returns (PoolSteps.Record memory r) {
         r = steps.deployV4(r);
         r = steps.deployTokens(r);
         r.scorer = makeAddr("scorer");
         r = steps.deployFamiliar(r);
+        r = steps.createPool(r, initTick);
+    }
+
+    /// @dev The whole order with the real contracts: DeployV4 -> DeployFamiliar -> CreatePool -> CreateVault.
+    function test_familiarFlowOpensDemoVault() public {
+        vm.chainId(424_243);
+        PoolSteps.Record memory r = _familiarPool(INIT_TICK);
         FamiliarVaultFactory factory = FamiliarVaultFactory(r.factory);
         assertEq(factory.scorer(), r.scorer);
         assertEq(factory.hook(), r.hook, "the factory deployed the pool's hook");
         assertEq(address(FamiliarHook(r.hook).factory()), r.factory);
         assertEq(uint160(r.hook) & Hooks.ALL_HOOK_MASK, FAMILIAR_HOOK_FLAGS);
 
-        r = steps.createPool(r, INIT_TICK);
         PoolId id = PoolId.wrap(r.poolId);
         (, int24 tick,,) = IPoolManager(r.poolManager).getSlot0(id);
         assertGt(IPoolManager(r.poolManager).getLiquidity(id), 0, "router background liquidity passes the hook");
@@ -252,6 +285,16 @@ contract PoolScriptsTest is Test {
         assertEq(loaded.hook, r.hook);
         assertEq(loaded.poolId, r.poolId);
         assertEq(loaded.demoVault, address(vault));
+    }
+
+    /// @dev A price tick on the spacing gives exactly +-100 ticks; rounding outwards only widens the others.
+    function test_demoVaultRangeOnSpacedTick() public {
+        PoolSteps.Record memory r = _familiarPool(-29_530);
+        (, int24 tick,,) = IPoolManager(r.poolManager).getSlot0(PoolId.wrap(r.poolId));
+        assertEq(tick % 10, 0);
+        r = steps.createDemoVault(r, makeAddr("agent"), 3, 1e18);
+        assertEq(FamiliarVault(r.demoVault).tickLower(), tick - 100);
+        assertEq(FamiliarVault(r.demoVault).tickUpper(), tick + 100);
     }
 
     function test_createDemoVaultNeedsPool() public {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
+import {VmSafe} from "forge-std/Vm.sol";
 import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
@@ -10,6 +11,7 @@ import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {FullMath} from "@uniswap/v4-core/src/libraries/FullMath.sol";
 import {FixedPoint96} from "@uniswap/v4-core/src/libraries/FixedPoint96.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
+import {Position} from "@uniswap/v4-core/src/libraries/Position.sol";
 import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolId, PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
@@ -106,7 +108,12 @@ abstract contract PoolSteps is DeployBase {
         }
     }
 
+    /// @dev Writes deployments/<chainId>.json, except in a dry run (`forge script` without --broadcast): simulated
+    /// addresses are not on chain and must not replace the record. With --broadcast forge runs the script before it
+    /// sends anything, so after a failed broadcast the file can name contracts that are not on chain; `_load` drops
+    /// those (no code) and the next run deploys them.
     function _save(Record memory r) internal {
+        if (vm.isContext(VmSafe.ForgeContext.ScriptDryRun)) return;
         string memory obj = "deployment";
         string memory json = vm.serializeUint(obj, "chainId", block.chainid);
         json = _serialize(obj, "owner", r.owner, json);
@@ -222,10 +229,18 @@ abstract contract PoolSteps is DeployBase {
 
     /// @dev Initializes the pool at `initTick` (the base token price in quote tokens, as a tick) and adds the
     /// background liquidity over -50%..+50%. `holder` pays: the broadcasting deployer in scripts, the caller in tests.
+    /// A re-run finds the background position by its recorded ticks, wherever the price has moved since, and adds
+    /// nothing; without recorded ticks it looks at the range around the current price.
     function _createPool(Record memory r, address holder, int24 initTick) internal returns (PoolKey memory key) {
         require(r.hook != address(0), "PoolSteps: deploy and record the hook first");
         bool baseIsToken0;
         (key, baseIsToken0) = _poolKey(r);
+        if (PoolId.unwrap(key.toId()) != r.poolId) {
+            // The recorded range and demo vault belong to another pool.
+            r.backgroundTickLower = 0;
+            r.backgroundTickUpper = 0;
+            r.demoVault = address(0);
+        }
         r.poolId = PoolId.unwrap(key.toId());
         IPoolManager manager = IPoolManager(r.poolManager);
 
@@ -234,25 +249,34 @@ abstract contract PoolSteps is DeployBase {
         if (sqrtPriceNow == 0) {
             manager.initialize(key, TickMath.getSqrtPriceAtTick(baseIsToken0 ? initTick : -initTick));
         }
-        (, int24 currentTick,,) = manager.getSlot0(key.toId());
-        r.backgroundTickLower = _floorToSpacing(currentTick - (baseIsToken0 ? WIDE_BELOW : WIDE_ABOVE));
-        r.backgroundTickUpper = _floorToSpacing(currentTick + (baseIsToken0 ? WIDE_ABOVE : WIDE_BELOW));
 
         _fund(MockERC20(r.baseToken), holder, r);
         _fund(MockERC20(r.quoteToken), holder, r);
-        if (manager.getLiquidity(key.toId()) == 0) {
-            PoolModifyLiquidityTest(payable(r.modifyLiquidityRouter))
-                .modifyLiquidity(
-                    key,
-                    ModifyLiquidityParams({
-                        tickLower: r.backgroundTickLower,
-                        tickUpper: r.backgroundTickUpper,
-                        liquidityDelta: BACKGROUND_LIQUIDITY,
-                        salt: 0
-                    }),
-                    ""
-                );
-        }
+        if (_backgroundLiquidity(r) != 0) return key;
+        (, int24 currentTick,,) = manager.getSlot0(key.toId());
+        r.backgroundTickLower = _floorToSpacing(currentTick - (baseIsToken0 ? WIDE_BELOW : WIDE_ABOVE));
+        r.backgroundTickUpper = _floorToSpacing(currentTick + (baseIsToken0 ? WIDE_ABOVE : WIDE_BELOW));
+        if (_backgroundLiquidity(r) != 0) return key;
+        PoolModifyLiquidityTest(payable(r.modifyLiquidityRouter))
+            .modifyLiquidity(
+                key,
+                ModifyLiquidityParams({
+                    tickLower: r.backgroundTickLower,
+                    tickUpper: r.backgroundTickUpper,
+                    liquidityDelta: BACKGROUND_LIQUIDITY,
+                    salt: 0
+                }),
+                ""
+            );
+    }
+
+    /// @dev Liquidity of the background position at the recorded ticks (owned by the liquidity router, salt 0), or 0
+    /// when no range is recorded. Unlike the pool's active liquidity this does not depend on where the price is.
+    function _backgroundLiquidity(Record memory r) internal view returns (uint128) {
+        if (r.backgroundTickLower >= r.backgroundTickUpper) return 0;
+        bytes32 positionId =
+            Position.calculatePositionKey(r.modifyLiquidityRouter, r.backgroundTickLower, r.backgroundTickUpper, 0);
+        return IPoolManager(r.poolManager).getPositionLiquidity(PoolId.wrap(r.poolId), positionId);
     }
 
     /// @dev Demo vault (DES-818): `owner` opens a FamiliarVault on our pool over about +-1% of the current price, with
@@ -279,7 +303,7 @@ abstract contract PoolSteps is DeployBase {
         (PoolKey memory key, bool baseIsToken0) = _poolKey(r);
         (uint160 sqrtPriceX96, int24 tick,,) = IPoolManager(r.poolManager).getSlot0(key.toId());
         d.tickLower = _floorToSpacing(tick - DEMO_HALF_WIDTH);
-        d.tickUpper = _floorToSpacing(tick + DEMO_HALF_WIDTH) + TICK_SPACING;
+        d.tickUpper = _ceilToSpacing(tick + DEMO_HALF_WIDTH);
         uint256 quoteAmount = baseIsToken0
             ? FullMath.mulDiv(
                 FullMath.mulDiv(baseAmount, sqrtPriceX96, FixedPoint96.Q96), sqrtPriceX96, FixedPoint96.Q96
@@ -299,13 +323,18 @@ abstract contract PoolSteps is DeployBase {
 
     /// @dev Sells 1 base token through the pool: runs the hook's swap callbacks and PoolManager's transient deltas.
     function _smokeSwap(Record memory r) internal {
+        _sellBase(r, SMOKE_SWAP_IN);
+    }
+
+    /// @dev Sells `amountIn` base tokens (exact input) with no price limit.
+    function _sellBase(Record memory r, int256 amountIn) internal {
         (PoolKey memory key, bool baseIsToken0) = _poolKey(r);
         PoolSwapTest(payable(r.swapRouter))
             .swap(
                 key,
                 SwapParams({
                     zeroForOne: baseIsToken0,
-                    amountSpecified: -SMOKE_SWAP_IN,
+                    amountSpecified: -amountIn,
                     sqrtPriceLimitX96: baseIsToken0 ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1
                 }),
                 PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
@@ -325,5 +354,9 @@ abstract contract PoolSteps is DeployBase {
         int24 compressed = tick / TICK_SPACING;
         if (tick < 0 && tick % TICK_SPACING != 0) compressed--;
         return compressed * TICK_SPACING;
+    }
+
+    function _ceilToSpacing(int24 tick) internal pure returns (int24) {
+        return -_floorToSpacing(-tick);
     }
 }

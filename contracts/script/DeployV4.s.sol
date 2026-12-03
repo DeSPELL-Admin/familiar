@@ -10,7 +10,8 @@ import {PoolSteps} from "./base/PoolSteps.sol";
 /// `poolManager` in deployments/1301.json first and this only deploys the routers. Recorded contracts are reused.
 ///
 ///   node --env-file=<team key file> ../scripts/with-key.mjs -- \
-///     forge script script/DeployV4.s.sol --rpc-url hedera_testnet --broadcast --slow --legacy
+///     forge script script/DeployV4.s.sol --rpc-url hedera_testnet --broadcast --slow --legacy \
+///       --sender <deployer address>
 contract DeployV4 is PoolSteps {
     function run() external returns (Record memory r) {
         uint256 key = _deployerKey();

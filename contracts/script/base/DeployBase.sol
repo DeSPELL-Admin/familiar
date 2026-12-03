@@ -27,6 +27,8 @@ abstract contract DeployBase is Script {
         if (predicted.code.length > 0) return predicted;
         (bool ok, bytes memory ret) = CREATE2_DEPLOYER.call(abi.encodePacked(salt, initCode));
         require(ok && ret.length == 20, "DeployBase: CREATE2 deploy failed");
+        // The proxy returns exactly the 20 address bytes (checked above), so the cast keeps all of them.
+        // forge-lint: disable-next-line(unsafe-typecast)
         deployed = address(bytes20(ret));
         require(deployed == predicted, "DeployBase: CREATE2 address mismatch");
         require(deployed.code.length > 0, "DeployBase: no code at deployed address");

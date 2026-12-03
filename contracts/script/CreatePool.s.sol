@@ -11,14 +11,18 @@ import {PoolSteps} from "./base/PoolSteps.sol";
 /// INIT_TICK is the base token price in quote tokens as a tick (Hedera default -29529 ~= 0.0522 USD per HBAR).
 ///
 ///   node --env-file=<team key file> ../scripts/with-key.mjs -- \
-///     forge script script/CreatePool.s.sol --rpc-url hedera_testnet --broadcast --slow --legacy
+///     forge script script/CreatePool.s.sol --rpc-url hedera_testnet --broadcast --slow --legacy \
+///       --sender <deployer address>
 contract CreatePool is PoolSteps {
     int24 internal constant HEDERA_DEFAULT_INIT_TICK = -29529;
 
     function run() external returns (Record memory r) {
         uint256 key = _deployerKey();
         r = _load();
-        require(r.poolManager != address(0) && r.swapRouter != address(0), "CreatePool: run DeployV4 first");
+        require(
+            r.poolManager != address(0) && r.modifyLiquidityRouter != address(0) && r.swapRouter != address(0),
+            "CreatePool: run DeployV4 first"
+        );
         bool hedera = block.chainid == HEDERA_TESTNET;
         int24 initTick =
             hedera ? int24(vm.envOr("INIT_TICK", int256(HEDERA_DEFAULT_INIT_TICK))) : int24(vm.envInt("INIT_TICK"));
