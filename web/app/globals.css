@@ -1240,3 +1240,94 @@ code.tool {
 .max:disabled {
   cursor: default;
 }
+
+/* Narrow screens (phones): one column. The left rail becomes a top bar, the right summary is hidden
+   (the chat cards carry the same choices). The design has no phone layout; this keeps the flow usable. */
+@media (max-width: 900px) {
+  .app,
+  .app.no-right {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .right {
+    display: none;
+  }
+  .side {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    height: auto;
+    overflow: visible;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .side h6,
+  .side .vlist,
+  .wallet .s {
+    display: none;
+  }
+  .brand .word {
+    font-size: 20px;
+  }
+  .newv {
+    margin-left: auto;
+    padding: 8px 12px;
+  }
+  .wallet {
+    margin-top: 0;
+    padding: 6px 10px;
+  }
+  .wallet.off {
+    width: auto;
+  }
+  .top {
+    padding: 12px 16px;
+  }
+  .top .chips {
+    display: none;
+  }
+  .thread {
+    padding: 16px 14px;
+  }
+  .composer {
+    padding: 10px 14px 14px;
+  }
+  .pools,
+  .how {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .auto {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ladder {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .hero {
+    padding: 24px 16px 40px;
+  }
+  .hero h1 {
+    font-size: 28px;
+  }
+  .rng > div:first-child {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .rng .seg {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .qr {
+    flex-wrap: wrap;
+  }
+  .newv,
+  .wallet {
+    white-space: nowrap;
+  }
+}
+@media (max-width: 480px) {
+  .brand .word {
+    display: none;
+  }
+}

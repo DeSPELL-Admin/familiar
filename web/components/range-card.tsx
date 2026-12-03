@@ -4,7 +4,6 @@ import { type PointerEvent, useMemo, useRef, useState } from "react";
 import { fmt, pct } from "../lib/format.ts";
 import type { PoolOption } from "../lib/pools.ts";
 import {
-  MAX_HALF_WIDTH,
   MIN_HALF_WIDTH,
   type PriceRange,
   priceHistogram,
@@ -14,6 +13,7 @@ import {
   rangeStats,
   relativeHalfWidth,
   roundTo,
+  widthAllowed,
 } from "../lib/range.ts";
 import { Icon } from "./icons.tsx";
 import { PairIcon } from "./tokens.tsx";
@@ -61,11 +61,10 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
   const stats = prices ? rangeStats(prices, price, range, dp) : null;
   const unit = `${pool.token1} per ${pool.token0}`;
   const minGap = price * MIN_HALF_WIDTH * 2;
-  const maxGap = price * MAX_HALF_WIDTH * 2;
 
   const setEdges = (lo: number, hi: number) => {
     const r = { lo: roundTo(Math.max(0, lo), dp), hi: roundTo(hi, dp) };
-    if (r.hi - r.lo < minGap || r.hi - r.lo > maxGap) return;
+    if (!widthAllowed(r)) return;
     onChange(r, "custom");
   };
 

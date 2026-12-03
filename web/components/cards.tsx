@@ -3,7 +3,7 @@
 import { CHAINS } from "@familiar/shared";
 import { Fragment, type ReactNode, useState } from "react";
 import { type Amounts, balanceFrom, depositValue, exceedsBalance, isAmount, token0Share } from "../lib/deposit.ts";
-import { amount, compactUsd, fmt, pct, usd } from "../lib/format.ts";
+import { amount, amountInputText, compactUsd, fmt, pct, usd } from "../lib/format.ts";
 import { type AutonomyPreset, type PoolOption, PRESETS, type PresetId, presetById } from "../lib/pools.ts";
 import { amountsPerLiquidity, type PriceRange } from "../lib/range.ts";
 import type { CreatedVault, SignStep } from "../lib/vault-client.ts";
@@ -209,7 +209,7 @@ function AmountInput({
           readOnly={locked}
           aria-invalid={bad}
           className={bad ? "bad" : undefined}
-          value={draft ?? amount.toFixed(decimals)}
+          value={draft ?? amountInputText(amount, decimals)}
           onChange={(e) => {
             const t = e.target.value;
             setDraft(t);

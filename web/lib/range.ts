@@ -149,3 +149,13 @@ export function relativeHalfWidth(range: PriceRange, price: number, mode: RangeM
   const centre = rangeCentre(range, price, mode);
   return centre > 0 ? (range.hi - range.lo) / 2 / centre : 0;
 }
+
+/**
+ * Whether a typed or dragged range has a width the chat would also accept: between ±0.5% and ±50% around its own
+ * centre (a little slack for edges rounded to the pool's decimals).
+ */
+export function widthAllowed(range: PriceRange): boolean {
+  if (!(range.lo >= 0 && range.hi > range.lo)) return false;
+  const half = (range.hi - range.lo) / (range.hi + range.lo);
+  return half >= MIN_HALF_WIDTH - 1e-4 && half <= MAX_HALF_WIDTH + 1e-4;
+}

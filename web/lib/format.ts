@@ -26,3 +26,11 @@ export function compactUsd(n: number): string {
 export function pct(fraction: number, decimals = 0): string {
   return `${(fraction * 100).toFixed(decimals)}%`;
 }
+
+/** The text an amount box shows when not being typed in: like `amount`, but plain digits (no commas). */
+export function amountInputText(n: number, decimals: number): string {
+  if (n !== 0 && Math.abs(n) < 10 ** -decimals) {
+    return n.toLocaleString("en-US", { maximumSignificantDigits: 3, useGrouping: false });
+  }
+  return n.toFixed(decimals);
+}

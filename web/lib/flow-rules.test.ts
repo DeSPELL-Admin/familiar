@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isAmount } from "./deposit.ts";
-import { amount } from "./format.ts";
+import { amount, amountInputText } from "./format.ts";
 import { POOLS } from "./pools.ts";
-import { halfWidthOf, rangeAround, rangeCentre, relativeHalfWidth } from "./range.ts";
+import { halfWidthOf, rangeAround, rangeCentre, relativeHalfWidth, widthAllowed } from "./range.ts";
 import { parseRangeIntent } from "./range-intent.ts";
 import { signSteps } from "./vault-client.ts";
 import { isStoredVault } from "./vault-store.ts";
@@ -106,4 +106,19 @@ test("an all-ETH deposit (range above the price) has no USDC approve step", () =
     ["approve", "deposit"],
   );
   assert.ok(JSON.stringify(steps).includes("0.001 USDC"), JSON.stringify(steps));
+});
+
+test("typed or dragged edges follow the same ±0.5%..±50% limit as the chat, around the range's own centre", () => {
+  assert.ok(!widthAllowed({ lo: 500, hi: 2087 }), "±61% is too wide");
+  assert.ok(widthAllowed({ lo: 1000, hi: 3000 }), "±50% is the widest");
+  assert.ok(widthAllowed({ lo: 1977, hi: 1997 }), "±0.5% (rounded) is the narrowest");
+  assert.ok(!widthAllowed({ lo: 1985, hi: 1990 }), "±0.13% is too narrow");
+  assert.ok(widthAllowed(rangeAround(1987.4, 0.5, 0)) && widthAllowed(rangeAround(0.2814, 0.005, 4)));
+});
+
+test("amount boxes keep a tiny amount visible after typing ends", () => {
+  assert.equal(amountInputText(0.001, 2), "0.001");
+  assert.equal(amountInputText(0.000000401, 4), "0.000000401");
+  assert.equal(amountInputText(0, 2), "0.00");
+  assert.equal(amountInputText(2480, 2), "2480.00");
 });
