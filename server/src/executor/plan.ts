@@ -117,8 +117,13 @@ export function swapInto(
     tickToPrice(to.tickUpper, d),
   );
   const decimals = s.zeroForOne ? d.decimals0 : d.decimals1;
-  const raw = s.amountIn > 0 ? BigInt(Math.floor(s.amountIn * 10 ** decimals)) : 0n;
-  return { zeroForOne: s.zeroForOne, amountIn: raw };
+  const want = s.amountIn > 0 ? BigInt(Math.floor(s.amountIn * 10 ** decimals)) : 0n;
+  // A range on one side of the price takes all of one token, and the float maths can land hundreds of thousands of wei
+  // over the balance: the vault then reverts (InsufficientBalance). Never sell more than the vault holds, less a
+  // billionth and a wei for the pool's rounding when the position comes out.
+  const held = s.zeroForOne ? vault.holdings.amount0 : vault.holdings.amount1;
+  const most = held - held / 1_000_000_000n - 1n;
+  return { zeroForOne: s.zeroForOne, amountIn: want > most ? (most > 0n ? most : 0n) : want };
 }
 
 export interface FitMove {
