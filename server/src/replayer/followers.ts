@@ -1,9 +1,10 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ChainKey, ReplayerChainStatus } from "@familiar/shared";
-import type { Address, Chain, Hex, PublicClient, Transport } from "viem";
+import type { Hex } from "viem";
 import type { ReplayClock } from "./clock.ts";
 import type { PoolDriver } from "./driver.ts";
-import { type HermesClient, MAX_PRICE_AGE_SECONDS, priceAgeSeconds, pythAbi } from "./pyth.ts";
+import { type FeedPrice, type LiveFeed, PythFeed, type PythFeedOptions } from "./feeds.ts";
+import { MAX_PRICE_AGE_SECONDS, priceAgeSeconds } from "./pyth.ts";
 
 export type Log = (message: string) => void;
 
@@ -99,131 +100,135 @@ export class HistoryFollower extends Follower {
   }
 }
 
-export interface PythFollowerOptions {
+export interface LiveFeedFollowerOptions {
   driver: PoolDriver;
-  publicClient: PublicClient<Transport, Chain>;
-  hermes: HermesClient;
-  feedId: Hex;
-  pyth: Address;
-  /**
-   * Multiplier from the contract's fee unit to the transaction value unit. Hedera contracts see tinybars while the
-   * JSON-RPC relay takes weibars (1 tinybar = 10^10 weibar) and rejects a nonzero value under one tinybar, so Hedera
-   * uses 10^10 (https://docs.hedera.com/evm/differences/hbar-decimals.md).
-   */
-  feeValueScale: bigint;
+  feed: LiveFeed;
   maxAgeSeconds?: number;
   log: Log;
   now?: () => number;
 }
 
 /**
- * Hedera: follows the live Pyth HBAR/USD price. Before each swap the same wallet posts the Hermes update on-chain
- * (`updatePriceFeeds`), then swaps toward exactly that price. The update is posted only when a swap is due (each one
- * costs HBAR), so between swaps the on-chain value can be older than 60 s; the latest Hermes price is in `status`.
- * A stale (> 60 s) or missing Hermes price pauses swapping until a fresh one arrives.
+ * Follows a live reference price (Hedera: Pyth HBAR/USD today). When a swap is due and the feed posts on-chain (Pyth),
+ * the same wallet posts the price first, then swaps toward exactly that price. Posting happens only when a swap is due
+ * (each one costs HBAR), so between swaps the on-chain value can be older than 60 s; the latest price is in `status`.
+ * A stale (> 60 s) or missing price pauses swapping until a fresh one arrives. The age is checked before posting,
+ * before swapping, and inside the driver right before each transaction is signed and broadcast.
  */
-export class PythFollower extends Follower {
-  private readonly options: PythFollowerOptions;
+export class LiveFeedFollower extends Follower {
+  private readonly driver: PoolDriver;
+  private readonly feed: LiveFeed;
   private readonly maxAgeSeconds: number;
 
-  constructor(options: PythFollowerOptions) {
+  constructor(options: LiveFeedFollowerOptions) {
     super(options.driver.pool.chain, options.log, options.now ?? Date.now);
-    this.options = options;
+    this.driver = options.driver;
+    this.feed = options.feed;
     this.maxAgeSeconds = options.maxAgeSeconds ?? MAX_PRICE_AGE_SECONDS;
   }
 
+  private staleMessage(what: string, age: number): string {
+    return `${this.feed.label} went stale before ${what}: published ${age} s ago (limit ${this.maxAgeSeconds} s)`;
+  }
+
   /** Throws StalePriceError when `price` is older than the limit right now; passed to the driver as `beforeWrite`. */
-  private freshOrThrow(what: string, price: Parameters<typeof priceAgeSeconds>[0]): () => void {
+  private freshOrThrow(what: string, price: FeedPrice): () => void {
     return () => {
       const age = priceAgeSeconds(price, this.now());
-      if (age > this.maxAgeSeconds) {
-        throw new StalePriceError(
-          `Pyth HBAR/USD went stale before ${what}: published ${age} s ago (limit ${this.maxAgeSeconds} s)`,
-        );
-      }
+      if (age > this.maxAgeSeconds) throw new StalePriceError(this.staleMessage(what, age));
     };
   }
 
   /** Pauses and returns true when `price` is older than the limit right now. */
-  private staleBefore(what: string, price: Parameters<typeof priceAgeSeconds>[0]): boolean {
+  private staleBefore(what: string, price: FeedPrice): boolean {
     const age = priceAgeSeconds(price, this.now());
     if (age <= this.maxAgeSeconds) return false;
-    this.pause(`Pyth HBAR/USD went stale before ${what}: published ${age} s ago (limit ${this.maxAgeSeconds} s)`);
+    this.pause(this.staleMessage(what, age));
     return true;
   }
 
   async step(): Promise<void> {
-    const { driver, hermes, feedId, pyth, publicClient, feeValueScale } = this.options;
-    let update: Awaited<ReturnType<HermesClient["latest"]>>;
+    const { driver, feed } = this;
+    let latest: FeedPrice;
     try {
-      update = await hermes.latest(feedId);
+      latest = await feed.latest();
     } catch (error) {
-      this.pause(`Pyth Hermes unavailable: ${shortError(error)}`);
+      this.pause(`${feed.endpoint} unavailable: ${shortError(error)}`);
       return;
     }
-    const age = priceAgeSeconds(update.price, this.now());
+    const age = priceAgeSeconds(latest, this.now());
     const reference = {
-      source: "pyth" as const,
-      price: update.price.price,
-      at: new Date(update.price.publishTime * 1000).toISOString(),
+      source: feed.source,
+      price: latest.price,
+      at: new Date(latest.publishTime * 1000).toISOString(),
     };
     this.status = { ...this.status, reference };
     if (age > this.maxAgeSeconds) {
-      this.pause(`Pyth HBAR/USD is stale: published ${age} s ago (limit ${this.maxAgeSeconds} s)`);
+      this.pause(`${feed.label} is stale: published ${age} s ago (limit ${this.maxAgeSeconds} s)`);
       return;
     }
     try {
       await this.refillBackground(driver);
-      const { before, plan } = await driver.prepare(update.price.price);
+      const { before, plan } = await driver.prepare(latest.price);
       this.resume();
       this.status = { ...this.status, poolPrice: before.referencePrice, updatedAt: this.stamp() };
       if (!plan) return;
-      // Check the swap would go through before paying for the Pyth update, so a failing swap costs nothing.
+      // Check the swap would go through before paying to post the price, so a failing swap costs nothing.
       await driver.simulateSwap(plan);
-      // The checks above take time; do not post a price that went stale meanwhile.
-      if (this.staleBefore("posting it", update.price)) return;
-      const fee = await publicClient.readContract({
-        address: pyth,
-        abi: pythAbi,
-        functionName: "getUpdateFee",
-        args: [update.updateData],
-      });
-      const pythTx = await driver.send(
-        {
-          address: pyth,
-          abi: pythAbi,
-          functionName: "updatePriceFeeds",
-          args: [update.updateData],
-          value: fee * feeValueScale,
-        },
-        this.freshOrThrow("posting it", update.price),
-      );
-      this.status = { ...this.status, lastPythUpdateTx: pythTx, updatedAt: this.stamp() };
-      // Re-plan from a fresh read: the pool may have moved while the Pyth transaction was mined.
-      const fresh = await driver.prepare(update.price.price);
-      if (!fresh.plan) {
-        this.log(
-          `Pyth ${update.price.price.toPrecision(6)} posted, pool already within the deadband; pyth tx ${pythTx}`,
-        );
-        return;
+      let postTx: Hex | undefined;
+      let swapPlan = plan;
+      if (feed.post) {
+        // The checks above take time; do not post a price that went stale meanwhile.
+        if (this.staleBefore("posting it", latest)) return;
+        postTx = await feed.post(latest, driver, this.freshOrThrow("posting it", latest));
+        this.status = { ...this.status, lastPythUpdateTx: postTx, updatedAt: this.stamp() };
+        // Re-plan from a fresh read: the pool may have moved while the post was mined.
+        const fresh = await driver.prepare(latest.price);
+        if (!fresh.plan) {
+          this.log(
+            `${feed.label} ${latest.price.toPrecision(6)} posted, pool already within the deadband; ${feed.postName} tx ${postTx}`,
+          );
+          return;
+        }
+        swapPlan = fresh.plan;
       }
-      // Mining the Pyth update takes time too; do not trade on a price that went stale while it did.
-      if (this.staleBefore(`swapping (pyth tx ${pythTx} posted)`, update.price)) return;
+      const what = postTx ? `swapping (${feed.postName} tx ${postTx} posted)` : "swapping";
+      // Mining the post takes time too; do not trade on a price that went stale while it did.
+      if (this.staleBefore(what, latest)) return;
       // Checked again inside the driver, after the last simulation and right before signing.
-      const swapTx = await driver.swap(
-        fresh.plan,
-        this.freshOrThrow(`swapping (pyth tx ${pythTx} posted)`, update.price),
-      );
+      const swapTx = await driver.swap(swapPlan, this.freshOrThrow(what, latest));
       const after = await driver.read();
       this.status = { ...this.status, poolPrice: after.referencePrice, lastSwapTx: swapTx, updatedAt: this.stamp() };
+      const posted = postTx ? ` ${feed.postName} tx ${postTx}` : "";
       this.log(
-        `Pyth ${update.price.price.toPrecision(6)} (age ${age} s) pool ${before.referencePrice.toPrecision(6)} -> ${after.referencePrice.toPrecision(6)} pyth tx ${pythTx} swap tx ${swapTx}`,
+        `${feed.label} ${latest.price.toPrecision(6)} (age ${age} s) pool ${before.referencePrice.toPrecision(6)} -> ${after.referencePrice.toPrecision(6)}${posted} swap tx ${swapTx}`,
       );
     } catch (error) {
       const message = shortError(error);
       const own = error instanceof StalePriceError || message.startsWith("background liquidity");
       this.pause(own ? message : `update or swap failed: ${message}`);
     }
+  }
+}
+
+export interface PythFollowerOptions extends Omit<PythFeedOptions, "label"> {
+  driver: PoolDriver;
+  maxAgeSeconds?: number;
+  log: Log;
+  now?: () => number;
+}
+
+/** Hedera today: a LiveFeedFollower on Pyth HBAR/USD (Hermes + `updatePriceFeeds`). */
+export class PythFollower extends LiveFeedFollower {
+  constructor(options: PythFollowerOptions) {
+    const { driver, maxAgeSeconds, log, now, ...feed } = options;
+    super({
+      driver,
+      feed: new PythFeed(feed),
+      log,
+      ...(maxAgeSeconds === undefined ? {} : { maxAgeSeconds }),
+      ...(now === undefined ? {} : { now }),
+    });
   }
 }
 

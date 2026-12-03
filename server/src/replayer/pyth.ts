@@ -118,6 +118,6 @@ export class HermesClient {
 }
 
 /** Seconds since the price was published; positive means old. */
-export function priceAgeSeconds(price: PythPrice, nowMs: number): number {
+export function priceAgeSeconds(price: { publishTime: number }, nowMs: number): number {
   return Math.floor(nowMs / 1000) - price.publishTime;
 }

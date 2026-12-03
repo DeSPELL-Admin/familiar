@@ -5,7 +5,8 @@ import { createPublicClient, createWalletClient, custom, defineChain, type Hex, 
 import { privateKeyToAccount } from "viem/accounts";
 import { ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
 import { PoolDriver, type PoolState, planSwap, type SwapPlan } from "./driver.ts";
-import { type Follower, HistoryFollower, PythFollower } from "./followers.ts";
+import type { LiveFeed } from "./feeds.ts";
+import { type Follower, HistoryFollower, LiveFeedFollower, PythFollower } from "./followers.ts";
 import { loadReplayerSettings, loadReplayerSettingsOrOff, RECORD_PATH, Replayer, resolvePool } from "./index.ts";
 import {
   MAX_SQRT_PRICE,
@@ -844,4 +845,31 @@ test("PoolDriver.refillIfThin: only under half, cooldown, count limit, and failu
   nowMs = 3000;
   await assert.rejects(driver.refillIfThin(), /refill limit reached \(2 since start\)/);
   assert.equal(rpc.broadcast.length, 2);
+});
+
+test("a feed without on-chain posting (push oracle) is followed with no post transaction", async () => {
+  const calls: DriverCall[] = [];
+  const logs: string[] = [];
+  const feed: LiveFeed = {
+    label: "Chainlink HBAR/USD",
+    endpoint: "Chainlink aggregator",
+    postName: "unused",
+    source: "pyth",
+    latest: async () => ({ price: 0.0495, publishTime: NOW_S - 30 }),
+  };
+  const follower = new LiveFeedFollower({
+    // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
+    driver: fakeDriver(calls, 0.07) as any,
+    feed,
+    log: (line) => logs.push(line),
+    now: () => NOW_S * 1000,
+  });
+  await follower.step();
+  assert.deepEqual(
+    calls.map((call) => call.kind),
+    ["prepare", "simulateSwap", "swap"],
+  );
+  assert.equal(follower.status.lastPythUpdateTx, undefined);
+  assert.equal(follower.status.reference?.price, 0.0495);
+  assert.match(logs.at(-1) ?? "", /^Chainlink HBAR\/USD 0\.0495\d* \(age 30 s\) pool .* swap tx 0xswap$/);
 });
