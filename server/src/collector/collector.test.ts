@@ -133,6 +133,26 @@ const REFERENCE = {
 
 // --- swap history ------------------------------------------------------------------------------------------------
 
+test("history: a scoring path after a block leaves that block's swaps out, though Hedera times them after it", () => {
+  const h = new PoolHistory(0, 100);
+  // The move's block 10 has time 1000 s; on Hedera its own swap is logged at consensus time 1000.418 s.
+  h.add({ t: 998_000, price: 101, volumeUsd: 10, block: 9 });
+  h.add({ t: 1_000_418, price: 102, volumeUsd: 10, block: 10 });
+  h.add({ t: 1_002_100, price: 103, volumeUsd: 10, block: 11 });
+  h.add({ t: 3_000_000, price: 104, volumeUsd: 10, block: 12 });
+  // By time alone the move's own swap is in the path.
+  assert.deepEqual(
+    h.between(1_000_000, 2_000_000)?.points.map((p) => p.block),
+    [10, 11],
+  );
+  const after = h.between(1_000_000, 2_000_000, 10);
+  assert.equal(after?.startPrice, 102);
+  assert.deepEqual(
+    after?.points.map((p) => p.block),
+    [11],
+  );
+});
+
 test("history: under three covered hours both ratios stay 1", () => {
   const h = new PoolHistory(0, 100);
   h.add({ t: 30 * MINUTE_MS, price: 110, volumeUsd: 1000, block: 1 });

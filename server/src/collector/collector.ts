@@ -374,15 +374,20 @@ export class ChainCollector {
   /**
    * The pool's swaps in the wall-clock span (from, to] and the price at `from`, for scoring a decision against the
    * prices that actually passed. "wait" until the feed has read past `to`; "missing" when the history no longer (or
-   * never did) cover `from` (it keeps about a day of pool time).
+   * never did) cover `from` (it keeps about a day of pool time). Swaps in blocks up to `afterBlock` count only toward
+   * the starting price (see `PoolHistory.between`).
    */
-  swapPath(poolId: Hex, from: number, to: number): PoolPath {
+  swapPath(poolId: Hex, from: number, to: number, afterBlock?: bigint): PoolPath {
     const pool = this.#pools.get(poolId.toLowerCase());
     if (!pool) return { status: "missing", reason: `pool ${poolId} is not watched on ${this.chain}` };
     if (this.#readThrough < to) {
       return { status: "wait", reason: `${this.chain} swaps read up to ${new Date(this.#readThrough).toISOString()}` };
     }
-    const span = pool.history.between(this.poolTime(from), this.poolTime(to));
+    const span = pool.history.between(
+      this.poolTime(from),
+      this.poolTime(to),
+      afterBlock === undefined ? undefined : Number(afterBlock),
+    );
     if (!span)
       return { status: "missing", reason: `${this.chain} swap history starts after ${new Date(from).toISOString()}` };
     const scale = this.#o.timeScale;

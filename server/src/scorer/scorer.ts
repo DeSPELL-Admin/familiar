@@ -71,6 +71,8 @@ export interface VaultPosition {
   sqrtPriceX96: bigint;
   /** Block time, unix ms. */
   at: number;
+  /** The block it was read at. */
+  block: bigint;
 }
 
 /** What a confirmed move transaction says, read from its receipt and the chain around it. */
@@ -137,9 +139,13 @@ export type SwapPath =
   /** The history does not hold the span (it starts later, the pool is not watched). */
   | { status: "missing"; reason: string };
 
-/** The pool's swaps between two wall-clock times (the collector's history). */
+/**
+ * The pool's swaps between two wall-clock times (the collector's history). Swaps in blocks up to `afterBlock` (the
+ * move's own block) count only toward the starting price: Hedera's log times are consensus milliseconds, later than
+ * the block's whole second, so time alone would take the move's own swap into its path.
+ */
 export interface SwapHistory {
-  swapPath(chain: ChainKey, poolId: Hex, from: number, to: number): SwapPath;
+  swapPath(chain: ChainKey, poolId: Hex, from: number, to: number, afterBlock?: bigint): SwapPath;
 }
 
 export type MoveExecution =
@@ -261,8 +267,11 @@ interface Ladder {
   /** Unix ms of the last tier change; moves before it do not count toward the next step up. */
   lastChangeAt: number;
   changes: TierChangeRecord[];
-  /** A score whose tier step could not be written yet. */
-  retry: DecisionRecord | null;
+  /**
+   * The scorer's last tier step whose send failed, so whether it landed is not known. A read that finds it landed logs
+   * it then, as that step (its reason, meetings and notice).
+   */
+  sent: SentStep | null;
   /** The latest block whose tier the scorer knows (a read, or a tier transaction of its own or the owner's). */
   tierBlock: bigint;
   /**
@@ -270,6 +279,14 @@ interface Ladder {
    * and by block `upTo`. A reported transaction in that span fills in the hash.
    */
   unreported: Map<TierChangeRecord, { after: bigint; upTo: bigint }>;
+}
+
+interface SentStep {
+  record: DecisionRecord;
+  from: Tier;
+  to: Tier;
+  reason: string;
+  meetings: string[];
 }
 
 export interface VaultView {
@@ -302,6 +319,9 @@ export class Scorer implements TrackRecord {
   readonly #pending = new Map<string, Pending>();
   readonly #records = new Map<string, DecisionRecord>();
   readonly #ladders = new Map<string, Ladder>();
+  /** Per vault: scores whose tier step is not settled yet (its write failed), oldest first. Kept apart from the ladder
+   * so a vault whose tier could not even be read keeps them. */
+  readonly #owed = new Map<string, DecisionRecord[]>();
   readonly #queues = new Map<string, Promise<unknown>>();
   #ticking: Promise<void> | null = null;
   #timer: NodeJS.Timeout | null = null;
@@ -376,18 +396,24 @@ export class Scorer implements TrackRecord {
       if (record.status === "waiting") record.status = "unscorable";
       return record;
     }
-    await this.#serial(vaultKey(d.chain, d.vault), async () => {
-      await this.#ladderFor(d.chain, d.vault).catch(() => undefined);
-      const pending: Pending = { record, meeting, observedAt: this.#now(), move: null, held: null, attempts: 0 };
-      if (d.action === "hold") {
-        // Holds are not scored. Nyx's objection is: what the hold did against the move it opposed.
-        if (meeting.nyx.verdict !== "oppose" || !originalProposal(meeting)) return;
-        pending.held = await this.#chain.position(d.chain, d.vault);
-        record.dueAt = iso(pending.held.at + horizon);
-        record.detail = "hold: not scored; Nyx's objection is scored";
-      }
-      this.#pending.set(key, pending);
-    });
+    try {
+      await this.#serial(vaultKey(d.chain, d.vault), async () => {
+        await this.#ladderFor(d.chain, d.vault).catch(() => undefined);
+        const pending: Pending = { record, meeting, observedAt: this.#now(), move: null, held: null, attempts: 0 };
+        if (d.action === "hold") {
+          // Holds are not scored. Nyx's objection is: what the hold did against the move it opposed.
+          if (meeting.nyx.verdict !== "oppose" || !originalProposal(meeting)) return;
+          pending.held = await this.#chain.position(d.chain, d.vault);
+          record.dueAt = iso(pending.held.at + horizon);
+          record.detail = "hold: not scored; Nyx's objection is scored";
+        }
+        this.#pending.set(key, pending);
+      });
+    } catch (error) {
+      // Not kept half made (recorded but never scored): observing the meeting again starts over.
+      this.#records.delete(key);
+      throw error;
+    }
     this.#line(`observed ${d.chain} ${d.vault} ${d.meetingId}: ${record.status}`);
     return record;
   }
@@ -401,12 +427,16 @@ export class Scorer implements TrackRecord {
         const key = vaultKey(p.record.chain, p.record.vault);
         byVault.set(key, [...(byVault.get(key) ?? []), p]);
       }
-      for (const [key, ladder] of this.#ladders) if (ladder.retry && !byVault.has(key)) byVault.set(key, []);
+      for (const key of this.#owed.keys()) if (!byVault.has(key)) byVault.set(key, []);
       await Promise.all(
         [...byVault.entries()].map(([key, list]) =>
           this.#serial(key, async () => {
-            const retry = this.#ladders.get(key)?.retry;
-            if (retry) await this.#climb(retry).catch((error) => this.#line(`tier step retry: ${errorText(error)}`));
+            const owed = this.#owed.get(key)?.[0];
+            if (owed) {
+              await this.#settleSteps(owed.chain, owed.vault).catch((error) =>
+                this.#line(`tier step retry: ${errorText(error)}`),
+              );
+            }
             for (const p of list) await this.#advance(p);
           }),
         ),
@@ -472,7 +502,8 @@ export class Scorer implements TrackRecord {
     const terms = { feeRate: pool.feeRate, quote: pool.quote };
     const start = p.move ? p.move.at : (p.held?.at ?? Date.parse(record.decidedAt));
     const due = Date.parse(record.dueAt ?? record.decidedAt);
-    const raw = this.#history.swapPath(record.chain, pool.poolId, start, due);
+    const startBlock = p.move ? p.move.after.block : p.held?.block;
+    const raw = this.#history.swapPath(record.chain, pool.poolId, start, due, startBlock);
     if (raw.status === "wait") {
       record.detail = `waiting for prices: ${raw.reason}`;
       return;
@@ -560,8 +591,7 @@ export class Scorer implements TrackRecord {
       record.detail = null;
       this.#line(`scored ${record.meetingId}: ${signedPercent(record.vsHold ?? 0)} against holding`);
       await this.#climb(record).catch((error) => {
-        const ladder = this.#ladders.get(vaultKey(record.chain, record.vault));
-        if (ladder) ladder.retry = record;
+        // Still owed: the next tick tries again.
         record.detail = `tier step not written yet: ${errorText(error)}`;
       });
     } else {
@@ -571,22 +601,51 @@ export class Scorer implements TrackRecord {
   }
 
   /**
-   * Moves the ladder after a vault score. A write that failed (RPC, gas) is tried again at the next tick, as long as
-   * the tier has not changed since the score.
+   * Moves the ladder after a vault score. The score's step is owed until it is settled (written, or nothing to do);
+   * owed steps are settled in score order, and one whose write failed is tried again at the next tick, so a later
+   * score never skips an earlier one's step (a drop after a loss over 1% in particular). A change the owner makes
+   * meanwhile stands: it drops every owed step.
    */
   async #climb(record: DecisionRecord): Promise<void> {
-    const { chain, vault } = record;
+    const key = vaultKey(record.chain, record.vault);
+    const owed = this.#owed.get(key) ?? [];
+    if (!owed.includes(record)) owed.push(record);
+    this.#owed.set(key, owed);
+    await this.#settleSteps(record.chain, record.vault);
+  }
+
+  async #settleSteps(chain: ChainKey, vault: Hex): Promise<void> {
+    const key = vaultKey(chain, vault);
+    // A fresh read first: it also logs a step of ours that landed after its send failed.
     const ladder = await this.#ladderFor(chain, vault, true);
-    ladder.retry = null;
-    if (ladder.knownTier === null || ladder.ceiling === null || record.vsHold === null) return;
-    if (record.scoredAt && ladder.lastChangeAt > Date.parse(record.scoredAt)) return;
+    for (let record = this.#owed.get(key)?.[0]; record; record = this.#owed.get(key)?.[0]) {
+      if (!(await this.#step(ladder, record))) return;
+      this.#dropOwed(key, record);
+    }
+  }
+
+  #dropOwed(key: string, record?: DecisionRecord): void {
+    const owed = (this.#owed.get(key) ?? []).filter((r) => record && r !== record);
+    if (owed.length > 0) this.#owed.set(key, owed);
+    else this.#owed.delete(key);
+  }
+
+  /** One score's step. False when its write failed (the step stays owed). */
+  async #step(ladder: Ladder, record: DecisionRecord): Promise<boolean> {
+    const { chain, vault } = record;
+    if (ladder.knownTier === null || ladder.ceiling === null || record.vsHold === null || record.movedAt === null) {
+      return true;
+    }
+    // The count as it stood when this score came in: moves since the last change, up to this one.
+    const movedAt = Date.parse(record.movedAt);
     const window = this.#vaultRecords(chain, vault)
       .filter(
         (r) =>
           r.status === "scored" &&
           r.vsHold !== null &&
           r.movedAt !== null &&
-          Date.parse(r.movedAt) >= ladder.lastChangeAt,
+          Date.parse(r.movedAt) >= ladder.lastChangeAt &&
+          Date.parse(r.movedAt) <= movedAt,
       )
       .sort((a, b) => Date.parse(a.movedAt ?? "") - Date.parse(b.movedAt ?? ""))
       .map((r): LadderResult => ({ meetingId: r.meetingId, vsHold: r.vsHold ?? 0 }));
@@ -598,35 +657,39 @@ export class Scorer implements TrackRecord {
     });
     if (step.kind === "stay") {
       this.#line(`${chain} ${vault} stays at Tier ${ladder.knownTier}: ${step.reason}`);
-      return;
+      return true;
     }
+    ladder.sent = { record, from: step.from, to: step.to, reason: step.reason, meetings: step.meetings };
     let tx: TierTx;
     try {
       tx = await this.#send(chain, () => this.#chain.setTierByScore(chain, vault, step.from, step.to));
     } catch (error) {
       if (error instanceof Error && error.name === "TierMoved") {
-        // The owner changed the tier since it was read: their change stands and the count starts again.
+        // Checked before sending, so nothing went out. The owner changed the tier since it was read: the read logs
+        // their change, which stands, and the count starts again.
+        ladder.sent = null;
         await this.#ladderFor(chain, vault, true);
         this.#line(`${chain} ${vault}: step to Tier ${step.to} not sent: ${error.message}`);
-        return;
+        return true;
       }
-      ladder.retry = record;
+      // `sent` stays: if the transaction went out and lands, the next read logs it as this step.
       record.detail = `tier step to Tier ${step.to} not written yet: ${errorText(error)}`;
       this.#line(`${record.meetingId}: ${record.detail}`);
-      return;
+      return false;
     }
+    ladder.sent = null;
     record.detail = null;
-    if (tx.from === tx.to) return;
+    if (tx.from === tx.to) return true;
+    const isRace = tx.from !== step.from;
     let change = await this.#recordChange(chain, vault, tx, {
       by: "scorer",
       kind: "score",
-      reason: tx.from === step.from && tx.to === step.to ? step.reason : raced(step, tx),
+      reason: isRace ? raced(step, tx) : step.reason,
       meetings: step.meetings,
     });
-    record.tierChange = change;
-    if (tx.from !== step.from && tx.to > tx.from) {
-      // The owner lowered the tier in the moment between the scorer's check and its transaction, and the scorer's step
-      // raised it from there. Down is always allowed: put back the owner's tier.
+    if (isRace) {
+      // The owner changed the tier in the moment between the scorer's check and its transaction, and the step landed
+      // on their tier instead: put their tier back (down is always allowed; up only one step to the ceiling).
       const back = await this.#send(chain, () => this.#chain.setTierByScore(chain, vault, tx.to, tx.from)).catch(
         () => null,
       );
@@ -639,11 +702,21 @@ export class Scorer implements TrackRecord {
         });
       }
     }
-    const text =
-      change.to < change.from
-        ? `A move did ${percent(-record.vsHold)} worse than holding, more than 1%, so the tier dropped one step: Tier ${change.from} -> Tier ${change.to}. Raising it again is your call.`
+    record.tierChange = change;
+    await this.#stepNotice(record, change, isRace);
+    return true;
+  }
+
+  /** Tells the owner in chat what a scorer step did. */
+  async #stepNotice(record: DecisionRecord, change: TierChangeRecord, isRace = false): Promise<void> {
+    const text = isRace
+      ? `The tier changed at the same moment as the scorer's step: it is now Tier ${change.to}.`
+      : change.to < change.from
+        ? `A move did ${percent(-(record.vsHold ?? 0))} worse than holding, more than 1%, so the tier dropped one step: Tier ${change.from} -> Tier ${change.to}. Raising it again is your call.`
         : `${PROMOTION_WINS} of the last ${PROMOTION_WINDOW} scored moves beat holding, so the tier rose one step: Tier ${change.from} -> Tier ${change.to}. The agents may now move up to ${percent(tierPolicy(change.to).share)} of the vault alone.`;
-    await this.#notify(chain, vault, text).catch((error) => this.#line(`chat notice failed: ${errorText(error)}`));
+    await this.#notify(record.chain, record.vault, text).catch((error) =>
+      this.#line(`chat notice failed: ${errorText(error)}`),
+    );
   }
 
   async #giveFeedback(record: DecisionRecord): Promise<void> {
@@ -748,7 +821,7 @@ export class Scorer implements TrackRecord {
       const known = this.#ladders.get(key)?.changes.find((c) => c.txHash?.toLowerCase() === tx.txHash.toLowerCase());
       if (known) return known;
       if (tx.from === tx.to) return null;
-      if (!this.#ladders.has(key)) {
+      if (this.#ladders.get(key)?.knownTier == null) {
         throw new Error(
           "the scorer had not read this vault's tier before the transaction, so it cannot tell a new change from an old one",
         );
@@ -831,42 +904,55 @@ export class Scorer implements TrackRecord {
 
   /**
    * The vault's ladder, its tier read again from the chain when `refresh` (or the first time). A tier that differs
-   * from the last one the scorer saw was changed by someone else: the owner from their wallet (`setTier`, or a lower
-   * ceiling). That change is recorded and logged, and the count toward the next step starts again.
+   * from the last one the scorer saw was changed since: by the owner from their wallet (`setTier`, or a lower
+   * ceiling), or by a transaction of the scorer's whose send failed and that landed anyway. That change is recorded and
+   * logged, and the count toward the next step starts again. A vault enters the map only once its tier was read.
    */
   async #ladderFor(chain: ChainKey, vault: Hex, refresh = false): Promise<Ladder> {
     const key = vaultKey(chain, vault);
+    const cached = this.#ladders.get(key);
+    if (cached && !refresh) return cached;
+    const state = await this.#chain.tiers(chain, vault);
     let ladder = this.#ladders.get(key);
     if (!ladder) {
       ladder = emptyLadder();
       this.#ladders.set(key, ladder);
-      refresh = true;
     }
-    if (!refresh) return ladder;
-    const state = await this.#chain.tiers(chain, vault);
     // A read older than what the scorer already knows (a lagging RPC node) changes nothing.
     if (ladder.knownTier !== null && state.block < ladder.tierBlock) return ladder;
     ladder.ceiling = state.ceiling;
     if (ladder.knownTier !== null && state.tier !== ladder.knownTier) {
       const from = ladder.knownTier;
+      const tx = { txHash: null, from, to: state.tier, source: state.source, block: state.block };
       if (state.source === "score") {
-        // Our own write whose result was lost: nothing to log twice.
-        ladder.knownTier = state.tier;
-        ladder.lastChangeAt = this.#now();
+        // The scorer's own transaction, sent but never confirmed to it: log it now, as the step it was when known.
+        const sent = ladder.sent;
+        ladder.sent = null;
+        const mine = sent && sent.from === from && sent.to === state.tier ? sent : null;
+        const change = await this.#recordChange(chain, vault, tx, {
+          by: "scorer",
+          kind: "score",
+          reason: mine ? mine.reason : `The scorer's step to Tier ${state.tier} landed after its send failed`,
+          meetings: mine ? mine.meetings : [],
+        });
+        if (mine) {
+          mine.record.tierChange = change;
+          mine.record.detail = null;
+          this.#dropOwed(key, mine.record);
+          await this.#stepNotice(mine.record, change);
+        }
       } else {
         const after = ladder.tierBlock;
-        const change = await this.#recordChange(
-          chain,
-          vault,
-          { txHash: null, from, to: state.tier, source: state.source, block: state.block },
-          {
-            by: "owner",
-            kind: "owner-chain",
-            reason: `The owner set the tier to Tier ${state.tier} from their wallet`,
-            meetings: [],
-          },
-        );
-        ladder.unreported.set(change, { after, upTo: state.block });
+        const asked = state.source === "owner-request";
+        const change = await this.#recordChange(chain, vault, tx, {
+          by: "owner",
+          kind: asked ? "owner-chat" : "owner-chain",
+          reason: asked
+            ? `The owner asked in chat to lower the tier to Tier ${state.tier}`
+            : `The owner set the tier to Tier ${state.tier} from their wallet`,
+          meetings: [],
+        });
+        if (!asked) ladder.unreported.set(change, { after, upTo: state.block });
       }
     }
     ladder.knownTier = state.tier;
@@ -900,6 +986,8 @@ export class Scorer implements TrackRecord {
     ladder.changes.push(record);
     ladder.knownTier = tx.to;
     ladder.lastChangeAt = now;
+    // The owner's change stands: steps the scorer still owed from earlier scores are dropped.
+    if (what.by === "owner") this.#dropOwed(vaultKey(chain, vault));
     if (tx.block > ladder.tierBlock) ladder.tierBlock = tx.block;
     this.#line(`${chain} ${vault}: Tier ${tx.from} -> Tier ${tx.to} by ${what.by} (${what.reason})`);
     if (!this.#log) {
@@ -942,7 +1030,7 @@ function emptyLadder(): Ladder {
     ceiling: null,
     lastChangeAt: 0,
     changes: [],
-    retry: null,
+    sent: null,
     tierBlock: 0n,
     unreported: new Map(),
   };

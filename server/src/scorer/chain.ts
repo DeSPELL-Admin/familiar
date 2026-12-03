@@ -275,8 +275,16 @@ export class ViemScorerChain implements ScorerChain {
       functionName,
       args: [to],
     } as never);
+    // The estimate plus 20%, as the executor and the reputation writer do (Hedera charges at least 80% of the limit).
+    const estimate = await client.estimateContractGas({
+      account: this.#account,
+      address: vault,
+      abi: SCORER_VAULT_ABI,
+      functionName,
+      args: [to],
+    } as never);
     const wallet = createWalletClient({ account: this.#account, chain: link.chain, transport: link.transport });
-    const hash = await wallet.writeContract(request as never);
+    const hash = await wallet.writeContract({ ...(request as object), gas: (estimate * 12n) / 10n } as never);
     const receipt = await client.waitForTransactionReceipt({ hash, timeout: this.#timeout });
     if (receipt.status !== "success") throw new Error(`${functionName}(${to}) reverted (${hash})`);
     // No event: the vault was already at `to` when the transaction ran, so nothing changed.
@@ -342,5 +350,6 @@ function positionOf(v: VaultSnapshot): VaultPosition {
     idle1: v.idle.amount1,
     sqrtPriceX96: v.pool.sqrtPriceX96,
     at: Number(v.timestamp) * 1000,
+    block: v.blockNumber,
   };
 }

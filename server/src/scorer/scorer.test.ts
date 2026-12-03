@@ -46,7 +46,7 @@ function hash(n: number): Hex {
   return `0x${n.toString(16).padStart(64, "0")}`;
 }
 
-function vaultPosition(range: TickRange, valueUsd: number, price: number, at: number): VaultPosition {
+function vaultPosition(range: TickRange, valueUsd: number, price: number, at: number, block = 0n): VaultPosition {
   const p = positionFromValue(valueUsd, price, tickToPrice(range.tickLower, D), tickToPrice(range.tickUpper, D));
   return {
     range,
@@ -55,6 +55,7 @@ function vaultPosition(range: TickRange, valueUsd: number, price: number, at: nu
     idle1: 0n,
     sqrtPriceX96: priceToSqrtPriceX96(price, D.decimals0, D.decimals1),
     at,
+    block,
   };
 }
 
@@ -74,7 +75,14 @@ class FakeChain implements ScorerChain {
   readonly writes: { fn: string; from: Tier; to: Tier }[] = [];
   /** Runs between the scorer's tier check and its transaction (a race). */
   beforeWrite: (() => void) | null = null;
-  failNext: Error | null = null;
+  /** Runs once right after the next tier read (a change that lands just after the scorer looked). */
+  afterRead: (() => void) | null = null;
+  /** The next writes fail before sending, one error each. */
+  fails: Error[] = [];
+  /** The next tier read fails. */
+  failRead: Error | null = null;
+  /** The next scorer write lands on chain, then fails for the scorer (a receipt it never saw). */
+  landThenFail: Error | null = null;
   #n = 0;
 
   readonly poolId: Hex;
@@ -102,8 +110,8 @@ class FakeChain implements ScorerChain {
   /** A confirmed move: the vault leaves `from` for `to` at `at`, paying `costShare` of its value. */
   move(vault: Hex, from: TickRange, to: TickRange, at: number, costShare = 0.001): Hex {
     const txHash = hash(++this.#n);
-    const before = { ...vaultPosition(from, VALUE, P0, at - 1000) };
-    const after = vaultPosition(to, VALUE * (1 - costShare), P0, at);
+    const before = { ...vaultPosition(from, VALUE, P0, at - 1000, BigInt(this.#n - 1)) };
+    const after = vaultPosition(to, VALUE * (1 - costShare), P0, at, BigInt(this.#n));
     this.moves.set(txHash, { txHash, at, from, to, valueBefore: BigInt(VALUE * 1e6), before, after });
     this.v(vault).position = after;
     return txHash;
@@ -128,8 +136,17 @@ class FakeChain implements ScorerChain {
   }
 
   async tiers(_chain: ChainKey, vault: Hex): Promise<TierState> {
+    if (this.failRead) {
+      const error = this.failRead;
+      this.failRead = null;
+      throw error;
+    }
     const v = this.v(vault);
-    return { tier: v.tier, ceiling: v.ceiling, source: v.source, owner: v.owner, block: this.block };
+    const state: TierState = { tier: v.tier, ceiling: v.ceiling, source: v.source, owner: v.owner, block: this.block };
+    const after = this.afterRead;
+    this.afterRead = null;
+    after?.();
+    return state;
   }
 
   async position(_chain: ChainKey, vault: Hex): Promise<VaultPosition> {
@@ -150,7 +167,11 @@ class FakeChain implements ScorerChain {
     if (to > current && (to !== current + 1 || to > v.ceiling)) throw new Error("TierRaiseNotAllowed");
     v.tier = to;
     v.source = "score";
-    return { txHash: hash(++this.#n), from: current, to, source: "score", block: this.block };
+    const tx: TierTx = { txHash: hash(++this.#n), from: current, to, source: "score", block: this.block };
+    const lost = this.landThenFail;
+    this.landThenFail = null;
+    if (lost) throw lost;
+    return tx;
   }
 
   async lowerTierForOwner(_chain: ChainKey, vault: Hex, from: Tier, to: Tier): Promise<TierTx> {
@@ -165,11 +186,8 @@ class FakeChain implements ScorerChain {
 
   #write(vault: Hex, from: Tier): FakeVault {
     const v = this.v(vault);
-    if (this.failNext) {
-      const error = this.failNext;
-      this.failNext = null;
-      throw error;
-    }
+    const error = this.fails.shift();
+    if (error) throw error;
     if (v.tier !== from) throw new TierMoved(from, v.tier);
     const race = this.beforeWrite;
     this.beforeWrite = null;
@@ -193,8 +211,10 @@ class FakeHistory {
   readonly paths = new Map<number, number[]>();
   readThrough = Number.POSITIVE_INFINITY;
   coveredFrom = 0;
+  readonly afterBlocks: (bigint | undefined)[] = [];
 
-  swapPath(_chain: ChainKey, _poolId: Hex, from: number, to: number): SwapPath {
+  swapPath(_chain: ChainKey, _poolId: Hex, from: number, to: number, afterBlock?: bigint): SwapPath {
+    this.afterBlocks.push(afterBlock);
     if (this.readThrough < to) return { status: "wait", reason: "not read yet" };
     if (from < this.coveredFrom) return { status: "missing", reason: "pruned" };
     const prices = this.paths.get(from) ?? [P0];
@@ -541,11 +561,22 @@ test("a tier the owner changed from their wallet without telling is found at the
 test("a step decided from a tier the owner just changed is not sent; the owner's change stands", async () => {
   const h = await harness(2, 3);
   await h.scoredMove(UP);
-  // The owner raises right before the scorer's step down would go out.
-  h.chain.failNext = new TierMoved(2, 3);
+  // The owner raises after the loss but before its step: the scorer's read finds it, and the step is dropped.
   h.chain.ownerSetTier(h.vault, 3);
   await h.scoredMove(DOWN);
   assert.equal(h.chain.v(h.vault).tier, 3);
+  assert.deepEqual(h.chain.writes, [], "nothing sent");
+  // The owner's change lands right after the scorer's read: the check before sending refuses (TierMoved).
+  const f = await harness(2, 3);
+  await f.scoredMove(UP);
+  f.chain.afterRead = () => f.chain.ownerSetTier(f.vault, 3);
+  await f.scoredMove(DOWN);
+  assert.equal(f.chain.v(f.vault).tier, 3);
+  assert.deepEqual(f.chain.writes, [], "refused before sending");
+  assert.deepEqual(
+    f.scorer.vault("unichain-sepolia", f.vault).changes.map((c) => [c.by, c.from, c.to]),
+    [["owner", 2, 3]],
+  );
 
   // The owner lowers between the scorer's check and its transaction: the step down from 2 became a step up from 0, and
   // the scorer puts the owner's Tier 0 back.
@@ -568,7 +599,7 @@ test("a step decided from a tier the owner just changed is not sent; the owner's
 
 test("a tier write that failed is tried again at the next tick", async () => {
   const h = await harness(3, 3);
-  h.chain.failNext = new Error("RPC timeout");
+  h.chain.fails.push(new Error("RPC timeout"));
   const loss = await h.scoredMove(DOWN);
   assert.equal(h.chain.v(h.vault).tier, 3);
   assert.match(loss.detail ?? "", /not written yet/);
@@ -576,6 +607,71 @@ test("a tier write that failed is tried again at the next tick", async () => {
   assert.equal(h.chain.v(h.vault).tier, 2);
   await h.scorer.tick();
   assert.equal(h.chain.v(h.vault).tier, 2, "once");
+});
+
+test("a drop still owed when a later move is scored is not lost: owed steps go in score order", async () => {
+  const h = await harness(3, 3);
+  await h.scoredMove(UP);
+  // The drop after the loss fails, and fails again at every try while the next move (a win) is being scored.
+  h.chain.fails.push(...[1, 2, 3, 4].map(() => new Error("RPC timeout")));
+  const loss = await h.scoredMove(DOWN);
+  const win = await h.scoredMove(UP);
+  assert.equal(win.status, "scored");
+  assert.equal(h.chain.v(h.vault).tier, 3, "not written yet");
+  assert.match(loss.detail ?? "", /not written yet/);
+  await h.scorer.tick();
+  assert.equal(h.chain.v(h.vault).tier, 2, "the loss's drop, after all");
+  assert.equal(loss.tierChange?.to, 2);
+  assert.deepEqual(loss.tierChange?.meetings, [loss.meetingId]);
+  assert.match(h.notices.at(-1) ?? "", /worse than holding, more than 1%.*Tier 3 -> Tier 2/);
+  await h.scorer.tick();
+  assert.deepEqual(
+    (await tierEntries(h.reader)).map((c) => [c.by, c.from, c.to]),
+    [["scorer", 3, 2]],
+    "once, and the win (moved before the drop) does not count toward a step back up",
+  );
+});
+
+test("a step whose send failed but that landed is logged at the next read as that step, with its notice", async () => {
+  const h = await harness(3, 3);
+  await h.scoredMove(UP);
+  h.chain.landThenFail = new Error("receipt not seen in time");
+  const loss = await h.scoredMove(DOWN);
+  assert.equal(h.chain.v(h.vault).tier, 2, "landed");
+  assert.equal(h.scorer.vault("unichain-sepolia", h.vault).tier, 3, "the scorer does not know yet");
+  await h.scorer.tick();
+  const view = h.scorer.vault("unichain-sepolia", h.vault);
+  assert.equal(view.tier, 2);
+  assert.deepEqual(
+    view.changes.map((c) => [c.by, c.kind, c.from, c.to, c.meetings]),
+    [["scorer", "score", 3, 2, [loss.meetingId]]],
+  );
+  assert.equal(loss.tierChange?.to, 2);
+  assert.equal(loss.detail, null);
+  assert.match(h.notices.at(-1) ?? "", /worse than holding, more than 1%.*Tier 3 -> Tier 2/);
+  assert.equal(h.chain.writes.length, 1, "not sent twice");
+  assert.deepEqual(
+    (await tierEntries(h.reader)).map((c) => [c.by, c.from, c.to]),
+    [["scorer", 3, 2]],
+  );
+});
+
+test("a vault whose tier could not be read keeps no ladder, so an old owner transaction is still refused", async () => {
+  const h = await harness(1, 3);
+  const old = h.chain.ownerSetTier(h.vault, 2);
+  h.chain.failRead = new Error("RPC down");
+  await assert.rejects(h.scorer.raiseTransaction("unichain-sepolia", h.vault, 3), /RPC down/);
+  assert.equal(h.scorer.status().vaults, 0, "nothing kept from the failed read");
+  await assert.rejects(h.scorer.ownerTierChange("unichain-sepolia", h.vault, old), /had not read/);
+  assert.deepEqual(await tierEntries(h.reader), []);
+});
+
+test("the price path starts after the move's own block, whatever the log times say", async () => {
+  const h = await harness(1, 3);
+  await h.scoredMove(UP);
+  const moved = [...h.chain.moves.values()].at(-1);
+  assert.equal(h.history.afterBlocks.at(-1), moved?.after.block);
+  assert.ok((moved?.after.block ?? 0n) > 0n);
 });
 
 test("Nyx's objection to a hold is scored against the move it opposed; the hold itself is not", async () => {

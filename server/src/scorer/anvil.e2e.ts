@@ -477,7 +477,7 @@ before(async () => {
   const lookup = new Executor({ wallets, chains: { [CHAIN]: link }, log: () => {} });
   scorer = new Scorer({
     chain,
-    history: { swapPath: (_chain, pool, from, to) => collector.swapPath(pool, from, to) },
+    history: { swapPath: (_chain, pool, from, to, afterBlock) => collector.swapPath(pool, from, to, afterBlock) },
     executions: executorExecutions(executor),
     horizonMs: { [CHAIN]: HORIZON_S * 1000 },
     log: hcsLog,
