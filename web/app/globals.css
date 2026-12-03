@@ -1327,7 +1327,14 @@ code.tool {
   }
 }
 @media (max-width: 480px) {
-  .brand .word {
+  .brand .word,
+  .wallet.off .lbl {
     display: none;
+  }
+  .side {
+    padding: 10px 16px;
+  }
+  .wallet.off {
+    padding: 6px;
   }
 }

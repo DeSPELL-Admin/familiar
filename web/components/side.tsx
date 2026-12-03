@@ -74,11 +74,16 @@ export function Side({ active }: { active: "new" | string | null }) {
           </span>
         </div>
       ) : (
-        <button type="button" className="wallet off" onClick={() => void wallet.connect()}>
+        <button
+          type="button"
+          className="wallet off"
+          aria-label={wallet.status === "no-wallet" ? "Install MetaMask" : "Connect MetaMask"}
+          onClick={() => void wallet.connect()}
+        >
           <span className="wic">
             <Icon.wallet />
           </span>
-          <span>
+          <span className="lbl">
             <div style={{ fontWeight: 700 }}>
               {wallet.status === "no-wallet" ? "Install MetaMask" : "Connect MetaMask"}
             </div>
