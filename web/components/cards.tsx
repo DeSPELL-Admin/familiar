@@ -1,0 +1,639 @@
+"use client";
+
+import { CHAINS } from "@familiar/shared";
+import { Fragment, type ReactNode, useState } from "react";
+import { type Amounts, balanceFrom, depositValue, exceedsBalance, token0Share } from "../lib/deposit.ts";
+import { compactUsd, fmt, pct, usd } from "../lib/format.ts";
+import { type AutonomyPreset, type PoolOption, PRESETS, type PresetId, presetById } from "../lib/pools.ts";
+import type { PriceRange } from "../lib/range.ts";
+import type { CreatedVault, SignStep } from "../lib/vault-client.ts";
+import { shortAddress } from "../lib/wallet.tsx";
+import { AGENTS, type AgentKey, Avatar } from "./characters.tsx";
+import { Icon, Pips } from "./icons.tsx";
+import { ChainChip, ChainLogo, PairIcon, TokenIcon } from "./tokens.tsx";
+
+export function rangeLabel(range: PriceRange, pool: PoolOption): string {
+  return `${fmt(range.lo, pool.priceDecimals)} – ${fmt(range.hi, pool.priceDecimals)}`;
+}
+
+/* ── Pool ─────────────────────────────────────────────────────────── */
+
+export function PoolCard({
+  pools,
+  selected,
+  locked,
+  onPick,
+}: {
+  pools: readonly PoolOption[];
+  selected: PoolOption["id"] | null;
+  locked: boolean;
+  onPick(id: PoolOption["id"]): void;
+}) {
+  return (
+    <div className={`pools${locked ? " locked" : ""}`} data-card="pool">
+      {pools.map((p) => (
+        <button
+          key={p.id}
+          type="button"
+          className={`choice pool${selected === p.id ? " on" : ""}`}
+          aria-pressed={selected === p.id}
+          onClick={() => onPick(p.id)}
+        >
+          <div className="hd">
+            <PairIcon token0={p.token0} token1={p.token1} chain={p.chain} size={36} />
+            <div style={{ flex: 1 }}>
+              <div className="nm">
+                {p.token0} / {p.token1}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--muted)" }}>
+                <ChainLogo chain={p.chain} size={13} />
+                {CHAINS[p.chain].name} · {pct(p.fee, 2)}
+              </div>
+            </div>
+            <span className="radio" />
+          </div>
+          <div className="stats">
+            <div className="stat">
+              <div className="l">Fee APR · 7d</div>
+              <div className="n" style={{ color: "var(--mint)" }}>
+                {pct(p.feeApr7d, 1)}
+              </div>
+            </div>
+            <div className="stat">
+              <div className="l">Volume · 24h</div>
+              <div className="n">{compactUsd(p.volume24hUsd)}</div>
+            </div>
+            <div className="stat">
+              <div className="l">TVL</div>
+              <div className="n">{compactUsd(p.tvlUsd)}</div>
+            </div>
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/* ── Deposit ──────────────────────────────────────────────────────── */
+
+const TOKEN_COLOR: Record<string, string> = { ETH: "#627eea", HBAR: "#8a8f9c", USDC: "#3e73c4" };
+
+export function DepositCard({
+  pool,
+  range,
+  amounts,
+  balances,
+  sampleBalances,
+  locked,
+  onChange,
+  onContinue,
+}: {
+  pool: PoolOption;
+  range: PriceRange;
+  amounts: Amounts;
+  balances: Amounts;
+  sampleBalances: boolean;
+  locked: boolean;
+  onChange(a: Amounts): void;
+  onContinue(): void;
+}) {
+  const value = depositValue(amounts, pool.price);
+  const share0 = token0Share(amounts, pool.price);
+  const over = exceedsBalance(amounts, balances);
+  const decimals: [number, number] = [pool.amountDecimals, 2];
+  const symbols = [pool.token0, pool.token1] as const;
+
+  return (
+    <div className={`card cardpad${locked ? " locked" : ""}`} data-card="deposit">
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <b style={{ fontSize: 14 }}>Deposit tokens</b>
+        <span className="num" style={{ fontSize: 12, color: "var(--muted)" }}>
+          {rangeLabel(range, pool)}
+        </span>
+        <span style={{ marginLeft: "auto" }}>
+          <ChainChip chain={pool.chain} />
+        </span>
+      </div>
+      {([0, 1] as const).map((i) => (
+        <AmountInput
+          key={i}
+          symbol={symbols[i]}
+          amount={amounts[i]}
+          decimals={decimals[i]}
+          usdValue={i === 0 ? amounts[0] * pool.price : amounts[1]}
+          balance={balances[i]}
+          locked={locked}
+          onAmount={(n) => onChange(balanceFrom(i, n, pool.price, range))}
+        />
+      ))}
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div className="split-bar">
+          <i style={{ width: `${share0 * 100}%`, background: TOKEN_COLOR[pool.token0] }} />
+          <i style={{ flex: 1, background: TOKEN_COLOR[pool.token1], opacity: 0.6 }} />
+        </div>
+        <div
+          className="num"
+          style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--muted)" }}
+        >
+          <span>
+            {pool.token0} {pct(share0)}
+          </span>
+          <span>
+            {pool.token1} {pct(1 - share0)}
+          </span>
+        </div>
+      </div>
+      <div className="kv" style={{ borderTop: "1px solid var(--line)" }}>
+        <span className="k">Total value</span>
+        <span className="v num" style={{ fontSize: 16 }}>
+          {usd(value)}
+        </span>
+      </div>
+      <FeeRows />
+      <div
+        className="hide-when-locked"
+        style={{ display: "flex", justifyContent: "flex-end", gap: 10, alignItems: "center" }}
+      >
+        {sampleBalances && <span className="note">Sample balances until the test tokens are deployed</span>}
+        {over && <span className="pill coral">Not enough balance</span>}
+        <button type="button" className="btn primary sm" disabled={over || value <= 0} onClick={onContinue}>
+          Continue
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function AmountInput({
+  symbol,
+  amount,
+  decimals,
+  usdValue,
+  balance,
+  locked,
+  onAmount,
+}: {
+  symbol: PoolOption["token0"];
+  amount: number;
+  decimals: number;
+  usdValue: number;
+  balance: number;
+  locked: boolean;
+  onAmount(n: number): void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <div className="tokin">
+      <div className="r1">
+        <input
+          aria-label={`${symbol} amount`}
+          inputMode="decimal"
+          readOnly={locked}
+          value={draft ?? amount.toFixed(decimals)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            const n = Number(e.target.value);
+            if (Number.isFinite(n) && n >= 0) onAmount(n);
+          }}
+          onBlur={() => setDraft(null)}
+        />
+        <span className="tk">
+          <TokenIcon symbol={symbol} size={26} />
+          {symbol}
+        </span>
+      </div>
+      <div className="r2">
+        <span className="num">{usd(usdValue)}</span>
+        <span className="num">
+          Balance {fmt(balance, symbol === "USDC" ? 0 : Math.min(decimals, 4))}
+          <button
+            type="button"
+            className="max dim-when-locked"
+            onClick={() => {
+              setDraft(null);
+              onAmount(balance);
+            }}
+          >
+            MAX
+          </button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+export function FeeRows() {
+  return (
+    <>
+      <div className="kv">
+        <span className="k">Network fee</span>
+        <span className="v num">~$0.04</span>
+      </div>
+      <div className="kv">
+        <span className="k">Max slippage</span>
+        <span className="slipbtn num">
+          Auto · 0.5% <Icon.chev />
+        </span>
+      </div>
+    </>
+  );
+}
+
+/* ── Autonomy preset ──────────────────────────────────────────────── */
+
+const PRESET_ICON: Record<PresetId, () => ReactNode> = {
+  0: Icon.eye,
+  1: Icon.shield,
+  2: Icon.moon,
+  3: Icon.flame,
+};
+
+export function PresetCard({
+  value,
+  selected,
+  locked,
+  onPick,
+}: {
+  value: number;
+  selected: PresetId;
+  locked: boolean;
+  onPick(id: PresetId): void;
+}) {
+  return (
+    <div className={`auto${locked ? " locked" : ""}`} data-card="preset">
+      {PRESETS.map((t) => {
+        const Ic = PRESET_ICON[t.id];
+        return (
+          <button
+            key={t.id}
+            type="button"
+            className={`choice${selected === t.id ? " on" : ""}`}
+            aria-pressed={selected === t.id}
+            onClick={() => onPick(t.id)}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span className="ic">
+                <Ic />
+              </span>
+              <span className="radio" />
+            </div>
+            <div className="nm">{t.name}</div>
+            <div>
+              <div className="big">{usd(value * t.share, 0)}</div>
+              <div className="sub">max per move without you</div>
+            </div>
+            <div className="rows">
+              <span>
+                Range shift<b>{t.maxShift === null ? "—" : `${t.maxShift}×`}</b>
+              </span>
+              <span>
+                Wait between<b>{t.cooldownMin === null ? "—" : `${t.cooldownMin} min`}</b>
+              </span>
+              <span>
+                Top tier<b>{t.id}</b>
+              </span>
+            </div>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Tier 0 → the chosen cap, and what moves the council up or down. */
+export function LadderCard({ value, cap }: { value: number; cap: PresetId }) {
+  const rungs = PRESETS.slice(0, cap + 1);
+  const columns = rungs.map((_, i) => (i ? "64px 1fr" : "1fr")).join(" ");
+  return (
+    <div className="card cardpad">
+      <div className="ladder" style={{ gridTemplateColumns: columns }}>
+        {rungs.map((t: AutonomyPreset, i) => (
+          <LadderRung key={t.id} t={t} i={i} cap={cap} value={value} />
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <span className="pill coral">↓ 1 tier if &gt;1% worse than holding</span>
+        <span className="pill lilac">Change it yourself anytime</span>
+      </div>
+    </div>
+  );
+}
+
+function LadderRung({ t, i, cap, value }: { t: AutonomyPreset; i: number; cap: PresetId; value: number }) {
+  return (
+    <>
+      {i > 0 && (
+        <div className="arrow-up">
+          4 of 5
+          <br />
+          beat hold →
+        </div>
+      )}
+      <div className={`rung${i === cap ? " cap" : ""}`}>
+        <div className="t">
+          <Pips n={i} cap={i === 0 ? 3 : cap} />
+          Tier {i}
+          {i === 0 ? " · start" : i === cap ? " · top" : ""}
+        </div>
+        <div className="v">{usd(value * t.share, 0)}</div>
+        <div className="s">{i ? "alone per move" : "you sign every move"}</div>
+      </div>
+    </>
+  );
+}
+
+/* ── Sign ─────────────────────────────────────────────────────────── */
+
+export function SignCard({
+  pool,
+  range,
+  amounts,
+  preset,
+  steps,
+  done,
+  busy,
+  simulated,
+  onSign,
+}: {
+  pool: PoolOption;
+  range: PriceRange;
+  amounts: Amounts;
+  preset: PresetId;
+  steps: SignStep[];
+  done: number;
+  busy: string | null;
+  simulated: boolean;
+  onSign(): void;
+}) {
+  return (
+    <div className="card cardpad sum" data-card="sign">
+      <div className="kv">
+        <span className="k">Pool</span>
+        <span className="v">
+          <PairIcon token0={pool.token0} token1={pool.token1} chain={pool.chain} size={18} />
+          {pool.token0} / {pool.token1} · {pct(pool.fee, 2)}
+        </span>
+      </div>
+      <div className="kv">
+        <span className="k">Range</span>
+        <span className="v num">{rangeLabel(range, pool)}</span>
+      </div>
+      <div className="kv">
+        <span className="k">Deposit</span>
+        <span className="v num">
+          <TokenIcon symbol={pool.token0} size={16} />
+          {fmt(amounts[0], pool.amountDecimals)}
+          <TokenIcon symbol={pool.token1} size={16} />
+          {fmt(amounts[1], 2)} · {usd(depositValue(amounts, pool.price))}
+        </span>
+      </div>
+      <div className="kv">
+        <span className="k">Autonomy</span>
+        <span className="v">{presetById(preset).name} · starts at Tier 0</span>
+      </div>
+      <FeeRows />
+      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, paddingTop: 12 }}>
+        {simulated && (
+          <span className="pill amber" title="Vault contracts are not deployed yet. No transaction is sent.">
+            Simulated
+          </span>
+        )}
+        {steps.map((s, i) => (
+          <span key={s.kind} className={`stepc${i < done ? " done" : i === done ? " now" : ""}`}>
+            {i < done ? <Icon.check /> : <b>{i + 1}</b>}
+            {s.label}
+          </span>
+        ))}
+        <button type="button" className={`btn primary${busy ? " pending" : ""}`} onClick={onSign} disabled={!!busy}>
+          {busy ? (
+            <>
+              <span className="spin" />
+              {busy}
+            </>
+          ) : (
+            <>
+              <Icon.lock />
+              {done ? "Continue in MetaMask" : "Sign in MetaMask"}
+            </>
+          )}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function explorerTx(chain: PoolOption["chain"], hash: string): string {
+  return `${CHAINS[chain].explorerUrl}/tx/${hash}`;
+}
+
+function TxLink({
+  chain,
+  label,
+  hash,
+  simulated,
+}: {
+  chain: PoolOption["chain"];
+  label: string;
+  hash: string;
+  simulated: boolean;
+}) {
+  const body = (
+    <>
+      <ChainLogo chain={chain} size={14} />
+      {label}
+      <Icon.ext />
+    </>
+  );
+  if (simulated) {
+    return (
+      <span className="link" title={`Simulated: ${hash}`}>
+        {body}
+      </span>
+    );
+  }
+  return (
+    <a className="link" href={explorerTx(chain, hash)} target="_blank" rel="noreferrer">
+      {body}
+    </a>
+  );
+}
+
+export function LiveCard({
+  pool,
+  created,
+  simulated,
+  onOpen,
+}: {
+  pool: PoolOption;
+  created: CreatedVault;
+  simulated: boolean;
+  onOpen(): void;
+}) {
+  const explorer = pool.chain === "unichain-sepolia" ? "Uniscan" : "HashScan";
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }} data-card="live">
+      <div className="live">
+        <span style={{ color: "var(--mint)", display: "flex" }}>
+          <Icon.check />
+        </span>
+        <b>Vault is live</b>
+        <span style={{ display: "flex", gap: 14, marginLeft: 12 }}>
+          <TxLink chain={pool.chain} label={explorer} hash={created.depositTx} simulated={simulated} />
+        </span>
+        {simulated && <span className="pill amber">Simulated</span>}
+        <button type="button" className="btn primary sm" style={{ marginLeft: "auto" }} onClick={onOpen}>
+          Open vault
+        </button>
+      </div>
+      <div className="mini">
+        <Avatar agent="kit" size={24} />
+        <span>
+          Your agent{" "}
+          <b className="mono" style={{ color: "var(--text)" }}>
+            {shortAddress(created.agent.address)}
+          </b>{" "}
+          is registered as ERC-8004 #{created.agent.agentId}
+        </span>
+        <span style={{ marginLeft: "auto", display: "flex", gap: 12 }}>
+          {created.agent.registrations.map((r) => (
+            <TxLink
+              key={r.chain}
+              chain={r.chain}
+              label={r.chain === "unichain-sepolia" ? "Unichain" : "Hedera"}
+              hash={r.txHash}
+              simulated={simulated}
+            />
+          ))}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/* ── Right column ─────────────────────────────────────────────────── */
+
+export function NewVaultSummary({
+  pool,
+  step,
+  range,
+  value,
+  preset,
+  live,
+}: {
+  pool: PoolOption | null;
+  /** 1 pool · 2 range · 3 deposit · 4 autonomy · 5 sign · 6 live */
+  step: number;
+  range: PriceRange | null;
+  value: number | null;
+  preset: PresetId | null;
+  live: boolean;
+}) {
+  const rows: [string, ReactNode][] = [
+    [
+      "Pool",
+      pool && step > 1 ? (
+        <Fragment key="pool">
+          <PairIcon token0={pool.token0} token1={pool.token1} chain={pool.chain} size={16} />
+          {pool.token0} / {pool.token1}
+        </Fragment>
+      ) : null,
+    ],
+    ["Price range", pool && range && step > 2 ? rangeLabel(range, pool) : null],
+    ["Deposit", value !== null && step > 3 ? usd(value) : null],
+    [
+      "Autonomy",
+      preset !== null && step > 4 ? (
+        <Fragment key="preset">
+          <Pips n={preset} cap={preset} />
+          {presetById(preset).name}
+        </Fragment>
+      ) : null,
+    ],
+    [
+      "Sign",
+      live ? (
+        <span key="live" className="pill mint">
+          Live
+        </span>
+      ) : null,
+    ],
+  ];
+  return (
+    <aside className="right">
+      <div className="rtitle">NEW VAULT</div>
+      <div className="card" style={{ padding: "4px 16px" }}>
+        <div className="steps-r">
+          {rows.map(([label, v], i) => (
+            <div key={label} className={`s${v ? " done" : step === i + 1 ? " now" : ""}`}>
+              <span className="n">{v ? <Icon.check /> : i + 1}</span>
+              <div>
+                <div className="l">{label}</div>
+                <div className="v num">{v ?? <span style={{ color: "var(--dim)", fontWeight: 500 }}>—</span>}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="rtitle">YOUR COUNCIL</div>
+      <div className="card" style={{ padding: "14px 16px", display: "flex", flexDirection: "column", gap: 12 }}>
+        {(["lumen", "nyx", "kit"] as AgentKey[]).map((k) => (
+          <div key={k} style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <Avatar agent={k} size={36} />
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>{AGENTS[k].name}</div>
+              <div style={{ fontSize: 12, color: "var(--muted)" }}>{AGENTS[k].role}</div>
+            </div>
+            <span className="num" style={{ marginLeft: "auto", fontSize: 12, color: "var(--dim)" }}>
+              every 1h
+            </span>
+          </div>
+        ))}
+      </div>
+    </aside>
+  );
+}
+
+/* ── Wallet confirmation for simulated steps ──────────────────────── */
+
+export function SimulatedConfirm({
+  step,
+  chain,
+  onAnswer,
+}: {
+  step: SignStep;
+  chain: PoolOption["chain"];
+  onAnswer(ok: boolean): void;
+}) {
+  return (
+    <div className="sheet-bg">
+      <div className="sheet" role="dialog" aria-label={step.label}>
+        <div className="hd">
+          <span className="pill amber">Simulated</span>
+          <span style={{ marginLeft: "auto" }}>
+            <ChainChip chain={chain} />
+          </span>
+        </div>
+        <div className="title">{step.label}</div>
+        <div className="note">
+          The vault contracts are not deployed yet, so nothing is sent. MetaMask asks here once they are.
+        </div>
+        <div className="rows">
+          {step.rows.map(([k, v]) => (
+            <div key={k} className="kv">
+              <span className="k">{k}</span>
+              <span className="v num">{v}</span>
+            </div>
+          ))}
+        </div>
+        <div className="acts">
+          <button type="button" className="btn" onClick={() => onAnswer(false)}>
+            Reject
+          </button>
+          <button type="button" className="btn primary" onClick={() => onAnswer(true)}>
+            Confirm
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

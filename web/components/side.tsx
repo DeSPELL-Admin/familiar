@@ -1,0 +1,91 @@
+"use client";
+
+import { CHAINS } from "@familiar/shared";
+import Link from "next/link";
+import { poolById } from "../lib/pools.ts";
+import { useVaults } from "../lib/vault-store.ts";
+import { chainKeyOf, shortAddress, useWallet } from "../lib/wallet.tsx";
+import { Fox } from "./characters.tsx";
+import { Icon, Pips } from "./icons.tsx";
+import { ChainLogo, PairIcon } from "./tokens.tsx";
+
+/** Left column: brand, New vault, the user's vaults, wallet. */
+export function Side({ active }: { active: "new" | string | null }) {
+  const wallet = useWallet();
+  const vaults = useVaults(wallet.account);
+  const connected = wallet.status === "connected";
+  const chain = chainKeyOf(wallet.chainId);
+
+  return (
+    <aside className="side">
+      <Link className="brand" href="/">
+        <Fox size={30} />
+        <span className="word">Familiar</span>
+      </Link>
+      <Link className={`newv${active === "new" ? " on" : ""}${connected ? "" : " dis"}`} href="/new">
+        <Icon.plus />
+        New vault
+      </Link>
+      <h6>My vaults</h6>
+      <div className="vlist">
+        {!connected ? (
+          <div className="vempty">Connect a wallet to see your vaults</div>
+        ) : vaults.length === 0 ? (
+          <div className="vempty">No vaults yet</div>
+        ) : (
+          vaults.map((v) => {
+            const pool = poolById(v.poolId);
+            if (!pool) return null;
+            return (
+              <Link key={v.id} className={`vitem${active === v.id ? " on" : ""}`} href={`/vaults/${v.id}`}>
+                <PairIcon token0={pool.token0} token1={pool.token1} chain={pool.chain} size={26} />
+                <span style={{ minWidth: 0 }}>
+                  <div className="t">
+                    {pool.token0} / {pool.token1}
+                  </div>
+                  <div className="s">
+                    <Pips n={v.tier} cap={v.preset} />
+                    <span className="num">Tier {v.tier}</span>
+                  </div>
+                </span>
+              </Link>
+            );
+          })
+        )}
+      </div>
+      {connected && wallet.account ? (
+        <div className="wallet">
+          <span className="wic">
+            <Icon.wallet />
+          </span>
+          <span>
+            <div className="a">{shortAddress(wallet.account)}</div>
+            <div className="s">
+              MetaMask
+              {chain ? (
+                <>
+                  <ChainLogo chain={chain} size={12} />
+                  {CHAINS[chain].name}
+                </>
+              ) : (
+                <span>· other network</span>
+              )}
+            </div>
+          </span>
+        </div>
+      ) : (
+        <button type="button" className="wallet off" onClick={() => void wallet.connect()}>
+          <span className="wic">
+            <Icon.wallet />
+          </span>
+          <span>
+            <div style={{ fontWeight: 700 }}>
+              {wallet.status === "no-wallet" ? "Install MetaMask" : "Connect MetaMask"}
+            </div>
+            <div className="s">Not connected</div>
+          </span>
+        </button>
+      )}
+    </aside>
+  );
+}

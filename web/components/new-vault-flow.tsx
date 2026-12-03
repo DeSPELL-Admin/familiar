@@ -1,0 +1,532 @@
+"use client";
+
+import { CHAINS } from "@familiar/shared";
+import { useRouter } from "next/navigation";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type Amounts, depositValue, splitValue } from "../lib/deposit.ts";
+import { fmt, pct, usd } from "../lib/format.ts";
+import { DEFAULT_PRESET_ID, POOLS, type PoolOption, type PresetId, presetById } from "../lib/pools.ts";
+import { sampleHistorySource } from "../lib/price-history.ts";
+import {
+  DEFAULT_RANGE_MODE,
+  halfWidthOf,
+  modeOf,
+  type PriceRange,
+  RANGE_PRESETS,
+  type RangeMode,
+  rangeAround,
+  rangeStats,
+} from "../lib/range.ts";
+import { parseRangeIntent } from "../lib/range-intent.ts";
+import {
+  type CreatedVault,
+  createSimulatedVaultClient,
+  type SignStep,
+  type StepResult,
+  WalletRejectedError,
+} from "../lib/vault-client.ts";
+import { saveVault } from "../lib/vault-store.ts";
+import { useWallet } from "../lib/wallet.tsx";
+import {
+  DepositCard,
+  LadderCard,
+  LiveCard,
+  NewVaultSummary,
+  PoolCard,
+  PresetCard,
+  rangeLabel,
+  SignCard,
+  SimulatedConfirm,
+} from "./cards.tsx";
+import { Fox } from "./characters.tsx";
+import { type ChatItem, Thread, useThread } from "./chat.tsx";
+import { Icon } from "./icons.tsx";
+import { RangeCard } from "./range-card.tsx";
+import { Side } from "./side.tsx";
+import { ChainChip } from "./tokens.tsx";
+
+/** Steps of the new-vault chat. */
+const STEP = { pool: 1, range: 2, deposit: 3, preset: 4, sign: 5, live: 6 } as const;
+
+/** Sample wallet balances until the test tokens are deployed (DES-817). */
+const SAMPLE_BALANCES: Record<PoolOption["id"], Amounts> = {
+  "eth-usdc": [0.84, 2480],
+  "hbar-usdc": [3200, 2480],
+};
+const START_VALUE_USD = 1000;
+const SLIPPAGE = 0.005;
+
+function Tool({ name }: { name: string }) {
+  return <code className="tool">{name}</code>;
+}
+
+export function NewVaultFlow({ speed }: { speed: number }) {
+  const router = useRouter();
+  const wallet = useWallet();
+  const { items, typing, say } = useThread(speed);
+
+  const [step, setStep] = useState(0);
+  const [poolId, setPoolId] = useState<PoolOption["id"] | null>(null);
+  const pool = POOLS.find((p) => p.id === poolId) ?? null;
+  const [prices, setPrices] = useState<number[] | null>(null);
+  const [range, setRange] = useState<PriceRange | null>(null);
+  const [mode, setMode] = useState<RangeMode>(DEFAULT_RANGE_MODE);
+  const [amounts, setAmounts] = useState<Amounts>([0, 0]);
+  const [preset, setPreset] = useState<PresetId>(DEFAULT_PRESET_ID);
+  const [signDone, setSignDone] = useState(0);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [created, setCreated] = useState<CreatedVault | null>(null);
+  const [text, setText] = useState("");
+  const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
+  const results = useRef<StepResult[]>([]);
+  const started = useRef(false);
+  const talking = useRef(false);
+
+  const client = useMemo(
+    () =>
+      createSimulatedVaultClient((s) => new Promise<boolean>((resolve) => setConfirming({ step: s, answer: resolve }))),
+    [],
+  );
+
+  const run = async (list: ChatItem[]) => {
+    talking.current = true;
+    try {
+      await say(list);
+    } finally {
+      talking.current = false;
+    }
+  };
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: plays the opening lines once on mount
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    void (async () => {
+      await run([
+        { kind: "divider", text: "New vault" },
+        {
+          kind: "agent",
+          agent: "kit",
+          mood: "happy",
+          text: "Hey, I’m Kit. Lumen, Nyx and I will look after one liquidity pool for you. Let’s set it up together.",
+        },
+      ]);
+      setStep(STEP.pool);
+      await run([
+        {
+          kind: "agent",
+          agent: "lumen",
+          text: "I read the markets. These two pools are paying the most fees for their risk right now. Which one?",
+          card: "pool",
+        },
+      ]);
+    })();
+  }, []);
+
+  const value = pool ? depositValue(amounts, pool.price) : 0;
+
+  /* ── handlers ── */
+
+  const pickPool = async (id: PoolOption["id"]) => {
+    if (step !== STEP.pool || talking.current) return;
+    const p = POOLS.find((x) => x.id === id);
+    if (!p) return;
+    setPoolId(id);
+    const r = rangeAround(p.price, RANGE_PRESETS.balanced.halfWidth, p.priceDecimals);
+    setRange(r);
+    setMode("balanced");
+    setStep(STEP.range);
+    const history = await sampleHistorySource.last7Days(p);
+    setPrices(history);
+    const s = rangeStats(history, p.price, r, p.priceDecimals);
+    await run([
+      { kind: "user", text: `${p.token0} / ${p.token1} on ${CHAINS[p.chain].name}` },
+      {
+        kind: "agent",
+        agent: "lumen",
+        mood: "think",
+        text: (
+          <>
+            {p.token0} spent {pct(s.timeInRange)} of the last 7 days between {fmt(r.lo, p.priceDecimals)} and{" "}
+            {fmt(r.hi, p.priceDecimals)}
+            <Tool name="time_in_range" />. Balanced ±5% is where I’d start. Narrower earns more, but we’ll have to move
+            more often. You can also tell me “a bit narrower”.
+          </>
+        ),
+        card: "range",
+      },
+    ]);
+  };
+
+  const changeRange = (r: PriceRange, m: RangeMode) => {
+    setRange(r);
+    setMode(m);
+  };
+
+  const acceptRange = async () => {
+    if (!pool || !range || step !== STEP.range || talking.current) return;
+    setAmounts(splitValue(START_VALUE_USD, pool.price, range));
+    setStep(STEP.deposit);
+    await run([
+      { kind: "user", text: rangeLabel(range, pool) },
+      {
+        kind: "agent",
+        agent: "kit",
+        text: "How much goes in? Like any Uniswap position you deposit both tokens. Type either one and I’ll balance the other for this range.",
+        card: "deposit",
+      },
+    ]);
+  };
+
+  const continueDeposit = async () => {
+    if (!pool || step !== STEP.deposit || talking.current) return;
+    setStep(STEP.preset);
+    await run([
+      {
+        kind: "user",
+        text: `${fmt(amounts[0], pool.amountDecimals)} ${pool.token0} + ${fmt(amounts[1], 2)} ${pool.token1} · ${usd(value)}`,
+      },
+      {
+        kind: "agent",
+        agent: "nyx",
+        text: (
+          <>
+            My job is to stop the others when a move is too big. How big a move can they make <b>without asking you</b>?
+          </>
+        ),
+        card: "preset",
+      },
+    ]);
+  };
+
+  const confirmPreset = async () => {
+    if (!pool || step !== STEP.preset || talking.current) return;
+    setStep(STEP.sign);
+    const p = presetById(preset);
+    const hedera = pool.chain === "hedera-testnet";
+    await run([
+      { kind: "user", text: p.name },
+      {
+        kind: "agent",
+        agent: "nyx",
+        text: preset
+          ? `Got it. We don’t start there, though. Everyone starts at Tier 0, where you sign every move. Each time 4 of our last 5 calls beat simply holding, we unlock the next tier, up to ${usd(value * p.share, 0)}.`
+          : "Got it. You’ll sign every move. We’ll still meet every hour and tell you what we’d do.",
+        ...(preset ? { card: "ladder" } : {}),
+      },
+      {
+        kind: "agent",
+        agent: "lumen",
+        replyTo: "nyx",
+        text: "And if we do worse than holding by more than 1%, you drop us a tier right away.",
+      },
+      { kind: "agent", agent: "nyx", replyTo: "lumen", mood: "alert", text: "Without hesitation." },
+      {
+        kind: "agent",
+        agent: "kit",
+        mood: "happy",
+        text: hedera
+          ? `All set. Three quick signatures: link the vault token to your account, let the vault use your ${pool.token1}, then deposit.`
+          : `All set. Two quick signatures: one lets the vault use your ${pool.token1}, one deposits and opens the vault.`,
+        card: "sign",
+      },
+    ]);
+  };
+
+  const sign = async () => {
+    if (!pool || step !== STEP.sign || busy) return;
+    // Read the account from connect() itself: the wallet state in this closure is from before the click.
+    let owner = wallet.status === "connected" ? wallet.account : null;
+    if (!owner) {
+      setBusy("Connect MetaMask…");
+      owner = await wallet.connect().catch(() => null);
+      setBusy(null);
+      if (!owner) {
+        await run([
+          {
+            kind: "agent",
+            agent: "kit",
+            text: "I need your wallet to open the vault. Press sign again when you’re ready.",
+          },
+        ]);
+        return;
+      }
+    }
+    if (!range) return;
+    const draft = { pool, range, amounts, preset, slippage: SLIPPAGE, owner };
+    if (wallet.chainId !== CHAINS[pool.chain].chainId) {
+      setBusy("Switch network…");
+      const ok = await wallet.switchChain(pool.chain).catch(() => false);
+      setBusy(null);
+      if (!ok) {
+        await run([
+          {
+            kind: "agent",
+            agent: "kit",
+            text: `MetaMask stayed on another network. Switch to ${CHAINS[pool.chain].name} and press sign again.`,
+          },
+        ]);
+        return;
+      }
+    }
+    const steps = client.steps(draft);
+    let done = signDone;
+    while (done < steps.length) {
+      const s = steps[done];
+      if (!s) break;
+      setBusy("Confirm in MetaMask…");
+      try {
+        const r = await client.runStep(draft, s);
+        results.current[done] = r;
+        done += 1;
+        setSignDone(done);
+      } catch (e) {
+        setBusy(null);
+        setConfirming(null);
+        if (e instanceof WalletRejectedError) {
+          await run([
+            {
+              kind: "agent",
+              agent: "kit",
+              text: done
+                ? "Rejected in MetaMask. The earlier steps are kept. Press continue when you’re ready."
+                : "Rejected in MetaMask. Nothing was sent.",
+            },
+          ]);
+          return;
+        }
+        throw e;
+      } finally {
+        setConfirming(null);
+      }
+    }
+    setBusy("Opening vault…");
+    const v = await client.finish(draft, results.current);
+    saveVault({
+      ...v,
+      poolId: pool.id,
+      owner: draft.owner,
+      range: draft.range,
+      amounts: draft.amounts,
+      preset: draft.preset,
+      tier: 0,
+      simulated: client.simulated,
+      createdAt: new Date().toISOString(),
+    });
+    setBusy(null);
+    setCreated(v);
+    setStep(STEP.live);
+    await run([
+      { kind: "agent", agent: "kit", card: "live" },
+      {
+        kind: "agent",
+        agent: "kit",
+        text: "I got my own wallet for this vault. It only pays gas and can only move your range inside your limits. It can’t withdraw.",
+      },
+      {
+        kind: "agent",
+        agent: "lumen",
+        text: "We wake up when the price nears an edge, or every 30 minutes to check. I’ll bring the charts.",
+      },
+      { kind: "agent", agent: "nyx", text: "I’ll bring the limits." },
+    ]);
+  };
+
+  const send = async (line: string) => {
+    const t = line.trim();
+    if (!t || talking.current) return;
+    setText("");
+    if (step === STEP.range && pool && range && prices) {
+      const intent = parseRangeIntent(t, halfWidthOf(range, pool.price));
+      if (intent.kind !== "none") {
+        const r = rangeAround(pool.price, intent.halfWidth, pool.priceDecimals);
+        const m = modeOf(r, pool.price, pool.priceDecimals);
+        changeRange(r, m);
+        const s = rangeStats(prices, pool.price, r, pool.priceDecimals);
+        await run([
+          { kind: "user", text: t },
+          {
+            kind: "agent",
+            agent: "lumen",
+            text: (
+              <>
+                Done: ±{(s.halfWidth * 100).toFixed(1)}%, {rangeLabel(r, pool)}. Over the last 7 days that range held
+                the price {pct(s.timeInRange)} of the time
+                <Tool name="time_in_range" /> and earns about ×{s.feeMultiplier.toFixed(1)} the fees of Wide
+                <Tool name="fee_vs_wide" />.
+              </>
+            ),
+          },
+        ]);
+        return;
+      }
+      await run([
+        { kind: "user", text: t },
+        {
+          kind: "agent",
+          agent: "lumen",
+          text: "I can change the width for you. Try “a bit narrower”, “wider” or “±4%”.",
+        },
+      ]);
+      return;
+    }
+    await run([
+      { kind: "user", text: t },
+      {
+        kind: "agent",
+        agent: "kit",
+        text:
+          step === STEP.live
+            ? "Open the vault and the whole council will pick this up there."
+            : "Let’s finish setting up first. Pick on the card above and I’ll take it from there.",
+      },
+    ]);
+  };
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void send(text);
+  };
+
+  /* ── cards inside the thread ── */
+
+  const renderCard = (key: string) => {
+    switch (key) {
+      case "pool":
+        return <PoolCard pools={POOLS} selected={poolId} locked={step !== STEP.pool} onPick={pickPool} />;
+      case "range":
+        return pool && range ? (
+          <RangeCard
+            pool={pool}
+            prices={prices}
+            range={range}
+            mode={mode}
+            locked={step !== STEP.range}
+            sample
+            onChange={changeRange}
+            onUse={acceptRange}
+          />
+        ) : null;
+      case "deposit":
+        return pool && range ? (
+          <DepositCard
+            pool={pool}
+            range={range}
+            amounts={amounts}
+            balances={SAMPLE_BALANCES[pool.id]}
+            sampleBalances
+            locked={step !== STEP.deposit}
+            onChange={setAmounts}
+            onContinue={continueDeposit}
+          />
+        ) : null;
+      case "preset":
+        return (
+          <div
+            className={step !== STEP.preset ? "locked" : ""}
+            style={{ display: "flex", flexDirection: "column", gap: 10 }}
+          >
+            <PresetCard value={value} selected={preset} locked={step !== STEP.preset} onPick={setPreset} />
+            <div className="hide-when-locked" style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button type="button" className="btn primary sm" onClick={confirmPreset}>
+                Use {presetById(preset).name}
+              </button>
+            </div>
+          </div>
+        );
+      case "ladder":
+        return <LadderCard value={value} cap={preset} />;
+      case "sign":
+        return pool && range && step >= STEP.sign && !created ? (
+          <SignCard
+            pool={pool}
+            range={range}
+            amounts={amounts}
+            preset={preset}
+            steps={client.steps({ pool, range, amounts, preset, slippage: SLIPPAGE, owner: wallet.account ?? "0x" })}
+            done={signDone}
+            busy={busy}
+            simulated={client.simulated}
+            onSign={() => void sign()}
+          />
+        ) : null;
+      case "live":
+        return pool && created ? (
+          <LiveCard
+            pool={pool}
+            created={created}
+            simulated={client.simulated}
+            onOpen={() => router.push(`/vaults/${created.id}`)}
+          />
+        ) : null;
+      default:
+        return null;
+    }
+  };
+
+  const quick = step === STEP.range ? ["A bit narrower", "A bit wider", "±4%"] : [];
+
+  return (
+    <div className="app">
+      <Side active="new" />
+      <main className="main">
+        <header className="top">
+          <span className="ava kit" style={{ width: 32, height: 32 }}>
+            <Fox size={28} mood="happy" />
+          </span>
+          <div>
+            <div className="title">New vault</div>
+            <div className="sub">Set up with your council</div>
+          </div>
+          <span className="chips">
+            <ChainChip chain="unichain-sepolia" />
+            <ChainChip chain="hedera-testnet" />
+          </span>
+        </header>
+        <Thread items={items} typing={typing} renderCard={renderCard} />
+        <div className="composer">
+          {quick.length > 0 && (
+            <div className="qr">
+              {quick.map((q) => (
+                <button key={q} type="button" onClick={() => void send(q)}>
+                  {q}
+                </button>
+              ))}
+            </div>
+          )}
+          <form onSubmit={onSubmit}>
+            <input
+              aria-label="Message the council"
+              placeholder={
+                step === STEP.range ? "Tell Lumen how wide, e.g. “a bit narrower”" : "Ask the council anything"
+              }
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+            />
+            <button type="submit" className="send" aria-label="Send" disabled={!text.trim()}>
+              <Icon.up />
+            </button>
+          </form>
+        </div>
+      </main>
+      <NewVaultSummary
+        pool={pool}
+        step={step}
+        range={range}
+        value={pool ? value : null}
+        preset={step > STEP.preset ? preset : null}
+        live={step === STEP.live}
+      />
+      {confirming && pool && (
+        <SimulatedConfirm
+          step={confirming.step}
+          chain={pool.chain}
+          onAnswer={(ok) => {
+            setConfirming(null);
+            confirming.answer(ok);
+          }}
+        />
+      )}
+    </div>
+  );
+}
