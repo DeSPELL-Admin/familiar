@@ -55,6 +55,10 @@ test("the vault's width, price-window and never-ready errors read plainly", () =
     reason("PriceOutsideWindow", [2n ** 96n, 2n ** 95n, 2n ** 97n]),
     "Vault blocked the move: The pool price left the move's price window before it was sent",
   );
+  assert.equal(
+    reason("UnknownRange", []),
+    "Vault blocked the move: The vault has no range yet (no liquidity was ever added), so the agents cannot move it alone",
+  );
   // readyAt() is uint64 max at Tier 0: no date to print.
   assert.equal(
     reason("CooldownActive", [2n ** 64n - 1n]),

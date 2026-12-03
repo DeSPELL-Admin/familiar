@@ -10,7 +10,7 @@ import type {
   CouncilDecision,
   Hex,
   MeetingRecord,
-  ReferencePriceSource,
+  ReferencePrice,
   SignatureRequestDraft,
   TickRange,
   Tier,
@@ -69,13 +69,8 @@ export interface VaultReader {
   read(chain: ChainKey, vault: Hex): Promise<VaultState>;
 }
 
-/** Same shape as the replayer's `ReferencePrice` (DES-821). */
-export interface ReferenceQuote {
-  source: ReferencePriceSource;
-  price: number;
-  /** ISO time of the price. Pyth: its publishTime. Mainnet replay: the original mainnet minute being replayed. */
-  at: string;
-}
+/** The replayer's reference price (DES-821 `ReferencePrice`, served in `GET /replay`). */
+export type ReferenceQuote = ReferencePrice;
 
 /**
  * Hedera: the latest Pyth (Hermes) value the replayer follows; it posts to the on-chain Pyth contract only when the

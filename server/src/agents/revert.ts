@@ -12,6 +12,7 @@ import { type Abi, decodeErrorResult, parseAbi, size, slice, toFunctionSelector 
 
 export const FAMILIAR_ERRORS = parseAbi([
   "error SignatureRequired()",
+  "error UnknownRange()",
   "error CooldownActive(uint64 readyAt)",
   "error WidthChanged(int24 widthTicks, int24 expectedTicks)",
   "error MoveWidthExceeded(int24 shiftTicks, int24 limitTicks)",
@@ -58,6 +59,8 @@ export function explainError(name: string, args: readonly unknown[]): string {
   switch (name) {
     case "SignatureRequired":
       return "At Tier 0 every move needs the owner's signature";
+    case "UnknownRange":
+      return "The vault has no range yet (no liquidity was ever added), so the agents cannot move it alone";
     case "CooldownActive":
       return (a[0] as bigint) > LAST_PRINTABLE
         ? "At this tier the agents never move the vault alone"
