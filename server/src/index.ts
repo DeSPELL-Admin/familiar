@@ -2,6 +2,7 @@ import { CollectorService, loadCollectorSettings, replayerReference } from "./co
 import { loadConfig } from "./config.ts";
 import { loadExecutorSettingsOrOff } from "./executor/config.ts";
 import { Executor } from "./executor/executor.ts";
+import { loadHcsSettingsOrOff, TopicFollower, topicReader } from "./hcs/index.ts";
 import { createHttpServer } from "./http.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
 
@@ -31,11 +32,20 @@ const collector = new CollectorService({
   },
 });
 collector.start();
+// HCS decision log (DES-820): read back from the Mirror Node for the scorecard. Writing starts once the council is
+// connected (it gets `hcsLogFromEnv` as its `logDecision`).
+const hcsSettings = loadHcsSettingsOrOff();
+const hcs = hcsSettings.settings
+  ? new TopicFollower(topicReader(hcsSettings.settings), hcsSettings.settings.pollSeconds)
+  : null;
+if (hcs) hcs.start();
+else if ("reason" in hcsSettings) console.log(`[hcs] off: ${hcsSettings.reason}`);
 const server = createHttpServer({
   replayer,
   collector,
   executor,
   executorOff: executorSettings.state === "off" ? executorSettings.reason : "",
+  ...(hcs ? { hcs: { status: () => hcs.status(), vault: (chain, vault) => hcs.reader.vault(chain, vault) } } : {}),
 });
 
 server.listen(config.port, config.host, () => {
@@ -45,7 +55,12 @@ server.listen(config.port, config.host, () => {
 async function shutdown(signal: string): Promise<void> {
   console.log(`familiar-server received ${signal}, closing`);
   // Let an in-flight replayer step finish its transaction before exiting.
-  await Promise.all([replayer.stop(), collector.stop(), new Promise<void>((resolve) => server.close(() => resolve()))]);
+  await Promise.all([
+    replayer.stop(),
+    collector.stop(),
+    hcs?.stop(),
+    new Promise<void>((resolve) => server.close(() => resolve())),
+  ]);
   process.exit(0);
 }
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
