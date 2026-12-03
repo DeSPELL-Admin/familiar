@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AGENT_TOOLS, type Fact, type MeetingRecord, type SourcedNumber, TOOL_KINDS } from "@familiar/shared";
+import {
+  AGENT_TOOLS,
+  type Fact,
+  type MeetingRecord,
+  type SourcedNumber,
+  TOOL_KINDS,
+  tierPolicy,
+} from "@familiar/shared";
 import { encodeErrorResult } from "viem";
 import { Council, meetingOutcome } from "./council.ts";
 import { templateProblems } from "./facts.ts";
@@ -868,4 +875,85 @@ test("a swap trimmed to the vault's check is the one quoted, scored, shown and s
     (t) => t.tool === "check_limits" && (t.input as { candidate?: string }).candidate === d.candidate,
   );
   assert.equal(limitChecks.length, 2);
+});
+
+test("a tier lowered between the vault read and its preview: the vault's own limit sizes the swap and is the one shown", async () => {
+  const s = trendMove();
+  const ports = s.world.ports();
+  // The council reads the vault at Tier 3 (50%); right after, the vault is lowered to Tier 2 (25%).
+  const read: typeof ports.vaults.read = async (chain, address) => {
+    const state = structuredClone(await ports.vaults.read(chain, address));
+    const v = s.world.vault(chain, address);
+    const tier2 = tierPolicy(2);
+    v.tier = 2;
+    v.limits = { ...v.limits, shareBps: Math.round(tier2.share * 10_000), maxShift: tier2.maxShift };
+    return state;
+  };
+  const c = new Council({ ports: { ...ports, vaults: { read } }, model: demoModel(), now: () => NOW });
+  const record = await c.meet(s.request);
+  const d = record.decision;
+  assert.equal(d.route, "execute");
+  const sizing = record.toolCalls.find(
+    (t) => t.tool === "preview_move" && (t.input as { candidate?: string }).candidate === d.candidate,
+  )?.output as { tried: string[]; limitBps: number } | undefined;
+  assert.equal(sizing?.limitBps, 2500);
+  assert.equal(sizing?.tried.length, 2, "trimmed once, by the limit the vault named");
+  assert.equal(d.numbers.limit?.value, 0.25, "the limit shown is the one the swap was sized against");
+  assert.equal(d.numbers.limit?.tool, "preview_move");
+  const share = record.nyx.gates.find((g) => g.candidate === d.candidate && g.reason.includes("of the vault"));
+  assert.match(share?.reason ?? "", /the vault's current limit 25\.0%/);
+  assert.equal(s.world.executed[0]?.intent.swap.amountIn, sizing?.tried.at(-1));
+});
+
+test("statements and answers cite the meeting's final numbers, never ones a later tool replaced", async () => {
+  const s = trendMove();
+  s.world.quoterFactor = 2;
+  const { council: c } = council(s);
+  const record = await c.meet(s.request);
+  const d = record.decision;
+  assert.ok(record.superseded.length > 0, "the quote replaced the estimated cost and gain");
+  const replaced = new Set(record.superseded);
+  for (const st of record.statements) {
+    assert.ok(!st.citations.some((x) => replaced.has(x.fact)), `${st.agent} cites a replaced fact`);
+  }
+  const kit = record.statements.find((x) => x.agent === "kit");
+  assert.ok(kit?.citations.some((x) => x.fact === d.numbers.scoreGain?.fact));
+  assert.ok(kit?.citations.some((x) => x.fact === d.numbers.threshold?.fact));
+  assert.equal(kit?.fallback, undefined);
+  // The owner's follow-up question gets the same numbers.
+  const asked = await c.handleMessage({
+    chain: d.chain,
+    vault: d.vault,
+    text: "Why did you move?",
+    context: s.request,
+  });
+  assert.equal(asked.kind, "question");
+  const reply = asked.kind === "question" ? asked.reply : null;
+  assert.deepEqual(
+    reply?.citations.map((x) => x.fact),
+    [d.numbers.scoreGain?.fact, d.numbers.threshold?.fact],
+  );
+  // The over-limit Nyx names the share it objects to.
+  const o = overLimit();
+  const blocked = await council(o).council.meet(o.request);
+  const nyx = blocked.statements.find((x) => x.agent === "nyx");
+  assert.match(nyx?.text ?? "", /swaps \d+\.\d% of the vault, over the 10\.0%/);
+});
+
+test("a model citing a replaced fact is asked again, then the code statement from the final numbers is used", async () => {
+  const first = trendMove();
+  first.world.quoterFactor = 2;
+  const known = await council(first).council.meet(first.request);
+  const stale = known.superseded[0];
+  assert.ok(stale);
+  const s = trendMove();
+  s.world.quoterFactor = 2;
+  const model = new ScriptedModel((req: ModelRequest) => {
+    if (req.task === "decision") return { choice: req.options?.[0], statement: `It gains {${stale}}.` };
+    return demoAnswer(req);
+  });
+  const record = await council(s, model).council.meet(s.request);
+  const kit = record.statements.find((x) => x.agent === "kit");
+  assert.match(kit?.fallback ?? "", new RegExp(`unknown fact \\{${stale}\\}`));
+  assert.ok(kit?.citations.some((x) => x.fact === record.decision.numbers.scoreGain?.fact));
 });

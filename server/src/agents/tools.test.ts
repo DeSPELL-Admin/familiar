@@ -298,12 +298,22 @@ const PLANNED_BASE = {
   to: { tickLower: 0, tickUpper: 60 },
 };
 
-async function sizeWith(port: ReturnType<typeof previewPort>, swap: SwapPlan) {
+async function sizeWith(
+  port: Pick<ReturnType<typeof previewPort>, "preview">,
+  swap: SwapPlan,
+  stateLimitBps = 1000,
+  prepared: MoveIntent[] = [],
+) {
   const { world } = buildWorld();
-  const ports: CouncilPorts = { ...world.ports(), simulator: { ...world.ports().simulator, preview: port.preview } };
+  const base = world.ports().simulator;
+  const prepare = async (intent: MoveIntent) => {
+    prepared.push(intent);
+    return base.prepare(intent);
+  };
+  const ports: CouncilPorts = { ...world.ports(), simulator: { ...base, prepare, preview: port.preview } };
   const { spot, hold } = await priced(swap);
   const nyx = new ToolSession("F", "c").hand("nyx");
-  return previewMove(nyx, ports, INFO, spot, hold, { ...PLANNED_BASE, swap }, 1000);
+  return previewMove(nyx, ports, INFO, spot, hold, { ...PLANNED_BASE, swap }, stateLimitBps);
 }
 
 test("a swap the vault refuses right at the tier share is trimmed by the vault's own numbers until it passes", async () => {
@@ -326,7 +336,8 @@ test("a swap the vault refuses right at the tier share is trimmed by the vault's
     const planned = BigInt(k.swap.amountIn);
     const asPlanned = { zeroForOne: k.swap.zeroForOne, amountIn: planned };
     assert.ok(vaultShareBps(k.holdings, k.sqrtPrice, asPlanned) > 1000n, `${k.name}: refused as planned`);
-    const sized = await sizeWith(port, k.swap);
+    const prepared: MoveIntent[] = [];
+    const sized = await sizeWith(port, k.swap, 1000, prepared);
     const sent = BigInt(sized.move.intent.swap.amountIn);
     assert.equal(sized.violation, null, k.name);
     assert.ok(vaultShareBps(k.holdings, k.sqrtPrice, { ...asPlanned, amountIn: sent }) <= 1000n, k.name);
@@ -341,6 +352,12 @@ test("a swap the vault refuses right at the tier share is trimmed by the vault's
     assert.equal(request.swap.amountIn, sent);
     assert.equal(sized.economics?.plan.amountIn, sent.toString(), k.name);
     assert.deepEqual(sized.move.intent.swap, sized.economics?.plan);
+    // Every try is encoded with its own raw amount and USD value: the bytes sent were prepared with the final plan.
+    assert.deepEqual(prepared.at(-1)?.swap, sized.economics?.plan, k.name);
+    for (const intent of prepared.slice(1)) {
+      assert.notEqual(intent.swap.amountUsd, k.swap.amountUsd, `${k.name}: a trimmed try keeps the planned USD value`);
+    }
+    assert.equal(sized.economics?.swapAmount.value, sized.economics?.plan.amountUsd);
   }
   const k = cases[0];
   assert.ok(k);
@@ -476,4 +493,43 @@ test("bytes that are not the vault's rebalance for the intent are never previewe
   // The real thing passes all three, with the same bytes.
   const sized = await previewMove(nyx, world.ports(), INFO, spot, hold, intent, 1000);
   assert.equal(sized.move.data, good.data);
+});
+
+test("the vault's own limit sizes the trim, when the tier was lowered since the vault state was read", async () => {
+  // Read at Tier 3 (50%); the vault is at Tier 2 (25%) by the time it previews. A swap of 25.08% of the vault.
+  const vault = 10n ** 22n;
+  const planned = (vault * 2508n) / 10_000n;
+  const port = previewPort({ amount0: 0n, amount1: vault }, 2n ** 96n, 2500n);
+  const sized = await sizeWith(port, { zeroForOne: false, amountIn: planned.toString(), amountUsd: 2508 }, 5000);
+  assert.equal(sized.violation, null);
+  assert.equal(port.seen.length, 2, "one trim, from the limit in the vault's error");
+  assert.ok(
+    vaultShareBps({ amount0: 0n, amount1: vault }, 2n ** 96n, { zeroForOne: false, amountIn: port.seen[1] ?? 0n }) <=
+      2500n,
+  );
+  assert.equal(sized.limit?.bps, 2500);
+  assert.equal(sized.limit?.fact.value, 0.25);
+  assert.equal(sized.limit?.fact.tool, "preview_move");
+});
+
+test("the last preview left tries the 1% floor", async () => {
+  // A vault whose numbers only ever allow one unit less, but which accepts anything at the floor or below.
+  const planned = 1_000_000n;
+  const floor = planned - planned / 100n;
+  const seen: bigint[] = [];
+  const preview = async (move: PreparedMove): Promise<MovePreview> => {
+    const amount = BigInt(move.intent.swap.amountIn);
+    seen.push(amount);
+    if (amount <= floor) return { violation: "0x", swapValue: "9900", vaultValue: "100000" };
+    return {
+      violation: encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "TierShareExceeded", args: [1001n, 1000n] }),
+      swapValue: "10000",
+      vaultValue: "100000",
+    };
+  };
+  const sized = await sizeWith({ preview }, { zeroForOne: false, amountIn: planned.toString(), amountUsd: 1 });
+  assert.deepEqual(seen, [planned, planned - 1n, planned - 2n, floor]);
+  assert.equal(seen.length, MAX_PREVIEWS);
+  assert.equal(sized.violation, null);
+  assert.equal(sized.move.intent.swap.amountIn, floor.toString());
 });

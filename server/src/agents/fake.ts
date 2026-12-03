@@ -508,7 +508,44 @@ export class FakeWorld {
 // A scripted model for the demo and tests: plausible statements that cite facts by id, chosen from the facts' labels.
 
 const byLabel = (facts: readonly Fact[], label: string) => facts.find((f) => f.label === label);
-const ref = (fact: Fact | undefined) => (fact ? `{${fact.id}}` : "");
+/**
+ * A citation. A statement never goes out with an empty slot: a missing fact fails the model call, and the council
+ * writes its code statement from the facts instead.
+ */
+const ref = (fact: Fact | undefined) => {
+  if (!fact) throw new Error("the statement needs a fact the meeting does not have");
+  return `{${fact.id}}`;
+};
+
+/**
+ * The final numbers per candidate, as the council lists them in the prompt (`spot: ticks …, fees {F7}, …`), by name:
+ * the quoted cost and gain when there is a quote, the trimmed swap when the vault trimmed it.
+ */
+function candidateFacts(prompt: string, facts: readonly Fact[]): Map<string, Map<string, Fact>> {
+  const byId = new Map(facts.map((f) => [f.id, f]));
+  const out = new Map<string, Map<string, Fact>>();
+  for (const line of prompt.matchAll(/^([a-z]+): ticks [^\n]*$/gm)) {
+    const named = new Map<string, Fact>();
+    for (const part of line[0].split(", ")) {
+      const m = /^([a-z][a-zA-Z' -]*?) \{([A-Z]\d+)\}/.exec(part);
+      const fact = m && byId.get(m[2] as string);
+      if (m && fact) named.set(m[1] as string, fact);
+    }
+    out.set(line[1] as string, named);
+  }
+  return out;
+}
+
+/** The candidate with the largest final gain over hold, and its final numbers. */
+function bestCandidate(lines: Map<string, Map<string, Fact>>): Map<string, Fact> | undefined {
+  let best: Map<string, Fact> | undefined;
+  for (const [id, named] of lines) {
+    const gain = named.get("gain over hold");
+    if (id === "hold" || !gain) continue;
+    if (!best || gain.value > (best.get("gain over hold")?.value ?? Number.NEGATIVE_INFINITY)) best = named;
+  }
+  return best;
+}
 
 function failedGates(prompt: string): { id: string; candidate: string | null }[] {
   return [...prompt.matchAll(/^FAILED ([a-z-]+)(?: \(([a-z]+)\))?:/gm)].map((m) => ({
@@ -520,6 +557,7 @@ function failedGates(prompt: string): { id: string; candidate: string | null }[]
 export function demoAnswer(request: ModelRequest): unknown {
   const { facts, prompt } = request;
   const f = (label: string) => byLabel(facts, label);
+  const lines = candidateFacts(prompt, facts);
   switch (request.task) {
     case "analysis": {
       const change = f("24h price change");
@@ -567,25 +605,23 @@ export function demoAnswer(request: ModelRequest): unknown {
         failed.find((g) => g.id === "simulation") ??
         failed.find((g) => g.id === "limits" && g.candidate !== null && worthIt.includes(g.candidate));
       if (blocked?.candidate) {
-        const tierLimit = facts.find((x) => / share limit$/.test(x.label));
+        const c = lines.get(blocked.candidate);
         return {
           verdict: "oppose",
-          statement: `Moving to ${blocked.candidate} swaps ${ref(f(`${blocked.candidate}: swap share of the vault`))} of the vault, over the ${ref(tierLimit)} this tier may move alone, and the simulation reverted. The owner has to sign it.`,
+          statement: `Moving to ${blocked.candidate} swaps ${ref(c?.get("share"))} of the vault, over the ${ref(c?.get("share limit"))} this tier may move alone, and the simulation reverted. The owner has to sign it.`,
         };
       }
       if (worthIt.length === 0) {
-        const gains = facts.filter((x) => x.label.endsWith(": gain over hold") && !x.label.startsWith("hold"));
-        const best = gains.sort((a, b) => b.value - a.value)[0];
-        const id = best?.label.split(":")[0] ?? "spot";
+        const best = bestCandidate(lines);
         return {
           verdict: "oppose",
-          statement: `The best move gains only ${ref(best)} against a ${ref(f(`${id}: move threshold`))} threshold. Being out of range alone is no reason to pay for a swap.`,
+          statement: `The best move gains only ${ref(best?.get("gain over hold"))} against a ${ref(best?.get("threshold"))} threshold. Being out of range alone is no reason to pay for a swap.`,
         };
       }
       const pick = worthIt[0] as string;
       return {
         verdict: "pass",
-        statement: `Moving to ${pick} costs ${ref(f(`${pick}: move cost`))}; if the ${ref(f("24h price change"))} run reverses we pay to re-center again, but the gain clears the bar and the simulation went through.`,
+        statement: `Moving to ${pick} costs ${ref(lines.get(pick)?.get("move cost"))}; if the ${ref(f("24h price change"))} run reverses we pay to re-center again, but the gain clears the bar and the simulation went through.`,
       };
     }
     case "decision": {
@@ -604,12 +640,10 @@ export function demoAnswer(request: ModelRequest): unknown {
             statement: `Holding until the contract cooldown ends, ${ref(f("cooldown left"))} from now.`,
           };
         }
-        const gains = facts.filter((x) => x.label.endsWith(": gain over hold") && !x.label.startsWith("hold"));
-        const best = gains.sort((a, b) => b.value - a.value)[0];
-        const id = best?.label.split(":")[0] ?? "spot";
+        const best = bestCandidate(lines);
         return {
           choice,
-          statement: `Holding: the best move gains ${ref(best)} over holding, under the ${ref(f(`${id}: move threshold`))} threshold, even though the price has left the range.`,
+          statement: `Holding: the best move gains ${ref(best?.get("gain over hold"))} over holding, under the ${ref(best?.get("threshold"))} threshold, even though the price has left the range.`,
         };
       }
       const signing = failed.some(
@@ -617,22 +651,25 @@ export function demoAnswer(request: ModelRequest): unknown {
           (g.id === "limits" || g.id === "simulation" || g.id === "reference-missing") &&
           (g.candidate === choice || g.candidate === null),
       );
+      const c = lines.get(choice);
       return {
         choice,
         statement: signing
-          ? `Re-centering on ${choice} gains ${ref(f(`${choice}: gain over hold`))} over holding, above the ${ref(f(`${choice}: move threshold`))} threshold, but it is outside what the agents may do alone, so I am asking you to sign.`
-          : `Re-centering on ${choice}: it gains ${ref(f(`${choice}: gain over hold`))} over holding against a ${ref(f(`${choice}: move threshold`))} threshold, with ${ref(f(`${choice}: in-range ratio`))} expected time in range.`,
+          ? `Re-centering on ${choice} gains ${ref(c?.get("gain over hold"))} over holding, above the ${ref(c?.get("threshold"))} threshold, but it is outside what the agents may do alone, so I am asking you to sign.`
+          : `Re-centering on ${choice}: it gains ${ref(c?.get("gain over hold"))} over holding against a ${ref(c?.get("threshold"))} threshold, with ${ref(c?.get("in range"))} expected time in range.`,
       };
     }
     case "answer": {
-      const moved = /: move to ([a-z]+)/.exec(prompt)?.[1];
-      const gain = moved
-        ? f(`${moved}: gain over hold`)
-        : facts.find((x) => x.label.endsWith(": gain over hold") && !x.label.startsWith("hold"));
-      const threshold = gain ? f(gain.label.replace("gain over hold", "move threshold")) : undefined;
+      // The decision's own numbers, as the council lists them for the answer.
+      const line = /^The decision's numbers: (.*)$/m.exec(prompt)?.[1] ?? "";
+      const cited = (name: string) => {
+        const id = new RegExp(`${name} \\{([A-Z]\\d+)\\}`).exec(line)?.[1];
+        return facts.find((x) => x.id === id);
+      };
+      const gain = cited("gain over hold");
       return {
         reply: gain
-          ? `In the last meeting the chosen range gained ${ref(gain)} over holding, against a ${ref(threshold)} threshold.`
+          ? `In the last meeting the chosen range gained ${ref(gain)} over holding, against a ${ref(cited("threshold"))} threshold.`
           : `The last meeting found the pool at ${ref(f("pool price"))} and held.`,
       };
     }

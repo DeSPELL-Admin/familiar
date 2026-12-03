@@ -212,7 +212,7 @@ export interface CouncilDecision {
     feeMultiple: SourcedNumber | null;
     /** Rebalancing swap the move needs (USD). */
     moveAmount: SourcedNumber | null;
-    /** The tier's share limit from `check_limits`. */
+    /** The tier's share limit from `check_limits` (the vault's own, from `preview_move`, when it named another). */
     limit: SourcedNumber | null;
     scoreGain: SourcedNumber | null;
     threshold: SourcedNumber | null;
@@ -285,6 +285,12 @@ export interface MeetingRecord {
   } | null;
   toolCalls: ToolCallRecord[];
   facts: Fact[];
+  /**
+   * Ids of facts a later tool replaced in this meeting (an estimate by a quote, a planned swap by the trimmed one, a
+   * limit by the vault's own). They stay in `facts` and `toolCalls` for the audit; statements and answers cite the
+   * final ones only.
+   */
+  superseded: string[];
   decision: CouncilDecision;
   outcome: MeetingOutcome;
 }

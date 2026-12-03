@@ -255,6 +255,13 @@ export class Council {
       economics.set(c.id, await moveEconomics(lumen, ports, pool, market, vault, c, need(backtests, c.id), H, hold));
     }
 
+    // Facts a later tool replaces (an estimate by a quote, a planned swap by the trimmed one, a limit by the vault's
+    // own). They stay in the record for the audit; the models see and cite only the final ones.
+    const superseded = new Set<string>();
+    const supersede = (facts: readonly (Fact | null)[]) => {
+      for (const f of facts) if (f) superseded.add(f.id);
+    };
+
     // Nyx checks.
     const gates: Gate[] = [];
     const reference = await referencePrice(nyx, ports, pool, this.#now, this.#referenceLimits);
@@ -280,9 +287,16 @@ export class Council {
       );
       if (!sizing) continue;
       sizings.set(c.id, sizing);
+      // The vault named another share limit than the state read at the start: its tier changed in between.
+      const reported = sizing.limit && sizing.limit.bps !== vault.limits.shareBps ? sizing.limit : undefined;
       if (sizing.economics) {
+        supersede(economicsFacts(e));
         economics.set(c.id, sizing.economics);
-        limits.set(c.id, await checkLimits(nyx, vault, c, sizing.economics, this.#now()));
+      }
+      if (sizing.economics || reported) {
+        const l = need(limits, c.id);
+        supersede([l.share, l.shareLimit, l.shift, l.shiftLimit]);
+        limits.set(c.id, await checkLimits(nyx, vault, c, need(economics, c.id), this.#now(), reported));
       }
     }
 
@@ -296,6 +310,7 @@ export class Council {
         const quote = await quoteSlippage(nyx, ports, pool, e).catch(() => null);
         if (quote) {
           quotes.set(c.id, quote);
+          supersede([e.moveCost, e.score, e.gainOverHold, e.threshold]);
           gain = quote.gainOverHold;
           threshold = quote.threshold;
         } else {
@@ -363,11 +378,13 @@ export class Council {
     }
 
     const sessionFacts = () => [...analysis.session.book.facts, ...session.book.facts];
-    const factsNow = sessionFacts();
+    const factsNow = sessionFacts().filter((f) => !superseded.has(f.id));
     const candidateLines = ranges.map((c) => {
       const e = need(economics, c.id);
       const b = need(backtests, c.id);
       const q = quotes.get(c.id);
+      const l = limits.get(c.id);
+      const vaultShare = sizings.get(c.id)?.share;
       const parts = [
         `${c.id}: ticks ${c.range.tickLower}..${c.range.tickUpper}`,
         `price {${b.priceLower.id}}..{${b.priceUpper.id}}`,
@@ -381,6 +398,10 @@ export class Council {
         parts.push(`gain over hold {${(q?.gainOverHold ?? e.gainOverHold).id}}`);
         parts.push(`threshold {${(q?.threshold ?? e.threshold).id}}`);
         parts.push(`swap {${e.swapAmount.id}}`);
+      }
+      if (l) {
+        parts.push(`share {${(vaultShare ?? l.share).id}}`);
+        parts.push(`share limit {${l.shareLimit.id}}`);
       }
       return parts.join(", ");
     });
@@ -632,6 +653,7 @@ export class Council {
       },
       toolCalls: [...analysis.session.calls, ...session.calls],
       facts: sessionFacts(),
+      superseded: [...superseded],
       decision,
       outcome,
     };
@@ -686,12 +708,23 @@ export class Council {
           toolCalls: session.calls,
         };
       }
-      const facts = latest.facts;
+      // Only the meeting's final numbers: what a later tool replaced is not quoted back to the owner.
+      const replaced = new Set(latest.superseded);
+      const facts = latest.facts.filter((f) => !replaced.has(f.id));
       const d = latest.decision;
       const outcome = meetingOutcome(latest);
+      const n = d.numbers;
+      const numbers = [
+        n.scoreGain ? `gain over hold {${n.scoreGain.fact}}` : "",
+        n.threshold ? `threshold {${n.threshold.fact}}` : "",
+        n.moveAmount ? `swap {${n.moveAmount.fact}}` : "",
+        n.limit ? `share limit {${n.limit.fact}}` : "",
+        n.inRangeRatio ? `in range {${n.inRangeRatio.fact}}` : "",
+      ].filter(Boolean);
       const prompt = [
         `The owner asked: "${text}"`,
         `Last meeting ${latest.id} (${latest.startedAt}, woken by ${latest.wake}): ${d.action}${d.action === "move" ? ` to ${d.candidate}, routed to ${d.route}` : ""}.`,
+        `The decision's numbers: ${numbers.join(", ")}.`,
         `What happened after the decision: ${outcome}`,
         ...latest.statements.map((s) => `${s.agent}: ${s.text}`),
         ...d.blocks.map((g) => `Check failed (${g.id}): ${g.reason}`),
@@ -833,6 +866,21 @@ const OUTCOME_TEXT: Record<MeetingOutcome, string> = {
  */
 export function meetingOutcome(record: MeetingRecord): string {
   return OUTCOME_TEXT[record.outcome];
+}
+
+/** The facts a candidate's pricing states; a re-pricing replaces them all. */
+function economicsFacts(e: CandidateEconomics): Fact[] {
+  return [
+    e.vaultValue,
+    e.expectedFees,
+    e.expectedLvr,
+    e.moveCost,
+    e.score,
+    e.swapAmount,
+    e.gainOverHold,
+    e.threshold,
+    e.exitHours,
+  ];
 }
 
 function need<K, V>(map: Map<K, V>, key: K): V {

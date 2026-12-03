@@ -43,6 +43,7 @@ import {
   realizedVolatility,
   scoreCandidate,
   tickToPrice,
+  usdPerToken1,
 } from "./math.ts";
 import type {
   CouncilPorts,
@@ -346,8 +347,9 @@ export interface CandidateEconomics {
 }
 
 /**
- * Prices one candidate (formula 1-4) and states the result as facts of the calling tool. `amountIn` pins the raw swap
- * amount when the vault's check already fixed it; otherwise it is the priced swap, rounded down to a raw unit.
+ * Prices one candidate (formula 1-4) and states the result as facts of the calling tool. `pinned.plan` is the swap the
+ * vault's check already fixed (`input.swap` describes the same swap); otherwise the plan is the priced swap, rounded
+ * down to a raw unit.
  */
 export function priceCandidate(
   fact: FactFn,
@@ -355,7 +357,7 @@ export function priceCandidate(
   input: EconomicsInput,
   info: PoolInfo,
   hold: CandidateEconomics | null,
-  pinned?: { amountIn: BigIntString; note: string },
+  pinned?: { plan: SwapPlan; note: string },
 ): CandidateEconomics {
   const isHold = id === "hold";
   const raw = scoreCandidate(input);
@@ -365,25 +367,40 @@ export function priceCandidate(
   const amountIn = raw.swap.amountIn * 10 ** soldDecimals;
   const note = pinned ? ` (${pinned.note})` : "";
   const label = (what: string) => `${id}: ${what}${note}`;
+  const plan: SwapPlan = pinned?.plan ?? {
+    zeroForOne: raw.swap.zeroForOne,
+    amountIn: Number.isFinite(amountIn) && amountIn > 0 ? BigInt(Math.floor(amountIn)).toString() : "0",
+    amountUsd: raw.swap.amountUsd,
+  };
   return {
     id,
     input,
     raw,
-    plan: {
-      zeroForOne: raw.swap.zeroForOne,
-      amountIn:
-        pinned?.amountIn ?? (Number.isFinite(amountIn) && amountIn > 0 ? BigInt(Math.floor(amountIn)).toString() : "0"),
-      amountUsd: raw.swap.amountUsd,
-    },
+    plan,
     vaultValue: fact(isHold ? "vault value" : label("vault value"), raw.vaultValue, "usd"),
     expectedFees: fact(label("expected fees"), raw.expectedFees, "usd"),
     expectedLvr: fact(label("expected LVR"), raw.expectedLvr, "usd"),
     moveCost: fact(label("move cost"), raw.moveCost, "usd"),
     score: fact(label("score"), raw.score, "usd"),
-    swapAmount: fact(label("rebalancing swap"), raw.swap.amountUsd, "usd"),
+    swapAmount: fact(label("rebalancing swap"), plan.amountUsd, "usd"),
     gainOverHold: fact(label("gain over hold"), gain, "usd"),
     threshold: fact(label("move threshold"), threshold, "usd"),
     exitHours: fact(label("expected time in range"), raw.expectedExitHours, "hours"),
+  };
+}
+
+/** A raw swap amount as the economics see it: the sold token in human units, its token1 value and its USD value. */
+function swapOf(
+  zeroForOne: boolean,
+  amountIn: bigint,
+  info: PoolInfo,
+  input: EconomicsInput,
+): { swap: RebalanceSwap; plan: SwapPlan } {
+  const sold = Number(amountIn) / 10 ** (zeroForOne ? info.decimals0 : info.decimals1);
+  const amount1 = zeroForOne ? sold * input.price : sold;
+  return {
+    swap: { zeroForOne, amountIn: sold, amount1 },
+    plan: { zeroForOne, amountIn: amountIn.toString(), amountUsd: amount1 * usdPerToken1(input.price, input.quote) },
   };
 }
 
@@ -666,8 +683,9 @@ export interface LimitCheck {
  * The same checks as the FamiliarLimits library (DES-816), in its order: SignatureRequired -> CooldownActive ->
  * WidthChanged -> MoveWidthExceeded -> TierShareExceeded. Tier, cooldown, width and shift are exact (same vault state,
  * same integers). The share is an estimate: the swap's USD value over the vault's, both from the snapshot price,
- * rounded up to a basis point like the contract. The chain stays the authority: `simulate_move` runs the real
- * transaction.
+ * rounded up to a basis point like the contract. `reported` is the share limit the vault itself named in its preview,
+ * when it differs from the state read at the start (the tier changed in between); the check and the record then use
+ * it. The chain stays the authority: `simulate_move` runs the real transaction.
  */
 export function checkLimits(
   hand: Hand<"nyx">,
@@ -675,6 +693,7 @@ export function checkLimits(
   candidate: CandidateRange,
   economics: CandidateEconomics,
   now: number,
+  reported?: { bps: number; fact: Fact },
 ): Promise<LimitCheck> {
   const { id, range } = candidate;
   return hand.use("check_limits", { candidate: id, tier: vault.tier, ...range }, (fact) => {
@@ -698,7 +717,9 @@ export function checkLimits(
       lastMove !== null && vault.limits.cooldownSec !== null ? lastMove + vault.limits.cooldownSec * 1000 : null;
 
     const share = fact(`${id}: estimated swap share of the vault`, shareBps / 10_000, "ratio");
-    const shareLimit = fact(`Tier ${vault.tier} share limit`, vault.limits.shareBps / 10_000, "ratio");
+    const limitBps = reported?.bps ?? vault.limits.shareBps;
+    const shareLimit = reported?.fact ?? fact(`Tier ${vault.tier} share limit`, limitBps / 10_000, "ratio");
+    const limitName = reported ? "the vault's current limit" : `Tier ${vault.tier} limit`;
     const shift = fact(`${id}: range shift`, shiftTicks, "ticks");
     const shiftLimit =
       shiftLimitTicks === null ? null : fact(`Tier ${vault.tier} shift limit`, shiftLimitTicks, "ticks");
@@ -713,8 +734,8 @@ export function checkLimits(
     if (shiftLimitTicks !== null && shiftTicks > shiftLimitTicks) {
       fail("MoveWidthExceeded", [BigInt(shiftTicks), BigInt(shiftLimitTicks)]);
     }
-    if (vault.tier !== 0 && shareBps > vault.limits.shareBps) {
-      fail("TierShareExceeded", [BigInt(shareBps), BigInt(vault.limits.shareBps)]);
+    if (vault.tier !== 0 && shareBps > limitBps) {
+      fail("TierShareExceeded", [BigInt(shareBps), BigInt(limitBps)]);
     }
 
     const tierFailures = failures.filter((f) => f.error !== "CooldownActive" && f.error !== "TierShareExceeded");
@@ -748,7 +769,7 @@ export function checkLimits(
         effect: "signature",
         reason: shareFailure
           ? `By our estimate: ${shareFailure.reason}`
-          : `The swap is about ${formatFact(share)} of the vault (Tier ${vault.tier} limit ${formatFact(shareLimit)})`,
+          : `The swap is about ${formatFact(share)} of the vault (${limitName} ${formatFact(shareLimit)})`,
         facts: [share.id, shareLimit.id],
       },
       cooldown: {
@@ -767,7 +788,8 @@ export interface SwapSizing {
   id: CandidateId;
   /**
    * The prepared transaction for the swap to send: the planned one, or trimmed until the vault's own check accepted
-   * it. The simulation and the hand-off use exactly these bytes.
+   * it. Its intent carries the swap's raw amount and USD value together; the simulation and the hand-off use exactly
+   * these bytes.
    */
   move: PreparedMove;
   /** The planned raw amount when it was trimmed, else null. */
@@ -780,6 +802,11 @@ export interface SwapSizing {
   violation: DecodedRevert | null;
   /** The swap's share of the vault by the vault's own valuation (token1, its rounding). */
   share: Fact | null;
+  /**
+   * The tier share limit the vault reported (in its `TierShareExceeded`), or null when it never refused the share. It
+   * is the vault's limit now, which differs from the one read at the start when the tier changed in between.
+   */
+  limit: { bps: number; fact: Fact } | null;
 }
 
 /** A swap is trimmed by at most this share of itself to fit the vault's rounding; a larger gap is not rounding. */
@@ -791,11 +818,13 @@ export const MAX_PREVIEWS = 4;
  * Sizes the rebalancing swap with the vault's own check (`previewRebalance`) on the prepared move bytes. The vault
  * values the swap at the pool price now, in integers rounded against the swap, so a swap the economics sized right at
  * the tier share can be refused by a few units, more at extreme prices or large raw amounts. When the vault refuses the
- * share, the swap is trimmed to the amount its own numbers allow, one unit less (never below `MAX_TRIM_BPS` of
- * trimming, which is tried last), and previewed again. A trimmed swap is priced again, so the quote, the score and the
+ * share, the swap is trimmed to the amount its own numbers allow (its valuation and the limit in its error), one unit
+ * less, and previewed again; the last preview left, or a trim past `MAX_TRIM_BPS`, tries that floor. Each try is
+ * prepared with its raw amount and USD value together. A trimmed swap is priced again, so the quote, the score and the
  * candidate table describe the swap that is sent. A swap that still fails, or any other limit error, is left as
- * planned: the simulation shows the vault's revert and the owner decides. Throws when the prepared bytes are not the
- * vault's move for the intent.
+ * planned: the simulation shows the vault's revert and the owner decides. `shareLimitBps` (the limit read with the
+ * vault state) is only the fallback when an error carries no limit. Throws when the prepared bytes are not the vault's
+ * move for the intent.
  */
 export function previewMove(
   hand: Hand<"nyx">,
@@ -812,53 +841,62 @@ export function previewMove(
     { candidate: id, ...planned.to, zeroForOne: planned.swap.zeroForOne, amountIn: planned.swap.amountIn },
     async (fact) => {
       const tried: BigIntString[] = [];
-      const look = async (intent: MoveIntent) => {
+      const look = async (swap: SwapPlan) => {
+        const intent = { ...planned, swap };
         const move = await ports.simulator.prepare(intent);
         const wrong = preparedMismatch(move, intent);
         if (wrong) throw new Error(`the prepared move ${wrong}`);
-        tried.push(intent.swap.amountIn);
+        tried.push(swap.amountIn);
         return { move, preview: await ports.simulator.preview(move) };
       };
+      const { zeroForOne } = planned.swap;
       const amount = BigInt(planned.swap.amountIn);
       const floor = amount - (amount * MAX_TRIM_BPS) / 10_000n;
-      const first = await look(planned);
+      const first = await look(planned.swap);
       let last = first;
-      for (let n = 1; n < MAX_PREVIEWS && shareRefused(last.preview); n++) {
+      let reportedBps: bigint | null = null;
+      for (let n = 1; n < MAX_PREVIEWS; n++) {
+        const refusal = shareRefusal(last.preview);
+        if (!refusal) break;
+        const limitBps = refusal.limitBps ?? BigInt(shareLimitBps);
+        reportedBps = refusal.limitBps ?? reportedBps;
         const current = BigInt(last.move.intent.swap.amountIn);
         const swapValue = BigInt(last.preview.swapValue);
         const vaultValue = BigInt(last.preview.vaultValue);
         if (current <= 0n || swapValue <= 0n) break;
-        // The amount the vault's own numbers allow, one unit less: below the last try, not below the floor.
-        let next = (current * BigInt(shareLimitBps) * vaultValue) / (10_000n * swapValue) - 1n;
+        // The amount the vault's own numbers allow, one unit less, below the last try. The floor when that is past it,
+        // and on the last preview left (the floor passes whenever any amount in reach does).
+        let next = (current * limitBps * vaultValue) / (10_000n * swapValue) - 1n;
         if (next > current - 1n) next = current - 1n;
-        if (next < floor) next = floor;
+        if (next < floor || n === MAX_PREVIEWS - 1) next = floor;
         if (next >= current || next < 0n) break;
-        last = await look({ ...planned, swap: { ...planned.swap, amountIn: next.toString() } });
+        last = await look(swapOf(zeroForOne, next, info, economics.input).plan);
       }
-      const accepted = shareRefused(last.preview) ? first : last;
+      const lastRefusal = shareRefusal(last.preview);
+      if (lastRefusal?.limitBps !== undefined) reportedBps = lastRefusal.limitBps;
+      const accepted = lastRefusal ? first : last;
       const trimmed = accepted !== first;
       const swapValue = Number(BigInt(accepted.preview.swapValue));
       const vaultValue = Number(BigInt(accepted.preview.vaultValue));
       let repriced: CandidateEconomics | null = null;
       if (trimmed) {
-        const { amountIn, zeroForOne } = accepted.move.intent.swap;
-        const sold = Number(BigInt(amountIn)) / 10 ** (zeroForOne ? info.decimals0 : info.decimals1);
-        const swap: RebalanceSwap = {
-          zeroForOne,
-          amountIn: sold,
-          amount1: zeroForOne ? sold * economics.input.price : sold,
-        };
+        const plan = accepted.move.intent.swap;
+        const { swap } = swapOf(zeroForOne, BigInt(plan.amountIn), info, economics.input);
         repriced = priceCandidate(fact, id, { ...economics.input, swap }, info, hold, {
-          amountIn,
+          plan,
           note: "swap trimmed to the vault's check",
         });
       }
-      const move = repriced
-        ? { ...accepted.move, intent: { ...accepted.move.intent, swap: repriced.plan } }
-        : accepted.move;
+      const limit =
+        reportedBps === null
+          ? null
+          : {
+              bps: Number(reportedBps),
+              fact: fact(`${id}: share limit, from the vault's check`, Number(reportedBps) / 10_000, "ratio"),
+            };
       return {
         id,
-        move,
+        move: accepted.move,
         trimmedFrom: trimmed ? planned.swap.amountIn : null,
         economics: repriced,
         tried,
@@ -867,21 +905,29 @@ export function previewMove(
           vaultValue > 0
             ? fact(`${id}: swap share of the vault, by the vault's preview`, swapValue / vaultValue, "ratio")
             : null,
+        limit,
       };
     },
     (out) => ({
       candidate: out.id,
       tried: out.tried,
       amountIn: out.move.intent.swap.amountIn,
+      amountUsd: out.move.intent.swap.amountUsd,
       trimmedFrom: out.trimmedFrom,
       violation: out.violation?.error ?? null,
+      limitBps: out.limit?.bps ?? null,
       ...(out.economics ? { repriced: economicsSummary(out.economics) } : {}),
     }),
   );
 }
 
-function shareRefused(preview: MovePreview): boolean {
-  return preview.violation !== "0x" && decodeRevert(preview.violation).error === "TierShareExceeded";
+/** The vault's tier-share refusal and the limit it names, or null when the preview is not one. */
+function shareRefusal(preview: MovePreview): { limitBps?: bigint } | null {
+  if (preview.violation === "0x") return null;
+  const decoded = decodeRevert(preview.violation);
+  if (decoded.error !== "TierShareExceeded") return null;
+  const limit = decoded.args.limitBps;
+  return typeof limit === "string" && /^\d+$/.test(limit) ? { limitBps: BigInt(limit) } : {};
 }
 
 export interface SlippageQuote {

@@ -116,10 +116,17 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    in integers rounded against the swap. Before quoting and simulating, Nyx asks the vault itself (`preview_move`, the
    vault's `previewRebalance` on the prepared move bytes) for each move whose estimated gain clears the threshold.
    When the vault refuses a swap right at the tier share, the swap is trimmed to the amount the vault's own numbers
-   allow, one unit less (the 1% floor is tried last), and previewed again (at most 4 previews, at most 1% trimmed).
-   A trimmed swap is priced again and its limits checked again, so the quote, the gates, the candidate table and the
-   decision describe the swap that is sent. A swap further over the share, or blocked by another limit, is not shrunk:
-   the simulation shows the vault's revert and the owner decides.
+   allow (its valuation and the limit named in its `TierShareExceeded`, which is the vault's limit now even when the
+   tier changed since the state was read), one unit less, and previewed again: at most 4 previews, at most 1% trimmed,
+   and the last preview left tries that 1% floor. Each try is encoded with its raw amount and USD value together. A
+   trimmed swap is priced again and its limits checked again (against the vault's reported limit when it differs),
+   so the quote, the gates, the candidate table and the decision describe the swap that is sent. A swap further over
+   the share, or blocked by another limit, is not shrunk: the simulation shows the vault's revert and the owner
+   decides.
+
+   When a later tool replaces a number (an estimate by a quote, a planned swap by the trimmed one, a limit by the
+   vault's own), the record keeps both and lists the replaced ones in `superseded`. Nyx and Kit only see and may only
+   cite the final numbers; a statement citing a replaced one is asked again and then written by code.
 
    Being out of range is not a reason to move on its own: with no candidate clearing the threshold, the vault holds.
 5. **Kit chooses** among the moves within one threshold of the best gain (and hold, when Nyx objects and the best gain
@@ -141,8 +148,8 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    never carries the owner's chat text; when Nyx and Kit read a chat message, the public copy holds code-written
    statements from the same facts and their own words stay in the private meeting store.
 
-Chat: only Kit answers questions, from the latest meeting's facts and what actually happened after it (sent, waiting
-for a signature, failed). Only a whole message that is a plain instruction acts: "Move now" / "지금 옮겨" opens a
+Chat: only Kit answers questions, from the latest meeting's final facts (the decision's numbers first) and what
+actually happened after it (sent, waiting for a signature, failed). Only a whole message that is a plain instruction acts: "Move now" / "지금 옮겨" opens a
 meeting, "I might move now" or "maybe move it later" does not. Anything that reads as a question ("Why did my tier
 go down?", "왜 옮겨"), a negation ("Don't move now", "옮기지 마") or a quote is answered and never changes the tier or
 the range.
