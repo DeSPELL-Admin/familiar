@@ -55,3 +55,73 @@ test("loadConfig defaults to 127.0.0.1:3402 and rejects bad ports", () => {
   assert.throws(() => loadConfig({ PORT: "abc" }), /PORT must be an integer/);
   assert.throws(() => loadConfig({ PORT: "0" }), /PORT must be an integer/);
 });
+
+test("replay routes serve the replayer status and Unichain history", async () => {
+  const replayServer = createHttpServer({
+    replayer: {
+      status: () => [
+        { chain: "unichain-sepolia", state: "following", updatedAt: "2026-12-04T00:00:00.000Z" },
+        { chain: "hedera-testnet", state: "paused", reason: "stale", updatedAt: "2026-12-04T00:00:00.000Z" },
+      ],
+      unichainHistory: (minutes = 10080) => ({
+        source: "mainnet-replay",
+        points: Array.from({ length: minutes }, (_, i) => ({
+          at: new Date(i * 60_000).toISOString(),
+          price: 1600 + i,
+        })),
+        volatility24h: 0.03,
+        volatility7d: 0.08,
+      }),
+    },
+  });
+  await new Promise<void>((resolve) => replayServer.listen(0, "127.0.0.1", resolve));
+  const { port } = replayServer.address() as AddressInfo;
+  const url = `http://127.0.0.1:${port}`;
+  try {
+    const status = (await (await fetch(`${url}/replay`)).json()) as { chains: { state: string; reason: string }[] };
+    assert.equal(status.chains[1]?.state, "paused");
+    assert.equal(status.chains[1]?.reason, "stale");
+
+    const history = (await (await fetch(`${url}/replay/history?minutes=3`)).json()) as {
+      chain: string;
+      points: unknown[];
+      volatility24h: number;
+    };
+    assert.equal(history.chain, "unichain-sepolia");
+    assert.equal(history.points.length, 3);
+    assert.equal(history.volatility24h, 0.03);
+
+    assert.equal((await fetch(`${url}/replay/history?minutes=0`)).status, 400);
+    assert.equal((await fetch(`${url}/replay/history?minutes=99999`)).status, 400);
+  } finally {
+    replayServer.close();
+  }
+});
+
+test("replay routes without a replayer", async () => {
+  const res = await fetch(`${baseUrl}/replay`);
+  assert.deepEqual(await res.json(), { chains: [] });
+  assert.equal((await fetch(`${baseUrl}/replay/history`)).status, 503);
+});
+
+test("replay history is 503 while the Unichain replayer is off", async () => {
+  const offServer = createHttpServer({
+    replayer: {
+      status: () => [
+        { chain: "unichain-sepolia", state: "off", reason: "REPLAYER_ENABLED is not true", updatedAt: "" },
+      ],
+      unichainHistory: () => {
+        throw new Error("must not be read while off");
+      },
+    },
+  });
+  await new Promise<void>((resolve) => offServer.listen(0, "127.0.0.1", resolve));
+  const { port } = offServer.address() as AddressInfo;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/replay/history`);
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { error: "replayer_off", reason: "REPLAYER_ENABLED is not true" });
+  } finally {
+    offServer.close();
+  }
+});
