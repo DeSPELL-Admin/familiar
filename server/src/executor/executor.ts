@@ -282,6 +282,10 @@ export class Executor {
   /** Each pool's tokens (`chain:poolId`), for the card's prices. */
   readonly #tokens = new Map<string, Promise<PoolTokens>>();
   readonly #tierLog: TierChangeLog | null;
+  /** The block each tier raise was read at: only a transaction in a later block can answer it. */
+  readonly #raiseBlocks = new Map<string, bigint>();
+  /** Tier transactions that answered a raise: one transaction answers one request. */
+  readonly #tierTxs = new Set<string>();
 
   constructor(options: ExecutorOptions) {
     this.#wallets = options.wallets;
@@ -701,6 +705,7 @@ export class Executor {
       };
     }
     this.#signatures.set(record.id, record);
+    if (record.kind === "raise-tier") this.#raiseBlocks.set(record.id, vault.blockNumber);
     if (meetingKey) this.#signatureByMeeting.set(meetingKey, record.id);
     this.#log(`signature request ${record.id} (${draft.kind}) for ${draft.chain}:${draft.vault}`);
     return { requestId: record.id };
@@ -887,6 +892,8 @@ export class Executor {
       if (record.status !== "pending" && record.status !== "expired")
         throw new Error(`the request is ${record.status}`);
       const client = this.client(record.chain);
+      if (this.#tierTxs.has(txHash.toLowerCase()))
+        throw new Error(`the transaction ${txHash} already answered a request`);
       const tx = await this.#transaction(client, txHash);
       if (!tx) throw new Error(`the chain does not show the transaction ${txHash}`);
       if (
@@ -897,6 +904,12 @@ export class Executor {
       ) {
         throw new Error(`the transaction is not the owner's setTier(${record.toTier}) on this vault`);
       }
+      // An older setTier to the same tier (before a later change) is not this request's answer.
+      const readAt = this.#raiseBlocks.get(record.id) ?? 0n;
+      if (tx.blockNumber !== null && tx.blockNumber <= readAt) {
+        throw new Error(`the transaction is from block ${tx.blockNumber}, before this request (block ${readAt})`);
+      }
+      this.#tierTxs.add(txHash.toLowerCase());
       record.status = "sent";
       record.via = "owner";
       record.txHash = txHash;
@@ -948,12 +961,18 @@ export class Executor {
       try {
         const receipt = await this.#landing(record.chain, hash, this.#receiptTimeout);
         if (!receipt) {
+          this.#tierTxs.delete(hash.toLowerCase());
           record.status = "pending";
           record.via = null;
           record.txHash = null;
           record.explorerUrl = null;
           record.detail = "the tier transaction never reached the chain; the tier did not change";
           this.#expire(record);
+          return;
+        }
+        if (receipt.blockNumber <= (this.#raiseBlocks.get(record.id) ?? 0n)) {
+          record.status = "reverted";
+          record.detail = `the transaction landed in block ${receipt.blockNumber}, before this request`;
           return;
         }
         if (receipt.status !== "success") {
