@@ -1,25 +1,16 @@
 /**
  * ERC-8004 identity of a user's agent (decision dec-2026-12-03-022): the agent wallet itself registers in the chain's
  * Identity registry, so the identity's owner is that wallet and the scorer (DES-831) can leave reputation on it. The
- * registry address is set per chain: Hedera testnet has the official v2.0.0 deployment; Unichain Sepolia gets our own
- * deployment of the reference implementation (DES-831), at another address.
+ * registry address is set per chain (`erc8004/registries.ts`): Hedera testnet has the official v2.0.0 deployment;
+ * Unichain Sepolia has our own deployment of the reference implementation (DES-831), at another address.
  */
 import type { ChainKey, Hex } from "@familiar/shared";
-import { parseAbi, parseAbiItem } from "viem";
+import { IDENTITY_ABI, OFFICIAL_REGISTRIES, REGISTERED_EVENT } from "../erc8004/registries.ts";
 
 /** The official ERC-8004 v2.0.0 Identity registry (Hedera testnet, Ethereum Sepolia). */
-export const OFFICIAL_IDENTITY_REGISTRY: Hex = "0x8004A818BFB912233c491871b3d84c89A494BD9e";
+export const OFFICIAL_IDENTITY_REGISTRY: Hex = OFFICIAL_REGISTRIES.identity;
 
-export const IDENTITY_ABI = parseAbi([
-  "function register(string agentURI) returns (uint256 agentId)",
-  "function balanceOf(address owner) view returns (uint256)",
-  "function ownerOf(uint256 agentId) view returns (address)",
-  "event Registered(uint256 indexed agentId, string agentURI, address indexed owner)",
-]);
-
-export const REGISTERED_EVENT = parseAbiItem(
-  "event Registered(uint256 indexed agentId, string agentURI, address indexed owner)",
-);
+export { IDENTITY_ABI, REGISTERED_EVENT };
 
 /**
  * The agent's registration file (ERC-8004 `registration-v1`), inlined as a base64 data URI so registering needs no
