@@ -115,6 +115,11 @@ export interface RefillOptions {
   liquidity: bigint;
   widthFactor: number;
   salt: Hex;
+  /** Most refills per process; beyond this the step fails so the follower pauses. Default 3. */
+  maxCount?: number;
+  /** Least time between refills. Default 10 minutes. */
+  cooldownMs?: number;
+  now?: () => number;
 }
 
 /** Reads one of our v4 pools and swaps it toward a target price with the replayer wallet. */
@@ -127,6 +132,8 @@ export class PoolDriver {
   private readonly deadband: number;
   private readonly refill: RefillOptions | undefined;
   private approved = false;
+  private refills = 0;
+  private lastRefillMs = Number.NEGATIVE_INFINITY;
 
   constructor(options: PoolDriverOptions) {
     this.pool = options.pool;
@@ -266,6 +273,15 @@ export class PoolDriver {
     if (!this.refill) return undefined;
     const { liquidity } = await this.read();
     if (liquidity * 2n >= this.refill.liquidity) return undefined;
+    // Someone removing the position on repeat would otherwise pull the wallet's tokens out one refill at a time.
+    const maxCount = this.refill.maxCount ?? 3;
+    if (this.refills >= maxCount) {
+      throw new Error(`background liquidity refill limit reached (${maxCount} since start); check who removes it`);
+    }
+    const nowMs = (this.refill.now ?? Date.now)();
+    if (nowMs - this.lastRefillMs < (this.refill.cooldownMs ?? 10 * 60_000)) return undefined;
+    this.refills += 1;
+    this.lastRefillMs = nowMs;
     await this.approveOnce();
     const { txHash } = await this.addBackgroundLiquidity(
       this.refill.liquidity,

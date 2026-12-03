@@ -649,6 +649,7 @@ test("PoolDriver.refillIfThin adds the configured amount only under half of it",
   const sent: unknown[] = [];
   const liquidityWord = (value: bigint) => `0x${value.toString(16).padStart(64, "0")}` as Hex;
   let poolLiquidity = 600n;
+  let nowMs = 0;
   const slot0 = `0x${(2n ** 96n).toString(16).padStart(64, "0")}` as Hex; // price 1, tick 0
   const publicClient = {
     readContract: async ({ functionName, args }: { functionName: string; args: unknown[] }) => {
@@ -692,7 +693,14 @@ test("PoolDriver.refillIfThin adds the configured amount only under half of it",
     walletClient: walletClient as any,
     maxInput: { currency0: 1n, currency1: 1n },
     deadband: 0,
-    refill: { liquidity: 1000n, widthFactor: 4, salt: BACKGROUND_SALT },
+    refill: {
+      liquidity: 1000n,
+      widthFactor: 4,
+      salt: BACKGROUND_SALT,
+      maxCount: 2,
+      cooldownMs: 1000,
+      now: () => nowMs,
+    },
   });
   assert.equal(await driver.refillIfThin(), undefined, "600 is not under half of 1000");
   poolLiquidity = 400n;
@@ -703,6 +711,14 @@ test("PoolDriver.refillIfThin adds the configured amount only under half of it",
   assert.equal(call.functionName, "modifyLiquidity");
   assert.equal(call.args[1].liquidityDelta, 1000n);
   assert.equal(call.args[1].salt, BACKGROUND_SALT);
+  // Removed again at once: the cooldown holds the next refill back, then the count limit stops them.
+  nowMs = 500;
+  assert.equal(await driver.refillIfThin(), undefined, "within the cooldown");
+  nowMs = 1500;
+  assert.ok(await driver.refillIfThin(), "second refill after the cooldown");
+  nowMs = 3000;
+  await assert.rejects(driver.refillIfThin(), /refill limit reached \(2 since start\)/);
+  assert.equal(sent.length, 2);
 });
 
 test("settings: background liquidity for refill is parsed exactly", () => {

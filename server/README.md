@@ -51,4 +51,5 @@ by the replayer wallet, and anyone who calls the router with the same key, ticks
 acceptable here: it is test tokens and the vaults' own positions are unaffected. With
 `*_REPLAY_BACKGROUND_LIQUIDITY` set, the replayer checks the pool's in-range liquidity before every step and adds that
 amount again around the current price when it falls under half, so removed (or out-of-range) background liquidity comes
-back within one step. A product would hold it through PositionManager or its own contract.
+back within one step. Refills are at least 10 minutes apart and at most 3 per run; past that the replayer pauses with
+the reason, so someone removing the position on repeat cannot pull the wallet's tokens out one refill at a time. A product would hold it through PositionManager or its own contract.
