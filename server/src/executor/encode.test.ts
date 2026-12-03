@@ -13,6 +13,7 @@ import {
   halfWindowTicks,
   judgeMove,
   minAmountOut,
+  protectionMismatch,
   SIGNATURE_WINDOW,
   shiftSqrtPrice,
 } from "./encode.ts";
@@ -103,6 +104,37 @@ test("the move request round-trips through the vault's rebalance calldata and ma
   const intent = { chain: "unichain-sepolia" as const, vault: VAULT, from: vault.agent, to, swap };
   assert.equal(moveCallMismatch({ intent, to: VAULT, data, value: "0" }, intent), null);
   assert.throws(() => buildMoveRequest(vault, to, { ...swap, amountIn: "-1" }, AGENT_WINDOW));
+});
+
+test("protectionMismatch passes a move built by the rule and refuses looser protection", () => {
+  const vault = snapshot();
+  const to = { tickLower: 0, tickUpper: 200 };
+  const m = buildMoveRequest(vault, to, { zeroForOne: true, amountIn: 4n * 10n ** 18n }, AGENT_WINDOW);
+  assert.equal(protectionMismatch(vault, m, AGENT_WINDOW), null);
+  // Built when the price was 80 ticks lower: still a 200-tick window with its own minAmountOut.
+  const earlier = snapshot({ pool: { ...vault.pool, sqrtPriceX96: shiftSqrtPrice(ONE, -80) } });
+  const old = buildMoveRequest(earlier, to, { zeroForOne: false, amountIn: 4n * 10n ** 18n }, AGENT_WINDOW);
+  assert.equal(protectionMismatch(vault, old, AGENT_WINDOW), null);
+  // No floor on the swap's output.
+  assert.match(
+    protectionMismatch(vault, { ...m, swap: { ...m.swap, minAmountOut: 0n } }, AGENT_WINDOW) ?? "",
+    /^accepts 0 out of the swap, less than the \d+ its price window allows$/,
+  );
+  // A window open to the pool's bounds, or wider than twice the half window.
+  const open = {
+    ...m,
+    minSqrtPriceX96: MIN_SQRT_PRICE,
+    maxSqrtPriceX96: MAX_SQRT_PRICE,
+    swap: { ...m.swap, minAmountOut: 0n },
+  };
+  assert.equal(protectionMismatch(vault, open, AGENT_WINDOW), "has a price window wider than 200 ticks");
+  const wide = { ...m, minSqrtPriceX96: shiftSqrtPrice(ONE, -150), maxSqrtPriceX96: shiftSqrtPrice(ONE, 150) };
+  assert.equal(protectionMismatch(vault, wide, AGENT_WINDOW), "has a price window wider than 200 ticks");
+  // The signature window is wider, so the same bytes pass under it.
+  assert.equal(
+    protectionMismatch(vault, { ...wide, swap: { ...wide.swap, minAmountOut: m.swap.amountIn } }, SIGNATURE_WINDOW),
+    null,
+  );
 });
 
 test("judgeMove is the vault's check on state read from the contract", () => {

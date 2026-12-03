@@ -1,5 +1,5 @@
 import { loadConfig } from "./config.ts";
-import { loadExecutorSettings } from "./executor/config.ts";
+import { loadExecutorSettingsOrOff } from "./executor/config.ts";
 import { Executor } from "./executor/executor.ts";
 import { createHttpServer } from "./http.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
@@ -10,7 +10,7 @@ replayer.start();
 for (const status of replayer.status()) {
   if (status.state === "off") console.log(`[replayer:${status.chain}] off: ${status.reason}`);
 }
-const executorSettings = loadExecutorSettings();
+const executorSettings = loadExecutorSettingsOrOff();
 const executor =
   executorSettings.state === "on"
     ? new Executor({ wallets: executorSettings.wallets, chains: executorSettings.chains })

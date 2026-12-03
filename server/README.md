@@ -163,7 +163,9 @@ with the dollar token as currency0 compares 1 / pool price with the reference. U
 ## Executor and agent wallets (`src/executor/`)
 
 The only part of the server that holds keys and sends vault transactions. It is off unless `AGENT_WALLET_MNEMONIC` is
-set, and a chain is off unless its `*_VAULT_FACTORY` is set (names in `.env.example`).
+set, and a chain is off unless its `*_VAULT_FACTORY` is set (names in `.env.example`). A malformed value turns off what
+it belongs to, with the reason in the log, and the rest of the server runs: an address that is not one, its chain; a
+mnemonic that is not one, the executor.
 
 ```sh
 pnpm --filter @familiar/server test:anvil     # the executor against the real contracts on anvil (needs anvil, forge)
@@ -179,7 +181,9 @@ leave no search to run through the server's routes either; two owners share one 
 users² / 2⁶³ (one in ten million at a million users). The wallet is:
 
 - the vault's `agent` (in-limit moves) and the sender of owner-signed moves (`rebalanceWithSignature`);
-- the agent's ERC-8004 identity: it calls `register(agentURI)` on each chain's Identity registry itself;
+- the agent's ERC-8004 identity: it calls `register(agentURI)` on each chain's Identity registry itself. A registration
+  whose receipt was not seen is waited on, not sent again; an identity registered before is found from the registry's
+  `Registered` log (back about 50,000 blocks, window by window, on an RPC that caps log ranges);
 - gas only. The owner sends it gas from MetaMask when creating the vault (the web shows its address and balance from
   `GET /agents/:owner`); the server has no funding key.
 
@@ -194,13 +198,18 @@ a vault could otherwise make another owner's agent wallet pay gas) and that its 
 reads the vault at the newest block, runs the limit check itself (`limits.ts`, an integer port of `FamiliarLimits`:
 tier from the contract, share = swap value ÷ vault value at the pool price, swap rounded up and vault down) and asks
 the vault (`previewRebalance`) at the same block; both must pass and agree. It then simulates, checks the wallet can pay
-the gas, checks the reference deadline once more and sends. Any doubt refuses, and a refusal means nothing was sent.
+the gas, checks the reference deadline once more and sends. The bytes' own protection is checked too, whoever encoded
+them: a price window at most twice the agent's half window and a `minAmountOut` no lower than that window gives. Any
+doubt refuses, and a refusal means nothing was sent.
 A move over the limits is refused with the vault's reason and the council takes it to the owner's signature. Each
 meeting is handed over at most once, and one move per vault is on its way at a time: until it lands, another move for
 that vault (an agent move, a second answer to a signature request, an approval of another request) is refused instead
-of sent to revert. A failed send counts as not sent only when the node answered with an error and still does not show
-the transaction a few seconds later; a lost answer (timeout, dropped connection, gateway error) counts as sent (a second
-move is worse).
+of sent to revert. A move stays on its way through RPC errors while its receipt is awaited; only a receipt, or the
+node not knowing the transaction after a whole receipt wait (5 minutes), ends it, and in the second case the wallet's
+next transaction takes its nonce, so the two cannot both land. A failed send counts as not sent only when the node
+answered with an error, still does not show the transaction 15 seconds later, and the wallet's nonce has not moved; a
+lost answer (timeout, dropped connection, gateway error) counts as sent (a second move is worse). When a move
+confirms, the vault's pending signature requests it moved past show `superseded`.
 
 **A move over the limits** (route `signature`): the executor builds the exact `MoveRequest` (a wider price window than
 the agent's: ±min(width, 200) ticks) with the vault's current nonce and a 15-minute deadline (from the later of server

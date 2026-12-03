@@ -4,7 +4,7 @@ import { after, before, test } from "node:test";
 import type { ChainKey, Hex } from "@familiar/shared";
 import { english, generateMnemonic } from "viem/accounts";
 import { createHttpServer } from "../http.ts";
-import { loadExecutorSettings } from "./config.ts";
+import { loadExecutorSettings, loadExecutorSettingsOrOff } from "./config.ts";
 import type { AgentStatus, SignatureRequestRecord } from "./executor.ts";
 import type { AgentIdentity } from "./identity.ts";
 import type { ExecutorView } from "./routes.ts";
@@ -147,9 +147,32 @@ test("settings: off without the mnemonic or any factory; a chain without a facto
   assert.equal(one.chains["hedera-testnet"]?.identityRegistry, "0x8004A818BFB912233c491871b3d84c89A494BD9e");
   assert.equal(one.chains["unichain-sepolia"], undefined);
   assert.deepEqual(one.off, [{ chain: "unichain-sepolia", reason: "UNICHAIN_VAULT_FACTORY is not set" }]);
-  assert.throws(
-    () => loadExecutorSettings({ AGENT_WALLET_MNEMONIC: mnemonic, UNICHAIN_VAULT_FACTORY: "0x12" }),
-    /UNICHAIN_VAULT_FACTORY is not an address/,
-  );
+  // A typo leaves that chain out, not the server.
+  const typo = loadExecutorSettings({
+    AGENT_WALLET_MNEMONIC: mnemonic,
+    UNICHAIN_VAULT_FACTORY: "0x12",
+    HEDERA_VAULT_FACTORY: VAULT,
+    HEDERA_ERC8004_IDENTITY: `${VAULT}x`,
+  });
+  assert.deepEqual(typo, {
+    state: "off",
+    reason:
+      "unichain-sepolia: UNICHAIN_VAULT_FACTORY is not an address; hedera-testnet: HEDERA_ERC8004_IDENTITY is not an address",
+  });
+  const half = loadExecutorSettingsOrOff({
+    AGENT_WALLET_MNEMONIC: mnemonic,
+    UNICHAIN_VAULT_FACTORY: "0x12",
+    HEDERA_VAULT_FACTORY: VAULT,
+  });
+  assert.equal(half.state, "on");
+  if (half.state === "on") {
+    assert.deepEqual(Object.keys(half.chains), ["hedera-testnet"]);
+    assert.deepEqual(half.off, [{ chain: "unichain-sepolia", reason: "UNICHAIN_VAULT_FACTORY is not an address" }]);
+  }
+  // A bad mnemonic turns the executor off with a reason that does not repeat it.
   assert.throws(() => loadExecutorSettings({ AGENT_WALLET_MNEMONIC: "not a mnemonic" }), /not a BIP-39/);
+  const bad = loadExecutorSettingsOrOff({ AGENT_WALLET_MNEMONIC: "not a mnemonic", HEDERA_VAULT_FACTORY: VAULT });
+  assert.equal(bad.state, "off");
+  assert.match(bad.state === "off" ? bad.reason : "", /^AGENT_WALLET_MNEMONIC is not a BIP-39/);
+  assert.doesNotMatch(JSON.stringify(bad), /not a mnemonic/);
 });

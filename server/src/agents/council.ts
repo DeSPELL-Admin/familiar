@@ -603,7 +603,13 @@ export class Council {
             reason: `Checked again by the executor right before sending: ${overLimit}`,
             facts: [],
           };
-          gates.push(limit);
+          // It takes the place of the limit checks that passed for this candidate on the earlier read (range and share),
+          // so no gate in the record still says the move is within the limits.
+          const stale = (g: Gate) => g.id === "limits" && g.candidate === choice && g.passed;
+          const at = gates.findIndex(stale);
+          const kept = gates.filter((g) => !stale(g));
+          kept.splice(at >= 0 ? at : kept.length, 0, limit);
+          gates.splice(0, gates.length, ...kept);
           signatureGates.push(limit);
           decision.route = "signature";
           decision.blocks = [...decision.blocks, limit];

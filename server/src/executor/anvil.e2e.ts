@@ -34,6 +34,7 @@ import {
   parseEther,
   parseEventLogs,
   RpcRequestError,
+  TimeoutError,
   type Transport,
   zeroAddress,
 } from "viem";
@@ -44,7 +45,7 @@ import { chainSimulator } from "../agents/simulate.ts";
 import { createHttpServer } from "../http.ts";
 import { AGENT_WINDOW, buildMoveRequest, judgeMove } from "./encode.ts";
 import { type AgentStatus, Executor, type SignatureRequestRecord } from "./executor.ts";
-import { IDENTITY_ABI } from "./identity.ts";
+import { type AgentIdentity, IDENTITY_ABI } from "./identity.ts";
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
 import { AgentWallets } from "./wallets.ts";
 
@@ -92,6 +93,15 @@ let http_: Server;
 let api = "";
 
 const ownerWallet = () => createWalletClient({ account: owner, chain: anvilChain, transport: http(RPC) });
+
+/** A fresh ERC-8004 Identity registry (the contracts' mock), deployed by the owner. */
+async function deployRegistry(): Promise<Hex> {
+  const artifact = JSON.parse(
+    readFileSync(`${CONTRACTS}out/IdentityRegistryMock.sol/IdentityRegistryMock.json`, "utf8"),
+  ) as { bytecode: { object: Hex } };
+  const deploy = await ownerWallet().sendTransaction({ data: artifact.bytecode.object } as never);
+  return (await client.waitForTransactionReceipt({ hash: deploy })).contractAddress as Hex;
+}
 const link = () => ({ [CHAIN]: { chain: anvilChain, transport: http(RPC), factory, identityRegistry: registry } });
 const rpc = (method: string, params: unknown[]) => client.request({ method, params } as never) as Promise<unknown>;
 const errorName = (hex: Hex) => decodeErrorResult({ abi: FAMILIAR_ERRORS, data: hex }).errorName;
@@ -153,11 +163,7 @@ before(async () => {
   await ownerWallet().sendTransaction({ to: agent, value: parseEther("1") } as never);
   await ownerSends("setTier", [1]);
 
-  const artifact = JSON.parse(
-    readFileSync(`${CONTRACTS}out/IdentityRegistryMock.sol/IdentityRegistryMock.json`, "utf8"),
-  ) as { bytecode: { object: Hex } };
-  const deploy = await ownerWallet().sendTransaction({ data: artifact.bytecode.object } as never);
-  registry = (await client.waitForTransactionReceipt({ hash: deploy })).contractAddress as Hex;
+  registry = await deployRegistry();
 
   executor = new Executor({ wallets, chains: link(), log: (line) => say(`[executor] ${line}`) });
   http_ = createHttpServer({ executor });
@@ -495,9 +501,10 @@ test("answers at the same moment send one move: the same signature twice, or app
       .map((x) => x.body.error)
       .join(" / ")}`,
   );
-  // The vault has moved on: the other approval no longer holds, and nothing more is sent.
-  await assert.rejects(executor.submitSignature(other.requestId, other.signature), /no longer holds/);
+  // The vault has moved on: once the move confirmed, the other approval shows superseded, and nothing more is sent.
   assert.equal(executor.signatureRequest(other.requestId)?.status, "superseded");
+  assert.match(executor.signatureRequest(other.requestId)?.detail ?? "", /no longer holds/);
+  await assert.rejects(executor.submitSignature(other.requestId, other.signature), /the request is superseded/);
   assert.equal(await agentNonce(), nonce + 1);
 });
 
@@ -640,14 +647,32 @@ test("a vault another factory made is never acted for, even when it names the ow
   say(`refused (not our factory's vault): ${result.status === "refused" ? result.detail : ""}`);
 });
 
-test("a send whose answer is lost counts as sent; only a node's refusal of a hash it never shows counts as not sent", async () => {
-  // The RPC as the executor sees it, with eth_sendRawTransaction failing on cue.
-  const fault = {
-    send: "none" as "none" | "refused" | "refused-but-taken" | "answer-lost",
-    hideLookups: 0,
-    lookups: 0,
-  };
-  const shaky: Transport = (options) => {
+/** What the RPC as the executor sees it gets wrong, set per scene. */
+interface Fault {
+  /** The next eth_sendRawTransaction: refused, taken but answered with an error, taken with the answer lost, or lost. */
+  send: "none" | "refused" | "refused-but-taken" | "answer-lost" | "lost";
+  /** eth_getTransactionByHash answers "not found" this many more times (a relay's lag). */
+  hideLookups: number;
+  lookups: number;
+  /** eth_getTransactionReceipt fails with HTTP 429 this many more times. */
+  receiptErrors: number;
+  /** eth_getLogs refuses a range of more blocks than this (the Hedera relay caps it). */
+  logRange: bigint | null;
+  logQueries: number;
+}
+
+const calm = (): Fault => ({
+  send: "none",
+  hideLookups: 0,
+  lookups: 0,
+  receiptErrors: 0,
+  logRange: null,
+  logQueries: 0,
+});
+
+/** The anvil RPC with `fault`'s failures, and without viem's retries (they would hide them). */
+function shaky(fault: Fault): Transport {
+  return (options) => {
     const inner = http(RPC)(options);
     return {
       ...inner,
@@ -656,16 +681,32 @@ test("a send whose answer is lost counts as sent; only a node's refusal of a has
           new RpcRequestError({ body: {}, error: { code, message }, url: RPC, status: 200 });
         if (args.method === "eth_getTransactionByHash") {
           fault.lookups++;
-          // The relay's lag: the transaction shows only after a few lookups.
           if (fault.hideLookups > 0) {
             fault.hideLookups--;
             return null;
+          }
+        }
+        if (args.method === "eth_getTransactionReceipt" && fault.receiptErrors > 0) {
+          fault.receiptErrors--;
+          throw new HttpRequestError({ url: RPC, status: 429, details: "Too Many Requests" });
+        }
+        if (args.method === "eth_getLogs" && fault.logRange !== null) {
+          fault.logQueries++;
+          const [filter] = args.params as [{ fromBlock?: Hex; toBlock?: Hex }];
+          const from = BigInt(filter.fromBlock ?? "0x0");
+          const to = filter.toBlock?.startsWith("0x")
+            ? BigInt(filter.toBlock)
+            : await client.getBlockNumber({ cacheTime: 0 });
+          if (to - from + 1n > fault.logRange) {
+            throw new InvalidInputRpcError(answer(-32000, `exceeded max block range of ${fault.logRange}`));
           }
         }
         if (args.method === "eth_sendRawTransaction" && fault.send !== "none") {
           const mode = fault.send;
           fault.send = "none";
           if (mode === "refused") throw new InvalidInputRpcError(answer(-32000, "nonce too low"));
+          // Lost on the way: the node never gets it, and no answer comes back.
+          if (mode === "lost") throw new TimeoutError({ body: {}, url: RPC });
           await inner.request(args as never, more as never);
           if (mode === "refused-but-taken") throw new InternalRpcError(answer(-32603, "request timed out"));
           throw new HttpRequestError({ url: RPC, status: 502, details: "Bad Gateway" });
@@ -674,18 +715,26 @@ test("a send whose answer is lost counts as sent; only a node's refusal of a has
       },
     } as ReturnType<Transport>;
   };
+}
+
+/** A move from the vault as it is now, `shift` ticks over, selling the token it holds more of. */
+async function nextMove(shift = 20): Promise<MoveIntent> {
+  const v = await read();
+  const price = Number(v.pool.sqrtPriceX96) ** 2 / 2 ** 192;
+  return moveIntent(v, shift, 300n, Number(v.holdings.amount0) * price >= Number(v.holdings.amount1));
+}
+
+test("a send whose answer is lost counts as sent; only a node's refusal of a hash it never shows counts as not sent", async () => {
+  const fault = calm();
   const ex = new Executor({
     wallets,
-    chains: { [CHAIN]: { chain: anvilChain, transport: shaky, factory, identityRegistry: registry } },
+    chains: { [CHAIN]: { chain: anvilChain, transport: shaky(fault), factory, identityRegistry: registry } },
     sendLookupDelaysMs: [20, 40],
     log: (line) => say(`[executor] ${line}`),
   });
   const attempt = async () => {
     await passCooldown();
-    const v = await read();
-    // Sell the token the vault holds more of, so each move in a row can swap.
-    const price = Number(v.pool.sqrtPriceX96) ** 2 / 2 ** 192;
-    const intent = moveIntent(v, 20, 300n, Number(v.holdings.amount0) * price >= Number(v.holdings.amount1));
+    const intent = await nextMove();
     return ex.execute(decisionFor(intent), await simulator().prepare(intent), { notAfter: null });
   };
 
@@ -720,4 +769,118 @@ test("a send whose answer is lost counts as sent; only a node's refusal of a has
   assert.equal((await client.waitForTransactionReceipt({ hash: lostHash })).status, "success");
   assert.equal(await agentNonce(), nonce + 1);
   say(`send whose answer was lost (502): accepted, ${lostHash}`);
+});
+
+/** An executor on the shaky RPC that polls every half second (a 200 ms block time). */
+function shakyExecutor(fault: Fault, options: { registry?: Hex; receiptTimeoutMs: number }): Executor {
+  const chain = { ...anvilChain, blockTime: 200 };
+  return new Executor({
+    wallets,
+    chains: { [CHAIN]: { chain, transport: shaky(fault), factory, identityRegistry: options.registry ?? registry } },
+    receiptTimeoutMs: options.receiptTimeoutMs,
+    receiptRetryMs: 50,
+    log: (line) => say(`[executor] ${line}`),
+  });
+}
+
+test("a sent move holds its vault until the chain answers: through RPC errors until it lands, or until the node shows it never arrived", async () => {
+  const fault = calm();
+  const ex = shakyExecutor(fault, { receiptTimeoutMs: 3_000 });
+  const ready = async (shift: number) => {
+    const intent = await nextMove(shift);
+    return { intent, move: await simulator().prepare(intent) };
+  };
+  const go = (r: Awaited<ReturnType<typeof ready>>) => ex.execute(decisionFor(r.intent), r.move, { notAfter: null });
+  const hashOf = (result: Awaited<ReturnType<typeof go>>) => (result.status === "accepted" && result.txHash) || "none";
+  const recordOf = (hash: string) => ex.executions().find((r) => r.txHash === hash);
+
+  // The move waits in the pool (no block until mined by hand) while the RPC answers every receipt query with 429.
+  await passCooldown();
+  let nonce = await agentNonce();
+  const first = await ready(20);
+  const second = await ready(-20);
+  await rpc("evm_setAutomine", [false]);
+  let sent: Awaited<ReturnType<typeof go>>;
+  let held: Awaited<ReturnType<typeof go>>;
+  try {
+    fault.receiptErrors = Number.POSITIVE_INFINITY;
+    sent = await go(first);
+    assert.equal(sent.status, "accepted", JSON.stringify(sent));
+    const hash = hashOf(sent);
+    await until("the receipt query failed", () => /^no receipt yet: /.test(recordOf(hash)?.detail ?? ""));
+    held = await go(second);
+  } finally {
+    fault.receiptErrors = 0;
+    await rpc("evm_mine", []);
+    await rpc("evm_setAutomine", [true]);
+  }
+  assert.equal(held.status === "refused" && held.reason, "other");
+  assert.match(held.status === "refused" ? held.detail : "", /another move for this vault is on its way/);
+  await until("the first move is confirmed", () => recordOf(hashOf(sent))?.status === "confirmed");
+  assert.equal(await agentNonce(), nonce + 1, "one move left the agent wallet");
+  say(`receipt queries failing (429): the vault waited for ${hashOf(sent)}; a second move was refused meanwhile`);
+
+  // A send lost on the way (no answer, and the node never got it) counts as sent until the receipt wait ends and the
+  // node does not know the hash; then the vault is free again.
+  await passCooldown();
+  nonce = await agentNonce();
+  fault.send = "lost";
+  const lost = await go(await ready(20));
+  assert.equal(lost.status, "accepted", JSON.stringify(lost));
+  const blocked = await go(await ready(-20));
+  assert.match(blocked.status === "refused" ? blocked.detail : "", /another move for this vault is on its way/);
+  await until("the lost move is given up", () => recordOf(hashOf(lost))?.status === "refused");
+  assert.equal(recordOf(hashOf(lost))?.detail, "the transaction never reached the chain, so nothing was sent");
+  const next = await go(await ready(-20));
+  assert.equal(next.status, "accepted", JSON.stringify(next));
+  await until("the next move is confirmed", () => recordOf(hashOf(next))?.status === "confirmed");
+  assert.equal(await agentNonce(), nonce + 1, "only the next move took a nonce");
+  say(`send lost on the way: ${hashOf(lost)} given up after the receipt wait; the next move ${hashOf(next)} went`);
+});
+
+test("a registration whose receipt was not seen is waited on, not sent again; its agent id is found under a log range cap", async () => {
+  const fault = calm();
+  const fresh = await deployRegistry();
+  const ex = shakyExecutor(fault, { registry: fresh, receiptTimeoutMs: 5_000 });
+  const nonce = await agentNonce();
+  await rpc("evm_setAutomine", [false]);
+  let identity: AgentIdentity;
+  try {
+    fault.receiptErrors = Number.POSITIVE_INFINITY;
+    await assert.rejects(ex.registerIdentity(CHAIN, owner.address), /HTTP request failed/);
+    fault.receiptErrors = 0;
+    // Asked again while the first is still in the pool: the registry shows no identity yet, so only the hash kept from
+    // the first call stops a second registration.
+    const again = ex.registerIdentity(CHAIN, owner.address);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rpc("evm_mine", []);
+    identity = await again;
+  } finally {
+    fault.receiptErrors = 0;
+    await rpc("evm_setAutomine", [true]);
+  }
+  assert.ok(identity.txHash);
+  assert.equal(identity.agentId, "0");
+  assert.equal(await agentNonce(), nonce + 1, "registered once");
+  const held = await client.readContract({
+    address: fresh,
+    abi: IDENTITY_ABI,
+    functionName: "balanceOf",
+    args: [agent],
+  });
+  assert.equal(held, 1n);
+  say(`registration with its receipt unseen: the second call waited on ${identity.txHash}; one identity`);
+
+  // An RPC that caps a log query at 1,000 blocks (as the Hedera relay does), the registration 2,500 blocks back, and a
+  // new executor with nothing cached: the whole history is refused, and the newest windows are searched.
+  await rpc("anvil_mine", ["0x9c4"]);
+  const capped = calm();
+  capped.logRange = 1_000n;
+  const later = shakyExecutor(capped, { registry: fresh, receiptTimeoutMs: 5_000 });
+  const found = await later.registerIdentity(CHAIN, owner.address);
+  assert.equal(found.agentId, "0");
+  assert.equal(found.txHash, null);
+  assert.equal(capped.logQueries, 4, "the whole history (refused), then three 1,000-block windows back");
+  assert.equal(await agentNonce(), nonce + 1);
+  say(`log range capped at 1,000 blocks: agent id ${found.agentId} found in the third window back`);
 });

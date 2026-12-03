@@ -340,6 +340,9 @@ test("a move the executor finds over the limits right before sending goes to the
   const gate = record.decision.blocks.find((g) => g.reason.startsWith("Checked again by the executor"));
   assert.equal(gate?.id, "limits");
   assert.match(gate?.reason ?? "", /this swap is 12\.00%/);
+  // Nyx's gates hold one limit check for the chosen move: the executor's, in place of the ones that passed before.
+  const limits = record.nyx.gates.filter((g) => g.id === "limits" && g.candidate === gate?.candidate);
+  assert.deepEqual(limits, [gate]);
   const draft = s.world.signatures[0];
   assert.ok(draft?.reasons.includes(gate?.reason ?? ""), "the card says why");
   // The owner is asked to sign the swap the council priced and simulated, not a new one.

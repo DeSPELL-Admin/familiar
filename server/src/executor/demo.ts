@@ -52,7 +52,9 @@ const chain = chainArg as ChainKey;
 
 const settings = loadExecutorSettings();
 if (settings.state === "off") fail(`the executor is off: ${settings.reason}`);
-if (!settings.chains[chain]) fail(`the executor is off on ${chain}`);
+if (!settings.chains[chain]) {
+  fail(`the executor is off on ${chain}: ${settings.off.find((o) => o.chain === chain)?.reason ?? "unknown chain"}`);
+}
 const executor = new Executor({ wallets: settings.wallets, chains: settings.chains });
 const client = executor.client(chain);
 

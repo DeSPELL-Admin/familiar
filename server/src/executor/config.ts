@@ -49,14 +49,25 @@ function address(env: NodeJS.ProcessEnv, name: string): Hex | null {
   return getAddress(raw);
 }
 
-/** Reads the executor's settings. Throws on a malformed value (a bad mnemonic, an address that is not one). */
+/**
+ * Reads the executor's settings. A chain with an address that is not one is left out with the reason; a mnemonic that
+ * is not one throws (see `loadExecutorSettingsOrOff`).
+ */
 export function loadExecutorSettings(env: NodeJS.ProcessEnv = process.env): ExecutorSettings {
   const wallets = agentWalletsFromEnv(env);
   if (!wallets) return { state: "off", reason: "AGENT_WALLET_MNEMONIC is not set" };
   const chains: Partial<Record<ChainKey, ExecutorChain>> = {};
   const off: { chain: ChainKey; reason: string }[] = [];
   for (const [key, spec] of Object.entries(CHAIN_ENV) as [ChainKey, (typeof CHAIN_ENV)[ChainKey]][]) {
-    const factory = address(env, spec.factory);
+    let factory: Hex | null;
+    let identity: Hex | null;
+    try {
+      factory = address(env, spec.factory);
+      identity = address(env, spec.identity);
+    } catch (error) {
+      off.push({ chain: key, reason: (error as Error).message });
+      continue;
+    }
     if (!factory) {
       off.push({ chain: key, reason: `${spec.factory} is not set` });
       continue;
@@ -66,11 +77,20 @@ export function loadExecutorSettings(env: NodeJS.ProcessEnv = process.env): Exec
       chain: spec.chain,
       transport: http(rpc),
       factory,
-      identityRegistry: address(env, spec.identity) ?? spec.defaultIdentity,
+      identityRegistry: identity ?? spec.defaultIdentity,
     };
   }
   if (Object.keys(chains).length === 0) {
     return { state: "off", reason: off.map((o) => `${o.chain}: ${o.reason}`).join("; ") };
   }
   return { state: "on", wallets, chains, off };
+}
+
+/** Like loadExecutorSettings, but a bad mnemonic turns the executor off with the reason instead of stopping the server. */
+export function loadExecutorSettingsOrOff(env: NodeJS.ProcessEnv = process.env): ExecutorSettings {
+  try {
+    return loadExecutorSettings(env);
+  } catch (error) {
+    return { state: "off", reason: (error as Error).message };
+  }
 }

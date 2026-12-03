@@ -97,6 +97,30 @@ export function buildMoveRequest(
   };
 }
 
+/**
+ * Why a move's own slippage protection is looser than `rule` allows, or null when it is not: its price window may span
+ * at most twice the rule's half window (it was centred on the pool price when built, which may have moved since), and
+ * `minAmountOut` may not be below what `minAmountOut()` gives for that window. The executor checks the bytes it is
+ * handed with this, whoever encoded them.
+ */
+export function protectionMismatch(
+  vault: Pick<VaultSnapshot, "range" | "pool">,
+  m: MoveRequest,
+  rule: WindowRule,
+): string | null {
+  const width = vault.range.tickUpper - vault.range.tickLower;
+  const half = halfWindowTicks(width, vault.pool.tickSpacing, rule);
+  // A window open to the pool's price bounds fails here too. One tick of room for the rounding in shiftSqrtPrice.
+  if (m.maxSqrtPriceX96 > shiftSqrtPrice(m.minSqrtPriceX96, 2 * half + 1)) {
+    return `has a price window wider than ${2 * half} ticks`;
+  }
+  const least = minAmountOut(m.swap, m, vault.pool.fee, rule.slippageBps);
+  if (m.swap.minAmountOut < least) {
+    return `accepts ${m.swap.minAmountOut} out of the swap, less than the ${least} its price window allows`;
+  }
+  return null;
+}
+
 export function encodeRebalance(m: MoveRequest): Hex {
   return encodeFunctionData({ abi: VAULT_MOVE_ABI, functionName: "rebalance", args: [m] });
 }

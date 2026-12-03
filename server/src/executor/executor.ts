@@ -48,8 +48,10 @@ import {
   RpcRequestError,
   recoverTypedDataAddress,
   TransactionNotFoundError,
+  type TransactionReceipt,
   type Transport,
   UnknownRpcError,
+  WaitForTransactionReceiptTimeoutError,
 } from "viem";
 import type { LocalAccount } from "viem/accounts";
 import type { HandoffResult, HandoffTerms, MoveIntent, PreparedMove } from "../agents/ports.ts";
@@ -63,6 +65,7 @@ import {
   encodeRebalance,
   judgeMove,
   type MoveRequest,
+  protectionMismatch,
   SIGNATURE_WINDOW,
   type WindowRule,
 } from "./encode.ts";
@@ -91,9 +94,13 @@ export interface ExecutorOptions {
   /**
    * When the RPC answers a send with an error, how long to wait (ms) before each further lookup of the transaction
    * before counting it as not sent. A relay that submits and then errs (or an RPC behind a load balancer) may only show
-   * the transaction seconds later. Default [1000, 2000, 4000].
+   * the transaction seconds later. Default [1000, 2000, 4000, 8000].
    */
   sendLookupDelaysMs?: number[];
+  /** How long one wait for a sent transaction's receipt lasts (default 5 minutes). */
+  receiptTimeoutMs?: number;
+  /** Pause before waiting again after an RPC error in that wait (default 5 s). */
+  receiptRetryMs?: number;
   log?: (line: string) => void;
 }
 
@@ -198,6 +205,9 @@ export function txUrl(chain: ChainKey, hash: Hex): string {
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const sameRange = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
+/** Log search when an RPC refuses the whole history: windows of this many blocks, at most this many windows. */
+const AGENT_ID_WINDOW = 1_000n;
+const AGENT_ID_WINDOWS = 50;
 /** Gas limit headroom over the estimate. Hedera charges at least 80% of the limit, so it stays small. */
 const GAS_HEADROOM = (gas: bigint) => (gas * 12n) / 10n;
 
@@ -211,14 +221,18 @@ export class Executor {
   readonly #agentWindow: WindowRule;
   readonly #signatureWindow: WindowRule;
   readonly #lookupDelays: number[];
+  readonly #receiptTimeout: number;
+  readonly #receiptRetry: number;
   readonly #log: (line: string) => void;
   readonly #executions = new Map<string, { record: ExecutionRecord; done: Promise<HandoffResult> }>();
   readonly #signatures = new Map<string, SignatureRequestRecord>();
   readonly #signatureByMeeting = new Map<string, string>();
   readonly #identities = new Map<string, AgentIdentity>();
   readonly #locks = new Map<string, Promise<void>>();
-  /** The move on its way for each vault (`chain:vault`), until its receipt (or the wait for it) ends. */
+  /** The move on its way for each vault (`chain:vault`), until its receipt, or until the node no longer knows it. */
   readonly #moving = new Map<string, Hex>();
+  /** A registration sent for an agent wallet (`chain:wallet`) whose receipt was not seen yet. */
+  readonly #registering = new Map<string, Hex>();
 
   constructor(options: ExecutorOptions) {
     this.#wallets = options.wallets;
@@ -227,7 +241,9 @@ export class Executor {
     this.#ttl = BigInt(options.signatureTtlSec ?? 15 * 60);
     this.#agentWindow = options.agentWindow ?? AGENT_WINDOW;
     this.#signatureWindow = options.signatureWindow ?? SIGNATURE_WINDOW;
-    this.#lookupDelays = options.sendLookupDelaysMs ?? [1000, 2000, 4000];
+    this.#lookupDelays = options.sendLookupDelaysMs ?? [1000, 2000, 4000, 8000];
+    this.#receiptTimeout = options.receiptTimeoutMs ?? 300_000;
+    this.#receiptRetry = options.receiptRetryMs ?? 5_000;
     this.#log = options.log ?? ((line) => console.log(`[executor] ${line}`));
   }
 
@@ -408,6 +424,8 @@ export class Executor {
       );
     }
     if (!ours.inWindow) throw new Refusal("other", "the pool price is outside the move's price window");
+    const loose = protectionMismatch(vault, m, this.#agentWindow);
+    if (loose) throw new Refusal("other", `the prepared move ${loose}`);
 
     const hash = await this.#sendMove(vault, move.data, () => this.#checkNotAfter(terms));
     record.status = "sent";
@@ -415,7 +433,12 @@ export class Executor {
     record.explorerUrl = txUrl(intent.chain, hash);
     record.sentAt = iso(this.#now());
     this.#log(`sent ${intent.chain}:${decision.meetingId} ${record.explorerUrl} (share ${ours.shareBps} bps)`);
-    void this.#settle(intent.chain, hash, record, this.#moveKey(vault));
+    void this.#settle(intent.chain, hash, record, vault, () => {
+      record.status = "refused";
+      record.refusal = "other";
+      record.detail = "the transaction never reached the chain, so nothing was sent";
+      record.settledAt = iso(this.#now());
+    });
     return { status: "accepted", txHash: hash };
   }
 
@@ -661,7 +684,13 @@ export class Executor {
     record.txHash = hash;
     record.explorerUrl = txUrl(record.chain, hash);
     this.#log(`sent signed move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
-    void this.#settle(record.chain, hash, record, this.#moveKey(vault));
+    void this.#settle(record.chain, hash, record, vault, () => {
+      // Nothing landed and the approval still holds: the owner's signature can be sent again before its deadline.
+      record.status = "pending";
+      record.txHash = null;
+      record.explorerUrl = null;
+      record.detail = "the transaction never reached the chain; the signature can be sent again";
+    });
     return record;
   }
 
@@ -682,6 +711,15 @@ export class Executor {
       const known = this.#identities.get(key);
       if (known) return known;
       const client = this.client(chain);
+      const wait = Math.min(this.#receiptTimeout, 120_000);
+      // A registration sent before whose receipt was not seen (an RPC error, a slow chain): wait for that one instead of
+      // sending a second beside it while the registry does not show the first yet.
+      const pending = this.#registering.get(key);
+      if (pending) {
+        const receipt = await this.#landing(chain, pending, wait);
+        if (receipt) return this.#registered(chain, registry, agent.address, pending, receipt);
+        this.#registering.delete(key);
+      }
       const held = (await client.readContract({
         address: registry,
         abi: IDENTITY_ABI,
@@ -705,21 +743,33 @@ export class Executor {
         args: [agentRegistrationUri(agent.address)],
       });
       const hash = await this.#send(chain, this.#wallets.signer(owner), registry, data);
-      const receipt = await client.waitForTransactionReceipt({ hash });
-      if (receipt.status !== "success") throw new Error(`the registration ${txUrl(chain, hash)} reverted`);
-      const [registered] = parseEventLogs({ abi: [REGISTERED_EVENT], logs: receipt.logs, eventName: "Registered" });
-      if (!registered) throw new Error(`the registration ${txUrl(chain, hash)} emitted no Registered event`);
-      const identity: AgentIdentity = {
-        chain,
-        registry,
-        address: agent.address,
-        agentId: registered.args.agentId.toString(),
-        txHash: hash,
-      };
-      this.#identities.set(key, identity);
-      this.#log(`registered ${agent.address} on ${chain} as agent ${identity.agentId}: ${txUrl(chain, hash)}`);
-      return identity;
+      this.#registering.set(key, hash);
+      const receipt = await this.#landing(chain, hash, wait);
+      if (!receipt) {
+        this.#registering.delete(key);
+        throw new Error(`the registration ${txUrl(chain, hash)} never reached the chain; nothing was registered`);
+      }
+      return this.#registered(chain, registry, agent.address, hash, receipt);
     });
+  }
+
+  /** The identity a registration's receipt shows (cached), or why it shows none. */
+  #registered(chain: ChainKey, registry: Hex, address: Hex, hash: Hex, receipt: TransactionReceipt): AgentIdentity {
+    const key = `${chain}:${address.toLowerCase()}`;
+    this.#registering.delete(key);
+    if (receipt.status !== "success") throw new Error(`the registration ${txUrl(chain, hash)} reverted`);
+    const [registered] = parseEventLogs({ abi: [REGISTERED_EVENT], logs: receipt.logs, eventName: "Registered" });
+    if (!registered) throw new Error(`the registration ${txUrl(chain, hash)} emitted no Registered event`);
+    const identity: AgentIdentity = {
+      chain,
+      registry,
+      address,
+      agentId: registered.args.agentId.toString(),
+      txHash: hash,
+    };
+    this.#identities.set(key, identity);
+    this.#log(`registered ${address} on ${chain} as agent ${identity.agentId}: ${txUrl(chain, hash)}`);
+    return identity;
   }
 
   /**
@@ -747,20 +797,32 @@ export class Executor {
     return false;
   }
 
-  /** The registered identity's agent id from the registry's `Registered` log, or null when the RPC cannot say. */
+  /**
+   * The registered identity's agent id from the registry's `Registered` log, or null when the RPC cannot say. RPCs that
+   * cap a log query's block range (the Hedera relay among them) refuse the whole history; then the newest blocks are
+   * searched window by window, back about a day (registration comes right after the vault is made).
+   */
   async #findAgentId(client: PublicClient, registry: Hex, agent: Hex): Promise<string | null> {
+    const query = { address: registry, event: REGISTERED_EVENT, args: { owner: agent } } as const;
+    const lastId = (logs: { args: { agentId?: bigint | undefined } }[]) =>
+      logs.at(-1)?.args.agentId?.toString() ?? null;
     try {
-      const logs = await client.getLogs({
-        address: registry,
-        event: REGISTERED_EVENT,
-        args: { owner: agent },
-        fromBlock: 0n,
-      });
-      const last = logs.at(-1);
-      return last ? (last.args.agentId?.toString() ?? null) : null;
+      return lastId(await client.getLogs({ ...query, fromBlock: 0n }));
     } catch {
-      return null;
+      // A capped range: search back below.
     }
+    try {
+      let to = await client.getBlockNumber({ cacheTime: 0 });
+      for (let i = 0; i < AGENT_ID_WINDOWS; i++) {
+        const from = to >= AGENT_ID_WINDOW ? to - AGENT_ID_WINDOW + 1n : 0n;
+        const id = lastId(await client.getLogs({ ...query, fromBlock: from, toBlock: to }));
+        if (id !== null || from === 0n) return id;
+        to = from - 1n;
+      }
+    } catch {
+      // The RPC cannot say.
+    }
+    return null;
   }
 
   // ----------------------------------------------------------------------------------------------------- sending
@@ -832,7 +894,11 @@ export class Executor {
       try {
         await client.sendRawTransaction({ serializedTransaction: serialized });
       } catch (error) {
-        if (nodeAnswered(error) && (await this.#knows(client, hash)) === false) {
+        if (
+          nodeAnswered(error) &&
+          (await this.#knows(client, hash)) === false &&
+          !(await this.#nonceUsed(client, account.address, prepared.nonce))
+        ) {
           throw new Refusal("other", `the RPC refused the transaction: ${errorText(error)}`);
         }
         this.#log(`sending ${hash} on ${chain} failed (${errorText(error)}); treating it as sent`);
@@ -857,23 +923,92 @@ export class Executor {
     }
   }
 
-  /** Records what became of a sent transaction; a move's vault takes the next move once this ends. */
+  /**
+   * Whether the wallet's confirmed nonce has passed `nonce`: something from the wallet (this transaction, as nothing else
+   * sends from it meanwhile) took that slot. True when the RPC cannot say.
+   */
+  async #nonceUsed(client: PublicClient, address: Hex, nonce: number | undefined): Promise<boolean> {
+    if (nonce === undefined) return true;
+    const count = await client.getTransactionCount({ address, blockTag: "latest" }).catch(() => null);
+    return count === null || count > nonce;
+  }
+
+  /**
+   * One wait for a sent transaction's receipt. Null when the whole wait passed and the node does not know the
+   * transaction (it never arrived, or was dropped): the wallet's next transaction then takes its nonce, so the two
+   * cannot both land. Throws on anything else (an RPC error, a transaction still pending): it may still land.
+   */
+  async #landing(chain: ChainKey, hash: Hex, timeout: number): Promise<TransactionReceipt | null> {
+    const client = this.client(chain);
+    try {
+      return await client.waitForTransactionReceipt({ hash, timeout });
+    } catch (error) {
+      if (error instanceof WaitForTransactionReceiptTimeoutError) {
+        const known = await client.getTransaction({ hash }).then(
+          () => true,
+          (lookup: unknown) => (lookup instanceof TransactionNotFoundError ? false : null),
+        );
+        if (known === false) return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Follows a sent move until the chain answers: its receipt, or the node no longer knowing it (`gone`). An RPC error
+   * or a transaction still pending only means waiting again, and until then the vault takes no other move. After a
+   * confirmed move, the vault's other pending approvals that no longer hold are marked superseded.
+   */
   async #settle(
     chain: ChainKey,
     hash: Hex,
     record: { status: string; detail: string | null; settledAt?: string | null },
-    moveKey?: string,
+    vault: VaultSnapshot,
+    gone: () => void,
   ): Promise<void> {
+    const key = this.#moveKey(vault);
     try {
-      const receipt = await this.client(chain).waitForTransactionReceipt({ hash, timeout: 300_000 });
-      record.status = receipt.status === "success" ? "confirmed" : "reverted";
-      if (receipt.status !== "success") record.detail = "the transaction reverted on chain";
-      if ("settledAt" in record) record.settledAt = iso(this.#now());
-      this.#log(`${record.status} ${txUrl(chain, hash)}`);
-    } catch (error) {
-      record.detail = `no receipt yet: ${errorText(error)}`;
+      for (;;) {
+        try {
+          const receipt = await this.#landing(chain, hash, this.#receiptTimeout);
+          if (!receipt) {
+            gone();
+            this.#log(`${txUrl(chain, hash)} never reached the chain`);
+            return;
+          }
+          if (receipt.status === "success") await this.#supersedeStale(vault);
+          record.status = receipt.status === "success" ? "confirmed" : "reverted";
+          if (receipt.status !== "success") record.detail = "the transaction reverted on chain";
+          if ("settledAt" in record) record.settledAt = iso(this.#now());
+          this.#log(`${record.status} ${txUrl(chain, hash)}`);
+          return;
+        } catch (error) {
+          record.detail = `no receipt yet: ${errorText(error)}`;
+          await new Promise((resolve) => setTimeout(resolve, this.#receiptRetry));
+        }
+      }
     } finally {
-      if (moveKey && this.#moving.get(moveKey) === hash) this.#moving.delete(moveKey);
+      if (this.#moving.get(key) === hash) this.#moving.delete(key);
+    }
+  }
+
+  /** Marks the vault's pending move approvals superseded when its nonce or range moved past them. */
+  async #supersedeStale(vault: VaultSnapshot): Promise<void> {
+    const pending = [...this.#signatures.values()].filter(
+      (r) => r.status === "pending" && r.move && r.chain === vault.chain && isAddressEqual(r.vault, vault.vault),
+    );
+    if (pending.length === 0) return;
+    const now = await readVault(this.client(vault.chain), vault.chain, vault.vault).catch(() => null);
+    if (!now) return;
+    for (const r of pending) {
+      if (
+        r.status === "pending" &&
+        r.move &&
+        (now.nonce.toString() !== r.move.nonce || !sameRange(now.range, r.move.from))
+      ) {
+        r.status = "superseded";
+        r.detail = "the vault moved after the request, so this approval no longer holds";
+      }
     }
   }
 
