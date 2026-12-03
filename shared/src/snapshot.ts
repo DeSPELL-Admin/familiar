@@ -75,6 +75,11 @@ export interface PoolSnapshot {
   volume1hRatio: number;
   /** 24-hour realized volatility as a fraction (0.031 = 3.1%). */
   volatility24h: number;
+  /**
+   * Last-hour realized volatility divided by the usual hourly realized volatility (1 = normal). With volume1hRatio it is
+   * the "sudden market change" wake signal (2 = twice normal).
+   */
+  volatility1hRatio: number;
   /** Hash of the snapshot contents; written to HCS with every decision. */
   hash: Hex;
 }
