@@ -95,6 +95,7 @@ test("Lumen and Nyx cannot execute, sign or log even when handed the typed Kit t
         vault: VAULT,
         to: null,
         toTier: null,
+        swap: null,
         reasons: [],
         revert: null,
       }),

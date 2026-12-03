@@ -16,6 +16,7 @@ import {
   tierPolicy,
 } from "@familiar/shared";
 import { encodeErrorResult, encodeFunctionData, keccak256, maxUint160, toFunctionSelector, toHex } from "viem";
+import { inToken1, vaultShareBps, vaultValuation } from "../executor/limits.ts";
 import {
   centeredRange,
   positionAmounts,
@@ -54,49 +55,8 @@ export const DEMO_POOL: PoolInfo = {
   base: "currency0",
 };
 
-const Q64 = 2n ** 64n;
-
-/** a * b / d rounded down or up (FullMath.mulDiv / mulDivRoundingUp). */
-function mulDiv(a: bigint, b: bigint, d: bigint, roundUp: boolean): bigint {
-  const q = (a * b) / d;
-  return roundUp && (a * b) % d !== 0n ? q + 1n : q;
-}
-
-/**
- * DES-816 `_token0ValueX64`: amount0 in token1 times 2^64 at a sqrt price, rounded once below sqrt price 2^128 and
- * twice in the same direction above it.
- */
-function token0ValueX64(amount0: bigint, sqrtPriceX96: bigint, roundUp: boolean): bigint {
-  const s = sqrtPriceX96;
-  if (s < 2n ** 128n) return mulDiv(amount0, s * s, Q64 * Q64, roundUp);
-  return mulDiv(amount0, mulDiv(s, s, Q64, roundUp), Q64, roundUp);
-}
-
-/** DES-816 `_valuation`: the swap input (rounded up) and the vault (rounded down) in token1 times 2^64. */
-export function vaultValuation(
-  holdings: { amount0: bigint; amount1: bigint },
-  sqrtPriceX96: bigint,
-  swap: { zeroForOne: boolean; amountIn: bigint },
-): { swapX64: bigint; vaultX64: bigint } {
-  return {
-    vaultX64: token0ValueX64(holdings.amount0, sqrtPriceX96, false) + holdings.amount1 * Q64,
-    swapX64: swap.zeroForOne ? token0ValueX64(swap.amountIn, sqrtPriceX96, true) : swap.amountIn * Q64,
-  };
-}
-
-/**
- * The tier share as FamiliarVault (DES-816) computes it: the swap input valued in token1 rounded up, the vault (position
- * plus idle, raw amounts) rounded down, the share in basis points rounded up (`FamiliarLimits.checkShare`).
- */
-export function vaultShareBps(
-  holdings: { amount0: bigint; amount1: bigint },
-  sqrtPriceX96: bigint,
-  swap: { zeroForOne: boolean; amountIn: bigint },
-): bigint {
-  if (swap.amountIn === 0n) return 0n;
-  const { swapX64, vaultX64 } = vaultValuation(holdings, sqrtPriceX96, swap);
-  return vaultX64 === 0n ? BigInt(Number.MAX_SAFE_INTEGER) : mulDiv(swapX64, 10_000n, vaultX64, true);
-}
+/** The vault's valuation and share (DES-816), shared with the executor's limit check. */
+export { vaultShareBps, vaultValuation } from "../executor/limits.ts";
 
 /** sqrtPriceX96 for a human price (token1 per token0), as the fake snapshot reports it. */
 function sqrtPriceX96(price: number, info: PoolInfo): bigint {
@@ -371,8 +331,8 @@ export class FakeWorld {
           } as Parameters<typeof encodeErrorResult>[0])
         : "0x",
       // `_inToken1`: the swap rounded up, the vault down.
-      swapValue: (swapX64 / Q64 + (swapX64 % Q64 === 0n ? 0n : 1n)).toString(),
-      vaultValue: (vaultX64 / Q64).toString(),
+      swapValue: inToken1(swapX64, vaultX64).swapValue.toString(),
+      vaultValue: inToken1(swapX64, vaultX64).vaultValue.toString(),
     };
   }
 

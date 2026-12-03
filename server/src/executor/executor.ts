@@ -1,0 +1,734 @@
+/**
+ * The executor (DES-826): the only part of the server that holds agent keys and sends transactions for vaults.
+ *
+ * - In-limit move (council route "execute"): Kit hands over the prepared `rebalance` bytes Nyx simulated. The executor
+ *   reads the vault again, checks that the vault's agent is this owner's agent wallet, runs the limit check itself
+ *   (exact integer port of FamiliarLimits) and asks the vault (`previewRebalance`) at the same block, simulates the
+ *   bytes, checks the wallet can pay the gas, and sends them from the owner's agent wallet. Any doubt refuses, and a
+ *   refusal is definite: nothing was sent. A move over the limits is never sent; the council takes it to the owner.
+ * - Over-limit move (route "signature"): builds the exact `MoveRequest` the owner approves and its EIP-712 typed data
+ *   with the vault's current nonce and a deadline. With the owner's signature the agent wallet sends
+ *   `rebalanceWithSignature`.
+ * - ERC-8004: registers the agent wallet as the agent's identity (gas from the agent wallet).
+ *
+ * Each meeting id is handed over at most once: the same meeting gets the first answer again, never a second send.
+ * Records live in memory; a restart forgets them, and the vault's nonce, cooldown and the owner's deadline keep a
+ * forgotten hand-off or approval from being replayed into a second move.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  CHAINS,
+  type ChainKey,
+  type CouncilDecision,
+  type DecodedRevert,
+  type Hex,
+  type SignatureRequestDraft,
+  type TickRange,
+  type Tier,
+} from "@familiar/shared";
+import {
+  type Chain,
+  createPublicClient,
+  createWalletClient,
+  decodeFunctionResult,
+  encodeFunctionData,
+  formatEther,
+  isAddressEqual,
+  keccak256,
+  type PublicClient,
+  parseEventLogs,
+  recoverTypedDataAddress,
+  TransactionNotFoundError,
+  type Transport,
+} from "viem";
+import type { LocalAccount } from "viem/accounts";
+import type { HandoffResult, HandoffTerms, MoveIntent, PreparedMove } from "../agents/ports.ts";
+import { decodeRevert, revertDataFromError } from "../agents/revert.ts";
+import type { MoveCall } from "../agents/simulate.ts";
+import { preparedMismatch } from "../agents/tools.ts";
+import {
+  AGENT_WINDOW,
+  buildMoveRequest,
+  decodeRebalance,
+  encodeRebalance,
+  judgeMove,
+  type MoveRequest,
+  SIGNATURE_WINDOW,
+  type WindowRule,
+} from "./encode.ts";
+import { type AgentIdentity, agentRegistrationUri, IDENTITY_ABI, REGISTERED_EVENT } from "./identity.ts";
+import { rebalanceDigest, typedDataJson } from "./signature.ts";
+import { readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
+import type { AgentWallet, AgentWallets } from "./wallets.ts";
+
+export interface ExecutorChain {
+  chain: Chain;
+  transport: Transport;
+  /** ERC-8004 Identity registry on this chain, or null when there is none yet. */
+  identityRegistry: Hex | null;
+}
+
+export interface ExecutorOptions {
+  wallets: AgentWallets;
+  chains: Partial<Record<ChainKey, ExecutorChain>>;
+  now?: () => number;
+  /** Seconds the owner has to sign an over-limit move (default 15 minutes). */
+  signatureTtlSec?: number;
+  agentWindow?: WindowRule;
+  signatureWindow?: WindowRule;
+  log?: (line: string) => void;
+}
+
+export type ExecutionStatus = "checking" | "sent" | "confirmed" | "reverted" | "refused";
+
+/** One hand-off and what became of it. */
+export interface ExecutionRecord {
+  meetingId: string;
+  chain: ChainKey;
+  vault: Hex;
+  agent: Hex;
+  to: TickRange;
+  swap: { zeroForOne: boolean; amountIn: string; minAmountOut: string } | null;
+  status: ExecutionStatus;
+  refusal: "expired" | "limit" | "other" | null;
+  detail: string | null;
+  /** The executor's own limit check and the vault's preview, at the block they were read. */
+  check: {
+    blockNumber: string;
+    tier: number;
+    limitBps: number;
+    shareBps: string;
+    swapValue: string;
+    vaultValue: string;
+    violation: Hex;
+    previewViolation: Hex;
+  } | null;
+  txHash: Hex | null;
+  explorerUrl: string | null;
+  receivedAt: string;
+  sentAt: string | null;
+  settledAt: string | null;
+}
+
+export type SignatureStatus = "pending" | "sent" | "confirmed" | "reverted" | "expired" | "superseded";
+
+/** What the owner is asked to sign, and what became of it. */
+export interface SignatureRequestRecord {
+  id: string;
+  kind: SignatureRequestDraft["kind"];
+  meetingId: string | null;
+  chain: ChainKey;
+  vault: Hex;
+  owner: Hex;
+  /** The agent wallet that sends the signed move. */
+  agent: Hex;
+  createdAt: string;
+  /** ISO time after which the vault refuses the signature. */
+  deadline: string;
+  reasons: string[];
+  revert: DecodedRevert | null;
+  toTier: Tier | null;
+  /** The move, for kind "move": the exact request and the EIP-712 typed data for `eth_signTypedData_v4`. */
+  move: {
+    from: TickRange;
+    to: TickRange;
+    amountUsd: number | null;
+    nonce: string;
+    digest: Hex;
+    typedData: ReturnType<typeof typedDataJson>;
+  } | null;
+  status: SignatureStatus;
+  detail: string | null;
+  txHash: Hex | null;
+  explorerUrl: string | null;
+}
+
+/** A refusal: nothing was sent. */
+class Refusal extends Error {
+  readonly reason: "expired" | "limit" | "other";
+
+  constructor(reason: "expired" | "limit" | "other", detail: string) {
+    super(detail);
+    this.reason = reason;
+  }
+}
+
+export function txUrl(chain: ChainKey, hash: Hex): string {
+  const base = CHAINS[chain].explorerUrl;
+  return chain === "hedera-testnet" ? `${base}/transaction/${hash}` : `${base}/tx/${hash}`;
+}
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const sameRange = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
+/** Gas limit headroom over the estimate. Hedera charges at least 80% of the limit, so it stays small. */
+const GAS_HEADROOM = (gas: bigint) => (gas * 12n) / 10n;
+
+export class Executor {
+  readonly #wallets: AgentWallets;
+  readonly #chains: Partial<Record<ChainKey, ExecutorChain>>;
+  readonly #clients = new Map<ChainKey, PublicClient>();
+  readonly #chainIds = new Map<ChainKey, number>();
+  readonly #now: () => number;
+  readonly #ttl: bigint;
+  readonly #agentWindow: WindowRule;
+  readonly #signatureWindow: WindowRule;
+  readonly #log: (line: string) => void;
+  readonly #executions = new Map<string, { record: ExecutionRecord; done: Promise<HandoffResult> }>();
+  readonly #signatures = new Map<string, SignatureRequestRecord>();
+  readonly #signatureByMeeting = new Map<string, string>();
+  readonly #identities = new Map<string, AgentIdentity>();
+  readonly #locks = new Map<string, Promise<unknown>>();
+
+  constructor(options: ExecutorOptions) {
+    this.#wallets = options.wallets;
+    this.#chains = options.chains;
+    this.#now = options.now ?? Date.now;
+    this.#ttl = BigInt(options.signatureTtlSec ?? 15 * 60);
+    this.#agentWindow = options.agentWindow ?? AGENT_WINDOW;
+    this.#signatureWindow = options.signatureWindow ?? SIGNATURE_WINDOW;
+    this.#log = options.log ?? ((line) => console.log(`[executor] ${line}`));
+  }
+
+  /** The chains this executor can send on. */
+  chains(): ChainKey[] {
+    return (Object.keys(this.#chains) as ChainKey[]).filter((k) => this.#chains[k]);
+  }
+
+  /** The agent wallet of a vault owner (same address on every chain). */
+  agentOf(owner: Hex): AgentWallet {
+    return this.#wallets.of(owner);
+  }
+
+  client(chain: ChainKey): PublicClient {
+    let client = this.#clients.get(chain);
+    if (!client) {
+      const link = this.#chains[chain];
+      if (!link) throw new Refusal("other", `the executor has no RPC for ${chain}`);
+      client = createPublicClient({ chain: link.chain, transport: link.transport }) as PublicClient;
+      this.#clients.set(chain, client);
+    }
+    return client;
+  }
+
+  async #chainId(chain: ChainKey): Promise<number> {
+    let id = this.#chainIds.get(chain);
+    if (id === undefined) {
+      id = await this.client(chain).getChainId();
+      this.#chainIds.set(chain, id);
+    }
+    return id;
+  }
+
+  // ------------------------------------------------------------------------------------------------- the agent's move
+
+  /**
+   * The vault's `rebalance` for a council intent (the simulator's `encodeMove`): the swap's `minAmountOut` and the price
+   * window come from the pool as it is now (`AGENT_WINDOW`).
+   */
+  async encodeMove(intent: MoveIntent): Promise<MoveCall> {
+    const vault = await readVault(this.client(intent.chain), intent.chain, intent.vault);
+    const m = buildMoveRequest(vault, intent.to, intent.swap, this.#agentWindow);
+    return { to: intent.vault, data: encodeRebalance(m) };
+  }
+
+  /** Kit's hand-off (`Actuators.execute`). Never throws for a refusal; a refusal is an answer. */
+  execute(decision: CouncilDecision, move: PreparedMove, terms: HandoffTerms): Promise<HandoffResult> {
+    const key = `${decision.chain}:${decision.meetingId}`;
+    const known = this.#executions.get(key);
+    if (known) return known.done;
+    const m = decodeRebalance(move.data);
+    const record: ExecutionRecord = {
+      meetingId: decision.meetingId,
+      chain: decision.chain,
+      vault: decision.vault,
+      agent: move.intent.from,
+      to: move.intent.to,
+      swap: m
+        ? {
+            zeroForOne: m.swap.zeroForOne,
+            amountIn: m.swap.amountIn.toString(),
+            minAmountOut: m.swap.minAmountOut.toString(),
+          }
+        : null,
+      status: "checking",
+      refusal: null,
+      detail: null,
+      check: null,
+      txHash: null,
+      explorerUrl: null,
+      receivedAt: iso(this.#now()),
+      sentAt: null,
+      settledAt: null,
+    };
+    const done = this.#execute(record, decision, move, m, terms).catch((error: unknown): HandoffResult => {
+      const refusal = error instanceof Refusal ? error : new Refusal("other", errorText(error));
+      record.status = "refused";
+      record.refusal = refusal.reason;
+      record.detail = refusal.message;
+      record.settledAt = iso(this.#now());
+      this.#log(`refused ${key}: ${refusal.reason}: ${refusal.message}`);
+      return { status: "refused", reason: refusal.reason, detail: refusal.message };
+    });
+    this.#executions.set(key, { record, done });
+    return done;
+  }
+
+  async #execute(
+    record: ExecutionRecord,
+    decision: CouncilDecision,
+    move: PreparedMove,
+    m: MoveRequest | null,
+    terms: HandoffTerms,
+  ): Promise<HandoffResult> {
+    const { intent } = move;
+    if (decision.action !== "move" || decision.route !== "execute" || !decision.to) {
+      throw new Refusal("other", "only a move decision routed to execute is sent by the agent alone");
+    }
+    if (
+      intent.chain !== decision.chain ||
+      !isAddressEqual(intent.vault, decision.vault) ||
+      !sameRange(intent.to, decision.to)
+    ) {
+      throw new Refusal("other", "the prepared move is for a different chain, vault or range than the decision");
+    }
+    const wrong = preparedMismatch(move, intent);
+    if (wrong || !m) throw new Refusal("other", `the prepared move ${wrong ?? "is not a rebalance call"}`);
+    this.#checkNotAfter(terms);
+
+    const client = this.client(intent.chain);
+    const vault = await readVault(client, intent.chain, intent.vault);
+    const agent = this.#agentFor(vault);
+    if (!isAddressEqual(intent.from, agent.address)) {
+      throw new Refusal("other", `the move would be sent from ${intent.from}, not the owner's agent wallet`);
+    }
+    record.agent = agent.address;
+
+    // The limit check, twice at the same block: ours (the contract's rule in integers) and the vault's own.
+    const ours = judgeMove(vault, m);
+    const preview = await this.#preview(client, vault, m);
+    record.check = {
+      blockNumber: vault.blockNumber.toString(),
+      tier: vault.tier,
+      limitBps: vault.limit.shareBps,
+      shareBps: ours.shareBps.toString(),
+      swapValue: ours.swapValue.toString(),
+      vaultValue: ours.vaultValue.toString(),
+      violation: ours.violation,
+      previewViolation: "revert" in preview ? preview.revert : preview.violation,
+    };
+    if ("revert" in preview) {
+      throw new Refusal("other", `the vault refuses the move: ${decodeRevert(preview.revert).reason}`);
+    }
+    if (ours.violation !== "0x" || preview.violation !== "0x") {
+      const reason = decodeRevert(preview.violation !== "0x" ? preview.violation : ours.violation).reason;
+      const disagree = ours.violation !== preview.violation ? " (the executor's check and the vault's disagree)" : "";
+      throw new Refusal("limit", `${reason}${disagree}`);
+    }
+    if (ours.swapValue !== preview.swapValue || ours.vaultValue !== preview.vaultValue) {
+      throw new Refusal(
+        "other",
+        `the executor values the swap at ${ours.swapValue} of ${ours.vaultValue} and the vault at ${preview.swapValue} of ${preview.vaultValue}; not sent while they differ`,
+      );
+    }
+    if (!ours.inWindow) throw new Refusal("other", "the pool price is outside the move's price window");
+
+    const hash = await this.#send(intent.chain, this.#wallets.signer(vault.owner), intent.vault, move.data, () =>
+      this.#checkNotAfter(terms),
+    );
+    record.status = "sent";
+    record.txHash = hash;
+    record.explorerUrl = txUrl(intent.chain, hash);
+    record.sentAt = iso(this.#now());
+    this.#log(`sent ${intent.chain}:${decision.meetingId} ${record.explorerUrl} (share ${ours.shareBps} bps)`);
+    void this.#settle(intent.chain, hash, record);
+    return { status: "accepted", txHash: hash };
+  }
+
+  /** `Actuators.handoffStatus`: what became of a meeting's hand-off. */
+  async handoffStatus(chain: ChainKey, meetingId: string): Promise<"accepted" | "expired" | "not-found"> {
+    const known = this.#executions.get(`${chain}:${meetingId}`);
+    if (!known) return "not-found";
+    const result = await known.done;
+    if (result.status === "accepted") return "accepted";
+    return result.reason === "expired" ? "expired" : "not-found";
+  }
+
+  /** Hand-offs, newest first. */
+  executions(filter: { chain?: ChainKey; vault?: Hex } = {}): ExecutionRecord[] {
+    return [...this.#executions.values()]
+      .map((e) => e.record)
+      .filter(
+        (r) => (!filter.chain || r.chain === filter.chain) && (!filter.vault || isAddressEqual(r.vault, filter.vault)),
+      )
+      .reverse();
+  }
+
+  #checkNotAfter(terms: HandoffTerms): void {
+    if (terms.notAfter !== null && !(this.#now() <= Date.parse(terms.notAfter))) {
+      throw new Refusal("expired", `the reference price expired at ${terms.notAfter}, before the move was sent`);
+    }
+  }
+
+  /** The owner's agent wallet, which must be the vault's agent. */
+  #agentFor(vault: VaultSnapshot): AgentWallet {
+    const agent = this.#wallets.of(vault.owner);
+    if (!isAddressEqual(vault.agent, agent.address)) {
+      throw new Refusal(
+        "other",
+        `the vault's agent is ${vault.agent}, not the owner's agent wallet ${agent.address}; the owner sets it with setAgent`,
+      );
+    }
+    return agent;
+  }
+
+  /** `previewRebalance` at the block the vault was read. */
+  async #preview(
+    client: PublicClient,
+    vault: VaultSnapshot,
+    m: MoveRequest,
+  ): Promise<{ violation: Hex; swapValue: bigint; vaultValue: bigint } | { revert: Hex }> {
+    let result: { data?: Hex | undefined };
+    try {
+      result = await client.call({
+        account: vault.agent,
+        to: vault.vault,
+        data: encodeFunctionData({ abi: VAULT_ABI, functionName: "previewRebalance", args: [m] }),
+        blockNumber: vault.blockNumber,
+      });
+    } catch (error) {
+      const data = revertDataFromError(error);
+      if (data) return { revert: data };
+      throw error;
+    }
+    if (!result.data) throw new Error("previewRebalance returned no data");
+    const [violation, swapValue, vaultValue] = decodeFunctionResult({
+      abi: VAULT_ABI,
+      functionName: "previewRebalance",
+      data: result.data,
+    });
+    return { violation, swapValue, vaultValue };
+  }
+
+  // ------------------------------------------------------------------------------------------- the owner's signature
+
+  /** Kit's signature request (`Actuators.requestSignature`). Idempotent per meeting. */
+  async requestSignature(draft: SignatureRequestDraft): Promise<{ requestId: string }> {
+    const meetingKey = draft.meetingId ? `${draft.chain}:${draft.meetingId}:${draft.kind}` : null;
+    const existing = meetingKey ? this.#signatureByMeeting.get(meetingKey) : undefined;
+    if (existing) return { requestId: existing };
+
+    const client = this.client(draft.chain);
+    const vault = await readVault(client, draft.chain, draft.vault);
+    const agent = this.#wallets.of(vault.owner);
+    const nowSec = BigInt(Math.floor(this.#now() / 1000));
+    const deadline = nowSec + this.#ttl;
+    const record: SignatureRequestRecord = {
+      id: `sig_${randomUUID()}`,
+      kind: draft.kind,
+      meetingId: draft.meetingId,
+      chain: draft.chain,
+      vault: draft.vault,
+      owner: vault.owner,
+      agent: agent.address,
+      createdAt: iso(this.#now()),
+      deadline: iso(Number(deadline) * 1000),
+      reasons: draft.reasons,
+      revert: draft.revert,
+      toTier: draft.toTier,
+      move: null,
+      status: "pending",
+      detail: null,
+      txHash: null,
+      explorerUrl: null,
+    };
+    if (draft.kind === "move") {
+      if (!draft.to) throw new Error("a move signature request needs the new range");
+      const swap = draft.swap ?? { zeroForOne: false, amountIn: "0", amountUsd: 0 };
+      const request = buildMoveRequest(vault, draft.to, swap, this.#signatureWindow);
+      const approval = {
+        chainId: await this.#chainId(draft.chain),
+        vault: draft.vault,
+        from: vault.range,
+        request,
+        nonce: vault.nonce,
+        deadline,
+      };
+      const digest = rebalanceDigest(approval);
+      const onChain = (await client.readContract({
+        address: draft.vault,
+        abi: VAULT_ABI,
+        functionName: "rebalanceDigest",
+        args: [request, vault.nonce, deadline],
+        blockNumber: vault.blockNumber,
+      })) as Hex;
+      if (onChain !== digest) {
+        throw new Error(`the vault's digest ${onChain} differs from the typed data's ${digest}; not asking the owner`);
+      }
+      record.move = {
+        from: vault.range,
+        to: draft.to,
+        amountUsd: draft.swap?.amountUsd ?? null,
+        nonce: vault.nonce.toString(),
+        digest,
+        typedData: typedDataJson(approval),
+      };
+    }
+    this.#signatures.set(record.id, record);
+    if (meetingKey) this.#signatureByMeeting.set(meetingKey, record.id);
+    this.#log(`signature request ${record.id} (${draft.kind}) for ${draft.chain}:${draft.vault}`);
+    return { requestId: record.id };
+  }
+
+  signatureRequest(id: string): SignatureRequestRecord | null {
+    const record = this.#signatures.get(id);
+    if (!record) return null;
+    this.#expire(record);
+    return record;
+  }
+
+  /** Signature requests, newest first. */
+  signatureRequests(filter: { chain?: ChainKey; vault?: Hex } = {}): SignatureRequestRecord[] {
+    return [...this.#signatures.values()]
+      .filter(
+        (r) => (!filter.chain || r.chain === filter.chain) && (!filter.vault || isAddressEqual(r.vault, filter.vault)),
+      )
+      .map((r) => {
+        this.#expire(r);
+        return r;
+      })
+      .reverse();
+  }
+
+  #expire(record: SignatureRequestRecord): void {
+    if (record.status === "pending" && this.#now() > Date.parse(record.deadline)) {
+      record.status = "expired";
+      record.detail = `the owner did not sign before ${record.deadline}`;
+    }
+  }
+
+  /**
+   * The owner signed a move request: the agent wallet sends `rebalanceWithSignature` with it. Throws (nothing sent) when
+   * the request is not pending, the signature is not the owner's, or the vault moved since (the approval no longer
+   * holds: its nonce or range is gone).
+   */
+  async submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord> {
+    const record = this.signatureRequest(id);
+    if (!record) throw new Error(`no signature request ${id}`);
+    if (record.kind !== "move" || !record.move) throw new Error("only move requests carry a signature");
+    if (record.status !== "pending") throw new Error(`the request is ${record.status}`);
+    const { typedData } = record.move;
+    const request = typedMessageToRequest(typedData.message);
+    const deadline = BigInt(typedData.message.deadline);
+    const signer = await recoverTypedDataAddress({
+      domain: typedData.domain,
+      types: { Rebalance: typedData.types.Rebalance },
+      primaryType: "Rebalance",
+      message: {
+        ...typedData.message,
+        amountIn: request.swap.amountIn,
+        minAmountOut: request.swap.minAmountOut,
+        minSqrtPriceX96: request.minSqrtPriceX96,
+        maxSqrtPriceX96: request.maxSqrtPriceX96,
+        nonce: BigInt(typedData.message.nonce),
+        deadline,
+      },
+      signature,
+    }).catch(() => null);
+    if (!signer || !isAddressEqual(signer, record.owner)) throw new Error("the signature is not the vault owner's");
+
+    const client = this.client(record.chain);
+    const vault = await readVault(client, record.chain, record.vault);
+    if (vault.nonce.toString() !== record.move.nonce || !sameRange(vault.range, record.move.from)) {
+      record.status = "superseded";
+      record.detail = "the vault moved after the request, so this approval no longer holds";
+      throw new Error(record.detail);
+    }
+    const agent = this.#agentFor(vault);
+    const data = encodeFunctionData({
+      abi: VAULT_ABI,
+      functionName: "rebalanceWithSignature",
+      args: [request, deadline, signature],
+    });
+    const hash = await this.#send(record.chain, this.#wallets.signer(vault.owner), record.vault, data, () => {
+      if (BigInt(Math.floor(this.#now() / 1000)) > deadline) throw new Error("the signature's deadline passed");
+    });
+    record.status = "sent";
+    record.txHash = hash;
+    record.explorerUrl = txUrl(record.chain, hash);
+    this.#log(`sent signed move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
+    void this.#settle(record.chain, hash, record);
+    return record;
+  }
+
+  // ------------------------------------------------------------------------------------------------ ERC-8004 identity
+
+  /**
+   * Registers the owner's agent wallet in the chain's ERC-8004 Identity registry, paid from the agent wallet's gas.
+   * Idempotent: a wallet that already holds an identity is not registered again.
+   */
+  async registerIdentity(chain: ChainKey, owner: Hex): Promise<AgentIdentity> {
+    const registry = this.#chains[chain]?.identityRegistry;
+    if (!registry) throw new Error(`no ERC-8004 Identity registry is configured for ${chain}`);
+    const agent = this.#wallets.of(owner);
+    const key = `${chain}:${agent.address.toLowerCase()}`;
+    return this.#serial(`identity:${key}`, async () => {
+      const known = this.#identities.get(key);
+      if (known) return known;
+      const client = this.client(chain);
+      const held = (await client.readContract({
+        address: registry,
+        abi: IDENTITY_ABI,
+        functionName: "balanceOf",
+        args: [agent.address],
+      })) as bigint;
+      if (held > 0n) {
+        const identity: AgentIdentity = {
+          chain,
+          registry,
+          address: agent.address,
+          agentId: await this.#findAgentId(client, registry, agent.address),
+          txHash: null,
+        };
+        if (identity.agentId !== null) this.#identities.set(key, identity);
+        return identity;
+      }
+      const data = encodeFunctionData({
+        abi: IDENTITY_ABI,
+        functionName: "register",
+        args: [agentRegistrationUri(agent.address)],
+      });
+      const hash = await this.#send(chain, this.#wallets.signer(owner), registry, data);
+      const receipt = await client.waitForTransactionReceipt({ hash });
+      if (receipt.status !== "success") throw new Error(`the registration ${txUrl(chain, hash)} reverted`);
+      const [registered] = parseEventLogs({ abi: [REGISTERED_EVENT], logs: receipt.logs, eventName: "Registered" });
+      if (!registered) throw new Error(`the registration ${txUrl(chain, hash)} emitted no Registered event`);
+      const identity: AgentIdentity = {
+        chain,
+        registry,
+        address: agent.address,
+        agentId: registered.args.agentId.toString(),
+        txHash: hash,
+      };
+      this.#identities.set(key, identity);
+      this.#log(`registered ${agent.address} on ${chain} as agent ${identity.agentId}: ${txUrl(chain, hash)}`);
+      return identity;
+    });
+  }
+
+  /** The registered identity's agent id from the registry's `Registered` log, or null when the RPC cannot say. */
+  async #findAgentId(client: PublicClient, registry: Hex, agent: Hex): Promise<string | null> {
+    try {
+      const logs = await client.getLogs({
+        address: registry,
+        event: REGISTERED_EVENT,
+        args: { owner: agent },
+        fromBlock: 0n,
+      });
+      const last = logs.at(-1);
+      return last ? (last.args.agentId?.toString() ?? null) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ----------------------------------------------------------------------------------------------------- sending
+
+  /**
+   * Signs and sends one transaction from an agent wallet, one at a time per wallet and chain (nonces). `beforeSend`
+   * runs right before the transaction leaves and may still refuse it. The hash is known before sending, so a send whose
+   * answer was lost is looked up instead of being reported as not sent.
+   */
+  async #send(chain: ChainKey, account: LocalAccount, to: Hex, data: Hex, beforeSend?: () => void): Promise<Hex> {
+    const link = this.#chains[chain];
+    if (!link) throw new Refusal("other", `the executor has no RPC for ${chain}`);
+    const client = this.client(chain);
+    return this.#serial(`send:${chain}:${account.address.toLowerCase()}`, async () => {
+      try {
+        await client.call({ account: account.address, to, data });
+      } catch (error) {
+        const revert = revertDataFromError(error);
+        if (revert) throw new Refusal("other", `the transaction reverts in simulation: ${decodeRevert(revert).reason}`);
+        throw error;
+      }
+      const wallet = createWalletClient({ account, chain: link.chain, transport: link.transport });
+      const gas = await client.estimateGas({ account: account.address, to, data });
+      const prepared = await wallet.prepareTransactionRequest({
+        account,
+        chain: link.chain,
+        to,
+        data,
+        gas: GAS_HEADROOM(gas),
+      });
+      const price = (prepared as { maxFeePerGas?: bigint; gasPrice?: bigint }).maxFeePerGas ?? prepared.gasPrice ?? 0n;
+      const cost = GAS_HEADROOM(gas) * price;
+      const balance = await client.getBalance({ address: account.address });
+      if (balance < cost) {
+        const unit = CHAINS[chain].nativeSymbol;
+        throw new Refusal(
+          "other",
+          `the agent wallet ${account.address} holds ${formatEther(balance)} ${unit} and needs about ${formatEther(cost)} ${unit} for gas; the owner sends gas to it`,
+        );
+      }
+      beforeSend?.();
+      // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what signTransaction takes.
+      const serialized = await wallet.signTransaction(prepared as any);
+      const hash = keccak256(serialized);
+      try {
+        await client.sendRawTransaction({ serializedTransaction: serialized });
+      } catch (error) {
+        // The node may have taken it and lost the answer. Only a node that does not know the hash means "not sent";
+        // when it cannot even say, the transaction counts as sent (a second move is worse than a wrong "sent").
+        const known = await client.getTransaction({ hash }).then(
+          () => true,
+          (lookup: unknown) => (lookup instanceof TransactionNotFoundError ? false : null),
+        );
+        if (known === false) throw new Refusal("other", `the RPC did not take the transaction: ${errorText(error)}`);
+        this.#log(`sending ${hash} on ${chain} failed (${errorText(error)}); treating it as sent`);
+      }
+      return hash;
+    });
+  }
+
+  async #settle(
+    chain: ChainKey,
+    hash: Hex,
+    record: { status: string; detail: string | null; settledAt?: string | null },
+  ): Promise<void> {
+    try {
+      const receipt = await this.client(chain).waitForTransactionReceipt({ hash, timeout: 300_000 });
+      record.status = receipt.status === "success" ? "confirmed" : "reverted";
+      if (receipt.status !== "success") record.detail = "the transaction reverted on chain";
+      if ("settledAt" in record) record.settledAt = iso(this.#now());
+      this.#log(`${record.status} ${txUrl(chain, hash)}`);
+    } catch (error) {
+      record.detail = `no receipt yet: ${errorText(error)}`;
+    }
+  }
+
+  #serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.#locks.get(key) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(fn);
+    this.#locks.set(
+      key,
+      run.catch(() => undefined),
+    );
+    return run;
+  }
+}
+
+/** The `MoveRequest` inside a request's typed data (JSON strings back to integers). */
+function typedMessageToRequest(m: ReturnType<typeof typedDataJson>["message"]): MoveRequest {
+  return {
+    tickLower: m.tickLower,
+    tickUpper: m.tickUpper,
+    swap: { zeroForOne: m.zeroForOne, amountIn: BigInt(m.amountIn), minAmountOut: BigInt(m.minAmountOut) },
+    minSqrtPriceX96: BigInt(m.minSqrtPriceX96),
+    maxSqrtPriceX96: BigInt(m.maxSqrtPriceX96),
+  };
+}
+
+function errorText(error: unknown): string {
+  const text =
+    error instanceof Error ? ((error as { shortMessage?: string }).shortMessage ?? error.message) : String(error);
+  return text.split("\n")[0] ?? "unknown error";
+}
