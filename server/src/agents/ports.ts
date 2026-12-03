@@ -34,21 +34,30 @@ export interface HourlyBar {
   price: number;
   /** Swap volume in the hour, USD. */
   volumeUsd: number;
+  /** Last block in the hour. Bars after the snapshot's block are never used for that snapshot. */
+  block: number;
 }
 
 export interface PoolData {
   info(chain: ChainKey, poolId: Hex): Promise<PoolInfo>;
-  /** Hourly bars, oldest first, ending at the snapshot. */
-  hourly(chain: ChainKey, poolId: Hex, hours: number): Promise<HourlyBar[]>;
+  /**
+   * Hourly bars, oldest first, ending at the snapshot's block (`atBlock`). A snapshot processed late must not see
+   * prices from after it, or its TWAP and backtest would be cached with the future in them.
+   */
+  hourly(chain: ChainKey, poolId: Hex, hours: number, atBlock: number): Promise<HourlyBar[]>;
 }
 
 /** Vault state read from the vault contract. The owner can change the tier at any time, so it is read every meeting. */
 export interface VaultState {
+  /** The pool the vault's position is in. A meeting refuses a snapshot of any other pool. */
+  poolId: Hex;
   owner: Hex;
   /** The agent wallet registered as operator (sends in-limit moves). */
   agent: Hex;
   range: TickRange;
   liquidity: BigIntString;
+  /** Tokens the vault holds outside the position, raw amounts. They count toward its value, as in the contract. */
+  idle: { amount0: BigIntString; amount1: BigIntString };
   tier: Tier;
   /** Tier limits as the contract holds them. */
   limits: { shareBps: number; maxShift: number | null; cooldownSec: number | null };
@@ -83,13 +92,27 @@ export interface MoveIntent {
   /** Sender: the vault's agent wallet. */
   from: Hex;
   to: TickRange;
+  /** The rebalancing swap the economics priced; the DES-816 `SwapIntent` is built from it. */
+  swap: { zeroForOne: boolean; amountUsd: number };
+}
+
+/**
+ * The vault's move transaction (DES-816 `rebalance(MoveRequest)`), built once per candidate: Nyx simulates exactly
+ * these bytes and Kit hands the same bytes to the executor, which simulates them once more right before sending.
+ */
+export interface PreparedMove {
+  intent: MoveIntent;
+  to: Hex;
+  data: Hex;
+  value: BigIntString;
 }
 
 export type SimulationResult = { ok: true; gasUsed: number | null } | { ok: false; data: Hex };
 
-/** Runs the exact move transaction with eth_call. */
+/** Builds the move transaction and runs it with eth_call. */
 export interface MoveSimulator {
-  simulate(intent: MoveIntent): Promise<SimulationResult>;
+  prepare(intent: MoveIntent): Promise<PreparedMove>;
+  simulate(move: PreparedMove): Promise<SimulationResult>;
 }
 
 /** V4Quoter (eth_call). Optional: without it the slippage is estimated from the active liquidity. */
@@ -121,7 +144,8 @@ export interface TrackRecord {
 
 /** Kit's side effects. */
 export interface Actuators {
-  execute(decision: CouncilDecision, intent: MoveIntent): Promise<{ txHash: Hex | null }>;
+  /** Sends the prepared (and simulated) move transaction as it is. */
+  execute(decision: CouncilDecision, move: PreparedMove): Promise<{ txHash: Hex | null }>;
   requestSignature(draft: SignatureRequestDraft): Promise<{ requestId: string }>;
   logDecision(record: MeetingRecord): Promise<{ ref: string | null }>;
   lowerTier(chain: ChainKey, vault: Hex, toTier: Tier, reason: string): Promise<void>;

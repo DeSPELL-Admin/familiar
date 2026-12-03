@@ -192,6 +192,8 @@ export interface EconomicsInput {
   price: number;
   /** Current position. */
   liquidity: number;
+  /** Tokens held outside the position (human units). Part of the vault value; a move puts them to work. */
+  idle?: Amounts;
   current: { Pa: number; Pb: number };
   /** Candidate range; equal to `current` for hold. */
   candidate: { Pa: number; Pb: number };
@@ -227,7 +229,11 @@ export interface Economics {
 /** Score one candidate (formula 1-4). The swap fee and slippage are paid from the vault; gas is paid by the agent wallet. */
 export function scoreCandidate(input: EconomicsInput): Economics {
   const { price: P, liquidity: L, current, candidate } = input;
-  const vaultValue = positionValue(L, P, current.Pa, current.Pb);
+  const idle = input.idle ?? { amount0: 0, amount1: 0 };
+  const inPosition = positionAmounts(L, P, current.Pa, current.Pb);
+  const holdings = { amount0: inPosition.amount0 + idle.amount0, amount1: inPosition.amount1 + idle.amount1 };
+  // Like the vault contract: position plus idle balances.
+  const vaultValue = holdings.amount0 * P + holdings.amount1;
   const currentInRange = P > current.Pa && P < current.Pb;
   const others = Math.max(0, input.activeLiquidity - (currentInRange ? L : 0));
 
@@ -237,7 +243,7 @@ export function scoreCandidate(input: EconomicsInput): Economics {
   let slippage = 0;
   let newLiquidity = L;
   if (!input.hold) {
-    swap = rebalanceSwap(positionAmounts(L, P, current.Pa, current.Pb), P, candidate.Pa, candidate.Pb);
+    swap = rebalanceSwap(holdings, P, candidate.Pa, candidate.Pb);
     gasUsd = input.gasUsd;
     swapFeeUsd = swap.amountUsd * input.feeRate;
     slippage = input.slippageUsd ?? slippageUsd(swap, P, others);

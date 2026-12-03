@@ -13,6 +13,7 @@ const intent: MoveIntent = {
   vault: VAULT,
   from: AGENT,
   to: { tickLower: -197_280, tickUpper: -196_320 },
+  swap: { zeroForOne: true, amountUsd: 512 },
 };
 const encodeMove = (i: MoveIntent) => ({ to: i.vault, data: `0x1234${(i.to.tickLower >>> 0).toString(16)}` as const });
 
@@ -34,9 +35,12 @@ function client(respond: (params: { from?: string; to?: string; data?: string })
   return { c, seen };
 }
 
-test("the exact move is sent with eth_call from the agent wallet; success passes", async () => {
+test("the move is prepared once, and exactly those bytes are sent with eth_call from the agent wallet", async () => {
   const { c, seen } = client(() => "0x");
-  const result = await chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove }).simulate(intent);
+  const sim = chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove });
+  const move = await sim.prepare(intent);
+  assert.deepEqual(move, { intent, to: VAULT, data: encodeMove(intent).data, value: "0" });
+  const result = await sim.simulate(move);
   assert.deepEqual(result, { ok: true, gasUsed: null });
   const call = seen[0] as { from: string; to: string; data: string };
   assert.equal(call.from.toLowerCase(), AGENT);
@@ -49,7 +53,8 @@ test("a revert comes back as data and decodes to the hook's limit error", async 
   const { c } = client(() => {
     throw Object.assign(new Error("execution reverted"), { code: 3, data });
   });
-  const result = await chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove }).simulate(intent);
+  const sim = chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove });
+  const result = await sim.simulate(await sim.prepare(intent));
   assert.deepEqual(result, { ok: false, data });
   assert.equal(
     decodeRevert(data).reason,
@@ -61,9 +66,8 @@ test("an RPC failure is not mistaken for a revert", async () => {
   const { c } = client(() => {
     throw new Error("connection refused");
   });
-  await assert.rejects(chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove }).simulate(intent));
-  await assert.rejects(
-    chainSimulator({ clients: {}, encodeMove }).simulate(intent),
-    /no RPC client for unichain-sepolia/,
-  );
+  const sim = chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove });
+  await assert.rejects(sim.simulate(await sim.prepare(intent)));
+  const none = chainSimulator({ clients: {}, encodeMove });
+  await assert.rejects(none.simulate(await none.prepare(intent)), /no RPC client for unichain-sepolia/);
 });

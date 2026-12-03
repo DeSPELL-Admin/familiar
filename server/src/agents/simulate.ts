@@ -1,10 +1,11 @@
 /**
  * `simulate_move` against a real chain: the exact move transaction, sent with eth_call from the agent wallet.
- * The calldata comes from `encodeMove`, the same encoder the executor (T8) sends with, so Nyx simulates the transaction
- * that would actually go out. A revert returns its data for `decodeRevert`; any other RPC failure is thrown.
+ * `prepare` builds the calldata once with `encodeMove`; the same prepared bytes are simulated here and handed to the
+ * executor (T8), so what Nyx simulated is what goes out. A revert returns its data for `decodeRevert`; any other RPC
+ * failure is thrown.
  */
 import type { ChainKey, Hex } from "@familiar/shared";
-import type { MoveIntent, MoveSimulator, SimulationResult } from "./ports.ts";
+import type { MoveIntent, MoveSimulator, PreparedMove, SimulationResult } from "./ports.ts";
 import { revertDataFromError } from "./revert.ts";
 
 export interface MoveCall {
@@ -26,12 +27,17 @@ export interface ChainSimulatorOptions {
 
 export function chainSimulator(options: ChainSimulatorOptions): MoveSimulator {
   return {
-    async simulate(intent: MoveIntent): Promise<SimulationResult> {
-      const client = options.clients[intent.chain];
-      if (!client) throw new Error(`no RPC client for ${intent.chain}`);
+    async prepare(intent: MoveIntent): Promise<PreparedMove> {
       const tx = await options.encodeMove(intent);
+      return { intent, to: tx.to, data: tx.data, value: String(tx.value ?? 0n) };
+    },
+    async simulate(move: PreparedMove): Promise<SimulationResult> {
+      const { chain, from } = move.intent;
+      const client = options.clients[chain];
+      if (!client) throw new Error(`no RPC client for ${chain}`);
+      const value = BigInt(move.value);
       try {
-        await client.call({ account: intent.from, ...tx });
+        await client.call({ account: from, to: move.to, data: move.data, ...(value > 0n ? { value } : {}) });
         return { ok: true, gasUsed: null };
       } catch (error) {
         const data = revertDataFromError(error);

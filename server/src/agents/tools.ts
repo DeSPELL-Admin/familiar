@@ -10,6 +10,7 @@ import {
   AGENT_TOOLS,
   type AgentName,
   type CandidateId,
+  CHAINS,
   type ChainKey,
   type CouncilDecision,
   type DecodedRevert,
@@ -43,6 +44,7 @@ import type {
   HourlyBar,
   MoveIntent,
   PoolInfo,
+  PreparedMove,
   ReferenceQuote,
   ScoredResult,
   VaultState,
@@ -196,9 +198,12 @@ export function priceHistory(
   const { chain, poolId } = snapshot;
   return hand.use(
     "price_history",
-    { chain, poolId, hours },
+    { chain, poolId, hours, atBlock: snapshot.blockNumber },
     async (fact) => {
-      const bars = await ports.pools.hourly(chain, poolId, hours);
+      // Only bars up to the snapshot's block: a late meeting must not see prices from after its snapshot.
+      const bars = (await ports.pools.hourly(chain, poolId, hours, snapshot.blockNumber))
+        .filter((b) => b.block <= snapshot.blockNumber)
+        .slice(-hours);
       const prices = bars.map((b) => b.price).filter((p) => p > 0);
       const last = prices.at(-1);
       const dayAgo = prices.at(-25);
@@ -337,6 +342,10 @@ export function moveEconomics(
       const raw = scoreCandidate({
         price: pool.price.value,
         liquidity: humanLiquidity(vault.liquidity, pool.info),
+        idle: {
+          amount0: Number(BigInt(vault.idle.amount0)) / 10 ** pool.info.decimals0,
+          amount1: Number(BigInt(vault.idle.amount1)) / 10 ** pool.info.decimals1,
+        },
         current: {
           Pa: tickToPrice(vault.range.tickLower, pool.info),
           Pb: tickToPrice(vault.range.tickUpper, pool.info),
@@ -413,36 +422,41 @@ export function referencePrice(
   hand: Hand<"nyx">,
   ports: CouncilPorts,
   pool: PoolState,
-  now: number,
+  now: () => number,
   limits: ReferenceLimits,
 ): Promise<ReferenceCheck> {
   const { chain, poolId } = pool;
-  return hand.use("reference_price", { chain, poolId, ...limits }, async (fact) => {
-    const quote = await ports.reference.read(chain, poolId);
+  const expected = CHAINS[chain].referencePrice;
+  const missing = (quote: ReferenceQuote | null, reason: string): ReferenceCheck => ({
+    quote,
+    price: null,
+    deviation: null,
+    ageSec: null,
+    status: "missing",
+    gates: [{ id: "reference-missing", candidate: null, passed: false, effect: "signature", reason, facts: [] }],
+  });
+  return hand.use("reference_price", { chain, poolId, expected, ...limits }, async (fact) => {
+    let quote: ReferenceQuote | null;
+    try {
+      quote = await ports.reference.read(chain, poolId);
+    } catch {
+      return missing(null, "The reference price could not be read, so the agents will not move this pool alone");
+    }
     if (!quote || !(quote.price > 0)) {
-      return {
+      return missing(quote, "No reference price for this pool, so the agents will not move it alone");
+    }
+    if (quote.source !== expected) {
+      return missing(
         quote,
-        price: null,
-        deviation: null,
-        ageSec: null,
-        status: "missing",
-        gates: [
-          {
-            id: "reference-missing",
-            candidate: null,
-            passed: false,
-            effect: "signature",
-            reason: "No reference price for this pool, so the agents will not move it alone",
-            facts: [],
-          },
-        ],
-      };
+        `The reference came from ${quote.source}, but this chain's reference is ${expected}, so the agents will not move alone`,
+      );
     }
     const price = fact(`reference price (${quote.source})`, quote.price, "price");
     let ageSec: Fact | null = null;
     if (quote.source === "pyth") {
-      // An unreadable timestamp, or one ahead of our clock by more than a little skew, counts as no reference.
-      const age = (now - Date.parse(quote.at)) / 1000;
+      // Age at the moment of reading. An unreadable timestamp, or one ahead of our clock by more than a little skew,
+      // counts as no reference.
+      const age = (now() - Date.parse(quote.at)) / 1000;
       if (!Number.isFinite(age) || age < -CLOCK_SKEW_SEC) {
         return {
           quote,
@@ -652,6 +666,8 @@ export interface SlippageQuote {
   id: CandidateId;
   slippage: Fact;
   moveCost: Fact;
+  /** Score with the quoted slippage: expected fees − expected LVR − this move cost. */
+  score: Fact;
   gainOverHold: Fact;
   threshold: Fact;
 }
@@ -675,6 +691,7 @@ export function quoteSlippage(
         id,
         slippage: fact(`${id}: quoted slippage`, quoted, "usd"),
         moveCost: fact(`${id}: move cost with quoted slippage`, moveCost, "usd"),
+        score: fact(`${id}: score with quoted slippage`, raw.expectedFees - raw.expectedLvr - moveCost, "usd"),
         gainOverHold: fact(
           `${id}: gain over hold with quoted slippage`,
           economics.gainOverHold.value - (quoted - raw.slippageUsd),
@@ -688,6 +705,8 @@ export function quoteSlippage(
 
 export interface Simulation {
   id: CandidateId;
+  /** The prepared transaction that was simulated; the executor gets exactly this. */
+  move: PreparedMove;
   ok: boolean;
   gasUsed: Fact | null;
   revert: DecodedRevert | null;
@@ -705,11 +724,13 @@ export function simulateMove(
     "simulate_move",
     { candidate: id, vault: intent.vault, from: intent.from, ...intent.to },
     async (fact) => {
-      const result = await ports.simulator.simulate(intent);
+      const move = await ports.simulator.prepare(intent);
+      const result = await ports.simulator.simulate(move);
       if (result.ok) {
         const gasUsed = result.gasUsed === null ? null : fact(`${id}: simulated gas`, result.gasUsed, "count");
         return {
           id,
+          move,
           ok: true,
           gasUsed,
           revert: null,
@@ -726,6 +747,7 @@ export function simulateMove(
       const revert = decodeRevert(result.data);
       return {
         id,
+        move,
         ok: false,
         gasUsed: null,
         revert,
@@ -751,18 +773,28 @@ export function logDecision(
   );
 }
 
-/** Hands an in-limit move to the executor (T8), which simulates it again right before sending. */
+/**
+ * Hands an in-limit move to the executor (T8): the same prepared transaction Nyx simulated, which the executor
+ * simulates once more right before sending.
+ */
 export function executeMove(
   hand: Hand<"kit">,
   ports: CouncilPorts,
   decision: CouncilDecision,
-  intent: MoveIntent,
+  move: PreparedMove,
 ): Promise<{ txHash: Hex | null }> {
+  const { intent } = move;
   return hand.use("execute_move", { meetingId: decision.meetingId, vault: intent.vault, ...intent.to }, () => {
     if (decision.action !== "move" || decision.route !== "execute" || !decision.to) {
       throw new Error("execute_move only takes a move decision routed to execute");
     }
-    return ports.act.execute(decision, intent);
+    const same =
+      intent.chain === decision.chain &&
+      intent.vault.toLowerCase() === decision.vault.toLowerCase() &&
+      intent.to.tickLower === decision.to.tickLower &&
+      intent.to.tickUpper === decision.to.tickUpper;
+    if (!same) throw new Error("execute_move got a transaction for a different vault or range than the decision");
+    return ports.act.execute(decision, move);
   });
 }
 

@@ -37,6 +37,7 @@ interface VaultSetup {
   lastMoveMinAgo?: number | null;
   address?: Hex;
   valueUsd?: number;
+  idleUsd?: number;
 }
 
 export function buildWorld(pool: PoolSetup = {}, vault: VaultSetup = {}): { world: FakeWorld; poolId: Hex } {
@@ -77,6 +78,7 @@ export function buildWorld(pool: PoolSetup = {}, vault: VaultSetup = {}): { worl
     center: vault.center ?? price,
     widthTicks: WIDTH,
     valueUsd: vault.valueUsd ?? 10_000,
+    ...(vault.idleUsd === undefined ? {} : { idleUsd: vault.idleUsd }),
     lastMoveAt:
       vault.lastMoveMinAgo === null || vault.lastMoveMinAgo === undefined
         ? null

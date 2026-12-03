@@ -95,14 +95,16 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    kept when moving).
 3. **Score per candidate** over the scoring horizon H (24 pool hours):
    `score = expected fees − expected LVR − move cost`, where fees = volume/h × fee rate × (our L / active L) × in-range
-   ratio × H, LVR = σ²/4 × L√P × in-range ratio × H, and move cost = gas + swap fee + slippage of the rebalancing swap (hold costs 0).
+   ratio × H, LVR = σ²/4 × L√P × in-range ratio × H, and move cost = gas + swap fee + slippage of the rebalancing swap
+   (hold costs 0; a V4Quoter quote, when there is one, replaces the slippage estimate in the cost and the score).
+   The vault value counts idle balances too, as the vault contract does. Price history ends at the snapshot's block.
    The in-range ratio comes from a rolling backtest over the price history.
 4. **Nyx's gates.** A failed gate either forces **hold** or sends the move to the owner's **signature**:
 
    | Gate | Fails when | Effect |
    |---|---|---|
    | `reference-deviation` | pool price is more than 2% from the reference (possible manipulation) | hold |
-   | `reference-missing` | no reference, or the Pyth price is older than 60 s | signature |
+   | `reference-missing` | no reference, unreadable, from the wrong source for the chain, or a Pyth price older than 60 s | signature |
    | `cooldown` | the vault moved within its tier's cooldown | hold |
    | `economics` | gain over hold ≤ threshold, threshold = max(2 × move cost, 0.1% of vault value) | hold (that candidate) |
    | `limits` | the move breaks the tier's share or width limit (FamiliarLimits order) | signature |
@@ -112,9 +114,16 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
 5. **Kit chooses** among the moves within one threshold of the best gain (and hold, when Nyx objects and the best gain
    is under twice the threshold). The model's output schema only offers those options; a choice outside them holds.
    If the model is unavailable, the formula decides (the first option).
-6. **Kit acts.** The meeting is logged (to HCS through `log_decision`, without the chat text), then Kit either executes
-   (the move is within limits and simulated cleanly) or files a signature request with the reasons.
+6. **Last checks.** Right before a move could go out alone, Nyx reads the reference again (the models take time; a
+   Pyth price fresh at the start can be stale by now), and a move without a passing simulation never goes out alone.
+7. **Kit acts.** The meeting is logged to HCS through `log_decision`, then Kit either hands the move to the executor or
+   files a signature request with the reasons. The move transaction is prepared once per candidate: Nyx simulates
+   those bytes and the executor gets the same bytes. The HCS copy is public, so it never carries the owner's chat
+   text; when Nyx and Kit read a chat message, the public copy holds code-written statements from the same facts and
+   their own words stay in the private meeting store.
 
-Chat: only Kit answers questions, from the latest meeting's facts. "Move now" / "지금 옮겨" opens a meeting. Anything
-that reads as a question ("Why did my tier go down?", "왜 옮겨") is answered and never changes the tier or the range.
+Chat: only Kit answers questions, from the latest meeting's facts and what actually happened after it (sent, waiting
+for a signature, failed). "Move now" / "지금 옮겨" opens a meeting. Anything that reads as a question ("Why did my tier
+go down?", "왜 옮겨"), a negation ("Don't move now", "옮기지 마") or a quote is answered and never changes the tier or
+the range.
 A failed `simulate_move` or `quote_slippage` call (RPC error, not a revert) sends the move to the owner's signature.

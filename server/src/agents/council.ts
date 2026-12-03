@@ -209,6 +209,9 @@ export class Council {
     const analysis = await shared.analysis;
     const { pool, history, market } = analysis;
     const vault = await ports.vaults.read(chain, vaultAddress);
+    if (vault.poolId.toLowerCase() !== poolId.toLowerCase()) {
+      throw new Error(`vault ${vaultAddress} is on pool ${vault.poolId}, not on the snapshot's pool ${poolId}`);
+    }
     const width = request.widthTicks;
     if (!Number.isInteger(width) || width <= 0 || width % pool.info.tickSpacing !== 0) {
       throw new Error(`range width ${width} is not a positive multiple of the tick spacing ${pool.info.tickSpacing}`);
@@ -249,11 +252,11 @@ export class Council {
 
     // Nyx checks.
     const gates: Gate[] = [];
-    const reference = await referencePrice(nyx, ports, pool, now, this.#referenceLimits);
+    const reference = await referencePrice(nyx, ports, pool, this.#now, this.#referenceLimits);
     gates.push(...reference.gates);
     const past = await trackRecord(nyx, ports, chain, vaultAddress);
     const limits = new Map<CandidateId, LimitCheck>();
-    for (const c of moves) limits.set(c.id, await checkLimits(nyx, vault, c, need(economics, c.id), now));
+    for (const c of moves) limits.set(c.id, await checkLimits(nyx, vault, c, need(economics, c.id), this.#now()));
     const firstCheck = limits.values().next().value;
     if (firstCheck) gates.push(firstCheck.cooldown);
     const vaultHold = () => gates.some((g) => g.candidate === null && g.effect === "hold" && !g.passed);
@@ -301,7 +304,8 @@ export class Council {
     const allowed = vaultHold() ? [] : moves.filter((c) => need(economicsGates, c.id).passed);
     const simulations = new Map<CandidateId, Simulation>();
     for (const c of allowed) {
-      const intent = { chain, vault: vaultAddress, from: vault.agent, to: c.range };
+      const { swap } = need(economics, c.id).raw;
+      const intent = { chain, vault: vaultAddress, from: vault.agent, to: c.range, swap };
       const sim = await simulateMove(nyx, ports, c.id, intent).catch(() => null);
       if (sim) {
         simulations.set(c.id, sim);
@@ -332,7 +336,7 @@ export class Council {
         `fees {${e.expectedFees.id}}`,
         `LVR {${e.expectedLvr.id}}`,
         `move cost {${(q?.moveCost ?? e.moveCost).id}}`,
-        `score {${e.score.id}}`,
+        `score {${(q?.score ?? e.score).id}}`,
       ];
       if (c.id !== "hold") {
         parts.push(`gain over hold {${(q?.gainOverHold ?? e.gainOverHold).id}}`);
@@ -398,6 +402,7 @@ export class Council {
       },
       options,
     );
+    const lookupFact = (id: string) => sessionFacts().find((f) => f.id === id);
     let choice = kitAnswer.answer.choice;
     let kitStatement = kitAnswer.statement;
     let override: string | null = null;
@@ -406,10 +411,33 @@ export class Council {
       override = `Kit chose ${choice}, which was not an option; the council holds`;
       choice = "hold";
       const fb = kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics));
-      kitStatement = {
-        ...renderStatement("kit", "code", fb.statement, (id) => factsNow.find((f) => f.id === id)),
-        fallback: override,
-      };
+      kitStatement = { ...renderStatement("kit", "code", fb.statement, lookupFact), fallback: override };
+    }
+
+    // Last checks before a move could go out alone. The models took time: read the reference again (a Pyth price
+    // fresh at the start may be stale now, and the gap may have opened), and never send a move that was not simulated.
+    const blocksChoice = (g: Gate) => !g.passed && (g.candidate === null || g.candidate === choice);
+    if (choice !== "hold" && !gates.some((g) => blocksChoice(g) && g.effect === "signature")) {
+      if (!simulations.get(choice)?.ok) {
+        gates.push({
+          id: "simulation",
+          candidate: choice,
+          passed: false,
+          effect: "signature",
+          reason: `The move to ${choice} has no passing simulation, so the agents will not send it alone`,
+          facts: [],
+        });
+      }
+      const again = await referencePrice(nyx, ports, pool, this.#now, this.#referenceLimits);
+      for (const g of again.gates) {
+        if (!g.passed) gates.push({ ...g, reason: `Checked again before sending: ${g.reason}` });
+      }
+      if (again.gates.some((g) => !g.passed && g.effect === "hold")) {
+        override = "The reference check right before sending failed, so the council holds";
+        choice = "hold";
+        const fb = kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics));
+        kitStatement = { ...renderStatement("kit", "code", fb.statement, lookupFact), fallback: override };
+      }
     }
 
     // The decision.
@@ -466,7 +494,7 @@ export class Council {
         expectedFees: sourced(e.expectedFees),
         expectedLvr: sourced(e.expectedLvr),
         moveCost: sourced(quotes.get(c.id)?.moveCost ?? e.moveCost),
-        score: sourced(e.score),
+        score: sourced(quotes.get(c.id)?.score ?? e.score),
         swapAmount: sourced(e.swapAmount),
         gainOverHold: sourced(gainOf(c.id)),
         threshold: sourced(thresholdOf(c.id)),
@@ -504,14 +532,19 @@ export class Council {
     };
 
     // Kit acts: log first, then send or ask. A failed side effect stays in the record (the tool call has ok: false).
-    // The HCS log is public and permanent: the owner's chat text stays in the private meeting store only.
-    await logDecision(kit, ports, { ...meeting, userMessage: null }).catch(() => null);
+    await logDecision(
+      kit,
+      ports,
+      this.#publicCopy(meeting, request.userMessage ?? null, gates, factsNow, () =>
+        kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics)),
+      ),
+    ).catch(() => null);
     if (action === "move") {
-      const intent = { chain, vault: vaultAddress, from: vault.agent, to: chosen.range };
-      if (route === "execute") {
-        await executeMove(kit, ports, decision, intent).catch(() => null);
+      const sim = simulations.get(choice);
+      if (route === "execute" && sim?.ok) {
+        // The same prepared transaction Nyx simulated.
+        await executeMove(kit, ports, decision, sim.move).catch(() => null);
       } else {
-        const sim = simulations.get(choice);
         // The chain's own revert reason comes first and replaces our limit check, which says the same thing.
         const ordered = sim?.revert
           ? [sim.gate, ...signatureGates.filter((g) => g !== sim.gate && g.id !== "limits")]
@@ -545,6 +578,11 @@ export class Council {
     const { chain, vault, text } = request;
     const route = routeMessage(text);
     if (route.kind === "action") {
+      if (request.context.snapshot.chain !== chain) {
+        throw new Error(
+          `the chat is on ${chain} but the meeting context is a ${request.context.snapshot.chain} snapshot`,
+        );
+      }
       const meeting = await this.meet({ ...request.context, vault, wake: "user-request", userMessage: text });
       return { kind: "action", meeting };
     }
@@ -567,21 +605,18 @@ export class Council {
       }
       const facts = latest.facts;
       const d = latest.decision;
+      const outcome = meetingOutcome(latest);
       const prompt = [
         `The owner asked: "${text}"`,
         `Last meeting ${latest.id} (${latest.startedAt}, woken by ${latest.wake}): ${d.action}${d.action === "move" ? ` to ${d.candidate}, routed to ${d.route}` : ""}.`,
+        `What happened after the decision: ${outcome}`,
         ...latest.statements.map((s) => `${s.agent}: ${s.text}`),
         ...d.blocks.map((g) => `Check failed (${g.id}): ${g.reason}`),
         factsTable(facts),
       ].join("\n\n");
       const { statement } = await this.#ask("kit", "answer", SYSTEM.answer, prompt, SCHEMA.answer, facts, {
         parse: parseAnswer,
-        fallback: () => ({
-          statement:
-            d.action === "hold"
-              ? "I could not answer that from the last meeting's numbers. The council held the range."
-              : "I could not answer that from the last meeting's numbers. The council moved the range.",
-        }),
+        fallback: () => ({ statement: `I could not answer that from the last meeting's numbers. ${outcome}` }),
       });
       await reply(kit, this.#ports, chain, vault, statement.text);
       return { kind: "question", reply: statement, toolCalls: session.calls };
@@ -629,6 +664,32 @@ export class Council {
   }
 
   /**
+   * The copy written to HCS, which is public and permanent. The owner's chat text never goes there. When there was
+   * one, Nyx and Kit read it, so their own words stay in the private meeting store and the public copy carries
+   * statements written in code from the same tool facts.
+   */
+  #publicCopy(
+    meeting: MeetingRecord,
+    userMessage: string | null,
+    gates: Gate[],
+    facts: readonly Fact[],
+    kit: () => { statement: string },
+  ): MeetingRecord {
+    if (!userMessage) return { ...meeting, userMessage: null };
+    const lookup = (id: string) => meeting.facts.find((f) => f.id === id);
+    const note = "public copy: written from tool facts, because this agent read the owner's chat message";
+    const nyx = { ...renderStatement("nyx", "code", nyxFallback(gates, facts).statement, lookup), fallback: note };
+    const kitSays = { ...renderStatement("kit", "code", kit().statement, lookup), fallback: note };
+    const [lumen] = meeting.statements;
+    return {
+      ...meeting,
+      userMessage: null,
+      statements: lumen ? [lumen, nyx, kitSays] : [nyx, kitSays],
+      decision: { ...meeting.decision, reasons: { ...meeting.decision.reasons, nyx: nyx.text, kit: kitSays.text } },
+    };
+  }
+
+  /**
    * Ask one agent's model. The answer must parse and its statement may only cite known facts; one retry with the
    * problem spelled out, then a code-written answer (marked `fallback`).
    */
@@ -668,6 +729,27 @@ export class Council {
     const answer = handlers.fallback();
     return { answer, statement: { ...renderStatement(agent, "code", answer.statement, lookup), fallback: problem } };
   }
+}
+
+/**
+ * What actually happened after a meeting's decision, from Kit's recorded tool calls. A move decision is not a move:
+ * it may wait for a signature, or the hand-off may have failed. Whether a sent move confirmed on chain is the
+ * executor's to report (T8), so this says "handed to the executor", not "moved".
+ */
+export function meetingOutcome(record: MeetingRecord): string {
+  const d = record.decision;
+  if (d.action === "hold") return "The council held the range; nothing was sent.";
+  const call = (tool: string) => record.toolCalls.find((t) => t.agent === "kit" && t.tool === tool);
+  if (d.route === "execute") {
+    const exec = call("execute_move");
+    return exec?.ok
+      ? "The council handed the move to the executor; nothing here confirms it on chain yet."
+      : "The council decided to move, but handing the move to the executor failed, so nothing was sent.";
+  }
+  const sig = call("request_signature");
+  return sig?.ok
+    ? "The council asked for your signature; nothing moves until you sign."
+    : "The council wanted to move with your signature, but the signature request failed, so nothing was sent.";
 }
 
 function need<K, V>(map: Map<K, V>, key: K): V {

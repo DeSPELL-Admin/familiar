@@ -18,6 +18,16 @@ test("questions stay questions", () => {
     "왜 옮겨",
     "lower my tier to 5",
     "티어를 7로 내려",
+    "Don't move now.",
+    "do not rebalance now",
+    "never lower my tier",
+    "Stop, don't move it",
+    "옮기지 마",
+    "지금 옮기지 말고 기다려",
+    "단계 내리지 마",
+    "안 옮겨도 돼",
+    'He said "move now" earlier',
+    "「지금 옮겨」라고 하면 뭐가 돼",
   ]) {
     assert.deepEqual(routeMessage(text), { kind: "question" }, text);
   }

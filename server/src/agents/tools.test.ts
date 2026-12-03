@@ -59,10 +59,17 @@ test("Lumen and Nyx cannot execute, sign or log even when handed the typed Kit t
     route: "execute",
     to: { tickLower: 0, tickUpper: 60 },
   } as CouncilDecision;
-  const intent = { chain: "unichain-sepolia" as const, vault: VAULT, from: VAULT, to: { tickLower: 0, tickUpper: 60 } };
+  const intent = {
+    chain: "unichain-sepolia" as const,
+    vault: VAULT,
+    from: VAULT,
+    to: { tickLower: 0, tickUpper: 60 },
+    swap: { zeroForOne: true, amountUsd: 0 },
+  };
+  const move = world.prepare(intent);
   for (const agent of ["lumen", "nyx"] as const) {
     const hand = session.hand(agent) as unknown as Hand<"kit">;
-    await assert.rejects(executeMove(hand, ports, decision, intent), ToolNotGranted);
+    await assert.rejects(executeMove(hand, ports, decision, move), ToolNotGranted);
     await assert.rejects(
       requestSignature(hand, ports, {
         kind: "move",
@@ -86,13 +93,23 @@ test("Lumen and Nyx cannot execute, sign or log even when handed the typed Kit t
   assert.equal(world.executed.length + world.signatures.length + world.logged.length + world.simulated.length, 0);
 });
 
-test("execute_move refuses a decision that is not an in-limit move", async () => {
+test("execute_move refuses a decision that is not an in-limit move, or a transaction for another range", async () => {
   const { world } = buildWorld();
   const kit = new ToolSession("F", "c").hand("kit");
-  const intent = { chain: "unichain-sepolia" as const, vault: VAULT, from: VAULT, to: { tickLower: 0, tickUpper: 60 } };
+  const intent = {
+    chain: "unichain-sepolia" as const,
+    vault: VAULT,
+    from: VAULT,
+    to: { tickLower: 0, tickUpper: 60 },
+    swap: { zeroForOne: true, amountUsd: 0 },
+  };
+  const move = world.prepare(intent);
+  const base = { meetingId: "m", chain: intent.chain, vault: VAULT, action: "move" };
   for (const route of ["signature", "none"] as const) {
-    const decision = { meetingId: "m", action: "move", route, to: intent.to } as CouncilDecision;
-    await assert.rejects(executeMove(kit, world.ports(), decision, intent), /routed to execute/);
+    const decision = { ...base, route, to: intent.to } as CouncilDecision;
+    await assert.rejects(executeMove(kit, world.ports(), decision, move), /routed to execute/);
   }
+  const other = { ...base, route: "execute", to: { tickLower: 60, tickUpper: 120 } } as CouncilDecision;
+  await assert.rejects(executeMove(kit, world.ports(), other, move), /different vault or range/);
   assert.equal(world.executed.length, 0);
 });

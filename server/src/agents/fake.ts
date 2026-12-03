@@ -32,6 +32,7 @@ import type {
   HourlyBar,
   MoveIntent,
   PoolInfo,
+  PreparedMove,
   ReferenceQuote,
   ScoredResult,
   SimulationResult,
@@ -75,7 +76,13 @@ export interface HistoryOptions {
   seed?: number;
   /** Replaces the last hour's move (a spike), as a fraction. */
   lastHourMove?: number;
+  /** Block of the last bar (the snapshot's block); 2-second blocks before it. */
+  endBlock?: number;
 }
+
+/** Block number of the fake snapshots. */
+export const SNAPSHOT_BLOCK = 1_000_000;
+const BLOCKS_PER_HOUR = 1800;
 
 /** Deterministic hourly bars ending at `endPrice`. */
 export function syntheticHistory(o: HistoryOptions): HourlyBar[] {
@@ -92,10 +99,12 @@ export function syntheticHistory(o: HistoryOptions): HourlyBar[] {
   }
   const scale = o.endPrice / (prices.at(-1) as number);
   const end = Date.parse(o.endTime);
+  const endBlock = o.endBlock ?? SNAPSHOT_BLOCK;
   return prices.map((p, i) => ({
     t: new Date(end - (o.hours - 1 - i) * 3_600_000).toISOString(),
     price: p * scale,
     volumeUsd: o.volumeUsd * (0.7 + 0.6 * rand()),
+    block: endBlock - (o.hours - 1 - i) * BLOCKS_PER_HOUR,
   }));
 }
 
@@ -124,6 +133,8 @@ export interface AddVault {
   center: number;
   widthTicks: number;
   valueUsd: number;
+  /** Extra token1 (USD) the vault holds outside the position. */
+  idleUsd?: number;
   lastMoveAt?: string | null;
 }
 
@@ -152,7 +163,7 @@ export class FakeWorld {
   readonly pools = new Map<string, FakePool>();
   readonly vaults = new Map<string, FakeVault>();
   readonly scored = new Map<string, ScoredResult[]>();
-  readonly executed: { decision: CouncilDecision; intent: MoveIntent }[] = [];
+  readonly executed: { decision: CouncilDecision; intent: MoveIntent; move: PreparedMove }[] = [];
   readonly signatures: SignatureRequestDraft[] = [];
   readonly logged: MeetingRecord[] = [];
   readonly lowered: { vault: Hex; toTier: Tier; reason: string }[] = [];
@@ -197,6 +208,7 @@ export class FakeWorld {
       agent: "0x00000000000000000000000000000000000000b2",
       range,
       liquidity: BigInt(Math.round(L * LIQUIDITY_SCALE(pool.info))).toString(),
+      idle: { amount0: "0", amount1: BigInt(Math.round((v.idleUsd ?? 0) * 10 ** pool.info.decimals1)).toString() },
       tier: v.tier,
       limits: {
         shareBps: Math.round(policy.share * 10_000),
@@ -227,7 +239,7 @@ export class FakeWorld {
     const body = {
       chain,
       poolId,
-      blockNumber: 1_000_000,
+      blockNumber: SNAPSHOT_BLOCK,
       observedAt: new Date(this.now).toISOString(),
       sqrtPriceX96: BigInt(Math.round(Math.sqrt(rawPrice) * 2 ** 96)).toString(),
       tick: Math.floor(priceToTick(price, info)),
@@ -244,8 +256,15 @@ export class FakeWorld {
     return { ...body, hash: hash ?? keccak256(toHex(JSON.stringify(body))) };
   }
 
+  /** The vault's move transaction as the executor would encode it (here: a hash of the intent). */
+  prepare(intent: MoveIntent): PreparedMove {
+    return { intent, to: intent.vault, data: keccak256(toHex(JSON.stringify(intent))), value: "0" };
+  }
+
   /** The fake vault contract: FamiliarLimits checks in the library's order, reverting through the hook. */
-  simulate(intent: MoveIntent): SimulationResult {
+  simulate(move: PreparedMove): SimulationResult {
+    const { intent } = move;
+    if (move.data !== this.prepare(intent).data) throw new Error("calldata does not match the intent");
     this.simulated.push(intent);
     const v = this.vault(intent.chain, intent.vault);
     const pool = this.pool(v.chain, v.poolId);
@@ -272,7 +291,12 @@ export class FakeWorld {
     const L = Number(BigInt(v.liquidity)) / LIQUIDITY_SCALE(info);
     const Pa = tickToPrice(v.range.tickLower, info);
     const Pb = tickToPrice(v.range.tickUpper, info);
-    const holdings = positionAmounts(L, price, Pa, Pb);
+    const inPosition = positionAmounts(L, price, Pa, Pb);
+    // Like FamiliarVault: the value counts the idle balances too.
+    const holdings = {
+      amount0: inPosition.amount0 + Number(BigInt(v.idle.amount0)) / 10 ** info.decimals0,
+      amount1: inPosition.amount1 + Number(BigInt(v.idle.amount1)) / 10 ** info.decimals1,
+    };
     const value = holdings.amount0 * price + holdings.amount1;
     const swap = rebalanceSwap(
       holdings,
@@ -291,16 +315,22 @@ export class FakeWorld {
     return {
       pools: {
         info: async (chain, poolId) => this.pool(chain, poolId).info,
-        hourly: async (chain, poolId, hours) => this.pool(chain, poolId).bars.slice(-hours),
+        hourly: async (chain, poolId, hours, atBlock) =>
+          this.pool(chain, poolId)
+            .bars.filter((b) => b.block <= atBlock)
+            .slice(-hours),
       },
       vaults: {
         read: async (chain, vault) => {
-          const { chain: _c, poolId: _p, ...state } = this.vault(chain, vault);
+          const { chain: _c, ...state } = this.vault(chain, vault);
           return structuredClone(state);
         },
       },
       reference: { read: async (chain, poolId) => this.pool(chain, poolId).reference },
-      simulator: { simulate: async (intent) => this.simulate(intent) },
+      simulator: {
+        prepare: async (intent) => this.prepare(intent),
+        simulate: async (move) => this.simulate(move),
+      },
       quoter:
         this.quoterFactor === null
           ? null
@@ -311,8 +341,8 @@ export class FakeWorld {
       costs: { moveGasUsd: async () => this.gasUsd },
       record: { recent: async (chain, vault, count) => (this.scored.get(key(chain, vault)) ?? []).slice(-count) },
       act: {
-        execute: async (decision, intent) => {
-          this.executed.push({ decision, intent });
+        execute: async (decision, move) => {
+          this.executed.push({ decision, intent: move.intent, move });
           return { txHash: keccak256(toHex(`tx:${decision.meetingId}`)) };
         },
         requestSignature: async (draft) => {

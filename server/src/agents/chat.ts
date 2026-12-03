@@ -21,6 +21,15 @@ const QUESTION = [
   /(왜|뭐|뭘|무엇|무슨|어떻게|어때|언제|얼마|어디|몇)/,
   /(까|나요|니|냐|는지|도 ?돼|도 ?되나|도 ?될까)\s*[.!~]*\s*$/,
 ];
+/**
+ * Negations and quotes never act: "Don't move now", "옮기지 마", "안 옮겨도 돼", or a sentence quoting "move now" are
+ * answered by Kit. Only plain instructions open a meeting or change the tier.
+ */
+const NOT_AN_ORDER = [
+  /\b(don'?t|do not|never|not|no|stop|cancel|without|wait)\b/i,
+  /(지\s*마|지\s*말|말아|말고|하지\s*않|안\s*(옮|내|올|해|돼|바꿔)|못\s*옮|그만|멈춰|취소|기다려)/,
+  /["“”「」『』]/,
+];
 const LOWER = [
   /\b(lower|reduce|decrease|drop)\b.*\btier\b/i,
   /\btier\b.*\bdown\b/i,
@@ -55,7 +64,7 @@ function targetTier(text: string): Tier | null | undefined {
 }
 
 export function routeMessage(text: string): ChatRoute {
-  if (QUESTION.some((re) => re.test(text))) return { kind: "question" };
+  if (QUESTION.some((re) => re.test(text)) || NOT_AN_ORDER.some((re) => re.test(text))) return { kind: "question" };
   for (const [kind, patterns] of [
     ["lower-tier", LOWER],
     ["raise-tier", RAISE],

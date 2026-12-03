@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AGENT_TOOLS, type Fact, type MeetingRecord, type SourcedNumber, TOOL_KINDS } from "@familiar/shared";
-import { Council } from "./council.ts";
+import { Council, meetingOutcome } from "./council.ts";
 import { templateProblems } from "./facts.ts";
-import { callsBy, demoAnswer, demoModel } from "./fake.ts";
+import { callsBy, demoAnswer, demoModel, SNAPSHOT_BLOCK } from "./fake.ts";
 import { type ModelRequest, ScriptedModel } from "./model.ts";
+import type { MoveIntent } from "./ports.ts";
 import {
   buildWorld,
   cooldown,
@@ -277,12 +278,14 @@ test("Nyx simulates the exact move first; an out-of-limit revert is decoded onto
       record.toolCalls.findIndex((t) => t.agent === "kit"),
   );
   assert.deepEqual(kitActs, ["log_decision", "request_signature"]);
-  assert.deepEqual(s.world.simulated.at(-1), {
+  const { swap, ...sent } = s.world.simulated.at(-1) ?? {};
+  assert.deepEqual(sent, {
     chain: "unichain-sepolia",
     vault: VAULT,
     from: s.world.vault("unichain-sepolia", VAULT).agent,
     to: d.to,
   });
+  assert.equal(swap?.amountUsd, record.candidates.find((c) => c.id === d.candidate)?.swapAmount.value);
   assert.equal(d.revert?.error, "TierShareExceeded");
   assert.equal(d.revert?.origin, "hook");
   const card = s.world.signatures[0];
@@ -295,12 +298,14 @@ test("Nyx simulates the exact move first; an out-of-limit revert is decoded onto
   assert.equal(s.world.executed.length, 0);
 });
 
-test("an in-limit move is simulated, then executed", async () => {
+test("an in-limit move is simulated, then the same prepared transaction is executed", async () => {
   const s = trendMove();
   const record = await council(s).council.meet(s.request);
   assert.equal(record.decision.route, "execute");
   assert.equal(s.world.executed.length, 1);
-  assert.deepEqual(s.world.executed[0]?.intent.to, record.decision.to);
+  const sent = s.world.executed[0];
+  assert.deepEqual(sent?.intent.to, record.decision.to);
+  assert.equal(sent?.move.data, s.world.prepare(s.world.simulated.at(-1) as MoveIntent).data, "simulated bytes = sent");
   assert.deepEqual(
     record.toolCalls.filter((t) => t.agent === "kit").map((t) => t.tool),
     ["log_decision", "execute_move"],
@@ -425,6 +430,7 @@ test("an RPC failure while simulating or quoting sends the move to the owner ins
     ports: {
       ...ports,
       simulator: {
+        prepare: ports.simulator.prepare,
         simulate: async () => {
           throw rpcDown;
         },
@@ -461,4 +467,163 @@ test("an RPC failure while simulating or quoting sends the move to the owner ins
   assert.equal(quoted.decision.route, "signature");
   assert.ok(quoted.decision.blocks.some((g) => /could not be quoted/.test(g.reason)));
   assert.equal(q.world.executed.length, 0);
+});
+
+test("not orders: a negation or a quote in chat never opens a meeting", async () => {
+  const s = trendMove();
+  const { model, council: c } = council(s);
+  await c.meet(s.request);
+  const before = s.world.meetings.length;
+  const kitBefore = callsBy(model).kit;
+  for (const text of ["Don't move now.", "옮기지 마"]) {
+    const result = await c.handleMessage({ chain: "unichain-sepolia", vault: VAULT, text, context: s.request });
+    assert.equal(result.kind, "question", text);
+  }
+  assert.equal(s.world.meetings.length, before);
+  assert.equal(s.world.executed.length, 1, "only the first meeting's move");
+  assert.equal(callsBy(model).kit, kitBefore + 2, "Kit answered both");
+});
+
+test("the Pyth price is checked again right before a move goes out alone", async () => {
+  const s = buildWorld(
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 45 } },
+    { tier: 3, center: 2870 },
+  );
+  let clock = NOW;
+  const slowKit = new ScriptedModel((req: ModelRequest) => {
+    if (req.agent === "kit") clock += 20_000;
+    return demoAnswer(req);
+  });
+  const c = new Council({ ports: s.world.ports(), model: slowKit, now: () => clock });
+  const record = await c.meet(request(s.world, s.poolId));
+  assert.equal(record.decision.action, "move");
+  assert.equal(record.decision.route, "signature", "45 s at Nyx's check, 65 s when the move would go out");
+  const late = record.decision.blocks.find((g) => g.reason.startsWith("Checked again before sending"));
+  assert.match(late?.reason ?? "", /The Pyth price is 65 s old \(limit 60 s\)/);
+  assert.equal(s.world.executed.length, 0);
+  assert.equal(record.toolCalls.filter((t) => t.tool === "reference_price").length, 2);
+});
+
+test("a meeting refuses a vault that is not on the snapshot's pool, and chat refuses another chain's context", async () => {
+  const s = trendMove();
+  const other = "0x3333333333333333333333333333333333333333333333333333333333333333" as const;
+  s.world.addPool({ ...s.world.pool("unichain-sepolia", s.request.snapshot.poolId), poolId: other });
+  const c = new Council({ ports: s.world.ports(), model: demoModel(), now: () => NOW });
+  const otherPool = { ...s.request, snapshot: s.world.snapshot("unichain-sepolia", other) };
+  await assert.rejects(c.meet(otherPool), /not on the snapshot's pool/);
+  await assert.rejects(
+    c.handleMessage({ chain: "hedera-testnet", vault: VAULT, text: "move now", context: s.request }),
+    /meeting context is a unichain-sepolia snapshot/,
+  );
+  assert.equal(s.world.executed.length + s.world.logged.length, 0);
+});
+
+test("the public HCS copy never carries the owner's chat, even when a model quotes it", async () => {
+  const s = trendMove();
+  const secret = "move now, my seed is apple banana";
+  const quoting = new ScriptedModel((req: ModelRequest) =>
+    req.agent === "kit" && req.task === "decision"
+      ? { choice: req.options?.[0] ?? "hold", statement: `As you said: "${secret}".` }
+      : demoAnswer(req),
+  );
+  const c = new Council({ ports: s.world.ports(), model: quoting, now: () => NOW });
+  const result = await c.handleMessage({ chain: "unichain-sepolia", vault: VAULT, text: secret, context: s.request });
+  assert.equal(result.kind, "action");
+  const stored = s.world.meetings.at(-1);
+  assert.match(JSON.stringify(stored), /apple banana/, "the private record keeps the conversation");
+  const logged = JSON.stringify(s.world.logged.at(-1));
+  assert.doesNotMatch(logged, /apple banana/);
+  const kitPublic = s.world.logged.at(-1)?.statements.find((x) => x.agent === "kit");
+  assert.equal(kitPublic?.model, "code");
+  assert.match(kitPublic?.fallback ?? "", /public copy/);
+});
+
+test("a reference that cannot be read, or comes from the wrong source, is no reference", async () => {
+  const quotes = [
+    async () => {
+      throw new Error("replayer down");
+    },
+    async () => ({ source: "mainnet-replay" as const, price: 3000, at: new Date(NOW).toISOString() }),
+  ];
+  for (const read of quotes) {
+    const s = buildWorld(
+      { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 5 } },
+      { tier: 3, center: 2870 },
+    );
+    const c = new Council({
+      ports: { ...s.world.ports(), reference: { read } },
+      model: demoModel(),
+      now: () => NOW,
+    });
+    const record = await c.meet(request(s.world, s.poolId));
+    assert.equal(record.decision.route, "signature");
+    assert.ok(record.decision.blocks.some((g) => g.id === "reference-missing"));
+    assert.equal(s.world.executed.length, 0);
+  }
+});
+
+test("idle balances count toward the vault value, in the server's limit check as in the contract", async () => {
+  const s = buildWorld({ dayChange: 0.045 }, { tier: 2, center: 2870, idleUsd: 5_000 });
+  const record = await council(s).council.meet(request(s.world, s.poolId));
+  const value = record.facts.find((f) => f.label === "vault value");
+  assert.ok(value && Math.abs(value.value - 15_000) < 1, `vault value ${value?.value}`);
+  // The server's check and the fake contract agree for every simulated candidate.
+  for (const sim of record.toolCalls.filter((t) => t.tool === "simulate_move")) {
+    const id = (sim.input as { candidate: string }).candidate;
+    const check = record.toolCalls.find(
+      (t) => t.tool === "check_limits" && (t.input as { candidate: string }).candidate === id,
+    );
+    const serverFails = ((check?.output as { failures: unknown[] } | null)?.failures ?? []).length > 0;
+    const chainFails = (sim.output as { ok: boolean }).ok === false;
+    assert.equal(serverFails, chainFails, id);
+  }
+});
+
+test("with a slippage quote, each candidate's score is its fees minus LVR minus the quoted move cost", async () => {
+  const s = trendMove();
+  s.world.quoterFactor = 2;
+  const record = await council(s).council.meet(s.request);
+  for (const c of record.candidates) {
+    const parts = c.expectedFees.value - c.expectedLvr.value - c.moveCost.value;
+    assert.ok(Math.abs(c.score.value - parts) < 1e-6, `${c.id}: ${c.score.value} vs ${parts}`);
+  }
+  assert.ok(record.candidates.some((c) => c.score.tool === "quote_slippage"));
+});
+
+test("Kit's answer says what actually happened: waiting for a signature is not a move", async () => {
+  const s = overLimit();
+  const down = new ScriptedModel((req: ModelRequest) => {
+    if (req.task === "answer") throw new Error("529 overloaded");
+    return demoAnswer(req);
+  });
+  const c = new Council({ ports: s.world.ports(), model: down, now: () => NOW });
+  const record = await c.meet(s.request);
+  assert.equal(record.decision.route, "signature");
+  assert.equal(meetingOutcome(record), "The council asked for your signature; nothing moves until you sign.");
+  const result = await c.handleMessage({
+    chain: "unichain-sepolia",
+    vault: VAULT,
+    text: "what happened",
+    context: s.request,
+  });
+  assert.equal(result.kind, "question");
+  const text = result.kind === "question" ? result.reply.text : "";
+  assert.match(text, /asked for your signature/);
+  assert.doesNotMatch(text, /moved the range/);
+});
+
+test("price history stops at the snapshot's block, even when the collector is already ahead", async () => {
+  const s = trendMove();
+  const pool = s.world.pool("unichain-sepolia", s.request.snapshot.poolId);
+  const before = await council(s).council.meet(s.request);
+  pool.bars.push({
+    t: new Date(NOW + 3_600_000).toISOString(),
+    price: 9_999,
+    volumeUsd: 1,
+    block: SNAPSHOT_BLOCK + 1800,
+  });
+  const after = await new Council({ ports: s.world.ports(), model: demoModel(), now: () => NOW }).meet(s.request);
+  const high = (r: MeetingRecord) => r.facts.find((f) => f.label === "history high")?.value;
+  assert.equal(high(after), high(before));
+  assert.ok((high(after) ?? 0) < 9_999);
 });
