@@ -8,7 +8,7 @@
  */
 import type { ChainKey, ReferencePriceSource } from "./chains.ts";
 import type { PresetId, Tier } from "./policy.ts";
-import type { Hex } from "./snapshot.ts";
+import type { BigIntString, Hex } from "./snapshot.ts";
 
 /** Plain JSON value, so records can go to HCS and the web unchanged. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -233,9 +233,24 @@ export interface SignatureRequestDraft {
   vault: Hex;
   to: TickRange | null;
   toTier: Tier | null;
+  /**
+   * The rebalancing swap of a move (the one the council priced), so the executor can build the exact transaction the
+   * owner signs. null for a tier change, or a move without a swap.
+   */
+  swap: SwapDraft | null;
   /** Why it needs a signature, one line per failed gate. Includes the decoded revert reason unchanged. */
   reasons: string[];
   revert: DecodedRevert | null;
+}
+
+/** The swap of a move the owner is asked to sign (DES-816 `SwapIntent` before the executor adds `minAmountOut`). */
+export interface SwapDraft {
+  /** true: the vault sells token0. */
+  zeroForOne: boolean;
+  /** Raw amount of the sold token. */
+  amountIn: BigIntString;
+  /** The same swap in USD, for the card. */
+  amountUsd: number;
 }
 
 /**

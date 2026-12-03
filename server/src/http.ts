@@ -1,6 +1,7 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { CHAIN_KEYS, type ReplayerChainStatus } from "@familiar/shared";
 import type { CollectorView } from "./collector/index.ts";
+import { type ExecutorView, handleExecutorRoute } from "./executor/routes.ts";
 import type { ReferenceHistory } from "./replayer/index.ts";
 
 const startedAt = Date.now();
@@ -19,6 +20,9 @@ export interface ReplayerView {
 export interface HttpDeps {
   replayer?: ReplayerView;
   collector?: CollectorView;
+  /** The executor (DES-826); its routes answer 503 with `executorOff` when it is not running. */
+  executor?: ExecutorView | null;
+  executorOff?: string;
 }
 
 const MAX_HISTORY_MINUTES = 7 * 24 * 60;
@@ -61,6 +65,18 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
       // Pool snapshots, the meeting queue and the wake log (why each vault woke, which signals a cooldown ignored).
       const c = deps.collector;
       sendJson(res, 200, c ? { ...c.status(), queue: c.queue(), wakeLog: c.wakeLog() } : { chains: [], off: {} });
+      return;
+    }
+    if (
+      handleExecutorRoute(
+        deps.executor ?? null,
+        deps.executorOff ?? "the executor is not running",
+        req,
+        res,
+        path ?? "/",
+        query,
+      )
+    ) {
       return;
     }
     sendJson(res, 404, { error: "not_found" });

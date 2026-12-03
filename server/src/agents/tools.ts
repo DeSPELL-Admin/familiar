@@ -1087,14 +1087,19 @@ export function logDecision(
   );
 }
 
-/** The hand-off was refused, here or by the executor: nothing was sent. `expired`: the reference ran out first. */
+/**
+ * The hand-off was refused, here or by the executor: nothing was sent. `expired`: the reference ran out first.
+ * `limit`: the executor's own limit check, on the vault as it was right before sending, failed; `detail` says why.
+ */
 export class HandoffRefused extends Error {
   readonly expired: boolean;
+  readonly limit: string | null;
 
-  constructor(message: string, expired = false) {
+  constructor(message: string, expired = false, limit: string | null = null) {
     super(message);
     this.name = "HandoffRefused";
     this.expired = expired;
+    this.limit = limit;
   }
 }
 
@@ -1161,7 +1166,11 @@ export function executeMove(
         throw new HandoffUnknown(`the hand-off failed and the executor could not confirm it: ${errorSummary(error)}`);
       }
       if (result.status === "refused") {
-        throw new HandoffRefused(`the executor refused the move: ${result.detail}`, result.reason === "expired");
+        throw new HandoffRefused(
+          `the executor refused the move: ${result.detail}`,
+          result.reason === "expired",
+          result.reason === "limit" ? result.detail : null,
+        );
       }
       return { status: "accepted" as const, txHash: result.txHash };
     },
