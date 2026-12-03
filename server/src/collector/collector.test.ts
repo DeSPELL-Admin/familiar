@@ -416,6 +416,30 @@ test("collector: swaps on other pools or contracts, and vaults from other factor
   assert.deepEqual(collector.vaults().sort(), [VAULT_A, VAULT_B].sort());
 });
 
+test("collector: vaults past the cap are not watched", async () => {
+  const source = new FakeSource();
+  const { client } = makeCollector(new FakeSource(), { t: T0 });
+  const logs: string[] = [];
+  const collector = new ChainCollector({
+    chain: "unichain-sepolia",
+    poolManager: PM,
+    factory: FACTORY,
+    vaults: [VAULT_A],
+    maxVaults: 2,
+    source,
+    client,
+    reference: REFERENCE,
+    timeScale: 30,
+    lookbackMs: HOUR_MS,
+    now: () => T0,
+    log: (m) => logs.push(m),
+  });
+  source.queue.push([vaultCreatedLog(VAULT_B, POOL_ID, 1), vaultCreatedLog(VAULT_C, POOL_ID, 2)]);
+  await collector.start([WATCH]);
+  assert.deepEqual(collector.vaults().sort(), [VAULT_A, VAULT_B].sort());
+  assert.ok(logs.some((l) => l.includes("not watched")));
+});
+
 test("collector: no reference price, no snapshot, and the status says why", async () => {
   const source = new FakeSource();
   const collector = new ChainCollector({

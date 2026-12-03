@@ -32,6 +32,8 @@ export interface ChainCollectorOptions {
   factory?: Address;
   /** Vaults to watch from the start (deploy record demoVault, configured list). */
   vaults?: Address[];
+  /** Cap on watched vaults; VaultCreated events past it are logged and ignored. Default 50. */
+  maxVaults?: number;
   source: LogSource;
   client: ReadClient;
   reference: ReferenceSource;
@@ -175,10 +177,13 @@ export class ChainCollector {
       if (event.kind === "vault-created") {
         if (log.address.toLowerCase() !== this.#o.factory?.toLowerCase()) continue;
         if (!this.#pools.has(event.poolId)) continue;
-        if (!this.#vaults.has(event.vault.toLowerCase())) {
-          this.#vaults.add(event.vault.toLowerCase());
-          this.#log(`new vault ${event.vault} on pool ${event.poolId} (preset ${event.tierCeiling})`);
+        if (this.#vaults.has(event.vault.toLowerCase())) continue;
+        if (this.#vaults.size >= (this.#o.maxVaults ?? 50)) {
+          this.#log(`vault ${event.vault} not watched: already watching ${this.#vaults.size} (COLLECTOR_MAX_VAULTS)`);
+          continue;
         }
+        this.#vaults.add(event.vault.toLowerCase());
+        this.#log(`new vault ${event.vault} on pool ${event.poolId} (preset ${event.tierCeiling})`);
         continue;
       }
       if (log.address.toLowerCase() !== this.#o.poolManager.toLowerCase()) continue;

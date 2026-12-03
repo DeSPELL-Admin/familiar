@@ -44,6 +44,11 @@ export interface CollectorSettings {
   concurrency: number;
   /** Swap history the first log read backfills, in pool hours (24: enough for volatility24h at once). */
   lookbackPoolHours: number;
+  /**
+   * Most vaults watched per chain. Anyone can create a vault through the factory, and each watched vault costs reads
+   * every minute and possibly LLM meetings, so vaults past the cap are logged and left out.
+   */
+  maxVaults: number;
 }
 
 function positive(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -89,6 +94,7 @@ export function loadCollectorSettings(env: NodeJS.ProcessEnv = process.env): Col
     wakeIntervalMs: positive(env, "WAKE_INTERVAL_SECONDS", 60) * 1000,
     concurrency: Math.floor(positive(env, "MEETING_CONCURRENCY", 2)),
     lookbackPoolHours: positive(env, "COLLECTOR_LOOKBACK_POOL_HOURS", 24),
+    maxVaults: Math.floor(positive(env, "COLLECTOR_MAX_VAULTS", 50)),
   };
   const speed = positive(env, "REPLAY_SPEED", DEFAULT_SPEED);
   const chains = [
@@ -223,7 +229,12 @@ export class CollectorService implements CollectorView {
       const lookbackMs = (s.lookbackPoolHours * HOUR_MS) / c.timeScale;
       const addresses = [c.spec.poolManager, ...(c.factory ? [c.factory] : [])];
       const source: LogSource = c.mirrorUrl
-        ? new MirrorLogSource({ baseUrl: c.mirrorUrl, addresses, lookbackMs, label: `mirror ${c.mirrorUrl}` })
+        ? new MirrorLogSource({
+            baseUrl: c.mirrorUrl,
+            addresses,
+            lookbackMs,
+            label: `mirror ${new URL(c.mirrorUrl).host}`,
+          })
         : new RpcLogSource({
             client,
             addresses,
@@ -237,6 +248,7 @@ export class CollectorService implements CollectorView {
         poolManager: c.spec.poolManager,
         ...(c.factory ? { factory: c.factory } : {}),
         vaults: c.vaults,
+        maxVaults: s.maxVaults,
         source,
         client,
         reference: this.#reference,
