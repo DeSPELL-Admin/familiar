@@ -33,7 +33,7 @@ import { type AddressInfo, createServer as createNetServer } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { Hex, MeetingRecord, TickRange, TierChange } from "@familiar/shared";
+import type { Hex, MeetingRecord, ReferencePrice, TickRange, TierChange } from "@familiar/shared";
 import {
   createPublicClient,
   createWalletClient,
@@ -50,12 +50,15 @@ import {
 import { english, generateMnemonic, generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { Council } from "../agents/council.ts";
 import { demoModel } from "../agents/fake.ts";
+import { decisionRef, liveCouncil, MOVE_GAS } from "../agents/live.ts";
 import type { MoveIntent } from "../agents/ports.ts";
 import { NOW, trendMove } from "../agents/scenarios.ts";
 import { chainSimulator } from "../agents/simulate.ts";
 import { ChainCollector } from "../collector/collector.ts";
 import { logClient } from "../collector/index.ts";
 import { poolSwapFilter, RpcLogSource } from "../collector/logs.ts";
+import { MeetingQueue } from "../collector/queue.ts";
+import { WakeLoop } from "../collector/watcher.ts";
 import { IDENTITY_ABI, REPUTATION_ABI, type Registries } from "../erc8004/registries.ts";
 import { ReputationWriter } from "../erc8004/reputation.ts";
 import { Executor } from "../executor/executor.ts";
@@ -67,7 +70,7 @@ import { MirrorTopicReader } from "../hcs/mirror.ts";
 import { createHttpServer } from "../http.ts";
 import { PoolDriver } from "../replayer/driver.ts";
 import type { BaseCurrency } from "../replayer/pool-math.ts";
-import { swapEvent } from "../replayer/v4.ts";
+import { type PoolKey, swapEvent } from "../replayer/v4.ts";
 import { SCORER_VAULT_ABI, ViemScorerChain } from "./chain.ts";
 import { uncollectedFees } from "./fees.ts";
 import { executorExecutions, executorIdentity } from "./index.ts";
@@ -130,6 +133,9 @@ let scorer: Scorer;
 let reader: MirrorTopicReader;
 let hcsLog: HcsLog;
 let template: MeetingRecord;
+let poolKey: PoolKey;
+/** The replay price the council checks against. Unset until the council scene: the scorer only needs the swaps. */
+let replayPrice: ReferencePrice | null = null;
 /** The owner's `setTier(1)` from before the scorer looked at the vault: replayed later, it must log nothing. */
 let firstOwnerTx: Hex;
 let http_: Server;
@@ -203,6 +209,15 @@ async function driveTo(target: number, steps = 3): Promise<void> {
     const tick = start + ((target - start) * i) / steps;
     await driver.stepTowards(1.0001 ** tick);
   }
+}
+
+/** Trades `trips` round trips of ±`ticks` around a reference tick and ends there: volume without a price change. */
+async function wash(level: number, trips: number, ticks = 30): Promise<void> {
+  for (let i = 0; i < trips; i++) {
+    await driveTo(level + ticks, 1);
+    await driveTo(level - ticks, 1);
+  }
+  await driveTo(level, 1);
 }
 
 /** A move to `to` with a swap of `bps` of the vault's value. */
@@ -415,10 +430,11 @@ before(async () => {
     });
     await client.waitForTransactionReceipt({ hash });
   }
+  poolKey = { currency0, currency1, fee: 3000, tickSpacing: 10, hooks: record.hook };
   driver = new PoolDriver({
     pool: {
       chain: CHAIN,
-      key: { currency0, currency1, fee: 3000, tickSpacing: 10, hooks: record.hook },
+      key: poolKey,
       decimals0: 18,
       decimals1: 18,
       base,
@@ -448,7 +464,8 @@ before(async () => {
       label: "anvil",
     }),
     client,
-    reference: { read: () => null },
+    vaults: [vault],
+    reference: { read: () => replayPrice },
     timeScale: 1,
     lookbackMs: 24 * 3600_000,
     now: () => clock,
@@ -673,4 +690,146 @@ test("every scored move is three ERC-8004 entries on the agent wallet's one iden
       .map((a) => `${a.agent} ${a.value.toFixed(6)} (#${a.feedback?.feedbackIndex})`)
       .join(", ")}`,
   );
+});
+
+test("a woken vault meets on the live council: Kit moves through the executor, logs to HCS, the scorer scores it with that ref; the chat lowers the tier", async () => {
+  const lines: string[] = [];
+  const live = liveCouncil({
+    model: demoModel(),
+    chains: { [CHAIN]: { chain: anvilChain, transport: http(RPC) } },
+    pools: { [CHAIN]: { key: poolKey, base, decimals0: 18, decimals1: 18, poolId } },
+    history: { hourly: (_chain, pool, hours, atBlock) => collector.hourly(pool, hours, atBlock) },
+    reference: { read: () => replayPrice },
+    executor,
+    hcs: hcsLog,
+    scorer,
+    now: () => clock,
+    log: (line) => lines.push(line),
+  });
+  // The collector's queue and wake check, as CollectorService runs them, with the council as the meeting.
+  let wake: WakeLoop | null = null;
+  const queue = new MeetingQueue({
+    now: () => clock,
+    log: (m) => lines.push(`[queue] ${m}`),
+    run: async (job) => {
+      wake?.meetingStarted(job);
+      await live.run(job, collector.snapshot(job.poolId));
+    },
+  });
+  wake = new WakeLoop({
+    chains: [{ collector, client }],
+    queue,
+    now: () => clock,
+    log: (m) => lines.push(`[wake] ${m}`),
+  });
+
+  // The owner gives the agents Tier 3 with their own setTier: moves of up to half the vault without a signature.
+  await ownerSetTier(3);
+  const r = refRange((await read()).range);
+  // The price leaves the range upwards and stays: a day later it has traded busily in a narrow band just above the
+  // range, and the swings of the scenes above are out of the collector's day of history.
+  const level = r.hi + 60;
+  await driveTo(level);
+  await travel(27 * 3600);
+  for (let hour = 0; hour < 25; hour++) {
+    await wash(level, 2);
+    await travel(3600);
+  }
+  // The replay price follows the pool, as on Unichain.
+  replayPrice = { source: "mainnet-replay", price: 1.0001 ** (await refTick()), at: new Date(clock).toISOString() };
+  await collector.poll();
+  await wake.tick();
+  await queue.idle();
+
+  const meeting = await live.meetings.latest(CHAIN, vault);
+  assert.ok(meeting, `no meeting:\n${lines.join("\n")}`);
+  const d = meeting.decision;
+  const detail = () =>
+    [
+      `${d.action} ${d.candidate} ${d.route} ${meeting.outcome}`,
+      ...d.blocks.map((g) => `${g.id}: ${g.reason}`),
+      ...meeting.candidates.map(
+        (c) =>
+          `${c.id}: in range ${c.inRangeRatio.value.toFixed(3)}, fees ${c.expectedFees.value.toFixed(2)}, LVR ${c.expectedLvr.value.toFixed(2)}, cost ${c.moveCost.value.toFixed(2)}, swap ${c.swapAmount.value.toFixed(0)}, gain ${c.gainOverHold.value.toFixed(2)} / ${c.threshold.value.toFixed(2)}`,
+      ),
+      ...meeting.facts
+        .filter((f) => /volatility|volume|hours of price/.test(f.label))
+        .map((f) => `${f.label}: ${f.value}`),
+      ...lines,
+    ].join("\n");
+  assert.equal(meeting.wake, "out-of-range");
+  assert.equal(d.action, "move", detail());
+  assert.equal(d.route, "execute", detail());
+  assert.equal(meeting.outcome, "handed-over", detail());
+  // Kit's HCS ref is the one the scorer holds, and the public copy there is this meeting's.
+  const ref = decisionRef(meeting);
+  assert.match(ref ?? "", new RegExp(`^${TOPIC.replaceAll(".", "\\.")}@\\d+`));
+  assert.equal(recordOf(meeting.id).hcsRef, ref);
+  await reader.poll();
+  const logged = reader.vault(CHAIN, vault).decisions.find((e) => e.entry.id === meeting.id);
+  assert.ok(logged, "the decision is on the topic");
+  // A meeting record is chunked: the ref spans its first to last sequence number.
+  const low = Math.min(...logged.sequenceNumbers);
+  const high = Math.max(...logged.sequenceNumbers);
+  assert.equal(low === high ? `${TOPIC}@${low}` : `${TOPIC}@${low}-${high}`, ref);
+  assert.equal(logged.entry.record.decision.candidate, d.candidate);
+  for (const line of lines.filter((l) => l.startsWith("[meeting]"))) say(line);
+
+  await until(
+    `${meeting.id} is confirmed`,
+    () => executor.executions().find((e) => e.meetingId === meeting.id)?.status === "confirmed",
+  );
+  const sent = executor.executions().find((e) => e.meetingId === meeting.id);
+  const receipt = await client.getTransactionReceipt({ hash: sent?.txHash as Hex });
+  assert.ok(receipt.gasUsed <= BigInt(MOVE_GAS), `the move used ${receipt.gasUsed} gas, over the ${MOVE_GAS} priced`);
+  const moved = await read();
+  assert.deepEqual(moved.range, d.to, "the vault is on the range Kit chose");
+  await travel(5);
+  await scorer.tick();
+  assert.equal(recordOf(meeting.id).status, "pending", recordOf(meeting.id).detail ?? "");
+  // Trading goes on around the same level: the new range earns fees, the old one (out of range) would not have.
+  await wash(level, 3);
+  await travel(HORIZON_S + 30);
+  await collector.poll();
+  await scorer.tick();
+  const scored = recordOf(meeting.id);
+  assert.equal(scored.status, "scored", scored.detail ?? "");
+  assert.equal(typeof scored.vsHold, "number");
+  assert.deepEqual(
+    scored.agents.map((a) => [a.agent, a.feedbackError]),
+    [
+      ["kit", null],
+      ["lumen", null],
+      ["nyx", null],
+    ],
+  );
+  const entries = await client.readContract({
+    address: registries.reputation,
+    abi: REPUTATION_ABI,
+    functionName: "getLastIndex",
+    args: [BigInt(agentId), scorerAccount.address],
+  });
+  assert.equal(entries, BigInt(12 * 3));
+  say(
+    `council move ${meeting.id}: ${d.candidate} ${JSON.stringify(d.from)} -> ${JSON.stringify(d.to)}, gas ${receipt.gasUsed}, ` +
+      `scored ${((scored.vsHold ?? 0) * 100).toFixed(3)}% vs hold, HCS ${scored.hcsRef}, ERC-8004 ${entries} entries`,
+  );
+
+  // The owner's chat: Kit's lower_tier goes through the live actuator to the scorer, which sends lowerTierForOwner.
+  const before = (await read()).tier;
+  assert.ok(before > 0);
+  const snapshot = collector.snapshot(poolId);
+  assert.ok(snapshot);
+  const chat = await live.chat({
+    chain: CHAIN,
+    vault,
+    text: "Lower my tier to 0.",
+    context: { snapshot, preset: 2, widthTicks: moved.range.tickUpper - moved.range.tickLower },
+  });
+  assert.equal(chat.kind, "lower-tier");
+  await sameEverywhere({ tier: 0, source: "owner-request", by: "owner" });
+  const reply = lines.find((l) => l.startsWith("[council:chat]"));
+  assert.match(reply ?? "", new RegExp(`Lowered from Tier ${before} to Tier 0`));
+  assert.ok(!JSON.stringify(await tierEntries()).includes("Lower my tier"), "the chat text never reaches the log");
+  say(`chat "Lower my tier to 0." -> ${reply}`);
 });
