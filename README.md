@@ -19,7 +19,9 @@ our own pools with a demo-only wallet (it never touches vaults) to steer each po
 | Unichain Sepolia | **Replay of Unichain mainnet history**: the Uniswap v4 ETH/USDC 0.05% pool, one close per minute over 14 days, recorded from its `Swap` events ([`server/data/unichain-eth-usdc-1m.csv`](server/data/unichain-eth-usdc-1m.csv)) | The first 7 days are look-back for the agents; the last 7 days replay at demo speed, 1 minute every 2 seconds (the week takes 5.6 hours), then loop |
 | Hedera Testnet | **Live Pyth HBAR/USD** from Pyth Hermes | Before every swap the replayer posts the signed Hermes update on-chain (`updatePriceFeeds` on the Pyth contract), then swaps towards exactly that price. A price older than 60 s, or no answer from Hermes, pauses swapping with the reason in the log until a fresh price arrives |
 
-The replayer wallet also holds wide background liquidity in both pools so its swaps have depth to trade against.
+The replayer wallet also supplies wide background liquidity to both pools so its swaps have depth to trade against. The
+position is held by the v4-core test router (test tokens; vault positions are separate) and the replayer refills it if
+it is removed, within limits (see [server/README.md](server/README.md#price-replayer)).
 
 **All trading volume in our pools is replayer trades, so every fee a vault earns comes from replayed trades**, and agent
 scores are results on replayed prices, not real-market returns.

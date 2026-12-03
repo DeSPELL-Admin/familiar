@@ -225,9 +225,10 @@ export class PoolDriver {
     await this.publicClient.simulateContract({ ...this.swapCall(plan), account: this.walletClient.account });
   }
 
-  async swap(plan: SwapPlan): Promise<Hex> {
+  /** `beforeWrite` runs after the final simulation and right before signing; throw from it to send nothing. */
+  async swap(plan: SwapPlan, beforeWrite?: () => void): Promise<Hex> {
     await this.approveOnce();
-    return this.send(this.swapCall(plan));
+    return this.send(this.swapCall(plan), beforeWrite);
   }
 
   /** One replay step: swap toward `referencePrice` (quote per base) unless already within the deadband. */
@@ -292,8 +293,9 @@ export class PoolDriver {
   }
 
   /** Simulates first so a revert costs nothing, then sends from the replayer wallet and waits for the receipt. */
-  async send(call: ContractCall): Promise<Hex> {
+  async send(call: ContractCall, beforeWrite?: () => void): Promise<Hex> {
     const { request } = await this.publicClient.simulateContract({ ...call, account: this.walletClient.account });
+    beforeWrite?.();
     const hash = await this.walletClient.writeContract(request);
     const receipt = await this.publicClient.waitForTransactionReceipt({ hash });
     if (receipt.status !== "success") throw new Error(`transaction ${hash} reverted on ${this.pool.chain}`);

@@ -132,6 +132,18 @@ export class PythFollower extends Follower {
     this.maxAgeSeconds = options.maxAgeSeconds ?? MAX_PRICE_AGE_SECONDS;
   }
 
+  /** Throws StalePriceError when `price` is older than the limit right now; passed to the driver as `beforeWrite`. */
+  private freshOrThrow(what: string, price: Parameters<typeof priceAgeSeconds>[0]): () => void {
+    return () => {
+      const age = priceAgeSeconds(price, this.now());
+      if (age > this.maxAgeSeconds) {
+        throw new StalePriceError(
+          `Pyth HBAR/USD went stale before ${what}: published ${age} s ago (limit ${this.maxAgeSeconds} s)`,
+        );
+      }
+    };
+  }
+
   /** Pauses and returns true when `price` is older than the limit right now. */
   private staleBefore(what: string, price: Parameters<typeof priceAgeSeconds>[0]): boolean {
     const age = priceAgeSeconds(price, this.now());
@@ -176,13 +188,16 @@ export class PythFollower extends Follower {
         functionName: "getUpdateFee",
         args: [update.updateData],
       });
-      const pythTx = await driver.send({
-        address: pyth,
-        abi: pythAbi,
-        functionName: "updatePriceFeeds",
-        args: [update.updateData],
-        value: fee * feeValueScale,
-      });
+      const pythTx = await driver.send(
+        {
+          address: pyth,
+          abi: pythAbi,
+          functionName: "updatePriceFeeds",
+          args: [update.updateData],
+          value: fee * feeValueScale,
+        },
+        this.freshOrThrow("posting it", update.price),
+      );
       this.status = { ...this.status, lastPythUpdateTx: pythTx, updatedAt: this.stamp() };
       // Re-plan from a fresh read: the pool may have moved while the Pyth transaction was mined.
       const fresh = await driver.prepare(update.price.price);
@@ -194,7 +209,11 @@ export class PythFollower extends Follower {
       }
       // Mining the Pyth update takes time too; do not trade on a price that went stale while it did.
       if (this.staleBefore(`swapping (pyth tx ${pythTx} posted)`, update.price)) return;
-      const swapTx = await driver.swap(fresh.plan);
+      // Checked again inside the driver, after the last simulation and right before signing.
+      const swapTx = await driver.swap(
+        fresh.plan,
+        this.freshOrThrow(`swapping (pyth tx ${pythTx} posted)`, update.price),
+      );
       const after = await driver.read();
       this.status = { ...this.status, poolPrice: after.referencePrice, lastSwapTx: swapTx, updatedAt: this.stamp() };
       this.log(
@@ -202,10 +221,14 @@ export class PythFollower extends Follower {
       );
     } catch (error) {
       const message = shortError(error);
-      this.pause(message.startsWith("background liquidity") ? message : `update or swap failed: ${message}`);
+      const own = error instanceof StalePriceError || message.startsWith("background liquidity");
+      this.pause(own ? message : `update or swap failed: ${message}`);
     }
   }
 }
+
+/** The price aged past the limit between the checks and the transaction; nothing was sent. */
+export class StalePriceError extends Error {}
 
 export function shortError(error: unknown): string {
   const message =

@@ -732,3 +732,71 @@ test("settings: background liquidity for refill is parsed exactly", () => {
     /UNICHAIN_REPLAY_BACKGROUND_LIQUIDITY must be a positive integer/,
   );
 });
+
+test("Hedera with the real driver: a slow final swap simulation past 60 s sends no swap", async () => {
+  let nowS = NOW_S;
+  let swapSimulations = 0;
+  const written: string[] = [];
+  const slot0 = `0x${(2n ** 96n).toString(16).padStart(64, "0")}` as Hex; // pool price 1, far from 0.07
+  const publicClient = {
+    readContract: async ({ functionName }: { functionName: string }) => {
+      if (functionName === "extsload") return slot0;
+      if (functionName === "allowance") return 2n ** 256n - 1n;
+      if (functionName === "getUpdateFee") return 1n;
+      throw new Error(`unexpected ${functionName}`);
+    },
+    simulateContract: async (call: { functionName: string }) => {
+      if (call.functionName === "swap" && ++swapSimulations === 2) nowS += 5; // only the last check is slow
+      return { request: call };
+    },
+    waitForTransactionReceipt: async () => ({ status: "success" }),
+  };
+  const walletClient = {
+    account: { address: "0x00000000000000000000000000000000000000aa" },
+    writeContract: async (request: { functionName: string }) => {
+      written.push(request.functionName);
+      return `0x${written.length}` as Hex;
+    },
+  };
+  const driver = new PoolDriver({
+    pool: {
+      chain: "hedera-testnet",
+      key: {
+        currency0: ZERO,
+        currency1: "0x2222222222222222222222222222222222222222",
+        fee: 3000,
+        tickSpacing: 60,
+        hooks: ZERO,
+      },
+      decimals0: 8,
+      decimals1: 8,
+      base: "currency0",
+      poolManager: "0x3333333333333333333333333333333333333333",
+      swapRouter: "0x4444444444444444444444444444444444444444",
+      liquidityRouter: "0x5555555555555555555555555555555555555555",
+    },
+    // biome-ignore lint/suspicious/noExplicitAny: only the calls above are used.
+    publicClient: publicClient as any,
+    // biome-ignore lint/suspicious/noExplicitAny: only the calls above are used.
+    walletClient: walletClient as any,
+    maxInput: { currency0: 10n ** 14n, currency1: 10n ** 14n },
+    deadband: 0.002,
+  });
+  const follower = new PythFollower({
+    driver,
+    // biome-ignore lint/suspicious/noExplicitAny: same mock client.
+    publicClient: publicClient as any,
+    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 59))) }),
+    feedId: HBAR,
+    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
+    feeValueScale: 10n ** 10n,
+    log: () => {},
+    now: () => nowS * 1000,
+  });
+  await follower.step();
+  assert.equal(swapSimulations, 2);
+  assert.deepEqual(written, ["updatePriceFeeds"], "the Pyth update went out, the swap did not");
+  assert.equal(follower.status.state, "paused");
+  assert.match(follower.status.reason ?? "", /went stale before swapping .*published 64 s ago/);
+  assert.equal(follower.status.lastSwapTx, undefined);
+});
