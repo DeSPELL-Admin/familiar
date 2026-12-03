@@ -65,8 +65,17 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   return body as Record<string, unknown>;
 }
 
+/** A path segment, decoded; a malformed escape (`%ZZ`) is the caller's mistake, not the server's. */
+function segment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, "the path has a malformed escape");
+  }
+}
+
 function ownerParam(raw: string): Hex {
-  const value = decodeURIComponent(raw);
+  const value = segment(raw);
   if (!isAddress(value, { strict: false })) throw new HttpError(400, "the owner is not an address");
   return getAddress(value);
 }
@@ -126,7 +135,7 @@ async function route(
     return;
   }
   if (root === "signatures" && id && !sub && (method === "GET" || method === "POST")) {
-    const requestId = decodeURIComponent(id);
+    const requestId = segment(id);
     if (!view.signatureRequest(requestId)) throw new HttpError(404, `no signature request ${requestId}`);
     if (method === "GET") {
       send(res, 200, view.signatureRequest(requestId));

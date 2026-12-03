@@ -119,6 +119,12 @@ test("executions are listed; other paths under the executor's roots are 404", as
   assert.equal((await fetch(`${onUrl}/executions?vault=${VAULT}`)).status, 200);
   assert.equal((await fetch(`${onUrl}/executions/x`)).status, 404);
   assert.equal((await fetch(`${onUrl}/agents/${OWNER}/keys`)).status, 404);
+  // A malformed escape is the caller's mistake (400), not a server error.
+  for (const path of ["/agents/%ZZ", "/signatures/%ZZ"]) {
+    const res = await fetch(`${onUrl}${path}`);
+    assert.equal(res.status, 400, path);
+    assert.deepEqual(await res.json(), { error: "the path has a malformed escape" });
+  }
 });
 
 test("with the executor off its routes answer 503 with the reason", async () => {

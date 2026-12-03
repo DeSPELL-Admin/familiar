@@ -15,7 +15,9 @@
  * vault's owner as that factory-made vault reports it. Any contract can claim an owner and an agent, so without that
  * check a contract posing as a vault could make another owner's agent wallet spend its gas.
  *
- * Each meeting id is handed over at most once: the same meeting gets the first answer again, never a second send.
+ * Each meeting id is handed over at most once: the same meeting gets the first answer again, never a second send. One
+ * move per vault is on its way at a time: until it lands, another move for that vault (a second answer to the same
+ * signature request, an approval of another request, an agent move) is refused rather than sent to revert.
  * Records live in memory; a restart forgets them, and the vault's nonce, cooldown and the owner's deadline keep a
  * forgotten hand-off or approval from being replayed into a second move.
  */
@@ -31,6 +33,7 @@ import {
   type Tier,
 } from "@familiar/shared";
 import {
+  BaseError,
   type Chain,
   createPublicClient,
   createWalletClient,
@@ -41,9 +44,12 @@ import {
   keccak256,
   type PublicClient,
   parseEventLogs,
+  RpcError,
+  RpcRequestError,
   recoverTypedDataAddress,
   TransactionNotFoundError,
   type Transport,
+  UnknownRpcError,
 } from "viem";
 import type { LocalAccount } from "viem/accounts";
 import type { HandoffResult, HandoffTerms, MoveIntent, PreparedMove } from "../agents/ports.ts";
@@ -82,6 +88,12 @@ export interface ExecutorOptions {
   signatureTtlSec?: number;
   agentWindow?: WindowRule;
   signatureWindow?: WindowRule;
+  /**
+   * When the RPC answers a send with an error, how long to wait (ms) before each further lookup of the transaction
+   * before counting it as not sent. A relay that submits and then errs (or an RPC behind a load balancer) may only show
+   * the transaction seconds later. Default [1000, 2000, 4000].
+   */
+  sendLookupDelaysMs?: number[];
   log?: (line: string) => void;
 }
 
@@ -198,12 +210,15 @@ export class Executor {
   readonly #ttl: bigint;
   readonly #agentWindow: WindowRule;
   readonly #signatureWindow: WindowRule;
+  readonly #lookupDelays: number[];
   readonly #log: (line: string) => void;
   readonly #executions = new Map<string, { record: ExecutionRecord; done: Promise<HandoffResult> }>();
   readonly #signatures = new Map<string, SignatureRequestRecord>();
   readonly #signatureByMeeting = new Map<string, string>();
   readonly #identities = new Map<string, AgentIdentity>();
-  readonly #locks = new Map<string, Promise<unknown>>();
+  readonly #locks = new Map<string, Promise<void>>();
+  /** The move on its way for each vault (`chain:vault`), until its receipt (or the wait for it) ends. */
+  readonly #moving = new Map<string, Hex>();
 
   constructor(options: ExecutorOptions) {
     this.#wallets = options.wallets;
@@ -212,6 +227,7 @@ export class Executor {
     this.#ttl = BigInt(options.signatureTtlSec ?? 15 * 60);
     this.#agentWindow = options.agentWindow ?? AGENT_WINDOW;
     this.#signatureWindow = options.signatureWindow ?? SIGNATURE_WINDOW;
+    this.#lookupDelays = options.sendLookupDelaysMs ?? [1000, 2000, 4000];
     this.#log = options.log ?? ((line) => console.log(`[executor] ${line}`));
   }
 
@@ -393,15 +409,13 @@ export class Executor {
     }
     if (!ours.inWindow) throw new Refusal("other", "the pool price is outside the move's price window");
 
-    const hash = await this.#send(intent.chain, this.#wallets.signer(vault.owner), intent.vault, move.data, () =>
-      this.#checkNotAfter(terms),
-    );
+    const hash = await this.#sendMove(vault, move.data, () => this.#checkNotAfter(terms));
     record.status = "sent";
     record.txHash = hash;
     record.explorerUrl = txUrl(intent.chain, hash);
     record.sentAt = iso(this.#now());
     this.#log(`sent ${intent.chain}:${decision.meetingId} ${record.explorerUrl} (share ${ours.shareBps} bps)`);
-    void this.#settle(intent.chain, hash, record);
+    void this.#settle(intent.chain, hash, record, this.#moveKey(vault));
     return { status: "accepted", txHash: hash };
   }
 
@@ -490,6 +504,12 @@ export class Executor {
   /** Kit's signature request (`Actuators.requestSignature`). Idempotent per meeting. */
   async requestSignature(draft: SignatureRequestDraft): Promise<{ requestId: string }> {
     const meetingKey = draft.meetingId ? `${draft.chain}:${draft.meetingId}:${draft.kind}` : null;
+    if (!meetingKey) return this.#requestSignature(draft, null);
+    // One at a time per meeting, so a second call while the first reads the chain gets the same request.
+    return this.#serial(`request:${meetingKey}`, () => this.#requestSignature(draft, meetingKey));
+  }
+
+  async #requestSignature(draft: SignatureRequestDraft, meetingKey: string | null): Promise<{ requestId: string }> {
     const existing = meetingKey ? this.#signatureByMeeting.get(meetingKey) : undefined;
     if (existing) return { requestId: existing };
 
@@ -591,7 +611,12 @@ export class Executor {
    * the request is not pending, the signature is not the owner's, or the vault moved since (the approval no longer
    * holds: its nonce or range is gone).
    */
-  async submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord> {
+  submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord> {
+    // One answer at a time per request: a second one (a double click, a retry) waits, then finds the request sent.
+    return this.#serial(`signature:${id}`, () => this.#submitSignature(id, signature));
+  }
+
+  async #submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord> {
     const record = this.signatureRequest(id);
     if (!record) throw new Error(`no signature request ${id}`);
     if (record.kind !== "move" || !record.move) throw new Error("only move requests carry a signature");
@@ -629,14 +654,14 @@ export class Executor {
       functionName: "rebalanceWithSignature",
       args: [request, deadline, signature],
     });
-    const hash = await this.#send(record.chain, this.#wallets.signer(vault.owner), record.vault, data, () => {
+    const hash = await this.#sendMove(vault, data, () => {
       if (BigInt(Math.floor(this.#now() / 1000)) > deadline) throw new Error("the signature's deadline passed");
     });
     record.status = "sent";
     record.txHash = hash;
     record.explorerUrl = txUrl(record.chain, hash);
     this.#log(`sent signed move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
-    void this.#settle(record.chain, hash, record);
+    void this.#settle(record.chain, hash, record, this.#moveKey(vault));
     return record;
   }
 
@@ -650,7 +675,7 @@ export class Executor {
   async registerIdentity(chain: ChainKey, owner: Hex): Promise<AgentIdentity> {
     const registry = this.#chains[chain]?.identityRegistry;
     if (!registry) throw new Error(`no ERC-8004 Identity registry is configured for ${chain}`);
-    if (!(await this.#ownsVault(owner))) throw new Error(`${owner} has no Familiar vault yet`);
+    if (!(await this.#ownsVault(owner, chain))) throw new Error(`${owner} has no Familiar vault yet`);
     const agent = this.#wallets.of(owner);
     const key = `${chain}:${agent.address.toLowerCase()}`;
     return this.#serial(`identity:${key}`, async () => {
@@ -697,18 +722,28 @@ export class Executor {
     });
   }
 
-  /** Whether the owner has a vault from the factory on any of the executor's chains. */
-  async #ownsVault(owner: Hex): Promise<boolean> {
-    for (const chain of this.chains()) {
-      const factory = this.#chains[chain]?.factory as Hex;
-      const vaults = await this.client(chain).readContract({
-        address: factory,
-        abi: FACTORY_ABI,
-        functionName: "vaultsOf",
-        args: [owner],
-      });
-      if (vaults.length > 0) return true;
+  /**
+   * Whether the owner has a vault from the factory on any of the executor's chains, asking `first` first. A chain whose
+   * RPC fails is skipped; only when no chain shows a vault and one could not answer does it throw.
+   */
+  async #ownsVault(owner: Hex, first: ChainKey): Promise<boolean> {
+    let failure: unknown = null;
+    for (const chain of [first, ...this.chains().filter((c) => c !== first)]) {
+      const factory = this.#chains[chain]?.factory;
+      if (!factory) continue;
+      try {
+        const vaults = await this.client(chain).readContract({
+          address: factory,
+          abi: FACTORY_ABI,
+          functionName: "vaultsOf",
+          args: [owner],
+        });
+        if (vaults.length > 0) return true;
+      } catch (error) {
+        failure ??= new Error(`could not read ${owner}'s vaults on ${chain}: ${errorText(error)}`);
+      }
     }
+    if (failure) throw failure;
     return false;
   }
 
@@ -730,10 +765,34 @@ export class Executor {
 
   // ----------------------------------------------------------------------------------------------------- sending
 
+  #moveKey(vault: VaultSnapshot): string {
+    return `${vault.chain}:${vault.vault.toLowerCase()}`;
+  }
+
+  /**
+   * Sends a move for a vault from its owner's agent wallet, unless another move for that vault is still on its way:
+   * until that one lands, a second one would pass simulation against the old state and then revert on chain, paying
+   * gas (and, for a signed move, overwriting a good record with a failed one).
+   */
+  #sendMove(vault: VaultSnapshot, data: Hex, beforeSend: () => void): Promise<Hex> {
+    const key = this.#moveKey(vault);
+    return this.#serial(`move:${key}`, async () => {
+      const moving = this.#moving.get(key);
+      if (moving) {
+        throw new Refusal("other", `another move for this vault is on its way (${txUrl(vault.chain, moving)})`);
+      }
+      const hash = await this.#send(vault.chain, this.#wallets.signer(vault.owner), vault.vault, data, beforeSend);
+      this.#moving.set(key, hash);
+      return hash;
+    });
+  }
+
   /**
    * Signs and sends one transaction from an agent wallet, one at a time per wallet and chain (nonces). `beforeSend`
-   * runs right before the transaction leaves and may still refuse it. The hash is known before sending, so a send whose
-   * answer was lost is looked up instead of being reported as not sent.
+   * runs right before the transaction leaves and may still refuse it. A failed send counts as not sent only when the
+   * node answered with an error and the transaction's hash (known before sending) is still unknown after a few lookups;
+   * a lost answer (timeout, dropped connection, a gateway error) or a lookup that cannot answer counts as sent, because
+   * a second move is worse than a wrong "sent".
    */
   async #send(chain: ChainKey, account: LocalAccount, to: Hex, data: Hex, beforeSend?: () => void): Promise<Hex> {
     const link = this.#chains[chain];
@@ -773,23 +832,37 @@ export class Executor {
       try {
         await client.sendRawTransaction({ serializedTransaction: serialized });
       } catch (error) {
-        // The node may have taken it and lost the answer. Only a node that does not know the hash means "not sent";
-        // when it cannot even say, the transaction counts as sent (a second move is worse than a wrong "sent").
-        const known = await client.getTransaction({ hash }).then(
-          () => true,
-          (lookup: unknown) => (lookup instanceof TransactionNotFoundError ? false : null),
-        );
-        if (known === false) throw new Refusal("other", `the RPC did not take the transaction: ${errorText(error)}`);
+        if (nodeAnswered(error) && (await this.#knows(client, hash)) === false) {
+          throw new Refusal("other", `the RPC refused the transaction: ${errorText(error)}`);
+        }
         this.#log(`sending ${hash} on ${chain} failed (${errorText(error)}); treating it as sent`);
       }
       return hash;
     });
   }
 
+  /**
+   * Whether the node knows a transaction: looked up now and again after each of the lookup delays while it is not
+   * found. False only when every lookup said "not found"; null when a lookup could not answer.
+   */
+  async #knows(client: PublicClient, hash: Hex): Promise<boolean | null> {
+    for (let attempt = 0; ; attempt++) {
+      const known = await client.getTransaction({ hash }).then(
+        () => true,
+        (lookup: unknown) => (lookup instanceof TransactionNotFoundError ? false : null),
+      );
+      const wait = this.#lookupDelays[attempt];
+      if (known !== false || wait === undefined) return known;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+
+  /** Records what became of a sent transaction; a move's vault takes the next move once this ends. */
   async #settle(
     chain: ChainKey,
     hash: Hex,
     record: { status: string; detail: string | null; settledAt?: string | null },
+    moveKey?: string,
   ): Promise<void> {
     try {
       const receipt = await this.client(chain).waitForTransactionReceipt({ hash, timeout: 300_000 });
@@ -799,16 +872,23 @@ export class Executor {
       this.#log(`${record.status} ${txUrl(chain, hash)}`);
     } catch (error) {
       record.detail = `no receipt yet: ${errorText(error)}`;
+    } finally {
+      if (moveKey && this.#moving.get(moveKey) === hash) this.#moving.delete(moveKey);
     }
   }
 
+  /** Runs `fn` after every earlier call with the same key has ended; the key is forgotten once its queue is empty. */
   #serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.#locks.get(key) ?? Promise.resolve();
-    const run = previous.catch(() => undefined).then(fn);
-    this.#locks.set(
-      key,
-      run.catch(() => undefined),
+    const run = previous.then(fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
     );
+    this.#locks.set(key, tail);
+    void tail.then(() => {
+      if (this.#locks.get(key) === tail) this.#locks.delete(key);
+    });
     return run;
   }
 }
@@ -824,9 +904,37 @@ function typedMessageToRequest(m: ReturnType<typeof typedDataJson>["message"]): 
   };
 }
 
-/** The first line of an error's short message: never the RPC URL or request body viem puts in the full message. */
+/**
+ * Whether a failed request got a JSON-RPC error answer from the node (it read the request and said no), as opposed to
+ * no answer at all: a timeout, a dropped connection or a gateway's HTTP error, after which the request may have arrived.
+ */
+export function nodeAnswered(error: unknown): boolean {
+  if (!(error instanceof BaseError)) return false;
+  return (
+    error.walk((e) => e instanceof RpcRequestError || (e instanceof RpcError && !(e instanceof UnknownRpcError))) !==
+    null
+  );
+}
+
+const EXPLORERS = Object.values(CHAINS).map((c) => c.explorerUrl);
+
+/**
+ * The first line of an error's short message, with the node's own words when viem keeps them apart (`details`, such as
+ * "nonce too low"): never the RPC URL or request body viem puts in the full message. Any other URL keeps only its
+ * origin (an RPC URL's path or query may hold an API key), except explorer links.
+ */
 export function errorText(error: unknown): string {
   const text =
     error instanceof Error ? ((error as { shortMessage?: string }).shortMessage ?? error.message) : String(error);
-  return text.split("\n")[0] ?? "unknown error";
+  let line = text.split("\n")[0] || "unknown error";
+  const details = error instanceof BaseError ? error.details?.split("\n")[0]?.slice(0, 200) : undefined;
+  if (details && !line.includes(details)) line = `${line} (${details})`;
+  return line.replace(/https?:\/\/[^\s"'<>()]+/g, (url) => {
+    if (EXPLORERS.some((base) => url.startsWith(`${base}/`))) return url;
+    try {
+      return `${new URL(url).origin}/…`;
+    } catch {
+      return "<url>";
+    }
+  });
 }

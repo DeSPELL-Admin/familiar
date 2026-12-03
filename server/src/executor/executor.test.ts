@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { CouncilDecision, Hex } from "@familiar/shared";
+import {
+  HttpRequestError,
+  InternalRpcError,
+  InvalidInputRpcError,
+  RpcRequestError,
+  TimeoutError,
+  UnknownRpcError,
+} from "viem";
 import { english, generateMnemonic } from "viem/accounts";
 import type { PreparedMove } from "../agents/ports.ts";
 import { AGENT_WINDOW, buildMoveRequest, encodeRebalance } from "./encode.ts";
-import { Executor, txUrl } from "./executor.ts";
+import { Executor, errorText, nodeAnswered, txUrl } from "./executor.ts";
 import { AgentWallets } from "./wallets.ts";
 
 // Refusals the executor makes before it touches a chain: it has no RPC here, so anything that got further would fail
@@ -101,4 +109,34 @@ test("explorer links follow each chain's explorer", () => {
   const hash: Hex = `0x${"ab".repeat(32)}`;
   assert.equal(txUrl("unichain-sepolia", hash), `https://sepolia.uniscan.xyz/tx/${hash}`);
   assert.equal(txUrl("hedera-testnet", hash), `https://hashscan.io/testnet/transaction/${hash}`);
+});
+
+test("a failed send is 'not sent' only when the node answered with an error, never when the answer was lost", () => {
+  const url = "https://rpc.example/v1/secret-key";
+  const answer = (code: number, message: string) =>
+    new RpcRequestError({ body: {}, error: { code, message }, url, status: 200 });
+  // What viem's http transport throws for a JSON-RPC error: mapped by code, or the request error itself.
+  assert.equal(nodeAnswered(new InvalidInputRpcError(answer(-32000, "nonce too low"))), true);
+  assert.equal(nodeAnswered(new InternalRpcError(answer(-32603, "internal error"))), true);
+  assert.equal(nodeAnswered(answer(-32099, "rejected")), true);
+  // A gateway's 502, a timeout, a dropped connection: the transaction may have arrived.
+  assert.equal(nodeAnswered(new HttpRequestError({ url, status: 502, details: "Bad Gateway" })), false);
+  assert.equal(nodeAnswered(new TimeoutError({ body: {}, url })), false);
+  assert.equal(nodeAnswered(new UnknownRpcError(new TypeError("fetch failed"))), false);
+  assert.equal(nodeAnswered(new Error("socket hang up")), false);
+});
+
+test("error text keeps one line and no RPC path or query, but keeps explorer links", () => {
+  assert.equal(errorText(new Error("first\nURL: https://rpc.example/key")), "first");
+  assert.equal(
+    errorText(new Error("failed to reach https://user:pw@rpc.example/v2/abc123?key=x (502)")),
+    "failed to reach https://rpc.example/… (502)",
+  );
+  // viem keeps the node's words apart from its generic short message.
+  const nonce = new InvalidInputRpcError(
+    new RpcRequestError({ body: {}, error: { code: -32000, message: "nonce too low" }, url: "https://rpc.example/k" }),
+  );
+  assert.equal(errorText(nonce), "Missing or invalid parameters. (nonce too low)");
+  const link = txUrl("unichain-sepolia", `0x${"cd".repeat(32)}`);
+  assert.equal(errorText(new Error(`the registration ${link} reverted`)), `the registration ${link} reverted`);
 });

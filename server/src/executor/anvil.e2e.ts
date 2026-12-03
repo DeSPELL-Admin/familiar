@@ -25,11 +25,16 @@ import {
   decodeErrorResult,
   defineChain,
   encodeFunctionData,
+  HttpRequestError,
   http,
+  InternalRpcError,
+  InvalidInputRpcError,
   type PublicClient,
   parseAbi,
   parseEther,
   parseEventLogs,
+  RpcRequestError,
+  type Transport,
   zeroAddress,
 } from "viem";
 import { english, generateMnemonic, generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -225,6 +230,14 @@ async function passCooldown(): Promise<void> {
   const v = await read();
   await rpc("evm_increaseTime", [v.limit.cooldown + 1]);
   await rpc("evm_mine", []);
+}
+
+async function until(what: string, check: () => boolean | Promise<boolean>, ms = 15_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error(`timed out waiting until ${what}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
 
 test("the executor's limit check equals the vault's previewRebalance, byte for byte, at every tier", async () => {
@@ -429,6 +442,65 @@ test("an approval the vault moved past is superseded, and an expired one is refu
   say("expired: a signature request past its deadline is not sent");
 });
 
+test("answers at the same moment send one move: the same signature twice, or approvals of two requests", async () => {
+  const v = await read();
+  const ask = async (shift: number) => {
+    const intent = moveIntent(v, shift, 2_000n);
+    const { requestId } = await executor.requestSignature({
+      kind: "move",
+      meetingId: `anvil-${++meeting}`,
+      chain: CHAIN,
+      vault,
+      to: intent.to,
+      toTier: null,
+      swap: intent.swap,
+      reasons: [],
+      revert: null,
+    });
+    const typed = executor.signatureRequest(requestId)?.move?.typedData;
+    assert.ok(typed);
+    return { requestId, signature: await signApproval(typed) };
+  };
+  const a = await ask(40);
+  const b = await ask(-40);
+  const post = (r: { requestId: string; signature: Hex }) =>
+    fetch(`${api}/signatures/${r.requestId}`, {
+      method: "POST",
+      body: JSON.stringify({ signature: r.signature }),
+    }).then(async (res) => ({ status: res.status, body: (await res.json()) as { status?: string; error?: string } }));
+  const nonce = await agentNonce();
+  // No block until mined by hand: the moment on a testnet between a send and its block, when a second move would still
+  // pass simulation. A double click, and the owner's approval of a second request, arrive in it.
+  await rpc("evm_setAutomine", [false]);
+  let answers: Awaited<ReturnType<typeof post>>[];
+  try {
+    answers = await Promise.all([post(a), post(a), post(b)]);
+  } finally {
+    await rpc("evm_mine", []);
+    await rpc("evm_setAutomine", [true]);
+  }
+  assert.deepEqual(answers.map((x) => x.status).sort(), [200, 409, 409], JSON.stringify(answers));
+  for (const x of answers.filter((x) => x.status === 409)) {
+    assert.match(x.body.error ?? "", /the request is sent|another move for this vault is on its way/);
+  }
+  assert.equal(await agentNonce(), nonce + 1, "one transaction left the agent wallet");
+  const [sent, other] = answers[2]?.status === 200 ? [b, a] : [a, b];
+  await until("the sent move is confirmed", () => executor.signatureRequest(sent.requestId)?.status === "confirmed");
+  const record = executor.signatureRequest(sent.requestId);
+  const receipt = await client.getTransactionReceipt({ hash: record?.txHash as Hex });
+  assert.equal(receipt.status, "success");
+  say(
+    `same moment: 3 answers (one request twice, another once) -> one move ${record?.txHash}; the others: ${answers
+      .filter((x) => x.status === 409)
+      .map((x) => x.body.error)
+      .join(" / ")}`,
+  );
+  // The vault has moved on: the other approval no longer holds, and nothing more is sent.
+  await assert.rejects(executor.submitSignature(other.requestId, other.signature), /no longer holds/);
+  assert.equal(executor.signatureRequest(other.requestId)?.status, "superseded");
+  assert.equal(await agentNonce(), nonce + 1);
+});
+
 test("the executor sends only for the owner's own agent wallet, and only with gas to pay", async () => {
   await passCooldown();
   const other = privateKeyToAccount(generatePrivateKey()).address;
@@ -566,4 +638,86 @@ test("a vault another factory made is never acted for, even when it names the ow
   );
   assert.equal(await agentNonce(), nonce, "nothing was sent for it");
   say(`refused (not our factory's vault): ${result.status === "refused" ? result.detail : ""}`);
+});
+
+test("a send whose answer is lost counts as sent; only a node's refusal of a hash it never shows counts as not sent", async () => {
+  // The RPC as the executor sees it, with eth_sendRawTransaction failing on cue.
+  const fault = {
+    send: "none" as "none" | "refused" | "refused-but-taken" | "answer-lost",
+    hideLookups: 0,
+    lookups: 0,
+  };
+  const shaky: Transport = (options) => {
+    const inner = http(RPC)(options);
+    return {
+      ...inner,
+      async request(args: { method: string; params?: unknown }, more?: unknown) {
+        const answer = (code: number, message: string) =>
+          new RpcRequestError({ body: {}, error: { code, message }, url: RPC, status: 200 });
+        if (args.method === "eth_getTransactionByHash") {
+          fault.lookups++;
+          // The relay's lag: the transaction shows only after a few lookups.
+          if (fault.hideLookups > 0) {
+            fault.hideLookups--;
+            return null;
+          }
+        }
+        if (args.method === "eth_sendRawTransaction" && fault.send !== "none") {
+          const mode = fault.send;
+          fault.send = "none";
+          if (mode === "refused") throw new InvalidInputRpcError(answer(-32000, "nonce too low"));
+          await inner.request(args as never, more as never);
+          if (mode === "refused-but-taken") throw new InternalRpcError(answer(-32603, "request timed out"));
+          throw new HttpRequestError({ url: RPC, status: 502, details: "Bad Gateway" });
+        }
+        return inner.request(args as never, more as never);
+      },
+    } as ReturnType<Transport>;
+  };
+  const ex = new Executor({
+    wallets,
+    chains: { [CHAIN]: { chain: anvilChain, transport: shaky, factory, identityRegistry: registry } },
+    sendLookupDelaysMs: [20, 40],
+    log: (line) => say(`[executor] ${line}`),
+  });
+  const attempt = async () => {
+    await passCooldown();
+    const v = await read();
+    // Sell the token the vault holds more of, so each move in a row can swap.
+    const price = Number(v.pool.sqrtPriceX96) ** 2 / 2 ** 192;
+    const intent = moveIntent(v, 20, 300n, Number(v.holdings.amount0) * price >= Number(v.holdings.amount1));
+    return ex.execute(decisionFor(intent), await simulator().prepare(intent), { notAfter: null });
+  };
+
+  // The node answered "no" and never shows the hash: not sent.
+  let nonce = await agentNonce();
+  fault.send = "refused";
+  fault.lookups = 0;
+  const refused = await attempt();
+  assert.equal(refused.status === "refused" && refused.reason, "other");
+  assert.match(refused.status === "refused" ? refused.detail : "", /the RPC refused the transaction: .*nonce too low/);
+  assert.equal(fault.lookups, 3, "looked up now and after each delay");
+  assert.equal(await agentNonce(), nonce);
+  say(`send refused by the node: ${refused.status === "refused" ? refused.detail : ""}`);
+
+  // The node took it but answered with an error, and shows it only on the third lookup: sent.
+  fault.send = "refused-but-taken";
+  fault.hideLookups = 2;
+  const taken = await attempt();
+  assert.equal(taken.status, "accepted", JSON.stringify(taken));
+  const takenHash = taken.status === "accepted" ? (taken.txHash as Hex) : "0x";
+  assert.equal((await client.waitForTransactionReceipt({ hash: takenHash })).status, "success");
+  assert.equal(await agentNonce(), nonce + 1);
+  say(`send answered with an error but taken (shown on the 3rd lookup): accepted, ${takenHash}`);
+  await until("the taken move settles", () => ex.executions()[0]?.status === "confirmed");
+
+  // A gateway error after the node took it: no answer, so it counts as sent, and it is.
+  nonce = await agentNonce();
+  fault.send = "answer-lost";
+  const lost = await attempt();
+  assert.equal(lost.status, "accepted", JSON.stringify(lost));
+  const lostHash = lost.status === "accepted" ? (lost.txHash as Hex) : "0x";
+  assert.equal((await client.waitForTransactionReceipt({ hash: lostHash })).status, "success");
+  assert.equal(await agentNonce(), nonce + 1);
+  say(`send whose answer was lost (502): accepted, ${lostHash}`);
 });

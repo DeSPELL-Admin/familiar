@@ -196,7 +196,11 @@ tier from the contract, share = swap value ÷ vault value at the pool price, swa
 the vault (`previewRebalance`) at the same block; both must pass and agree. It then simulates, checks the wallet can pay
 the gas, checks the reference deadline once more and sends. Any doubt refuses, and a refusal means nothing was sent.
 A move over the limits is refused with the vault's reason and the council takes it to the owner's signature. Each
-meeting is handed over at most once; a send whose answer was lost counts as sent (a second move is worse).
+meeting is handed over at most once, and one move per vault is on its way at a time: until it lands, another move for
+that vault (an agent move, a second answer to a signature request, an approval of another request) is refused instead
+of sent to revert. A failed send counts as not sent only when the node answered with an error and still does not show
+the transaction a few seconds later; a lost answer (timeout, dropped connection, gateway error) counts as sent (a second
+move is worse).
 
 **A move over the limits** (route `signature`): the executor builds the exact `MoveRequest` (a wider price window than
 the agent's: ±min(width, 200) ticks) with the vault's current nonce and a 15-minute deadline (from the later of server
