@@ -5,7 +5,7 @@
  *   node --env-file=<server env> src/replayer/seed-liquidity.ts --chain unichain-sepolia --liquidity 1e21 [--width 4] [--dry-run]
  *
  * `--width 4` spans price/4 .. price*4 around the current pool price. `--liquidity` is the v4 liquidity amount (L).
- * `--dry-run` simulates the calls without sending. Reads the same variables as the server (see .env.example).
+ * `--dry-run` sends nothing and prints the wallet's token balances and router approvals. Reads the same variables as the server (see .env.example).
  */
 import {
   type Chain,
@@ -21,7 +21,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import { PoolDriver } from "./driver.ts";
 import { loadReplayerSettings } from "./index.ts";
-import { poolModifyLiquidityTestAbi } from "./v4.ts";
+import { erc20Abi } from "./v4.ts";
 
 function argValue(name: string): string | undefined {
   const index = process.argv.indexOf(name);
@@ -71,26 +71,24 @@ async function main(): Promise<void> {
   console.log(`replayer wallet ${account.address}`);
 
   if (dryRun) {
-    // Approvals are not in place during a dry run, so simulate modifyLiquidity only to surface pool-side reverts.
-    const spacing = target.pool.key.tickSpacing;
-    console.log(
-      `dry run: would approve routers, then add liquidity ${liquidity} over x${width} (tick spacing ${spacing})`,
-    );
-    try {
-      await publicClient.simulateContract({
-        account,
-        address: target.pool.liquidityRouter,
-        abi: poolModifyLiquidityTestAbi,
-        functionName: "modifyLiquidity",
-        args: [
-          target.pool.key,
-          { tickLower: -spacing * 1000, tickUpper: spacing * 1000, liquidityDelta: 1n, salt },
-          "0x",
-        ],
+    // Nothing is sent. Report what the real run needs: token balances and router approvals (it approves first).
+    console.log(`dry run: would add liquidity ${liquidity} over x${width} around the current price`);
+    for (const token of [target.pool.key.currency0, target.pool.key.currency1]) {
+      const balance = await publicClient.readContract({
+        address: token,
+        abi: erc20Abi,
+        functionName: "balanceOf",
+        args: [account.address],
       });
-      console.log("dry run: modifyLiquidity simulation passed");
-    } catch (error) {
-      console.log(`dry run: modifyLiquidity simulation reverted: ${(error as Error).message.split("\n")[0]}`);
+      const allowance = await publicClient.readContract({
+        address: token,
+        abi: erc20Abi,
+        functionName: "allowance",
+        args: [account.address, target.pool.liquidityRouter],
+      });
+      console.log(
+        `dry run: ${token} balance ${balance}, liquidity router allowance ${allowance > 2n ** 200n ? "max" : allowance}`,
+      );
     }
     return;
   }

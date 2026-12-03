@@ -51,6 +51,8 @@ interface PoolEnv {
 
 export interface ReplayerSettings {
   enabled: boolean;
+  /** Set when the env could not be read; the replayer then stays off and says why, but the server still starts. */
+  error?: string;
   privateKey?: Hex;
   unichain?: { rpcUrl: string; pool: PoolConfig; maxInput: { currency0: bigint; currency1: bigint } };
   hedera?: { rpcUrl: string; pool: PoolConfig; maxInput: { currency0: bigint; currency1: bigint } };
@@ -145,6 +147,15 @@ export function loadReplayerSettings(env: NodeJS.ProcessEnv = process.env, nowMs
   return settings;
 }
 
+/** Like loadReplayerSettings, but a bad value turns the replayer off with the reason instead of stopping the server. */
+export function loadReplayerSettingsOrOff(env: NodeJS.ProcessEnv = process.env, nowMs = Date.now()): ReplayerSettings {
+  try {
+    return loadReplayerSettings(env, nowMs);
+  } catch (error) {
+    return { ...loadReplayerSettings({}, nowMs), error: (error as Error).message };
+  }
+}
+
 export interface ReferenceHistory {
   source: "mainnet-replay";
   /** One close per minute, oldest first; `at` is the original mainnet minute. */
@@ -177,11 +188,13 @@ export class Replayer {
   /** Starts whatever the settings allow; a chain without settings is reported as off with the reason. */
   start(): void {
     const { settings } = this;
-    const why = !settings.enabled
-      ? "REPLAYER_ENABLED is not true"
-      : !settings.privateKey
-        ? "REPLAYER_PRIVATE_KEY is not set"
-        : undefined;
+    const why = settings.error
+      ? `invalid replayer settings: ${settings.error}`
+      : !settings.enabled
+        ? "REPLAYER_ENABLED is not true"
+        : !settings.privateKey
+          ? "REPLAYER_PRIVATE_KEY is not set"
+          : undefined;
     if (why) {
       this.off.set("unichain-sepolia", why);
       this.off.set("hedera-testnet", why);

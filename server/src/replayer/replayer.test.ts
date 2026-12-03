@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import type { Hex } from "viem";
 import { ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
@@ -234,6 +235,9 @@ function fakeDriver(calls: DriverCall[], poolReference: number) {
       calls.push({ kind: "send", detail: { fn: call.functionName, value: call.value } });
       return "0xpyth" as Hex;
     },
+    async simulateSwap() {
+      calls.push({ kind: "simulateSwap" });
+    },
     async swap() {
       calls.push({ kind: "swap" });
       state.referencePrice = 0.08055012;
@@ -267,7 +271,7 @@ function pythFollower(calls: DriverCall[], logs: string[], hermesFetch: typeof f
   });
 }
 
-test("Hedera: each swap is preceded by a Pyth update in the same flow, paying the fee in weibars", async () => {
+test("Hedera: a checked swap is preceded by a Pyth update in the same flow, paying the fee in weibars", async () => {
   const calls: DriverCall[] = [];
   const logs: string[] = [];
   const follower = pythFollower(
@@ -278,9 +282,9 @@ test("Hedera: each swap is preceded by a Pyth update in the same flow, paying th
   await follower.step();
   assert.deepEqual(
     calls.map((call) => call.kind),
-    ["prepare", "send", "swap"],
+    ["prepare", "simulateSwap", "send", "prepare", "swap"],
   );
-  assert.deepEqual(calls[1]?.detail, { fn: "updatePriceFeeds", value: 10n ** 10n });
+  assert.deepEqual(calls[2]?.detail, { fn: "updatePriceFeeds", value: 10n ** 10n });
   assert.equal(follower.status.state, "following");
   assert.equal(follower.status.reference?.source, "pyth");
   assert.equal(follower.status.lastPythUpdateTx, "0xpyth");
@@ -395,4 +399,63 @@ test("a replayer without settings reports both chains off with the reason and st
   const history = replayer.unichainHistory(60, 0);
   assert.equal(history.points.length, 60);
   assert.ok(history.volatility7d > 0 && history.volatility24h > 0);
+});
+
+test("Hedera: a swap that would revert is caught before paying for the Pyth update", async () => {
+  const calls: DriverCall[] = [];
+  const logs: string[] = [];
+  const follower = new PythFollower({
+    driver: {
+      ...fakeDriver(calls, 0.07),
+      async simulateSwap() {
+        throw new Error("PriceLimitAlreadyExceeded");
+      },
+      // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
+    } as any,
+    // biome-ignore lint/suspicious/noExplicitAny: only readContract(getUpdateFee) is used.
+    publicClient: { readContract: async () => 1n } as any,
+    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 3))) }),
+    feedId: HBAR,
+    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
+    feeValueScale: 10n ** 10n,
+    log: (message) => logs.push(message),
+    now: () => NOW_S * 1000,
+  });
+  await follower.step();
+  assert.deepEqual(
+    calls.map((call) => call.kind),
+    ["prepare"],
+  );
+  assert.equal(follower.status.state, "paused");
+  assert.match(follower.status.reason ?? "", /PriceLimitAlreadyExceeded/);
+});
+
+test("settings errors turn the replayer off instead of stopping the server", async () => {
+  const { loadReplayerSettingsOrOff } = await import("./index.ts");
+  const settings = loadReplayerSettingsOrOff(
+    { REPLAYER_ENABLED: "true", HEDERA_REPLAY_POOL: "{", REPLAY_SPEED: "0" },
+    0,
+  );
+  assert.equal(settings.enabled, false);
+  assert.match(settings.error ?? "", /must be a positive number|not valid JSON/);
+  const replayer = new Replayer(settings, syntheticRecord(2 * WEEK_MINUTES));
+  replayer.start();
+  assert.match(replayer.status()[0]?.reason ?? "", /^invalid replayer settings: /);
+});
+
+test("runEvery leaves no abort listeners behind", async () => {
+  const { runEvery } = await import("./followers.ts");
+  const controller = new AbortController();
+  let steps = 0;
+  const loop = runEvery(
+    1,
+    async () => {
+      steps++;
+      if (steps === 20) controller.abort();
+    },
+    controller.signal,
+  );
+  await loop;
+  assert.equal(steps, 20);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });

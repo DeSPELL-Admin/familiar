@@ -187,17 +187,30 @@ export class PoolDriver {
     return { before, plan: planSwap(before.sqrtPriceX96, targetSqrt, this.deadband, this.maxInput) };
   }
 
-  async swap(plan: SwapPlan): Promise<Hex> {
-    if (!this.approved) {
-      await this.ensureApprovals();
-      this.approved = true;
-    }
-    return this.send({
+  private swapCall(plan: SwapPlan): ContractCall {
+    return {
       address: this.pool.swapRouter,
       abi: poolSwapTestAbi,
       functionName: "swap",
       args: [this.pool.key, plan, { takeClaims: false, settleUsingBurn: false }, "0x"],
-    });
+    };
+  }
+
+  private async approveOnce(): Promise<void> {
+    if (this.approved) return;
+    await this.ensureApprovals();
+    this.approved = true;
+  }
+
+  /** Runs the swap as a call only; throws the revert reason if it would fail. */
+  async simulateSwap(plan: SwapPlan): Promise<void> {
+    await this.approveOnce();
+    await this.publicClient.simulateContract({ ...this.swapCall(plan), account: this.walletClient.account });
+  }
+
+  async swap(plan: SwapPlan): Promise<Hex> {
+    await this.approveOnce();
+    return this.send(this.swapCall(plan));
   }
 
   /** One replay step: swap toward `referencePrice` (quote per base) unless already within the deadband. */

@@ -5,6 +5,8 @@ import { MINUTE_SECONDS, type PriceRecord } from "./record.ts";
  *
  * The first `lookbackMinutes` of the record are history only: when the replay starts, agents already see that much
  * past. The rest is played at `speed` (30 = one recorded minute every 2 seconds, 7 days in 5.6 hours) and loops.
+ * At the loop the target jumps from the last close back to the first replayed close in one step and history
+ * timestamps rewind by a week; one pass is long enough that a demo session does not cross it.
  */
 export interface ReplayClockOptions {
   record: PriceRecord;

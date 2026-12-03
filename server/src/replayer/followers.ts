@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import type { ChainKey, ReplayerChainStatus } from "@familiar/shared";
 import type { Address, Chain, Hex, PublicClient, Transport } from "viem";
 import type { ReplayClock } from "./clock.ts";
@@ -100,7 +101,8 @@ export interface PythFollowerOptions {
 
 /**
  * Hedera: follows the live Pyth HBAR/USD price. Before each swap the same wallet posts the Hermes update on-chain
- * (`updatePriceFeeds`), then swaps toward exactly that price, so the on-chain Pyth value and the pool move together.
+ * (`updatePriceFeeds`), then swaps toward exactly that price. The update is posted only when a swap is due (each one
+ * costs HBAR), so between swaps the on-chain value can be older than 60 s; the latest Hermes price is in `status`.
  * A stale (> 60 s) or missing Hermes price pauses swapping until a fresh one arrives.
  */
 export class PythFollower extends Follower {
@@ -138,6 +140,8 @@ export class PythFollower extends Follower {
       this.resume();
       this.status = { ...this.status, poolPrice: before.referencePrice, updatedAt: this.stamp() };
       if (!plan) return;
+      // Check the swap would go through before paying for the Pyth update, so a failing swap costs nothing.
+      await driver.simulateSwap(plan);
       const fee = await publicClient.readContract({
         address: pyth,
         abi: pythAbi,
@@ -151,15 +155,18 @@ export class PythFollower extends Follower {
         args: [update.updateData],
         value: fee * feeValueScale,
       });
-      const swapTx = await driver.swap(plan);
+      this.status = { ...this.status, lastPythUpdateTx: pythTx, updatedAt: this.stamp() };
+      // Re-plan from a fresh read: the pool may have moved while the Pyth transaction was mined.
+      const fresh = await driver.prepare(update.price.price);
+      if (!fresh.plan) {
+        this.log(
+          `Pyth ${update.price.price.toPrecision(6)} posted, pool already within the deadband; pyth tx ${pythTx}`,
+        );
+        return;
+      }
+      const swapTx = await driver.swap(fresh.plan);
       const after = await driver.read();
-      this.status = {
-        ...this.status,
-        poolPrice: after.referencePrice,
-        lastPythUpdateTx: pythTx,
-        lastSwapTx: swapTx,
-        updatedAt: this.stamp(),
-      };
+      this.status = { ...this.status, poolPrice: after.referencePrice, lastSwapTx: swapTx, updatedAt: this.stamp() };
       this.log(
         `Pyth ${update.price.price.toPrecision(6)} (age ${age} s) pool ${before.referencePrice.toPrecision(6)} -> ${after.referencePrice.toPrecision(6)} pyth tx ${pythTx} swap tx ${swapTx}`,
       );
@@ -182,17 +189,11 @@ export function runEvery(intervalMs: number, step: () => Promise<void>, signal: 
       const started = Date.now();
       await step();
       const wait = Math.max(0, intervalMs - (Date.now() - started));
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, wait);
-        signal.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(timer);
-            resolve();
-          },
-          { once: true },
-        );
-      });
+      try {
+        await sleep(wait, undefined, { signal });
+      } catch {
+        // aborted: the while condition ends the loop
+      }
     }
   })();
 }

@@ -40,8 +40,10 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
       return;
     }
     if (req.method === "GET" && path === "/replay/history") {
-      if (!deps.replayer) {
-        sendJson(res, 503, { error: "replayer_not_running" });
+      const unichain = deps.replayer?.status().find((status) => status.chain === "unichain-sepolia");
+      if (!deps.replayer || !unichain || unichain.state === "off") {
+        // No pool follows the record while the replayer is off, so its history is not anyone's reference price.
+        sendJson(res, 503, { error: "replayer_off", reason: unichain?.reason ?? "replayer not running" });
         return;
       }
       const raw = new URLSearchParams(query).get("minutes");

@@ -8,6 +8,7 @@
  * The first half of the record is look-back (so agents always see 7 days of history), the second half is replayed.
  */
 import { writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createPublicClient, type Hex, http } from "viem";
 import { sqrtPriceX96ToPrice } from "./pool-math.ts";
 import { bucketByMinute, formatRecord, MINUTE_SECONDS } from "./record.ts";
@@ -47,7 +48,7 @@ async function main(): Promise<void> {
   // The public RPC rate-limits per IP; two workers stay under it.
   const concurrency = Number(argValue("--concurrency", "2"));
   const rpc = argValue("--rpc", "https://mainnet.unichain.org");
-  const out = argValue("--out", new URL("../../data/unichain-eth-usdc-1m.csv", import.meta.url).pathname);
+  const out = argValue("--out", fileURLToPath(new URL("../../data/unichain-eth-usdc-1m.csv", import.meta.url)));
   const client = createPublicClient({ transport: http(rpc) });
 
   const chainId = await client.getChainId();
