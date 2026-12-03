@@ -40,12 +40,15 @@ import {
 } from "viem";
 import { english, generateMnemonic, generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import type { MoveIntent } from "../agents/ports.ts";
-import { FAMILIAR_ERRORS } from "../agents/revert.ts";
+import { decodeRevert, FAMILIAR_ERRORS } from "../agents/revert.ts";
 import { chainSimulator } from "../agents/simulate.ts";
+import { HcsLog } from "../hcs/log.ts";
+import { MemoryTopic } from "../hcs/memory.ts";
 import { createHttpServer } from "../http.ts";
-import { AGENT_WINDOW, buildMoveRequest, judgeMove } from "./encode.ts";
-import { type AgentStatus, Executor, type SignatureRequestRecord } from "./executor.ts";
+import { AGENT_WINDOW, buildMoveRequest, encodeRebalance, judgeMove, SIGNATURE_WINDOW } from "./encode.ts";
+import { type AgentStatus, Executor, type FitPlan, type SignatureRequestRecord } from "./executor.ts";
 import { type AgentIdentity, IDENTITY_ABI } from "./identity.ts";
+import { type PoolTokens, quoteOf, swapInto } from "./plan.ts";
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
 import { AgentWallets } from "./wallets.ts";
 
@@ -506,6 +509,241 @@ test("answers at the same moment send one move: the same signature twice, or app
   assert.match(executor.signatureRequest(other.requestId)?.detail ?? "", /no longer holds/);
   await assert.rejects(executor.submitSignature(other.requestId, other.signature), /the request is superseded/);
   assert.equal(await agentNonce(), nonce + 1);
+});
+
+const HOOK_EVENTS = parseAbi([
+  "event VaultRangeRecorded(address indexed vault, int24 tickLower, int24 tickUpper, bool moved, bool approved)",
+]);
+
+/** The pool's tokens as the card names them. */
+async function poolTokens(v: VaultSnapshot): Promise<PoolTokens> {
+  const symbol = (address: Hex) =>
+    client.readContract({
+      address,
+      abi: parseAbi(["function symbol() view returns (string)"]),
+      functionName: "symbol",
+    });
+  const [symbol0, symbol1] = await Promise.all([symbol(v.pool.token0), symbol(v.pool.token1)]);
+  return {
+    token0: { address: v.pool.token0, symbol: symbol0, decimals: 18 },
+    token1: { address: v.pool.token1, symbol: symbol1, decimals: 18 },
+    quote: quoteOf(symbol0, symbol1),
+  };
+}
+
+/**
+ * The owner re-centres the vault on the pool price with a full rebalancing swap (an owner move, no limits), so its
+ * holdings match its range again, as after any council move. Earlier tests moved it with test-sized swaps.
+ */
+async function recentre(): Promise<void> {
+  const v = await read();
+  const width = v.range.tickUpper - v.range.tickLower;
+  const spacing = v.pool.tickSpacing;
+  const lower = Math.round((v.pool.tick - width / 2) / spacing) * spacing;
+  const to = { tickLower: lower, tickUpper: lower + width };
+  const m = buildMoveRequest(v, to, swapInto(v, await poolTokens(v), to), SIGNATURE_WINDOW);
+  const hash = await ownerWallet().sendTransaction({ to: vault, data: encodeRebalance(m) } as never);
+  assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success", "the owner re-centres");
+}
+
+/** An over-limit move request as Kit makes it after Nyx's simulation reverts (DES-829's card). */
+async function overLimitRequest(shift: number, bps: bigint): Promise<SignatureRequestRecord> {
+  const v = await read();
+  const intent = moveIntent(v, shift, bps);
+  const simulated = await simulator().simulate(await simulator().prepare(intent));
+  assert.equal(simulated.ok, false, "the agent's move alone reverts");
+  const { requestId } = await executor.requestSignature({
+    kind: "move",
+    meetingId: `anvil-${++meeting}`,
+    chain: CHAIN,
+    vault,
+    to: intent.to,
+    toTier: null,
+    swap: intent.swap,
+    reasons: [],
+    revert: simulated.ok ? null : decodeRevert(simulated.data),
+  });
+  const record = executor.signatureRequest(requestId);
+  assert.ok(record);
+  return record;
+}
+
+test("the card's numbers: chain id, tier and the move's view come from the executor's limit check", async () => {
+  await recentre();
+  await passCooldown();
+  const request = await overLimitRequest(150, 2_000n);
+  assert.equal(request.chainId, CHAIN_ID);
+  assert.equal(request.fromTier, 1);
+  // 0.75 of the 200-tick width with a 20% swap: the share is what Tier 1 (10%) refuses.
+  assert.equal(request.revert?.error, "TierShareExceeded");
+  const view = request.move?.view;
+  assert.ok(view);
+  assert.equal(view.base, "tETH");
+  assert.equal(view.quote, "tUSD");
+  assert.equal(view.violation?.error, "TierShareExceeded");
+  assert.ok(view.swap > view.swapMax, JSON.stringify(view));
+  assert.equal(view.shift, 0.75);
+  assert.equal(view.shiftMax, 1);
+  assert.equal(view.limitBps, 1000);
+  assert.ok(view.from.min < view.price && view.price < view.from.max, JSON.stringify(view));
+  say(
+    `card view ${request.id}: ${view.base}/${view.quote} at ${view.price.toFixed(2)}, ${view.from.min.toFixed(2)}–${view.from.max.toFixed(2)} -> ${view.to.min.toFixed(2)}–${view.to.max.toFixed(2)}, swap ${view.swap.toFixed(2)} of max ${view.swapMax.toFixed(2)}, shift ${view.shift}× of ${view.shiftMax}×, ${view.violation?.error}`,
+  );
+});
+
+test("the owner rejects: nothing is sent, and the request takes no signature or shrink after", async () => {
+  const request = await overLimitRequest(150, 2_000n);
+  const typed = request.move?.typedData;
+  assert.ok(typed);
+  const signature = await signApproval(typed);
+  const nonce = await agentNonce();
+  const rejected = await fetch(`${api}/signatures/${request.id}/reject`, { method: "POST" });
+  assert.equal(rejected.status, 200);
+  assert.equal(((await rejected.json()) as SignatureRequestRecord).status, "rejected");
+  const late = await fetch(`${api}/signatures/${request.id}`, { method: "POST", body: JSON.stringify({ signature }) });
+  assert.equal(late.status, 409);
+  assert.match(((await late.json()) as { error: string }).error, /the request is rejected/);
+  assert.equal((await fetch(`${api}/signatures/${request.id}/fit`)).status, 409);
+  assert.equal(await agentNonce(), nonce, "nothing left the agent wallet");
+  say(`rejected ${request.id}: no transaction, later answers refused`);
+});
+
+test("shrink to fit: the agent sends the largest in-limit move toward the plan alone, and the hook passes it", async () => {
+  // Tier 2 (25%, two widths): the test range is narrow (200 ticks, about ±1%), so at Tier 1 a shift of one or two
+  // tick spacings already takes the whole 10%.
+  await ownerSends("setTier", [2]);
+  await recentre();
+  await passCooldown();
+  const request = await overLimitRequest(500, 2_000n);
+  const before = await read();
+  const preview = (await (await fetch(`${api}/signatures/${request.id}/fit`)).json()) as {
+    fit: FitPlan | null;
+    reason: string | null;
+  };
+  assert.ok(preview.fit, preview.reason ?? "");
+  const { fit } = preview;
+  assert.equal(fit.view.violation, null);
+  assert.ok(fit.view.swap <= fit.view.swapMax, JSON.stringify(fit.view));
+  assert.ok(fit.view.shift <= fit.view.shiftMax);
+  assert.ok(fit.to.tickLower > before.range.tickLower, "the same direction as the plan");
+  assert.equal(fit.to.tickUpper - fit.to.tickLower, before.range.tickUpper - before.range.tickLower, "same width");
+  // A range the owner did not see is refused.
+  const wrong = await fetch(`${api}/signatures/${request.id}/fit`, {
+    method: "POST",
+    body: JSON.stringify({ to: { tickLower: fit.to.tickLower + 10, tickUpper: fit.to.tickUpper + 10 } }),
+  });
+  assert.equal(wrong.status, 409);
+  const taken = await fetch(`${api}/signatures/${request.id}/fit`, {
+    method: "POST",
+    body: JSON.stringify({ to: fit.to }),
+  });
+  assert.equal(taken.status, 200);
+  const sent = (await taken.json()) as SignatureRequestRecord;
+  assert.equal(sent.status, "sent");
+  assert.equal(sent.via, "alone");
+  const receipt = await client.waitForTransactionReceipt({ hash: sent.txHash as Hex });
+  assert.equal(receipt.status, "success");
+  assert.equal(receipt.from.toLowerCase(), agent.toLowerCase());
+  const [moved] = parseEventLogs({ abi: VAULT_ABI, logs: receipt.logs, eventName: "Rebalanced" });
+  assert.equal(moved?.args.mover, 0, "mover = Agent: no signature");
+  const [recorded] = parseEventLogs({ abi: HOOK_EVENTS, logs: receipt.logs, eventName: "VaultRangeRecorded" });
+  assert.equal(recorded?.args.approved, false, "the hook checked it as the agent's own move");
+  assert.deepEqual((await read()).range, fit.to);
+  await until("the shrunk move is confirmed", () => executor.signatureRequest(request.id)?.status === "confirmed");
+  await ownerSends("setTier", [1]);
+  say(
+    `shrink to fit ${request.id}: plan ${request.move?.to.tickLower}..${request.move?.to.tickUpper}, fit ${fit.to.tickLower}..${fit.to.tickUpper} (swap ${fit.view.swap.toFixed(2)} ≤ ${fit.view.swapMax.toFixed(2)}), tx ${sent.txHash}, mover Agent, hook approved=false`,
+  );
+});
+
+test("a signed move passes the hook as approved", async () => {
+  await recentre();
+  await passCooldown();
+  const request = await overLimitRequest(150, 2_000n);
+  const typed = request.move?.typedData;
+  assert.ok(typed);
+  const sent = await executor.submitSignature(request.id, await signApproval(typed));
+  assert.equal(sent.via, "signature");
+  const receipt = await client.waitForTransactionReceipt({ hash: sent.txHash as Hex });
+  const [recorded] = parseEventLogs({ abi: HOOK_EVENTS, logs: receipt.logs, eventName: "VaultRangeRecorded" });
+  assert.equal(recorded?.args.approved, true);
+  assert.equal(recorded?.args.moved, true);
+  say(`signed ${request.id}: tx ${sent.txHash}, hook VaultRangeRecorded approved=true`);
+});
+
+test("the owner raises the tier from the card: their own setTier, checked on chain, then logged as the owner's", async () => {
+  const topic = new MemoryTopic();
+  const raiser = new Executor({
+    wallets,
+    chains: link(),
+    tierLog: new HcsLog({ topicId: "0.0.4242", submitter: topic, log: () => {} }),
+    log: () => {},
+  });
+  const server = createHttpServer({ executor: raiser });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const from = (await read()).tier;
+    const ask = (toTier: number) =>
+      fetch(`${base}/signatures`, {
+        method: "POST",
+        body: JSON.stringify({ kind: "raise-tier", chain: CHAIN, vault, toTier }),
+      });
+    assert.equal((await ask(from)).status, 409, "the same tier is no raise");
+    const made = await ask(from + 1);
+    assert.equal(made.status, 201);
+    const request = (await made.json()) as SignatureRequestRecord;
+    assert.equal(request.fromTier, from);
+    assert.equal(request.chainId, CHAIN_ID);
+    assert.ok(request.tierCall);
+    const again = (await (await ask(from + 1)).json()) as SignatureRequestRecord;
+    assert.equal(again.id, request.id, "one pending raise per vault");
+
+    // Another transaction from the owner (a different tier) is not this request's answer.
+    const other = await ownerWallet().sendTransaction({
+      to: vault,
+      data: encodeFunctionData({ abi: OWNER_ABI, functionName: "setTier", args: [from] }),
+    } as never);
+    await client.waitForTransactionReceipt({ hash: other });
+    const refused = await fetch(`${base}/signatures/${request.id}/tier`, {
+      method: "POST",
+      body: JSON.stringify({ txHash: other }),
+    });
+    assert.equal(refused.status, 409);
+
+    // What the card does: MetaMask sends the request's call from the owner's wallet.
+    const hash = await ownerWallet().sendTransaction({ to: request.tierCall.to, data: request.tierCall.data } as never);
+    const answer = await fetch(`${base}/signatures/${request.id}/tier`, {
+      method: "POST",
+      body: JSON.stringify({ txHash: hash }),
+    });
+    assert.equal(answer.status, 200);
+    assert.equal(((await answer.json()) as SignatureRequestRecord).via, "owner");
+    await until("the raise is confirmed", () => raiser.signatureRequest(request.id)?.status === "confirmed");
+    await until("the raise is logged", () => raiser.signatureRequest(request.id)?.logRef !== null);
+    assert.equal((await read()).tier, from + 1);
+    const entry = JSON.parse(Buffer.from(topic.messages.at(-1)?.message ?? "", "base64").toString("utf8")) as {
+      kind: string;
+      change: { by: string; from: number; to: number; txHash: string; meetings: string[] };
+    };
+    assert.equal(entry.kind, "tier-change");
+    assert.deepEqual(
+      {
+        by: entry.change.by,
+        from: entry.change.from,
+        to: entry.change.to,
+        txHash: entry.change.txHash,
+        meetings: entry.change.meetings,
+      },
+      { by: "owner", from, to: from + 1, txHash: hash, meetings: [] },
+    );
+    say(
+      `tier raise ${request.id}: Tier ${from} -> ${from + 1} by the owner, tx ${hash}, logged ${raiser.signatureRequest(request.id)?.logRef}`,
+    );
+  } finally {
+    server.close();
+    await ownerSends("setTier", [1]);
+  }
 });
 
 test("the executor sends only for the owner's own agent wallet, and only with gas to pay", async () => {

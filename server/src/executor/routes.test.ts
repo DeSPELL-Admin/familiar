@@ -23,6 +23,17 @@ const request = {
   agent: AGENT,
   status: "pending",
 } as SignatureRequestRecord;
+/** A second move request (reject, fit) and a tier raise the routes create. */
+const other = { ...request, id: "sig_2" } as SignatureRequestRecord;
+const raises: SignatureRequestRecord[] = [];
+const requests = () => [request, other, ...raises];
+const answer = (id: string, then: (r: SignatureRequestRecord) => void) => {
+  const r = requests().find((x) => x.id === id);
+  if (!r) throw new Error(`no signature request ${id}`);
+  if (r.status !== "pending") throw new Error(`the request is ${r.status}`);
+  then(r);
+  return r;
+};
 
 const calls: string[] = [];
 const view: ExecutorView = {
@@ -41,12 +52,44 @@ const view: ExecutorView = {
     calls.push(`requests ${JSON.stringify(filter)}`);
     return [request];
   },
-  signatureRequest: (id) => (id === "sig_1" ? request : null),
+  signatureRequest: (id) => requests().find((r) => r.id === id) ?? null,
+  requestSignature: async (draft) => {
+    calls.push(`request ${draft.kind} ${draft.chain} ${draft.vault} ${draft.toTier}`);
+    if (draft.toTier === 0) throw new Error("the vault is at Tier 1; Tier 0 is no raise");
+    const id = `sig_raise_${raises.length + 1}`;
+    raises.push({ ...request, id, kind: "raise-tier", toTier: draft.toTier, status: "pending" });
+    return { requestId: id };
+  },
   submitSignature: async (id, signature) => {
     calls.push(`submit ${id} ${signature.slice(0, 6)}`);
-    if (request.status !== "pending") throw new Error(`the request is ${request.status}`);
-    request.status = "sent";
-    return request;
+    return answer(id, (r) => {
+      r.status = "sent";
+    });
+  },
+  rejectSignature: async (id) => {
+    calls.push(`reject ${id}`);
+    return answer(id, (r) => {
+      r.status = "rejected";
+    });
+  },
+  fitPreview: async (id) => {
+    calls.push(`fit? ${id}`);
+    answer(id, () => {});
+    return { fit: null, reason: "the wait between moves has 30 s left" };
+  },
+  sendFit: async (id, to) => {
+    calls.push(`fit ${id} ${to.tickLower}..${to.tickUpper}`);
+    return answer(id, (r) => {
+      r.status = "sent";
+      r.via = "alone";
+    });
+  },
+  confirmTier: async (id, txHash) => {
+    calls.push(`tier ${id} ${txHash.slice(0, 6)}`);
+    return answer(id, (r) => {
+      r.status = "sent";
+      r.via = "owner";
+    });
   },
 };
 
@@ -113,6 +156,61 @@ test("signature requests are listed, read and signed", async () => {
   assert.deepEqual(await again.json(), { error: "the request is sent" });
   const bad = await fetch(`${onUrl}/signatures/sig_1`, { method: "POST", body: "{nope" });
   assert.equal(bad.status, 400);
+});
+
+test("the owner rejects a request or takes the shrunk move; each answers once", async () => {
+  calls.length = 0;
+  const fit = await fetch(`${onUrl}/signatures/sig_2/fit`);
+  assert.equal(fit.status, 200);
+  assert.deepEqual(await fit.json(), { fit: null, reason: "the wait between moves has 30 s left" });
+  for (const to of [undefined, { tickLower: 10, tickUpper: 10 }, { tickLower: 1.5, tickUpper: 20 }]) {
+    assert.equal((await post(`${onUrl}/signatures/sig_2/fit`, { to })).status, 400, JSON.stringify(to));
+  }
+  const taken = await post(`${onUrl}/signatures/sig_2/fit`, { to: { tickLower: -60, tickUpper: 60 } });
+  assert.equal(taken.status, 200);
+  assert.equal(((await taken.json()) as SignatureRequestRecord).via, "alone");
+  const late = await post(`${onUrl}/signatures/sig_2/reject`, {});
+  assert.equal(late.status, 409);
+  assert.deepEqual(await late.json(), { error: "the request is sent" });
+  assert.equal((await post(`${onUrl}/signatures/sig_404/reject`, {})).status, 404);
+  assert.deepEqual(calls, ["fit? sig_2", "fit sig_2 -60..60", "reject sig_2"]);
+});
+
+test("a tier raise is created for a vault and answered with the owner's transaction", async () => {
+  calls.length = 0;
+  for (const body of [
+    { kind: "move", chain: "unichain-sepolia", vault: VAULT, toTier: 2 },
+    { kind: "raise-tier", chain: "mainnet", vault: VAULT, toTier: 2 },
+    { kind: "raise-tier", chain: "unichain-sepolia", vault: "0x12", toTier: 2 },
+    { kind: "raise-tier", chain: "unichain-sepolia", vault: VAULT, toTier: 4 },
+  ]) {
+    assert.equal((await post(`${onUrl}/signatures`, body)).status, 400, JSON.stringify(body));
+  }
+  const lower = await post(`${onUrl}/signatures`, {
+    kind: "raise-tier",
+    chain: "unichain-sepolia",
+    vault: VAULT,
+    toTier: 0,
+  });
+  assert.equal(lower.status, 409);
+  const made = await post(`${onUrl}/signatures`, {
+    kind: "raise-tier",
+    chain: "unichain-sepolia",
+    vault: VAULT.toLowerCase(),
+    toTier: 2,
+  });
+  assert.equal(made.status, 201);
+  const raise = (await made.json()) as SignatureRequestRecord;
+  assert.equal(raise.kind, "raise-tier");
+  assert.equal((await post(`${onUrl}/signatures/${raise.id}/tier`, { txHash: "0x12" })).status, 400);
+  const sent = await post(`${onUrl}/signatures/${raise.id}/tier`, { txHash: `0x${"cd".repeat(32)}` });
+  assert.equal(sent.status, 200);
+  assert.equal(((await sent.json()) as SignatureRequestRecord).via, "owner");
+  assert.deepEqual(calls, [
+    `request raise-tier unichain-sepolia ${VAULT} 0`,
+    `request raise-tier unichain-sepolia ${VAULT} 2`,
+    `tier ${raise.id} 0xcdcd`,
+  ]);
 });
 
 test("executions are listed; other paths under the executor's roots are 404", async () => {
