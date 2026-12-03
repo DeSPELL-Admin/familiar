@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
+import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
+
+import {FamiliarVault} from "./FamiliarVault.sol";
+import {IFamiliarVaultFactory} from "./interfaces/IFamiliarVaultFactory.sol";
+
+/// @title FamiliarVaultFactory
+/// @notice Creates one FamiliarVault per user and pool. Anyone can create a vault for themselves; the caller becomes its
+/// owner. FamiliarHook limits exactly the vaults listed here. No admin functions: the scorer and the cooldowns are
+/// fixed at deployment.
+contract FamiliarVaultFactory is IFamiliarVaultFactory {
+    using SafeERC20 for IERC20;
+
+    event VaultCreated(
+        address indexed vault, address indexed owner, address indexed agent, PoolId poolId, uint8 tierCeiling
+    );
+
+    IPoolManager public immutable poolManager;
+    /// @notice The one scorer address every vault accepts tier updates from.
+    address public immutable scorer;
+    uint32 internal immutable cooldown1;
+    uint32 internal immutable cooldown2;
+    uint32 internal immutable cooldown3;
+
+    /// @inheritdoc IFamiliarVaultFactory
+    mapping(address account => bool) public isVault;
+    mapping(address owner => address[]) private _vaultsOf;
+
+    /// @param cooldowns_ Tier 1, 2 and 3 cooldowns in seconds (plan defaults: 1800, 900, 300).
+    constructor(IPoolManager manager, address scorer_, uint32[3] memory cooldowns_) {
+        poolManager = manager;
+        scorer = scorer_;
+        (cooldown1, cooldown2, cooldown3) = (cooldowns_[0], cooldowns_[1], cooldowns_[2]);
+    }
+
+    /// @notice Creates a vault owned by the caller on `key`, with its position range and tier ceiling (preset).
+    /// When amounts are given, pulls them from the caller (approve this factory first) and adds them to the range.
+    function createVault(
+        PoolKey calldata key,
+        int24 tickLower,
+        int24 tickUpper,
+        address agent,
+        uint8 tierCeiling,
+        uint256 amount0,
+        uint256 amount1
+    ) external returns (FamiliarVault vault) {
+        vault = new FamiliarVault(
+            poolManager, key, tickLower, tickUpper, msg.sender, agent, scorer, tierCeiling, cooldowns()
+        );
+        isVault[address(vault)] = true;
+        _vaultsOf[msg.sender].push(address(vault));
+        emit VaultCreated(address(vault), msg.sender, agent, key.toId(), tierCeiling);
+
+        if (amount0 != 0 || amount1 != 0) {
+            if (amount0 != 0) IERC20(vault.token0()).safeTransferFrom(msg.sender, address(vault), amount0);
+            if (amount1 != 0) IERC20(vault.token1()).safeTransferFrom(msg.sender, address(vault), amount1);
+            vault.addIdle();
+        }
+    }
+
+    /// @inheritdoc IFamiliarVaultFactory
+    function cooldowns() public view returns (uint32[3] memory) {
+        return [cooldown1, cooldown2, cooldown3];
+    }
+
+    /// @notice Vaults created by `owner`, oldest first.
+    function vaultsOf(address owner) external view returns (address[] memory) {
+        return _vaultsOf[owner];
+    }
+}
