@@ -892,7 +892,7 @@ export function previewMove(
           ? null
           : {
               bps: Number(reportedBps),
-              fact: fact(`${id}: share limit, from the vault's check`, Number(reportedBps) / 10_000, "ratio"),
+              fact: fact("share limit, from the vault's check", Number(reportedBps) / 10_000, "ratio"),
             };
       return {
         id,

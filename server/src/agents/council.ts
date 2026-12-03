@@ -278,26 +278,31 @@ export class Council {
     // so the quote, the gates, the candidate table and the decision all describe the swap that is sent. A failed
     // preview leaves the swap as planned: the simulation below is the check that decides.
     const sizings = new Map<CandidateId, SwapSizing>();
+    // The share limit the vault itself named in this meeting, when it differs from the state read at the start (its
+    // tier changed in between). It is the vault's limit, so it holds for every candidate, not only the one previewed.
+    let vaultLimit: { bps: number; fact: Fact } | undefined;
+    const checkAgain = async (c: CandidateRange) => {
+      const l = need(limits, c.id);
+      supersede([l.share, l.shareLimit, l.shift, l.shiftLimit]);
+      limits.set(c.id, await checkLimits(nyx, vault, c, need(economics, c.id), this.#now(), vaultLimit));
+    };
     for (const c of moves) {
       const e = need(economics, c.id);
       if (vaultHold() || !(e.gainOverHold.value > e.threshold.value)) continue;
       const planned = { chain, vault: vaultAddress, from: vault.agent, to: c.range, swap: e.plan };
-      const sizing = await previewMove(nyx, ports, pool.info, e, hold, planned, vault.limits.shareBps).catch(
-        () => null,
-      );
+      const limitBps = vaultLimit?.bps ?? vault.limits.shareBps;
+      const sizing = await previewMove(nyx, ports, pool.info, e, hold, planned, limitBps).catch(() => null);
       if (!sizing) continue;
       sizings.set(c.id, sizing);
-      // The vault named another share limit than the state read at the start: its tier changed in between.
-      const reported = sizing.limit && sizing.limit.bps !== vault.limits.shareBps ? sizing.limit : undefined;
+      if (sizing.limit && sizing.limit.bps !== limitBps) vaultLimit = sizing.limit;
       if (sizing.economics) {
         supersede(economicsFacts(e));
         economics.set(c.id, sizing.economics);
+        await checkAgain(c);
       }
-      if (sizing.economics || reported) {
-        const l = need(limits, c.id);
-        supersede([l.share, l.shareLimit, l.shift, l.shiftLimit]);
-        limits.set(c.id, await checkLimits(nyx, vault, c, need(economics, c.id), this.#now(), reported));
-      }
+    }
+    if (vaultLimit) {
+      for (const c of moves) if (need(limits, c.id).shareLimit !== vaultLimit.fact) await checkAgain(c);
     }
 
     const quotes = new Map<CandidateId, SlippageQuote>();

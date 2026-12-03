@@ -119,8 +119,9 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    allow (its valuation and the limit named in its `TierShareExceeded`, which is the vault's limit now even when the
    tier changed since the state was read), one unit less, and previewed again: at most 4 previews, at most 1% trimmed,
    and the last preview left tries that 1% floor. Each try is encoded with its raw amount and USD value together. A
-   trimmed swap is priced again and its limits checked again (against the vault's reported limit when it differs),
-   so the quote, the gates, the candidate table and the decision describe the swap that is sent. A swap further over
+   trimmed swap is priced again and its limits checked again, so the quote, the gates, the candidate table and the
+   decision describe the swap that is sent. A limit the vault names in any candidate's preview that differs from the
+   state read is the vault's limit for the whole meeting: every candidate's limits are checked again against it. A swap further over
    the share, or blocked by another limit, is not shrunk: the simulation shows the vault's revert and the owner
    decides.
 

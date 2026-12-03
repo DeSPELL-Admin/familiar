@@ -905,6 +905,44 @@ test("a tier lowered between the vault read and its preview: the vault's own lim
   assert.equal(s.world.executed[0]?.intent.swap.amountIn, sizing?.tried.at(-1));
 });
 
+test("a limit the vault names in one candidate's preview is the limit every candidate is checked against", async () => {
+  const { world, poolId } = buildWorld({ dayChange: 0.06, volumeUsd: 80_000 }, { tier: 3, center: 2880 });
+  const ports = world.ports();
+  // Read at Tier 3 (50%), then lowered to Tier 2 (25%) before the previews.
+  const read: typeof ports.vaults.read = async (chain, address) => {
+    const state = structuredClone(await ports.vaults.read(chain, address));
+    const v = world.vault(chain, address);
+    const tier2 = tierPolicy(2);
+    v.tier = 2;
+    v.limits = { ...v.limits, shareBps: Math.round(tier2.share * 10_000), maxShift: tier2.maxShift };
+    return state;
+  };
+  const c = new Council({ ports: { ...ports, vaults: { read } }, model: demoModel(), now: () => NOW });
+  const record = await c.meet(request(world, poolId));
+  const d = record.decision;
+  const previews = record.toolCalls.filter((t) => t.tool === "preview_move");
+  const candidateOf = (t: (typeof previews)[number]) => (t.input as { candidate: string }).candidate;
+  const limitOf = (t: (typeof previews)[number]) => (t.output as { limitBps: number | null }).limitBps;
+  const named = previews.find((t) => limitOf(t) === 2500);
+  const chosen = previews.find((t) => candidateOf(t) === d.candidate);
+  assert.ok(named && candidateOf(named) !== d.candidate, "another candidate's preview named the 25% limit");
+  assert.equal(chosen && limitOf(chosen), null, "the chosen candidate's own preview passed without naming one");
+  assert.equal(d.route, "execute");
+  assert.equal(d.numbers.limit?.value, 0.25, "the decision shows the vault's current limit");
+  assert.equal(d.numbers.limit?.tool, "preview_move");
+  for (const id of record.candidates.map((x) => x.id).filter((x) => x !== "hold")) {
+    const share = record.nyx.gates.find(
+      (g) => g.id === "limits" && g.candidate === id && g.reason.includes("of the vault"),
+    );
+    assert.equal(share?.facts[1], d.numbers.limit?.fact, `${id} is checked against the vault's 25%`);
+    assert.match(share?.reason ?? "", /25\.0+%/);
+  }
+  const replaced = new Set(record.superseded);
+  for (const st of record.statements) {
+    assert.ok(!st.citations.some((x) => replaced.has(x.fact)), `${st.agent} cites a replaced fact`);
+  }
+});
+
 test("statements and answers cite the meeting's final numbers, never ones a later tool replaced", async () => {
   const s = trendMove();
   s.world.quoterFactor = 2;
