@@ -1,3 +1,4 @@
+import { councilModel, liveCouncil, loadCouncilSettings } from "./agents/live.ts";
 import { CollectorService, loadCollectorSettings, replayerReference } from "./collector/index.ts";
 import { loadConfig } from "./config.ts";
 import { loadReputationSettings } from "./erc8004/config.ts";
@@ -34,48 +35,53 @@ if (reputation.state === "off") console.log(`[reputation] off: ${reputation.reas
 else for (const off of reputation.off) console.log(`[reputation:${off.chain}] off: ${off.reason}`);
 // Collector, snapshots, wake check and queue (DES-825). Read-only; on for every chain with a pool line.
 const collectorSettings = loadCollectorSettings();
+const reference = replayerReference(replayer);
+// Set below once the council is on (COUNCIL_MODEL); until then a woken vault's meeting is only logged.
+let meet: ReturnType<typeof liveCouncil>["run"] | null = null;
 const collector = new CollectorService({
   settings: collectorSettings,
-  reference: replayerReference(replayer),
-  // The council meets here once its ports (vault reads, simulation, executor, HCS log) have real implementations;
-  // until then a woken vault's meeting is only logged with the snapshot it would use.
+  reference,
   runMeeting: async (job, snapshot) => {
+    if (meet) {
+      await meet(job, snapshot);
+      return;
+    }
     console.log(
-      `[meeting] ${job.chain} ${job.vault} (${job.reasons.join(", ")}) snapshot ${snapshot?.hash ?? "none"}: council not connected yet`,
+      `[meeting] ${job.chain} ${job.vault} (${job.reasons.join(", ")}) snapshot ${snapshot?.hash ?? "none"}: council off`,
     );
   },
 });
 collector.start();
-// HCS decision log (DES-820): read back from the Mirror Node for the scorecard. Writing starts once the council is
-// connected (it gets `hcsLogFromEnv` as its `logDecision`).
+// HCS decision log (DES-820): read back from the Mirror Node for the scorecard; one writer for the council's decisions
+// and the scorer's tier changes, so entries go out in the order they were made.
 const hcsSettings = loadHcsSettingsOrOff();
 const hcs = hcsSettings.settings
   ? new TopicFollower(topicReader(hcsSettings.settings), hcsSettings.settings.pollSeconds)
   : null;
 if (hcs) hcs.start();
 else if ("reason" in hcsSettings) console.log(`[hcs] off: ${hcsSettings.reason}`);
+let hcsLog: HcsLog | null = null;
+if (hcsSettings.settings) {
+  try {
+    hcsLog = hcsLogFromEnv(hcsSettings.settings);
+  } catch (error) {
+    console.log(`[hcs] not written (decisions and tier changes): ${shortReason(error)}`);
+  }
+}
 // Scorer (DES-828): scores each executed move against holding, moves the tier ladder and logs tier changes to HCS.
-// Decisions reach it from the council (`scorer.observe`) once the council is connected.
+// Decisions reach it from the council (`scorer.observe`).
 const scorerSettings = loadScorerSettings(
   Object.fromEntries(collectorSettings.chains.map((c) => [c.chain, c.spec.base])),
 );
-let tierLog: HcsLog | null = null;
 let scorer: Scorer | null = null;
 if (scorerSettings.state === "on") {
-  if (hcsSettings.settings) {
-    try {
-      tierLog = hcsLogFromEnv(hcsSettings.settings);
-    } catch (error) {
-      console.log(`[scorer] tier changes not logged to HCS: ${shortReason(error)}`);
-    }
-  }
   const chain = new ViemScorerChain({ account: scorerSettings.account, chains: scorerSettings.chains });
   scorer = new Scorer({
     chain,
     history: collector,
     executions: executor ? executorExecutions(executor) : { move: async () => ({ status: "pending" }) },
     horizonMs: scorerSettings.horizonMs,
-    log: tierLog,
+    log: hcsLog,
     // Each score's three agent results go to ERC-8004 under the owner's agent wallet identity (looked up, never made).
     reputation: reputation.state === "on" ? reputation.writer : null,
     ...(executor ? { identity: executorIdentity(executor, async (c, v) => (await chain.tiers(c, v)).owner) } : {}),
@@ -87,6 +93,25 @@ if (scorerSettings.state === "on") {
   for (const off of scorerSettings.off) console.log(`[scorer:${off.chain}] off: ${off.reason}`);
 } else {
   console.log(`[scorer] off: ${scorerSettings.reason}`);
+}
+// Agent council (DES-819) on the chains the executor sends on: woken vaults meet, Kit acts through the executor and
+// logs to HCS, and the scorer takes each decision.
+const councilSettings = loadCouncilSettings();
+if (councilSettings.state === "off") console.log(`[council] off: ${councilSettings.reason}`);
+else if (!executor || executorSettings.state === "off") console.log("[council] off: the executor is off");
+else {
+  const live = liveCouncil({
+    model: councilModel(councilSettings.model),
+    chains: executorSettings.chains,
+    pools: Object.fromEntries(collectorSettings.chains.map((c) => [c.chain, c.spec])),
+    history: collector,
+    reference,
+    executor,
+    hcs: hcsLog,
+    scorer,
+  });
+  meet = live.run;
+  console.log(`[council] on (${councilSettings.model}) for ${live.chains.join(", ")}${hcsLog ? "" : ", HCS log off"}`);
 }
 const server = createHttpServer({
   replayer,
@@ -104,12 +129,12 @@ server.listen(config.port, config.host, () => {
 
 async function shutdown(signal: string): Promise<void> {
   console.log(`familiar-server received ${signal}, closing`);
-  // Let an in-flight replayer step finish its transaction before exiting.
+  // Let an in-flight replayer step finish its transaction before exiting. The HCS writer closes once both of its
+  // writers are done: the meetings still running (collector.stop waits for the queue) and the scorer.
   await Promise.all([
     replayer.stop(),
-    collector.stop(),
+    Promise.all([collector.stop(), scorer?.stop()]).then(() => hcsLog?.close()),
     hcs?.stop(),
-    scorer?.stop().then(() => tierLog?.close()),
     new Promise<void>((resolve) => server.close(() => resolve())),
   ]);
   process.exit(0);

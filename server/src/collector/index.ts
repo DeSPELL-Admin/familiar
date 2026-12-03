@@ -10,6 +10,7 @@
 import type { ChainKey, Hex, PoolSnapshot, ReferencePrice } from "@familiar/shared";
 import { type Address, type Chain, createPublicClient, defineChain, formatLog, http, isAddress, toHex } from "viem";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
+import type { HourlyBar } from "../agents/ports.ts";
 import { DEFAULT_SPEED, type ReplayClock } from "../replayer/clock.ts";
 import { runEvery, shortError } from "../replayer/followers.ts";
 import { type PoolSpec, parsePoolSpec } from "../replayer/index.ts";
@@ -376,6 +377,13 @@ export class CollectorService implements CollectorView {
 
   wakeLog(): WakeLogRecord[] {
     return this.#wake.records();
+  }
+
+  /** The council's hourly bars for a pool (`PoolData.hourly`); see `ChainCollector.hourly`. */
+  hourly(chain: ChainKey, poolId: Hex, hours: number, atBlock: number): HourlyBar[] {
+    const collector = this.#collectors.find((c) => c.chain === chain);
+    if (!collector) throw new Error(`no collector on ${chain}`);
+    return collector.hourly(poolId, hours, atBlock);
   }
 
   /** A pool's swaps between two wall-clock times (the scorer's price path, DES-828). */

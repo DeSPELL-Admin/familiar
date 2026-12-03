@@ -5,6 +5,7 @@
  */
 import type { ChainKey, Hex, PoolSnapshot, ReferencePrice } from "@familiar/shared";
 import type { Address } from "viem";
+import type { HourlyBar } from "../agents/ports.ts";
 import type { BaseCurrency } from "../replayer/pool-math.ts";
 import { sqrtPriceX96ToPrice } from "../replayer/pool-math.ts";
 import { type ReadClient, readPoolState } from "./chain.ts";
@@ -401,6 +402,25 @@ export class ChainCollector {
         liquidity: p.liquidity ?? null,
       })),
     };
+  }
+
+  /**
+   * The council's hourly bars (`PoolData.hourly`), oldest first: pool hours ending when the snapshot at `atBlock` was
+   * taken (now, when the pool's snapshot has moved past that block), from swaps in blocks up to `atBlock` only. The
+   * history keeps about a day of pool time, so there are at most ~26 bars. `t` is the wall-clock end of each pool hour.
+   */
+  hourly(poolId: Hex, hours: number, atBlock: number): HourlyBar[] {
+    const pool = this.#pools.get(poolId.toLowerCase());
+    if (!pool) throw new Error(`pool ${poolId} is not watched on ${this.chain}`);
+    const s = pool.snapshot;
+    const end = s && s.blockNumber === atBlock ? Date.parse(s.observedAt) : this.#now();
+    const scale = this.#o.timeScale;
+    return pool.history.hourly(this.poolTime(end), hours, atBlock).map((b) => ({
+      t: new Date(b.end / scale).toISOString(),
+      price: b.price,
+      volumeUsd: b.volumeUsd,
+      block: b.block,
+    }));
   }
 
   snapshot(poolId: Hex): PoolSnapshot | null {

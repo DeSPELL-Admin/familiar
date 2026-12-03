@@ -28,6 +28,17 @@ export interface SwapPoint {
   liquidity?: bigint;
 }
 
+/** One pool hour of `PoolHistory.hourly`. */
+export interface HourBar {
+  /** Pool time at the end of the hour, ms. */
+  end: number;
+  /** Close, token1 per token0. */
+  price: number;
+  volumeUsd: number;
+  /** Block of the last swap at or before the end (0 before any). */
+  block: number;
+}
+
 export interface MarketStats {
   volume1hRatio: number;
   volatility1hRatio: number;
@@ -164,6 +175,34 @@ export class PoolHistory {
       closes.push(price);
     }
     return closes;
+  }
+
+  /**
+   * `hours` hourly bars ending at pool time `end`, oldest first, from swaps in blocks up to `atBlock` only (a meeting
+   * must not see prices from after its snapshot). A bar holds the hour's close (the last such swap at or before its
+   * end, else the close before it), the hour's swap volume, and the block of that last swap (0 before any). Only bars
+   * whose close is known are returned: those ending at or after the start of coverage. The oldest of them may start
+   * before coverage; its volume then counts only the covered part.
+   */
+  hourly(end: number, hours: number, atBlock: number): HourBar[] {
+    const bars: HourBar[] = [];
+    const points = this.#points;
+    let price = this.#anchor;
+    let block = 0;
+    let i = 0;
+    for (let k = Math.max(0, Math.floor(hours)) - 1; k >= 0; k--) {
+      const barEnd = end - k * HOUR_MS;
+      let volumeUsd = 0;
+      for (; i < points.length && (points[i]?.t ?? Infinity) <= barEnd; i++) {
+        const p = points[i] as SwapPoint;
+        if (p.block > atBlock) continue;
+        if (p.t > barEnd - HOUR_MS) volumeUsd += p.volumeUsd;
+        price = p.price;
+        block = p.block;
+      }
+      if (barEnd >= this.#coveredFrom) bars.push({ end: barEnd, price, volumeUsd, block });
+    }
+    return bars;
   }
 
   /**
