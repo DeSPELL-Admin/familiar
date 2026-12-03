@@ -22,7 +22,24 @@ type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
 const fmt = (r: [number, number]) => `${r[0]}–${r[1]}`;
 const VAULT = "0x000000000000000000000000000000000000fa01";
 
-/** Only the fields the log reader touches; the rest of MeetingRecord is not read here. */
+const n = (value: number) => ({ value, unit: "usd", fact: "f", tool: "move_economics" });
+
+/** A scored candidate with every number the score card prints. */
+function candidate(id: string, lower: number, upper: number) {
+  return {
+    id,
+    priceLower: n(lower),
+    priceUpper: n(upper),
+    expectedFees: n(10),
+    expectedLvr: n(2),
+    moveCost: n(id === "hold" ? 0 : 1),
+    score: n(7),
+    gainOverHold: n(id === "hold" ? 0 : 3),
+    threshold: n(id === "hold" ? 0 : 2),
+  };
+}
+
+/** Only the fields the screens read; the rest of MeetingRecord is not read here. */
 function meeting(id: string, at: string, route: "execute" | "signature" | "none", tier: Tier): DecisionEntry {
   const record = {
     id,
@@ -32,10 +49,7 @@ function meeting(id: string, at: string, route: "execute" | "signature" | "none"
     statements: [],
     analysis: { statement: { agent: "lumen", text: "", citations: [] } },
     nyx: { verdict: "pass", gates: [] },
-    candidates: [
-      { id: "hold", priceLower: { value: 1 }, priceUpper: { value: 2 } },
-      { id: "spot", priceLower: { value: 3 }, priceUpper: { value: 4 } },
-    ],
+    candidates: [candidate("hold", 1, 2), candidate("spot", 3, 4)],
     facts: [{ label: "vault value", value: 1000 }],
     decision: {
       route,
@@ -208,4 +222,54 @@ test("readVaultLog keeps readable entries and skips the rest", () => {
   assert.equal(read.skipped, 3);
   assert.equal(readVaultLog({ error: "server_unreachable" }), null);
   assert.equal(readVaultLog(null), null);
+});
+
+test("readVaultLog skips entries missing numbers or parts the meeting cards print", () => {
+  type Rec = Record<string, unknown> & { candidates: Record<string, unknown>[]; statements: unknown[] };
+  const broken = (id: string, seq: number, spoil: (r: Rec) => void) => {
+    const l = logged(meeting(id, "2026-12-04T06:00:00Z", "execute", 2), [seq]);
+    spoil(l.entry.record as unknown as Rec);
+    return l;
+  };
+  const read = readVaultLog({
+    decisions: [
+      ...LOG.decisions,
+      broken("no-fees", 40, (r) => {
+        r.candidates[1] = { ...r.candidates[1], expectedFees: null };
+      }),
+      broken("no-gain", 41, (r) => {
+        r.candidates[1] = { ...r.candidates[1], gainOverHold: undefined };
+      }),
+      broken("odd-candidate", 42, (r) => {
+        r.candidates[1] = { ...r.candidates[1], id: "elsewhere" };
+      }),
+      broken("bad-fact", 43, (r) => {
+        r.facts = [null];
+      }),
+      broken("bad-citation", 44, (r) => {
+        r.statements = [{ agent: "kit", text: "", citations: [null] }];
+      }),
+      broken("odd-agent", 45, (r) => {
+        r.statements = [{ agent: "someone", text: "", citations: [] }];
+      }),
+    ],
+    tierChanges: LOG.tierChanges,
+  });
+  assert.ok(read);
+  assert.deepEqual(
+    read.log.decisions.map((d) => d.entry.record.id),
+    ["m1", "m2", "m3"],
+  );
+  assert.equal(read.skipped, 6);
+});
+
+test("readVaultLog keeps a hold candidate without a gain over hold", () => {
+  const l = logged(meeting("hold-only", "2026-12-04T06:00:00Z", "none", 2), [50]);
+  const c = (l.entry.record.candidates as unknown as Record<string, unknown>[])[0];
+  if (c) {
+    c.gainOverHold = undefined;
+    c.threshold = undefined;
+  }
+  const read = readVaultLog({ decisions: [l], tierChanges: [] });
+  assert.equal(read?.log.decisions.length, 1);
 });

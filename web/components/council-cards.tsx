@@ -285,7 +285,14 @@ export function MeetingBlock({
           {nyx && <Statement statement={nyx} card={<ChecksCard record={record} />} />}
         </>
       )}
-      {kit && <Statement statement={kit} card={<OutcomeCard logged={logged} />} />}
+      {kit ? (
+        <Statement statement={kit} card={<OutcomeCard logged={logged} />} />
+      ) : (
+        // An entry without Kit's line still shows what happened, with the reason from the decision.
+        <AgentMessage agent="kit" card={<OutcomeCard logged={logged} />}>
+          {record.decision.reasons.kit || "What the council did:"}
+        </AgentMessage>
+      )}
     </div>
   );
 }
@@ -503,8 +510,26 @@ export function RaiseCard({
  * The wallet step of a raise while the tier API is not live: the same rows MetaMask will show, answered here. Nothing
  * is signed or sent.
  */
-export function SimulatedTierSign({ from, to, onAnswer }: { from: Tier; to: Tier; onAnswer(ok: boolean): void }) {
+export function SimulatedTierSign({
+  from,
+  to,
+  onAnswer,
+  onClose,
+}: {
+  from: Tier;
+  to: Tier;
+  onAnswer(ok: boolean): void;
+  /** Escape: close without answering, the card keeps waiting. */
+  onClose(): void;
+}) {
   const t = tierPolicy(to);
+  useEffect(() => {
+    const close = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [onClose]);
   return (
     <div className="sheet-bg">
       <div className="sheet" role="dialog" aria-label={`Raise to Tier ${to}`}>

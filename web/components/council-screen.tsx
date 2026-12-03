@@ -1,7 +1,7 @@
 "use client";
 
 import { type Tier, tierPolicy } from "@familiar/shared";
-import { type FormEvent, type ReactNode, useMemo, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   aloneLimit,
   currentTier,
@@ -92,6 +92,20 @@ function Council({ vref }: { vref: VaultRef }) {
     ...session.map((x) => Date.parse(x.at)),
   );
   const stamp = (offset = 0) => stampAfter(floor, Date.now(), offset);
+
+  // New chat from this visit (a reply, a raise card, a tier change) lands at the end of the thread: bring it into
+  // view. Log polls that add nothing from the owner do not move the page.
+  const added = session.length + local.length;
+  const seen = useRef(added);
+  useEffect(() => {
+    const grew = added > seen.current;
+    seen.current = added;
+    if (!grew) return;
+    const id = requestAnimationFrame(() =>
+      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "smooth" }),
+    );
+    return () => cancelAnimationFrame(id);
+  }, [added]);
 
   const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
   const setRaise = (key: string, status: RaiseStatus) =>
@@ -456,7 +470,15 @@ function Council({ vref }: { vref: VaultRef }) {
         />
       )}
       {raising && raising.kind === "raise" && (
-        <SimulatedTierSign from={raising.from} to={raising.to} onAnswer={(ok) => void answerSign(raising.key, ok)} />
+        <SimulatedTierSign
+          from={raising.from}
+          to={raising.to}
+          onAnswer={(ok) => void answerSign(raising.key, ok)}
+          onClose={() => {
+            setRaise(raising.key, "waiting");
+            setSigning(null);
+          }}
+        />
       )}
     </div>
   );

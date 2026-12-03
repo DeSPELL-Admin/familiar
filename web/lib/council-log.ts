@@ -316,16 +316,27 @@ const isObj = (x: unknown): x is Obj => typeof x === "object" && x !== null && !
 const isTime = (x: unknown): x is string => typeof x === "string" && !Number.isNaN(Date.parse(x));
 const isNum = (x: unknown): boolean => isObj(x) && typeof x.value === "number";
 const isNumOrNull = (x: unknown): boolean => x === null || x === undefined || isNum(x);
+const AGENTS = new Set(["lumen", "nyx", "kit"]);
+const isCitation = (x: unknown): boolean => isObj(x) && typeof x.tool === "string";
 const isStatement = (x: unknown): boolean =>
-  isObj(x) && typeof x.agent === "string" && typeof x.text === "string" && Array.isArray(x.citations);
+  isObj(x) &&
+  typeof x.agent === "string" &&
+  AGENTS.has(x.agent) &&
+  typeof x.text === "string" &&
+  Array.isArray(x.citations) &&
+  x.citations.every(isCitation);
 const isGate = (x: unknown): boolean =>
   isObj(x) && typeof x.id === "string" && typeof x.reason === "string" && typeof x.passed === "boolean";
+const isFact = (x: unknown): boolean => isObj(x) && typeof x.label === "string" && typeof x.value === "number";
+/** Every number the score card prints. */
+const CANDIDATE_NUMBERS = ["priceLower", "priceUpper", "expectedFees", "expectedLvr", "moveCost", "score"] as const;
 const isCandidate = (x: unknown): boolean =>
   isObj(x) &&
   typeof x.id === "string" &&
-  isNum(x.priceLower) &&
-  isNum(x.priceUpper) &&
-  ["expectedFees", "expectedLvr", "moveCost", "score"].every((k) => isNumOrNull(x[k]));
+  x.id in CANDIDATE_LABELS &&
+  CANDIDATE_NUMBERS.every((k) => isNum(x[k])) &&
+  // gainOverHold and threshold are read for the chosen move only; hold can leave them out.
+  (x.id === "hold" || (isNum(x.gainOverHold) && isNum(x.threshold)));
 const OUTCOMES = new Set([
   "held",
   "handed-over",
@@ -344,7 +355,8 @@ function isMeetingRecord(r: unknown): r is MeetingRecord {
   if (!isObj(r.nyx) || typeof r.nyx.verdict !== "string" || !Array.isArray(r.nyx.gates) || !r.nyx.gates.every(isGate)) {
     return false;
   }
-  if (!Array.isArray(r.candidates) || !r.candidates.every(isCandidate) || !Array.isArray(r.facts)) return false;
+  if (!Array.isArray(r.candidates) || !r.candidates.every(isCandidate)) return false;
+  if (!Array.isArray(r.facts) || !r.facts.every(isFact)) return false;
   const d = r.decision;
   return (
     isObj(d) &&

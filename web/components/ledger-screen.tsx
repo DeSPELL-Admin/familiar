@@ -1,7 +1,7 @@
 "use client";
 
 import { TIERS, type Tier } from "@familiar/shared";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   aloneLimit,
   currentTier,
@@ -42,7 +42,13 @@ function Ledger({ vref }: { vref: VaultRef }) {
   const local = useLocalTierChanges(vref.chain, vref.vault);
   const [filter, setFilter] = useState<LedgerFilter>("all");
   const log = logState.state === "ready" ? logState.log : null;
-  const decisions = log?.decisions ?? [];
+  const decisions = useMemo(
+    () =>
+      [...(log?.decisions ?? [])].sort(
+        (a, b) => Date.parse(a.entry.record.startedAt) - Date.parse(b.entry.record.startedAt),
+      ),
+    [log],
+  );
   const latest = decisions.at(-1)?.entry.record ?? null;
   const cap: Tier = vref.cap ?? latest?.decision.preset ?? 3;
   const value =
@@ -277,7 +283,7 @@ function TierChart({ events, start, cap }: { events: TierEvent[]; start: Tier; c
         const cx = x(i + 1);
         const cy = y(e.to);
         return (
-          <g key={`${e.at}:${e.from}:${e.to}:${e.by}`}>
+          <g key={e.hcs?.url ?? `local:${e.at}:${e.from}:${e.to}`}>
             <title>{`${timeText(e.at)} · ${tierEventText(e)}`}</title>
             {e.by === "owner" ? (
               <rect
