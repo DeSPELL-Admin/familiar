@@ -1,0 +1,27 @@
+{
+  "name": "familiar",
+  "private": true,
+  "description": "An agent council that manages a Uniswap v4 concentrated-liquidity vault on Unichain Sepolia and Hedera Testnet.",
+  "license": "MIT",
+  "packageManager": "pnpm@10.28.1",
+  "engines": {
+    "node": ">=24.12 <25"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @familiar/server --filter @familiar/web dev",
+    "dev:server": "pnpm --filter @familiar/server dev",
+    "dev:web": "pnpm --filter @familiar/web dev",
+    "lint": "biome check . && pnpm --filter @familiar/contracts lint",
+    "format": "biome check --write . && pnpm --filter @familiar/contracts format",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test && pnpm test:scripts",
+    "build": "pnpm -r build",
+    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build",
+    "docker:server": "docker build -f server/Dockerfile -t familiar-server .",
+    "test:scripts": "node --test \"scripts/**/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "typescript": "7.0.2"
+  }
+}

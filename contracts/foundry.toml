@@ -1,0 +1,20 @@
+# Solidity dependencies come from pnpm (node_modules), so `pnpm install` is the only install step.
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+out = "out"
+libs = ["node_modules"]
+solc_version = "0.8.26"
+# Uniswap v4 needs transient storage (EIP-1153), available from Cancun.
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+remappings = ["forge-std/=node_modules/forge-std/src/"]
+
+[fmt]
+line_length = 120
+
+[rpc_endpoints]
+unichain_sepolia = "${UNICHAIN_SEPOLIA_RPC_URL}"
+hedera_testnet = "${HEDERA_RPC_URL}"

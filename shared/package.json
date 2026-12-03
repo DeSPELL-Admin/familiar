@@ -1,0 +1,16 @@
+{
+  "name": "@familiar/shared",
+  "private": true,
+  "description": "Types and constants shared by server and web: chains and the chain-agnostic pool snapshot.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"src/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4"
+  }
+}

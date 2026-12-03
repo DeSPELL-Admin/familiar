@@ -1,0 +1,22 @@
+# Docker build context for server/Dockerfile (built from the repository root).
+# Patterns here match from the context root, so nested paths need a **/ prefix.
+
+# Secrets never enter the image; pass them at run time with --env-file
+**/.env*
+
+# Host installs and build output; the image installs its own dependencies
+**/node_modules
+**/.next
+**/coverage
+contracts/out
+contracts/cache
+**/*.log
+**/.DS_Store
+
+# Not needed by the server image
+.git
+.github
+web
+contracts
+docs
+scripts

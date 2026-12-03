@@ -1,0 +1,18 @@
+{
+  "name": "@familiar/server",
+  "private": true,
+  "description": "The always-on Node program: collector, replayer, agent council, executor and scorer.",
+  "type": "module",
+  "scripts": {
+    "dev": "node --env-file-if-exists=../.env.local --watch src/index.ts",
+    "start": "node src/index.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"src/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@familiar/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4"
+  }
+}

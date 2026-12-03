@@ -1,0 +1,14 @@
+{
+  "name": "@familiar/contracts",
+  "private": true,
+  "description": "Foundry project: FamiliarVault, FamiliarHook and the shared limit-check library.",
+  "scripts": {
+    "build": "forge build",
+    "test": "forge test",
+    "lint": "forge fmt --check",
+    "format": "forge fmt"
+  },
+  "devDependencies": {
+    "forge-std": "github:foundry-rs/forge-std#v1.17.0"
+  }
+}
