@@ -14,7 +14,13 @@ import { DEFAULT_SPEED, type ReplayClock } from "../replayer/clock.ts";
 import { runEvery, shortError } from "../replayer/followers.ts";
 import { type PoolSpec, parsePoolSpec } from "../replayer/index.ts";
 import { erc20Abi, poolIdOf } from "../replayer/v4.ts";
-import { ChainCollector, type CollectorStatus, type ReferenceSource, type WatchedPool } from "./collector.ts";
+import {
+  ChainCollector,
+  type CollectorStatus,
+  type PoolPath,
+  type ReferenceSource,
+  type WatchedPool,
+} from "./collector.ts";
 import { HOUR_MS } from "./history.ts";
 import {
   type LogClient,
@@ -369,6 +375,13 @@ export class CollectorService implements CollectorView {
 
   wakeLog(): WakeLogRecord[] {
     return this.#wake.records();
+  }
+
+  /** A pool's swaps between two wall-clock times (the scorer's price path, DES-828). */
+  swapPath(chain: ChainKey, poolId: Hex, from: number, to: number): PoolPath {
+    const collector = this.#collectors.find((c) => c.chain === chain);
+    if (!collector) return { status: "missing", reason: `no collector on ${chain}` };
+    return collector.swapPath(poolId, from, to);
   }
 }
 
