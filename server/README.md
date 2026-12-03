@@ -43,4 +43,10 @@ HTTP: `GET /replay` returns each chain's status (`following`, `paused` with the 
 price and last transactions. `GET /replay/history?minutes=10080` returns the Unichain reference closes up to the minute
 playing now, with 24-hour and 7-day realized volatility (what the analysis agent reads).
 
-Settings are in [`.env.example`](../.env.example) under "price replayer". It stays off unless `REPLAYER_ENABLED=true`.
+Settings are in [`.env.example`](../.env.example) under "price replayer". It stays off unless `REPLAYER_ENABLED=true`;
+a malformed setting turns it off with the reason in `GET /replay` and leaves the rest of the server running.
+
+Background liquidity goes through the v4-core test router, so the position is owned by the router (keyed by salt), not
+by the replayer wallet, and anyone who calls the router with the same key, ticks and salt could remove it. That is
+acceptable here: it is test tokens, the vaults' own positions are unaffected, and a thinner pool only makes the
+replayer's price-limited swaps cheaper. A product would hold it through PositionManager or its own contract.

@@ -7,6 +7,7 @@
  */
 import type { ChainKey, ReplayerChainStatus } from "@familiar/shared";
 import {
+  type Address,
   type Chain,
   createPublicClient,
   createWalletClient,
@@ -15,14 +16,18 @@ import {
   http,
   isAddress,
   isHex,
+  type PublicClient,
+  type Transport,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import { DEFAULT_SPEED, ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
 import { type PoolConfig, PoolDriver } from "./driver.ts";
-import { type Follower, HistoryFollower, type Log, PythFollower, runEvery } from "./followers.ts";
+import { type Follower, HistoryFollower, type Log, PythFollower, runEvery, shortError } from "./followers.ts";
+import type { BaseCurrency } from "./pool-math.ts";
 import { HermesClient, PYTH_FEEDS, PYTH_HEDERA_TESTNET } from "./pyth.ts";
 import { loadRecord, type PriceRecord } from "./record.ts";
+import { erc20Abi, type PoolKey, poolIdOf } from "./v4.ts";
 
 /** Chain definition without OP-stack formatters, so both chains share the plain client types the driver uses. */
 function plainChain(chain: Chain): Chain {
@@ -31,22 +36,34 @@ function plainChain(chain: Chain): Chain {
 
 export const RECORD_PATH = new URL("../../data/unichain-eth-usdc-1m.csv", import.meta.url);
 
-/** Pool settings as JSON in UNICHAIN_REPLAY_POOL / HEDERA_REPLAY_POOL (addresses from the DES-817 / DES-818 deploys). */
-interface PoolEnv {
-  currency0: string;
-  currency1: string;
-  fee: number;
-  tickSpacing: number;
-  hooks: string;
-  decimals0: number;
-  decimals1: number;
-  base: "currency0" | "currency1";
-  poolManager: string;
-  swapRouter: string;
-  liquidityRouter: string;
-  /** Largest single-swap input in raw units (decimal strings). Default: 1,000,000 whole tokens. */
-  maxInput0?: string;
-  maxInput1?: string;
+/**
+ * One of our pools as configured in UNICHAIN_REPLAY_POOL / HEDERA_REPLAY_POOL (one line of JSON). Two shapes are
+ * accepted:
+ *   - the pool deploy record `contracts/deployments/<chainId>.json` (DES-817 / DES-818) as is: baseToken, quoteToken,
+ *     hook, fee, tickSpacing, poolManager, swapRouter, modifyLiquidityRouter, poolId;
+ *   - an explicit PoolKey: currency0, currency1, hooks, fee, tickSpacing, base, poolManager, swapRouter,
+ *     liquidityRouter.
+ * Token decimals are read from the chain unless given (decimals0, decimals1). maxInput0 / maxInput1 (raw units,
+ * decimal strings) cap a single swap; default 1,000,000 whole tokens.
+ */
+export interface PoolSpec {
+  chain: ChainKey;
+  key: PoolKey;
+  base: BaseCurrency;
+  poolManager: Address;
+  swapRouter: Address;
+  liquidityRouter: Address;
+  decimals0?: number;
+  decimals1?: number;
+  maxInput0?: bigint;
+  maxInput1?: bigint;
+  /** From the deploy record; checked against the PoolId computed from the key. */
+  poolId?: Hex;
+}
+
+export interface ChainSettings {
+  rpcUrl: string;
+  spec: PoolSpec;
 }
 
 export interface ReplayerSettings {
@@ -54,8 +71,8 @@ export interface ReplayerSettings {
   /** Set when the env could not be read; the replayer then stays off and says why, but the server still starts. */
   error?: string;
   privateKey?: Hex;
-  unichain?: { rpcUrl: string; pool: PoolConfig; maxInput: { currency0: bigint; currency1: bigint } };
-  hedera?: { rpcUrl: string; pool: PoolConfig; maxInput: { currency0: bigint; currency1: bigint } };
+  unichain?: ChainSettings;
+  hedera?: ChainSettings;
   hermesUrl?: string;
   pythApiKey?: string;
   /** Recorded seconds per wall-clock second on Unichain. */
@@ -68,45 +85,109 @@ export interface ReplayerSettings {
   hederaDeadband: number;
 }
 
-function parsePool(
-  chain: ChainKey,
-  raw: string | undefined,
-  name: string,
-): { pool: PoolConfig; maxInput: { currency0: bigint; currency1: bigint } } | undefined {
+function address(value: unknown, name: string): Address {
+  if (typeof value !== "string" || !isAddress(value)) throw new Error(`${name} must be an address`);
+  return value;
+}
+
+function integer(value: unknown, name: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) throw new Error(`${name} must be an integer`);
+  return value;
+}
+
+function positiveRaw(value: unknown, name: string): bigint | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^[0-9]+$/.test(value) || BigInt(value) === 0n) {
+    throw new Error(`${name} must be a positive integer as a decimal string`);
+  }
+  return BigInt(value);
+}
+
+export function parsePoolSpec(chain: ChainKey, raw: string | undefined, name: string): PoolSpec | undefined {
   if (!raw?.trim()) return undefined;
-  let value: PoolEnv;
+  let value: Record<string, unknown>;
   try {
-    value = JSON.parse(raw) as PoolEnv;
+    value = JSON.parse(raw) as Record<string, unknown>;
   } catch {
     throw new Error(`${name} is not valid JSON`);
   }
-  for (const field of ["currency0", "currency1", "hooks", "poolManager", "swapRouter", "liquidityRouter"] as const) {
-    if (!isAddress(value[field] ?? "")) throw new Error(`${name}.${field} must be an address`);
+  if (typeof value !== "object" || value === null) throw new Error(`${name} must be a JSON object`);
+  const fee = integer(value.fee, `${name}.fee`);
+  const tickSpacing = integer(value.tickSpacing, `${name}.tickSpacing`);
+  let currency0: Address;
+  let currency1: Address;
+  let base: BaseCurrency;
+  let hooks: Address;
+  let liquidityRouter: Address;
+  if (value.baseToken !== undefined) {
+    // Deploy record shape.
+    const baseToken = address(value.baseToken, `${name}.baseToken`);
+    const quoteToken = address(value.quoteToken, `${name}.quoteToken`);
+    const baseFirst = BigInt(baseToken) < BigInt(quoteToken);
+    [currency0, currency1] = baseFirst ? [baseToken, quoteToken] : [quoteToken, baseToken];
+    base = baseFirst ? "currency0" : "currency1";
+    hooks = address(value.hook, `${name}.hook`);
+    liquidityRouter = address(value.modifyLiquidityRouter, `${name}.modifyLiquidityRouter`);
+  } else {
+    currency0 = address(value.currency0, `${name}.currency0`);
+    currency1 = address(value.currency1, `${name}.currency1`);
+    if (BigInt(currency0) >= BigInt(currency1)) throw new Error(`${name}: currency0 must sort below currency1`);
+    if (value.base !== "currency0" && value.base !== "currency1") {
+      throw new Error(`${name}.base must be currency0 or currency1`);
+    }
+    base = value.base;
+    hooks = address(value.hooks, `${name}.hooks`);
+    liquidityRouter = address(value.liquidityRouter, `${name}.liquidityRouter`);
   }
-  if (value.base !== "currency0" && value.base !== "currency1")
-    throw new Error(`${name}.base must be currency0 or currency1`);
-  for (const field of ["fee", "tickSpacing", "decimals0", "decimals1"] as const) {
-    if (!Number.isInteger(value[field])) throw new Error(`${name}.${field} must be an integer`);
-  }
-  const pool: PoolConfig = {
+  const spec: PoolSpec = {
     chain,
-    key: {
-      currency0: value.currency0 as Hex,
-      currency1: value.currency1 as Hex,
-      fee: value.fee,
-      tickSpacing: value.tickSpacing,
-      hooks: value.hooks as Hex,
-    },
-    decimals0: value.decimals0,
-    decimals1: value.decimals1,
-    base: value.base,
-    poolManager: value.poolManager as Hex,
-    swapRouter: value.swapRouter as Hex,
-    liquidityRouter: value.liquidityRouter as Hex,
+    key: { currency0, currency1, fee, tickSpacing, hooks },
+    base,
+    poolManager: address(value.poolManager, `${name}.poolManager`),
+    swapRouter: address(value.swapRouter, `${name}.swapRouter`),
+    liquidityRouter,
+  };
+  if (value.decimals0 !== undefined) spec.decimals0 = integer(value.decimals0, `${name}.decimals0`);
+  if (value.decimals1 !== undefined) spec.decimals1 = integer(value.decimals1, `${name}.decimals1`);
+  const max0 = positiveRaw(value.maxInput0, `${name}.maxInput0`);
+  const max1 = positiveRaw(value.maxInput1, `${name}.maxInput1`);
+  if (max0 !== undefined) spec.maxInput0 = max0;
+  if (max1 !== undefined) spec.maxInput1 = max1;
+  if (value.poolId !== undefined) {
+    if (typeof value.poolId !== "string" || !isHex(value.poolId) || value.poolId.length !== 66) {
+      throw new Error(`${name}.poolId must be a bytes32 hex string`);
+    }
+    const computed = poolIdOf(spec.key);
+    if (computed.toLowerCase() !== value.poolId.toLowerCase()) {
+      throw new Error(`${name}.poolId ${value.poolId} does not match the pool key (computed ${computed})`);
+    }
+    spec.poolId = value.poolId as Hex;
+  }
+  return spec;
+}
+
+/** Fills in token decimals from the chain and default swap caps. */
+export async function resolvePool(
+  publicClient: PublicClient<Transport, Chain>,
+  spec: PoolSpec,
+): Promise<{ pool: PoolConfig; maxInput: { currency0: bigint; currency1: bigint } }> {
+  const readDecimals = (token: Address) =>
+    publicClient.readContract({ address: token, abi: erc20Abi, functionName: "decimals" });
+  const decimals0 = spec.decimals0 ?? (await readDecimals(spec.key.currency0));
+  const decimals1 = spec.decimals1 ?? (await readDecimals(spec.key.currency1));
+  const pool: PoolConfig = {
+    chain: spec.chain,
+    key: spec.key,
+    decimals0,
+    decimals1,
+    base: spec.base,
+    poolManager: spec.poolManager,
+    swapRouter: spec.swapRouter,
+    liquidityRouter: spec.liquidityRouter,
   };
   const maxInput = {
-    currency0: BigInt(value.maxInput0 ?? 10n ** BigInt(value.decimals0 + 6)),
-    currency1: BigInt(value.maxInput1 ?? 10n ** BigInt(value.decimals1 + 6)),
+    currency0: spec.maxInput0 ?? 10n ** BigInt(decimals0 + 6),
+    currency1: spec.maxInput1 ?? 10n ** BigInt(decimals1 + 6),
   };
   return { pool, maxInput };
 }
@@ -122,9 +203,11 @@ function numberEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): numb
 /** Reads replayer settings. Empty values count as unset (env files copied from .env.example carry `NAME=`). */
 export function loadReplayerSettings(env: NodeJS.ProcessEnv = process.env, nowMs = Date.now()): ReplayerSettings {
   const key = env.REPLAYER_PRIVATE_KEY?.trim();
-  if (key && !isHex(key, { strict: true })) throw new Error("REPLAYER_PRIVATE_KEY must be 0x-prefixed hex");
-  const unichainPool = parsePool("unichain-sepolia", env.UNICHAIN_REPLAY_POOL, "UNICHAIN_REPLAY_POOL");
-  const hederaPool = parsePool("hedera-testnet", env.HEDERA_REPLAY_POOL, "HEDERA_REPLAY_POOL");
+  // Checked here so a malformed key turns the replayer off instead of throwing when the account is created.
+  if (key && !/^0x[0-9a-fA-F]{64}$/.test(key))
+    throw new Error("REPLAYER_PRIVATE_KEY must be 32 bytes of 0x-prefixed hex");
+  const unichainPool = parsePoolSpec("unichain-sepolia", env.UNICHAIN_REPLAY_POOL, "UNICHAIN_REPLAY_POOL");
+  const hederaPool = parsePoolSpec("hedera-testnet", env.HEDERA_REPLAY_POOL, "HEDERA_REPLAY_POOL");
   const startedAt = env.REPLAY_STARTED_AT?.trim();
   const startedAtMs = startedAt ? Date.parse(startedAt) : nowMs;
   if (Number.isNaN(startedAtMs)) throw new Error(`REPLAY_STARTED_AT must be an ISO-8601 time, got "${startedAt}"`);
@@ -140,8 +223,8 @@ export function loadReplayerSettings(env: NodeJS.ProcessEnv = process.env, nowMs
     hederaDeadband: numberEnv(env, "HEDERA_REPLAY_DEADBAND", 0.002),
   };
   if (key) settings.privateKey = key as Hex;
-  if (unichainPool && unichainRpc) settings.unichain = { rpcUrl: unichainRpc, ...unichainPool };
-  if (hederaPool && hederaRpc) settings.hedera = { rpcUrl: hederaRpc, ...hederaPool };
+  if (unichainPool && unichainRpc) settings.unichain = { rpcUrl: unichainRpc, spec: unichainPool };
+  if (hederaPool && hederaRpc) settings.hedera = { rpcUrl: hederaRpc, spec: hederaPool };
   if (env.PYTH_HERMES_URL?.trim()) settings.hermesUrl = env.PYTH_HERMES_URL.trim();
   if (env.PYTH_API_KEY?.trim()) settings.pythApiKey = env.PYTH_API_KEY.trim();
   return settings;
@@ -203,60 +286,75 @@ export class Replayer {
     const account = privateKeyToAccount(settings.privateKey as Hex);
 
     if (settings.unichain) {
-      const transport = http(settings.unichain.rpcUrl);
-      const publicClient = createPublicClient({ chain: plainChain(unichainSepolia), transport });
-      const walletClient = createWalletClient({ chain: plainChain(unichainSepolia), transport, account });
-      const driver = new PoolDriver({
-        pool: settings.unichain.pool,
-        publicClient,
-        walletClient,
-        maxInput: settings.unichain.maxInput,
-        deadband: settings.unichainDeadband,
+      const { rpcUrl, spec } = settings.unichain;
+      this.launch("unichain-sepolia", settings.unichainIntervalMs, async () => {
+        const transport = http(rpcUrl);
+        const publicClient = createPublicClient({ chain: plainChain(unichainSepolia), transport });
+        const walletClient = createWalletClient({ chain: plainChain(unichainSepolia), transport, account });
+        const { pool, maxInput } = await resolvePool(publicClient, spec);
+        const driver = new PoolDriver({
+          pool,
+          publicClient,
+          walletClient,
+          maxInput,
+          deadband: settings.unichainDeadband,
+        });
+        return new HistoryFollower({ driver, clock: this.clock, log: this.logFor("unichain-sepolia") });
       });
-      const follower = new HistoryFollower({ driver, clock: this.clock, log: this.logFor("unichain-sepolia") });
-      this.launch(follower, settings.unichainIntervalMs);
     } else {
       this.off.set("unichain-sepolia", "UNICHAIN_REPLAY_POOL is not set");
     }
 
     if (settings.hedera) {
-      const transport = http(settings.hedera.rpcUrl);
-      const publicClient = createPublicClient({ chain: plainChain(hederaTestnet), transport });
-      const walletClient = createWalletClient({ chain: plainChain(hederaTestnet), transport, account });
-      const driver = new PoolDriver({
-        pool: settings.hedera.pool,
-        publicClient,
-        walletClient,
-        maxInput: settings.hedera.maxInput,
-        deadband: settings.hederaDeadband,
+      const { rpcUrl, spec } = settings.hedera;
+      this.launch("hedera-testnet", settings.hederaIntervalMs, async () => {
+        const transport = http(rpcUrl);
+        const publicClient = createPublicClient({ chain: plainChain(hederaTestnet), transport });
+        const walletClient = createWalletClient({ chain: plainChain(hederaTestnet), transport, account });
+        const { pool, maxInput } = await resolvePool(publicClient, spec);
+        const driver = new PoolDriver({
+          pool,
+          publicClient,
+          walletClient,
+          maxInput,
+          deadband: settings.hederaDeadband,
+        });
+        return new PythFollower({
+          driver,
+          publicClient,
+          hermes: new HermesClient({ baseUrl: settings.hermesUrl, apiKey: settings.pythApiKey }),
+          feedId: PYTH_FEEDS["HBAR/USD"],
+          pyth: PYTH_HEDERA_TESTNET,
+          feeValueScale: 10n ** 10n,
+          log: this.logFor("hedera-testnet"),
+        });
       });
-      const follower = new PythFollower({
-        driver,
-        publicClient,
-        hermes: new HermesClient({ baseUrl: settings.hermesUrl, apiKey: settings.pythApiKey }),
-        feedId: PYTH_FEEDS["HBAR/USD"],
-        pyth: PYTH_HEDERA_TESTNET,
-        feeValueScale: 10n ** 10n,
-        log: this.logFor("hedera-testnet"),
-      });
-      this.launch(follower, settings.hederaIntervalMs);
     } else {
       this.off.set("hedera-testnet", "HEDERA_REPLAY_POOL is not set");
     }
   }
 
-  private launch(follower: Follower, intervalMs: number): void {
-    this.followers.set(follower.status.chain, follower);
-    const log = this.logFor(follower.status.chain);
+  /** Builds the chain's follower (reading token decimals), retrying each interval until it works, then steps it. */
+  private launch(chain: ChainKey, intervalMs: number, build: () => Promise<Follower>): void {
+    const log = this.logFor(chain);
+    this.off.set(chain, "starting: reading the pool");
     log(`started, one step every ${intervalMs / 1000} s`);
+    let follower: Follower | undefined;
     this.loops.push(
       runEvery(
         intervalMs,
         async () => {
           try {
+            if (!follower) {
+              follower = await build();
+              this.followers.set(chain, follower);
+              this.off.delete(chain);
+            }
             await follower.step();
           } catch (error) {
-            log(`step crashed: ${(error as Error).message}`);
+            const reason = `${follower ? "step crashed" : "could not read the pool"}: ${shortError(error)}`;
+            if (!follower) this.off.set(chain, reason);
+            log(reason);
           }
         },
         this.controller.signal,

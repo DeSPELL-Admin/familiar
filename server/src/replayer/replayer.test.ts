@@ -5,7 +5,7 @@ import type { Hex } from "viem";
 import { ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
 import { type PoolState, planSwap, type SwapPlan } from "./driver.ts";
 import { type Follower, HistoryFollower, PythFollower } from "./followers.ts";
-import { loadReplayerSettings, RECORD_PATH, Replayer } from "./index.ts";
+import { loadReplayerSettings, loadReplayerSettingsOrOff, RECORD_PATH, Replayer, resolvePool } from "./index.ts";
 import {
   MAX_SQRT_PRICE,
   MIN_SQRT_PRICE,
@@ -18,6 +18,7 @@ import {
 } from "./pool-math.ts";
 import { HermesClient, type HermesError, PYTH_FEEDS } from "./pyth.ts";
 import { bucketByMinute, formatRecord, loadRecord, type PriceRecord, parseRecord } from "./record.ts";
+import { parseLiquidity } from "./seed-liquidity.ts";
 import { decodeSlot0, poolIdOf } from "./v4.ts";
 
 const ZERO = "0x0000000000000000000000000000000000000000";
@@ -373,17 +374,95 @@ test("settings: off by default, empty values count as unset", () => {
   assert.equal(settings.unichainIntervalMs, 2000);
 });
 
-test("settings: pool JSON is validated and given default swap caps", () => {
+test("settings: explicit pool JSON is validated", () => {
   const settings = loadReplayerSettings({ UNICHAIN_REPLAY_POOL: POOL_JSON, REPLAY_STARTED_AT: "2026-12-04T00:00:00Z" });
-  assert.equal(settings.unichain?.pool.key.fee, 3000);
-  assert.equal(settings.unichain?.maxInput.currency0, 10n ** 24n);
-  assert.equal(settings.unichain?.maxInput.currency1, 10n ** 12n);
+  assert.equal(settings.unichain?.spec.key.fee, 3000);
+  assert.equal(settings.unichain?.spec.base, "currency0");
   assert.equal(settings.startedAtMs, Date.parse("2026-12-04T00:00:00Z"));
   assert.throws(() => loadReplayerSettings({ HEDERA_REPLAY_POOL: "{" }), /not valid JSON/);
+  const bad = (patch: Record<string, unknown>) =>
+    loadReplayerSettings({ HEDERA_REPLAY_POOL: JSON.stringify({ ...JSON.parse(POOL_JSON), ...patch }) });
+  assert.throws(() => bad({ base: "eth" }), /base must be/);
+  assert.throws(() => bad({ maxInput0: "-5" }), /maxInput0 must be a positive integer/);
+  assert.throws(() => bad({ maxInput1: "0" }), /maxInput1 must be a positive integer/);
   assert.throws(
-    () => loadReplayerSettings({ HEDERA_REPLAY_POOL: JSON.stringify({ ...JSON.parse(POOL_JSON), base: "eth" }) }),
-    /base must be/,
+    () =>
+      bad({
+        currency0: "0x2222222222222222222222222222222222222222",
+        currency1: "0x1111111111111111111111111111111111111111",
+      }),
+    /must sort below/,
   );
+});
+
+test("settings: the DES-818 deploy record is accepted as is", () => {
+  const baseToken = "0x9999999999999999999999999999999999999999";
+  const quoteToken = "0x1111111111111111111111111111111111111111";
+  const hook = "0x0000000000000000000000000000000000000880";
+  const key = { currency0: quoteToken, currency1: baseToken, fee: 3000, tickSpacing: 10, hooks: hook } as const;
+  const record = {
+    chainId: 296,
+    owner: "0xAA1Ad3E8D3529356aC58E28feD9080Ff530f07ee",
+    poolManager: "0x3333333333333333333333333333333333333333",
+    modifyLiquidityRouter: "0x5555555555555555555555555555555555555555",
+    swapRouter: "0x4444444444444444444444444444444444444444",
+    baseToken,
+    quoteToken,
+    hook,
+    fee: 3000,
+    tickSpacing: 10,
+    backgroundTickLower: -6930,
+    backgroundTickUpper: 4050,
+    poolId: poolIdOf(key),
+  };
+  const spec = loadReplayerSettings({ HEDERA_REPLAY_POOL: JSON.stringify(record) }).hedera?.spec;
+  assert.deepEqual(spec?.key, key);
+  assert.equal(spec?.base, "currency1", "base token sorts above the quote token here");
+  assert.equal(spec?.liquidityRouter, record.modifyLiquidityRouter);
+  assert.equal(spec?.decimals0, undefined, "decimals are read from the chain");
+  assert.throws(
+    () => loadReplayerSettings({ HEDERA_REPLAY_POOL: JSON.stringify({ ...record, poolId: `0x${"ab".repeat(32)}` }) }),
+    /does not match the pool key/,
+  );
+});
+
+test("settings: a malformed key turns the replayer off instead of crashing", () => {
+  const settings = loadReplayerSettingsOrOff({ REPLAYER_ENABLED: "true", REPLAYER_PRIVATE_KEY: "0x1234" }, 0);
+  assert.match(settings.error ?? "", /32 bytes/);
+});
+
+test("pool decimals come from the chain and caps default to a million tokens", async () => {
+  const spec = loadReplayerSettings({
+    UNICHAIN_REPLAY_POOL: JSON.stringify({
+      ...JSON.parse(POOL_JSON),
+      decimals0: undefined,
+      decimals1: undefined,
+      maxInput1: "777",
+    }),
+  }).unichain?.spec;
+  assert.ok(spec);
+  const asked: string[] = [];
+  const publicClient = {
+    readContract: async ({ address }: { address: string }) => {
+      asked.push(address);
+      return address.startsWith("0x1") ? 18 : 8;
+    },
+  };
+  // biome-ignore lint/suspicious/noExplicitAny: only readContract(decimals) is used.
+  const { pool, maxInput } = await resolvePool(publicClient as any, spec);
+  assert.equal(asked.length, 2);
+  assert.equal(pool.decimals0, 18);
+  assert.equal(pool.decimals1, 8);
+  assert.equal(maxInput.currency0, 10n ** 24n);
+  assert.equal(maxInput.currency1, 777n);
+});
+
+test("seed liquidity amounts parse exactly", () => {
+  assert.equal(parseLiquidity("5e17"), 500000000000000000n);
+  assert.equal(parseLiquidity("123456789012345678901"), 123456789012345678901n);
+  assert.throws(() => parseLiquidity("-5"), /positive integer/);
+  assert.throws(() => parseLiquidity("1.5e3"), /positive integer/);
+  assert.throws(() => parseLiquidity("0"), /between 1/);
 });
 
 test("a replayer without settings reports both chains off with the reason and still serves history", () => {
@@ -431,7 +510,6 @@ test("Hedera: a swap that would revert is caught before paying for the Pyth upda
 });
 
 test("settings errors turn the replayer off instead of stopping the server", async () => {
-  const { loadReplayerSettingsOrOff } = await import("./index.ts");
   const settings = loadReplayerSettingsOrOff(
     { REPLAYER_ENABLED: "true", HEDERA_REPLAY_POOL: "{", REPLAY_SPEED: "0" },
     0,
@@ -458,4 +536,34 @@ test("runEvery leaves no abort listeners behind", async () => {
   await loop;
   assert.equal(steps, 20);
   assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+});
+
+test("Hedera: a price that goes stale during the checks is not posted or traded", async () => {
+  const calls: DriverCall[] = [];
+  let nowS = NOW_S;
+  const follower = new PythFollower({
+    driver: {
+      ...fakeDriver(calls, 0.07),
+      async simulateSwap() {
+        calls.push({ kind: "simulateSwap" });
+        nowS += 5; // the simulation took long enough for the price to age past 60 s
+      },
+      // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
+    } as any,
+    // biome-ignore lint/suspicious/noExplicitAny: only readContract(getUpdateFee) is used.
+    publicClient: { readContract: async () => 1n } as any,
+    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 59))) }),
+    feedId: HBAR,
+    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
+    feeValueScale: 10n ** 10n,
+    log: () => {},
+    now: () => nowS * 1000,
+  });
+  await follower.step();
+  assert.deepEqual(
+    calls.map((call) => call.kind),
+    ["prepare", "simulateSwap"],
+  );
+  assert.equal(follower.status.state, "paused");
+  assert.match(follower.status.reason ?? "", /went stale before sending: published 64 s ago/);
 });

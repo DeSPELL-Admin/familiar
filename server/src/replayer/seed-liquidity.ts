@@ -20,12 +20,21 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import { PoolDriver } from "./driver.ts";
-import { loadReplayerSettings } from "./index.ts";
+import { loadReplayerSettings, resolvePool } from "./index.ts";
 import { erc20Abi } from "./v4.ts";
 
 function argValue(name: string): string | undefined {
   const index = process.argv.indexOf(name);
   return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+/** Exact positive integer from "500000000000000000" or "5e17" (no float rounding). */
+export function parseLiquidity(text: string): bigint {
+  const match = /^([0-9]+)(?:e([0-9]+))?$/i.exec(text.trim());
+  if (!match) throw new Error(`--liquidity must be a positive integer like 500000000000000000 or 5e17, got "${text}"`);
+  const value = BigInt(match[1] ?? "0") * 10n ** BigInt(match[2] ?? "0");
+  if (value <= 0n || value >= 2n ** 127n) throw new Error(`--liquidity must be between 1 and 2^127, got "${text}"`);
+  return value;
 }
 
 async function main(): Promise<void> {
@@ -37,7 +46,7 @@ async function main(): Promise<void> {
     throw new Error("--chain must be unichain-sepolia or hedera-testnet");
   }
   if (!liquidityText) throw new Error("--liquidity is required (v4 liquidity amount, e.g. 1e21)");
-  const liquidity = BigInt(Number(liquidityText).toLocaleString("fullwide", { useGrouping: false }));
+  const liquidity = parseLiquidity(liquidityText);
   if (!(width > 1)) throw new Error("--width must be greater than 1");
 
   const settings = loadReplayerSettings();
@@ -55,13 +64,8 @@ async function main(): Promise<void> {
   const account = privateKeyToAccount(settings.privateKey);
   const publicClient = createPublicClient({ chain, transport });
   const walletClient = createWalletClient({ chain, transport, account });
-  const driver = new PoolDriver({
-    pool: target.pool,
-    publicClient,
-    walletClient,
-    maxInput: target.maxInput,
-    deadband: 0,
-  });
+  const { pool, maxInput } = await resolvePool(publicClient, target.spec);
+  const driver = new PoolDriver({ pool, publicClient, walletClient, maxInput, deadband: 0 });
   const salt: Hex = keccak256(toHex("familiar.replayer.background"));
 
   const before = await driver.read();
@@ -73,7 +77,7 @@ async function main(): Promise<void> {
   if (dryRun) {
     // Nothing is sent. Report what the real run needs: token balances and router approvals (it approves first).
     console.log(`dry run: would add liquidity ${liquidity} over x${width} around the current price`);
-    for (const token of [target.pool.key.currency0, target.pool.key.currency1]) {
+    for (const token of [pool.key.currency0, pool.key.currency1]) {
       const balance = await publicClient.readContract({
         address: token,
         abi: erc20Abi,
@@ -84,7 +88,7 @@ async function main(): Promise<void> {
         address: token,
         abi: erc20Abi,
         functionName: "allowance",
-        args: [account.address, target.pool.liquidityRouter],
+        args: [account.address, pool.liquidityRouter],
       });
       console.log(
         `dry run: ${token} balance ${balance}, liquidity router allowance ${allowance > 2n ** 200n ? "max" : allowance}`,

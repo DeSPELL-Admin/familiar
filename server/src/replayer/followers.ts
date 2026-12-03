@@ -142,6 +142,14 @@ export class PythFollower extends Follower {
       if (!plan) return;
       // Check the swap would go through before paying for the Pyth update, so a failing swap costs nothing.
       await driver.simulateSwap(plan);
+      // The checks above take time; do not post or trade on a price that went stale meanwhile.
+      const ageNow = priceAgeSeconds(update.price, this.now());
+      if (ageNow > this.maxAgeSeconds) {
+        this.pause(
+          `Pyth HBAR/USD went stale before sending: published ${ageNow} s ago (limit ${this.maxAgeSeconds} s)`,
+        );
+        return;
+      }
       const fee = await publicClient.readContract({
         address: pyth,
         abi: pythAbi,
