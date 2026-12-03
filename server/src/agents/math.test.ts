@@ -62,13 +62,58 @@ test("rebalance swap is zero for the same range and about half the value from on
 
 test("slippage grows with size and vanishes for small swaps in deep liquidity", () => {
   const P = 2000;
-  const swap = (amount1: number, zeroForOne: boolean) => ({ amount1, amountIn: 0, zeroForOne });
+  const swap = (amount1: number, zeroForOne: boolean) => ({
+    amount1,
+    amountIn: zeroForOne ? amount1 / P : amount1,
+    zeroForOne,
+  });
   const small = slippageToken1(swap(10, true), P, 1e9);
   const big = slippageToken1(swap(10_000, true), P, 1e4);
   assert.ok(small < 1e-3, `${small}`);
   assert.ok(big > small);
   assert.equal(slippageToken1(swap(0, false), P, 1), 0);
   assert.equal(slippageToken1(swap(100, false), P, 0), 100, "no liquidity: all lost");
+});
+
+test("slippage is for an exact input, as the vault swaps: 50 in at price 1 with liquidity 100 gets 33.33 out", () => {
+  // sqrt price 1 -> 1.5 (token1 in) or 1/sqrt price 1 -> 1.5 (token0 in): 100 x (1 - 1/1.5) = 33.33 out either way.
+  for (const zeroForOne of [false, true]) {
+    const lost = slippageToken1({ amount1: 50, amountIn: 50, zeroForOne }, 1, 100);
+    close(lost, 50 - 100 * (1 - 1 / 1.5), 1e-9);
+  }
+  // Never more than the input itself, however thin the liquidity.
+  assert.ok(slippageToken1({ amount1: 50, amountIn: 50, zeroForOne: false }, 1, 1e-6) < 50);
+});
+
+test("a swap trimmed below the one the new range needs costs less but leaves the position short of the bought token", () => {
+  const base = {
+    price: 3000,
+    quote: "token1" as const,
+    liquidity: 2000,
+    current: { Pa: 2700, Pb: 2900 },
+    candidate: { Pa: 2900, Pb: 3100 },
+    hold: false,
+    inRangeRatio: 0.8,
+    activeLiquidity: 50_000,
+    volumePerHourUsd: 50_000,
+    feeRate: 0.003,
+    hourlyVol: 0.005,
+    horizonHours: 24,
+    gasUsd: 1,
+  };
+  const full = scoreCandidate(base);
+  const trimmedSwap = {
+    ...full.swap,
+    amountIn: full.swap.amountIn * 0.99,
+    amount1: full.swap.amount1 * 0.99,
+  };
+  const trimmed = scoreCandidate({ ...base, swap: trimmedSwap });
+  close(trimmed.swap.amountUsd, full.swap.amountUsd * 0.99, 1e-9);
+  assert.ok(trimmed.swapFeeUsd < full.swapFeeUsd);
+  assert.ok(trimmed.liquidity < full.liquidity, "1% of the swap missing caps the new position");
+  close(trimmed.score, trimmed.expectedFees - trimmed.expectedLvr - trimmed.moveCost, 1e-9);
+  // A "trimmed" swap larger than needed, or in the other direction, is not taken.
+  assert.deepEqual(scoreCandidate({ ...base, swap: { ...full.swap, amount1: full.swap.amount1 * 2 } }).swap, full.swap);
 });
 
 test("realized volatility and TWAP", () => {

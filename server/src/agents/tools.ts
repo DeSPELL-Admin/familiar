@@ -33,17 +33,20 @@ import { FactBook, formatValue } from "./facts.ts";
 import {
   backtestInRange,
   type Economics,
+  type EconomicsInput,
   feeMultipleVsWide,
   geometricTwap,
   humanLiquidity,
   moveThreshold,
   type QuoteToken,
+  type RebalanceSwap,
   realizedVolatility,
   scoreCandidate,
   tickToPrice,
 } from "./math.ts";
 import type {
   CouncilPorts,
+  HandoffResult,
   HandoffTerms,
   HourlyBar,
   MoveIntent,
@@ -56,6 +59,7 @@ import type {
   VaultState,
 } from "./ports.ts";
 import { decodeRevert, errorSummary, explainError } from "./revert.ts";
+import { moveCallMismatch } from "./simulate.ts";
 
 export class ToolNotGranted extends Error {
   readonly agent: AgentName;
@@ -325,6 +329,8 @@ export function quoteToken(info: PoolInfo): QuoteToken {
 
 export interface CandidateEconomics {
   id: CandidateId;
+  /** What the candidate was priced from; a trimmed swap prices it again from the same input. */
+  input: EconomicsInput;
   raw: Economics;
   /** The rebalancing swap as the vault takes it: raw amount of the sold token. */
   plan: SwapPlan;
@@ -337,6 +343,68 @@ export interface CandidateEconomics {
   gainOverHold: Fact;
   threshold: Fact;
   exitHours: Fact;
+}
+
+/**
+ * Prices one candidate (formula 1-4) and states the result as facts of the calling tool. `amountIn` pins the raw swap
+ * amount when the vault's check already fixed it; otherwise it is the priced swap, rounded down to a raw unit.
+ */
+export function priceCandidate(
+  fact: FactFn,
+  id: CandidateId,
+  input: EconomicsInput,
+  info: PoolInfo,
+  hold: CandidateEconomics | null,
+  pinned?: { amountIn: BigIntString; note: string },
+): CandidateEconomics {
+  const isHold = id === "hold";
+  const raw = scoreCandidate(input);
+  const gain = hold ? raw.score - hold.raw.score : 0;
+  const threshold = isHold ? 0 : moveThreshold(raw.moveCost, raw.vaultValue);
+  const soldDecimals = raw.swap.zeroForOne ? info.decimals0 : info.decimals1;
+  const amountIn = raw.swap.amountIn * 10 ** soldDecimals;
+  const note = pinned ? ` (${pinned.note})` : "";
+  const label = (what: string) => `${id}: ${what}${note}`;
+  return {
+    id,
+    input,
+    raw,
+    plan: {
+      zeroForOne: raw.swap.zeroForOne,
+      amountIn:
+        pinned?.amountIn ?? (Number.isFinite(amountIn) && amountIn > 0 ? BigInt(Math.floor(amountIn)).toString() : "0"),
+      amountUsd: raw.swap.amountUsd,
+    },
+    vaultValue: fact(isHold ? "vault value" : label("vault value"), raw.vaultValue, "usd"),
+    expectedFees: fact(label("expected fees"), raw.expectedFees, "usd"),
+    expectedLvr: fact(label("expected LVR"), raw.expectedLvr, "usd"),
+    moveCost: fact(label("move cost"), raw.moveCost, "usd"),
+    score: fact(label("score"), raw.score, "usd"),
+    swapAmount: fact(label("rebalancing swap"), raw.swap.amountUsd, "usd"),
+    gainOverHold: fact(label("gain over hold"), gain, "usd"),
+    threshold: fact(label("move threshold"), threshold, "usd"),
+    exitHours: fact(label("expected time in range"), raw.expectedExitHours, "hours"),
+  };
+}
+
+/** The record's copy of a priced candidate: the numbers, not the facts. */
+function economicsSummary(out: CandidateEconomics) {
+  return {
+    candidate: out.id,
+    vaultValue: out.raw.vaultValue,
+    swap: out.raw.swap,
+    amountIn: out.plan.amountIn,
+    gasUsd: out.raw.gasUsd,
+    swapFeeUsd: out.raw.swapFeeUsd,
+    slippageUsd: out.raw.slippageUsd,
+    moveCost: out.raw.moveCost,
+    poolShare: out.raw.poolShare,
+    expectedFees: out.raw.expectedFees,
+    expectedLvr: out.raw.expectedLvr,
+    score: out.raw.score,
+    gainOverHold: out.gainOverHold.value,
+    threshold: out.threshold.value,
+  };
 }
 
 /**
@@ -360,7 +428,7 @@ export function moveEconomics(
     "move_economics",
     { candidate: id, horizonHours },
     async (fact) => {
-      const raw = scoreCandidate({
+      const input: EconomicsInput = {
         quote: quoteToken(pool.info),
         price: pool.price.value,
         liquidity: humanLiquidity(vault.liquidity, pool.info),
@@ -381,45 +449,10 @@ export function moveEconomics(
         hourlyVol: market.hourlyVol.value,
         horizonHours,
         gasUsd: isHold ? 0 : await ports.costs.moveGasUsd(pool.chain),
-      });
-      const gain = hold ? raw.score - hold.raw.score : 0;
-      const threshold = isHold ? 0 : moveThreshold(raw.moveCost, raw.vaultValue);
-      const soldDecimals = raw.swap.zeroForOne ? pool.info.decimals0 : pool.info.decimals1;
-      const amountIn = raw.swap.amountIn * 10 ** soldDecimals;
-      return {
-        id,
-        raw,
-        plan: {
-          zeroForOne: raw.swap.zeroForOne,
-          amountIn: Number.isFinite(amountIn) && amountIn > 0 ? BigInt(Math.floor(amountIn)).toString() : "0",
-          amountUsd: raw.swap.amountUsd,
-        },
-        vaultValue: fact(isHold ? "vault value" : `${id}: vault value`, raw.vaultValue, "usd"),
-        expectedFees: fact(`${id}: expected fees`, raw.expectedFees, "usd"),
-        expectedLvr: fact(`${id}: expected LVR`, raw.expectedLvr, "usd"),
-        moveCost: fact(`${id}: move cost`, raw.moveCost, "usd"),
-        score: fact(`${id}: score`, raw.score, "usd"),
-        swapAmount: fact(`${id}: rebalancing swap`, raw.swap.amountUsd, "usd"),
-        gainOverHold: fact(`${id}: gain over hold`, gain, "usd"),
-        threshold: fact(`${id}: move threshold`, threshold, "usd"),
-        exitHours: fact(`${id}: expected time in range`, raw.expectedExitHours, "hours"),
       };
+      return priceCandidate(fact, id, input, pool.info, hold);
     },
-    (out) => ({
-      candidate: out.id,
-      vaultValue: out.raw.vaultValue,
-      swap: out.raw.swap,
-      gasUsd: out.raw.gasUsd,
-      swapFeeUsd: out.raw.swapFeeUsd,
-      slippageUsd: out.raw.slippageUsd,
-      moveCost: out.raw.moveCost,
-      poolShare: out.raw.poolShare,
-      expectedFees: out.raw.expectedFees,
-      expectedLvr: out.raw.expectedLvr,
-      score: out.raw.score,
-      gainOverHold: out.gainOverHold.value,
-      threshold: out.threshold.value,
-    }),
+    economicsSummary,
   );
 }
 
@@ -732,13 +765,18 @@ export function checkLimits(
 
 export interface SwapSizing {
   id: CandidateId;
-  /** The swap to send: the planned one, or trimmed until the vault's own check accepted it. */
-  plan: SwapPlan;
+  /**
+   * The prepared transaction for the swap to send: the planned one, or trimmed until the vault's own check accepted
+   * it. The simulation and the hand-off use exactly these bytes.
+   */
+  move: PreparedMove;
   /** The planned raw amount when it was trimmed, else null. */
   trimmedFrom: BigIntString | null;
-  /** The trimmed swap in USD, when it was trimmed. */
-  amount: Fact | null;
-  /** The limit error the vault reports for `plan`, or null when it passes. */
+  /** The candidate priced again with the trimmed swap (fees, LVR, cost, score, gain), or null when not trimmed. */
+  economics: CandidateEconomics | null;
+  /** The raw amounts previewed, in order. */
+  tried: BigIntString[];
+  /** The limit error the vault reports for `move`, or null when it passes. */
   violation: DecodedRevert | null;
   /** The swap's share of the vault by the vault's own valuation (token1, its rounding). */
   share: Fact | null;
@@ -750,60 +788,95 @@ export const MAX_TRIM_BPS = 100n;
 export const MAX_PREVIEWS = 4;
 
 /**
- * Sizes the rebalancing swap with the vault's own check (`previewRebalance`). The vault values the swap at the pool
- * price now, in integers rounded against the swap, so a swap the economics sized right at the tier share can be refused
- * by a few units, more at extreme prices or large raw amounts. When the vault refuses the share, the swap is trimmed to
- * the amount its own numbers allow, one unit less, and previewed again. A swap that would need more than
- * `MAX_TRIM_BPS` of trimming, or any other limit error, is left as planned: the simulation shows the vault's revert and
- * the owner decides.
+ * Sizes the rebalancing swap with the vault's own check (`previewRebalance`) on the prepared move bytes. The vault
+ * values the swap at the pool price now, in integers rounded against the swap, so a swap the economics sized right at
+ * the tier share can be refused by a few units, more at extreme prices or large raw amounts. When the vault refuses the
+ * share, the swap is trimmed to the amount its own numbers allow, one unit less (never below `MAX_TRIM_BPS` of
+ * trimming, which is tried last), and previewed again. A trimmed swap is priced again, so the quote, the score and the
+ * candidate table describe the swap that is sent. A swap that still fails, or any other limit error, is left as
+ * planned: the simulation shows the vault's revert and the owner decides. Throws when the prepared bytes are not the
+ * vault's move for the intent.
  */
 export function previewMove(
   hand: Hand<"nyx">,
   ports: CouncilPorts,
-  id: CandidateId,
-  intent: MoveIntent,
+  info: PoolInfo,
+  economics: CandidateEconomics,
+  hold: CandidateEconomics,
+  planned: MoveIntent,
   shareLimitBps: number,
 ): Promise<SwapSizing> {
+  const { id } = economics;
   return hand.use(
     "preview_move",
-    { candidate: id, ...intent.to, zeroForOne: intent.swap.zeroForOne, amountIn: intent.swap.amountIn },
+    { candidate: id, ...planned.to, zeroForOne: planned.swap.zeroForOne, amountIn: planned.swap.amountIn },
     async (fact) => {
-      const planned = BigInt(intent.swap.amountIn);
-      const floor = planned - (planned * MAX_TRIM_BPS) / 10_000n;
-      const first = await ports.simulator.preview(intent);
-      let plan = intent.swap;
-      let preview = first;
-      for (let n = 1; n < MAX_PREVIEWS && shareRefused(preview); n++) {
-        const current = BigInt(plan.amountIn);
-        const swapValue = BigInt(preview.swapValue);
-        const vaultValue = BigInt(preview.vaultValue);
+      const tried: BigIntString[] = [];
+      const look = async (intent: MoveIntent) => {
+        const move = await ports.simulator.prepare(intent);
+        const wrong = preparedMismatch(move, intent);
+        if (wrong) throw new Error(`the prepared move ${wrong}`);
+        tried.push(intent.swap.amountIn);
+        return { move, preview: await ports.simulator.preview(move) };
+      };
+      const amount = BigInt(planned.swap.amountIn);
+      const floor = amount - (amount * MAX_TRIM_BPS) / 10_000n;
+      const first = await look(planned);
+      let last = first;
+      for (let n = 1; n < MAX_PREVIEWS && shareRefused(last.preview); n++) {
+        const current = BigInt(last.move.intent.swap.amountIn);
+        const swapValue = BigInt(last.preview.swapValue);
+        const vaultValue = BigInt(last.preview.vaultValue);
         if (current <= 0n || swapValue <= 0n) break;
-        // The amount the vault's own numbers allow, one unit less, and always less than the last try.
+        // The amount the vault's own numbers allow, one unit less: below the last try, not below the floor.
         let next = (current * BigInt(shareLimitBps) * vaultValue) / (10_000n * swapValue) - 1n;
-        if (next >= current) next = current - 1n;
-        if (next < floor || next < 0n) break;
-        plan = { ...plan, amountIn: next.toString(), amountUsd: (plan.amountUsd * Number(next)) / Number(current) };
-        preview = await ports.simulator.preview({ ...intent, swap: plan });
+        if (next > current - 1n) next = current - 1n;
+        if (next < floor) next = floor;
+        if (next >= current || next < 0n) break;
+        last = await look({ ...planned, swap: { ...planned.swap, amountIn: next.toString() } });
       }
-      if (shareRefused(preview)) {
-        plan = intent.swap;
-        preview = first;
+      const accepted = shareRefused(last.preview) ? first : last;
+      const trimmed = accepted !== first;
+      const swapValue = Number(BigInt(accepted.preview.swapValue));
+      const vaultValue = Number(BigInt(accepted.preview.vaultValue));
+      let repriced: CandidateEconomics | null = null;
+      if (trimmed) {
+        const { amountIn, zeroForOne } = accepted.move.intent.swap;
+        const sold = Number(BigInt(amountIn)) / 10 ** (zeroForOne ? info.decimals0 : info.decimals1);
+        const swap: RebalanceSwap = {
+          zeroForOne,
+          amountIn: sold,
+          amount1: zeroForOne ? sold * economics.input.price : sold,
+        };
+        repriced = priceCandidate(fact, id, { ...economics.input, swap }, info, hold, {
+          amountIn,
+          note: "swap trimmed to the vault's check",
+        });
       }
-      const swapValue = Number(BigInt(preview.swapValue));
-      const vaultValue = Number(BigInt(preview.vaultValue));
-      const trimmed = plan !== intent.swap;
+      const move = repriced
+        ? { ...accepted.move, intent: { ...accepted.move.intent, swap: repriced.plan } }
+        : accepted.move;
       return {
         id,
-        plan,
-        trimmedFrom: trimmed ? intent.swap.amountIn : null,
-        amount: trimmed ? fact(`${id}: swap amount, trimmed to the vault's check`, plan.amountUsd, "usd") : null,
-        violation: preview.violation === "0x" ? null : decodeRevert(preview.violation),
+        move,
+        trimmedFrom: trimmed ? planned.swap.amountIn : null,
+        economics: repriced,
+        tried,
+        violation: accepted.preview.violation === "0x" ? null : decodeRevert(accepted.preview.violation),
         share:
           vaultValue > 0
             ? fact(`${id}: swap share of the vault, by the vault's preview`, swapValue / vaultValue, "ratio")
             : null,
       };
     },
+    (out) => ({
+      candidate: out.id,
+      tried: out.tried,
+      amountIn: out.move.intent.swap.amountIn,
+      trimmedFrom: out.trimmedFrom,
+      violation: out.violation?.error ?? null,
+      ...(out.economics ? { repriced: economicsSummary(out.economics) } : {}),
+    }),
   );
 }
 
@@ -858,18 +931,29 @@ export interface Simulation {
   gate: Gate;
 }
 
-/** Runs the exact move transaction with eth_call. A revert is decoded and its reason goes on the signature card as-is. */
+/**
+ * Runs the exact move transaction with eth_call: `prepared` (the bytes the vault's preview checked) or, without it,
+ * freshly prepared ones. A revert is decoded and its reason goes on the signature card as-is.
+ */
 export function simulateMove(
   hand: Hand<"nyx">,
   ports: CouncilPorts,
   id: CandidateId,
   intent: MoveIntent,
+  prepared?: PreparedMove,
 ): Promise<Simulation> {
   return hand.use(
     "simulate_move",
-    { candidate: id, vault: intent.vault, from: intent.from, ...intent.to },
+    {
+      candidate: id,
+      vault: intent.vault,
+      from: intent.from,
+      ...intent.to,
+      zeroForOne: intent.swap.zeroForOne,
+      amountIn: intent.swap.amountIn,
+    },
     async (fact) => {
-      const move = await ports.simulator.prepare(intent);
+      const move = prepared ?? (await ports.simulator.prepare(intent));
       const wrong = preparedMismatch(move, intent);
       if (wrong) {
         // Never simulate (or later send) bytes that are not the vault's move: a call that succeeds elsewhere proves
@@ -922,9 +1006,13 @@ export function simulateMove(
   );
 }
 
-/** Why a prepared transaction is not the move that was asked for, or null when it is. */
-function preparedMismatch(move: PreparedMove, intent: MoveIntent): string | null {
-  if (move.to.toLowerCase() !== intent.vault.toLowerCase()) return `is addressed to ${move.to}, not to the vault`;
+/**
+ * Why a prepared transaction is not the move that was asked for, or null when it is: the calldata must decode as the
+ * vault's `rebalance` with the intent's range and swap, and the intent it carries must be the same move.
+ */
+export function preparedMismatch(move: PreparedMove, intent: MoveIntent): string | null {
+  const call = moveCallMismatch(move, intent);
+  if (call) return call;
   const i = move.intent;
   const same =
     i.chain === intent.chain &&
@@ -953,7 +1041,7 @@ export function logDecision(
   );
 }
 
-/** The hand-off was refused before reaching the executor: nothing was sent. */
+/** The hand-off was refused, here or by the executor: nothing was sent. `expired`: the reference ran out first. */
 export class HandoffRefused extends Error {
   readonly expired: boolean;
 
@@ -975,8 +1063,9 @@ export class HandoffUnknown extends Error {
 /**
  * Hands an in-limit move to the executor (T8): the same prepared transaction Nyx simulated, which the executor
  * simulates once more right before sending. Refused here (nothing reaches the executor) when the transaction is not
- * the decision's move or the reference has expired. When the executor call fails, the executor is asked whether it
- * took the move: a lost answer is not "nothing was sent". Throws `HandoffRefused` or `HandoffUnknown`.
+ * the decision's move or the reference has expired. The executor refuses a move whose `notAfter` passed before it
+ * could send; that comes back as an expired refusal too. When the executor call fails, the executor is asked what
+ * became of the move: a lost answer is not "nothing was sent". Throws `HandoffRefused` or `HandoffUnknown`.
  */
 export function executeMove(
   hand: Hand<"kit">,
@@ -1003,19 +1092,32 @@ export function executeMove(
       if (!same) {
         throw new HandoffRefused("execute_move got a transaction for a different vault, recipient or range");
       }
+      const wrong = preparedMismatch(move, intent);
+      if (wrong) throw new HandoffRefused(`the prepared move ${wrong}`);
       if (terms.notAfter !== null && !(now() <= Date.parse(terms.notAfter))) {
         throw new HandoffRefused(`the reference price expired at ${terms.notAfter}, before the hand-off`, true);
       }
+      let result: HandoffResult;
       try {
-        const { txHash } = await ports.act.execute(decision, move, terms);
-        return { status: "accepted" as const, txHash };
+        result = await ports.act.execute(decision, move, terms);
       } catch (error) {
         const known = await ports.act.handoffStatus(decision.chain, decision.meetingId).catch(() => null);
         if (known === "accepted") return { status: "accepted" as const, txHash: null };
-        if (known === "not-found")
+        if (known === "expired") {
+          throw new HandoffRefused(
+            `the executor refused the move: the reference price expired at ${terms.notAfter}`,
+            true,
+          );
+        }
+        if (known === "not-found") {
           throw new HandoffRefused(`the executor did not take the move: ${errorSummary(error)}`);
+        }
         throw new HandoffUnknown(`the hand-off failed and the executor could not confirm it: ${errorSummary(error)}`);
       }
+      if (result.status === "refused") {
+        throw new HandoffRefused(`the executor refused the move: ${result.detail}`, result.reason === "expired");
+      }
+      return { status: "accepted" as const, txHash: result.txHash };
     },
   );
 }

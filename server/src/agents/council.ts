@@ -266,6 +266,26 @@ export class Council {
     if (firstCheck) gates.push(firstCheck.cooldown);
     const vaultHold = () => gates.some((g) => g.candidate === null && g.effect === "hold" && !g.passed);
 
+    // Nyx sizes each worthwhile swap with the vault's own check before anything is quoted, on the move bytes that are
+    // simulated and sent later. A swap trimmed to the vault's rounding is priced again (and its limits checked again),
+    // so the quote, the gates, the candidate table and the decision all describe the swap that is sent. A failed
+    // preview leaves the swap as planned: the simulation below is the check that decides.
+    const sizings = new Map<CandidateId, SwapSizing>();
+    for (const c of moves) {
+      const e = need(economics, c.id);
+      if (vaultHold() || !(e.gainOverHold.value > e.threshold.value)) continue;
+      const planned = { chain, vault: vaultAddress, from: vault.agent, to: c.range, swap: e.plan };
+      const sizing = await previewMove(nyx, ports, pool.info, e, hold, planned, vault.limits.shareBps).catch(
+        () => null,
+      );
+      if (!sizing) continue;
+      sizings.set(c.id, sizing);
+      if (sizing.economics) {
+        economics.set(c.id, sizing.economics);
+        limits.set(c.id, await checkLimits(nyx, vault, c, sizing.economics, this.#now()));
+      }
+    }
+
     const quotes = new Map<CandidateId, SlippageQuote>();
     const economicsGates = new Map<CandidateId, Gate>();
     for (const c of moves) {
@@ -308,15 +328,10 @@ export class Council {
 
     const allowed = vaultHold() ? [] : moves.filter((c) => need(economicsGates, c.id).passed);
     const simulations = new Map<CandidateId, Simulation>();
-    const sizings = new Map<CandidateId, SwapSizing>();
     for (const c of allowed) {
-      const planned = { chain, vault: vaultAddress, from: vault.agent, to: c.range, swap: need(economics, c.id).plan };
-      // The vault's own check sizes the swap first (trimmed when its rounding refuses a swap right at the tier share).
-      // A failed preview leaves the swap as planned: the simulation below is the check that decides.
-      const sizing = await previewMove(nyx, ports, c.id, planned, vault.limits.shareBps).catch(() => null);
-      if (sizing) sizings.set(c.id, sizing);
-      const intent = { ...planned, swap: sizing?.plan ?? planned.swap };
-      const sim = await simulateMove(nyx, ports, c.id, intent).catch(() => null);
+      const intent = { chain, vault: vaultAddress, from: vault.agent, to: c.range, swap: need(economics, c.id).plan };
+      // The bytes the vault's preview checked, when it answered.
+      const sim = await simulateMove(nyx, ports, c.id, intent, sizings.get(c.id)?.move).catch(() => null);
       if (sim) {
         simulations.set(c.id, sim);
         gates.push(sim.gate);
@@ -498,8 +513,7 @@ export class Council {
       numbers: {
         inRangeRatio: sourced(chosenTest.inRange),
         feeMultiple: sourced(chosenTest.feeMultiple),
-        moveAmount:
-          action === "move" ? sourced(sizings.get(choice)?.amount ?? need(economics, choice).swapAmount) : null,
+        moveAmount: action === "move" ? sourced(need(economics, choice).swapAmount) : null,
         limit: action === "move" ? sourced(need(limits, choice).shareLimit) : null,
         scoreGain: pick ? sourced(gainOf(pick)) : null,
         threshold: pick ? sourced(thresholdOf(pick)) : null,
@@ -549,14 +563,14 @@ export class Council {
                 : "not-sent",
         );
         if (handed === "expired") {
-          // The reference ran out between the last check and the hand-off: nothing reached the executor, and the
-          // record, the card and the HCS log all say the move went to the owner.
+          // The reference ran out between the last check and the sending (refused here or by the executor): nothing
+          // was sent, and the record, the card and the HCS log all say the move went to the owner.
           const expired: Gate = {
             id: "reference-missing",
             candidate: null,
             passed: false,
             effect: "signature",
-            reason: `Checked again at the hand-off: the Pyth price expired at ${notAfter}, before the move reached the executor, so the agents will not send it alone`,
+            reason: `Checked again at the hand-off: the Pyth price expired at ${notAfter}, before the move was sent, so the agents will not send it alone`,
             facts: [],
           };
           gates.push(expired);

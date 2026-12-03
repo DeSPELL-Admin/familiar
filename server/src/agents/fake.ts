@@ -15,7 +15,7 @@ import {
   type Tier,
   tierPolicy,
 } from "@familiar/shared";
-import { encodeErrorResult, keccak256, toFunctionSelector, toHex } from "viem";
+import { encodeErrorResult, encodeFunctionData, keccak256, maxUint160, toFunctionSelector, toHex } from "viem";
 import {
   centeredRange,
   positionAmounts,
@@ -41,6 +41,7 @@ import type {
   VaultState,
 } from "./ports.ts";
 import { FAMILIAR_ERRORS, V4_ERRORS } from "./revert.ts";
+import { VAULT_MOVE_ABI } from "./simulate.ts";
 import { quoteToken } from "./tools.ts";
 
 export const DEMO_POOL: PoolInfo = {
@@ -232,8 +233,11 @@ export class FakeWorld {
   readonly lowered: { vault: Hex; toTier: Tier; reason: string }[] = [];
   readonly replies: { vault: Hex; text: string }[] = [];
   readonly meetings: MeetingRecord[] = [];
-  readonly simulated: MoveIntent[] = [];
-  readonly previewed: MoveIntent[] = [];
+  /** Prepared moves simulated and previewed, in order: the exact bytes. */
+  readonly simulated: PreparedMove[] = [];
+  readonly previewed: PreparedMove[] = [];
+  /** Hand-offs the executor refused, by meeting id. */
+  readonly refused = new Map<string, "expired">();
   /** The vault's sqrt price for its own checks, when a test needs one the human price cannot express. */
   sqrtPriceOverride: bigint | null = null;
 
@@ -325,22 +329,38 @@ export class FakeWorld {
   }
 
   /** The vault's move transaction as the executor would encode it (here: a hash of the intent). */
+  /** `FamiliarVault.rebalance(MoveRequest)` for the intent, with an open price window and no minimum out. */
   prepare(intent: MoveIntent): PreparedMove {
-    return { intent, to: intent.vault, data: keccak256(toHex(JSON.stringify(intent))), value: "0" };
+    const data = encodeFunctionData({
+      abi: VAULT_MOVE_ABI,
+      functionName: "rebalance",
+      args: [
+        {
+          tickLower: intent.to.tickLower,
+          tickUpper: intent.to.tickUpper,
+          swap: { zeroForOne: intent.swap.zeroForOne, amountIn: BigInt(intent.swap.amountIn), minAmountOut: 0n },
+          minSqrtPriceX96: 0n,
+          maxSqrtPriceX96: maxUint160,
+        },
+      ],
+    });
+    return { intent, to: intent.vault, data, value: "0" };
   }
 
   /** The fake vault contract: FamiliarLimits checks in the library's order, reverting through the hook. */
   simulate(move: PreparedMove): SimulationResult {
     const { intent } = move;
     if (move.data !== this.prepare(intent).data) throw new Error("calldata does not match the intent");
-    this.simulated.push(intent);
+    this.simulated.push(move);
     const { violation } = this.#check(intent);
     return violation ? { ok: false, data: hookRevert(violation.name, violation.args) } : { ok: true, gasUsed: 412_000 };
   }
 
   /** FamiliarVault.previewRebalance: the limit error (unwrapped, as the vault returns it) and its own valuation. */
-  preview(intent: MoveIntent): MovePreview {
-    this.previewed.push(intent);
+  preview(move: PreparedMove): MovePreview {
+    const { intent } = move;
+    if (move.data !== this.prepare(intent).data) throw new Error("calldata does not match the intent");
+    this.previewed.push(move);
     const { violation, swapX64, vaultX64 } = this.#check(intent);
     return {
       violation: violation
@@ -418,17 +438,23 @@ export class FakeWorld {
       simulator: {
         prepare: async (intent) => this.prepare(intent),
         simulate: async (move) => this.simulate(move),
-        preview: async (intent) => this.preview(intent),
+        preview: async (move) => this.preview(move),
       },
       quoter:
         this.quoterFactor === null
           ? null
           : {
               slippageUsd: async (chain, poolId, swap, price) => {
-                const pool = this.pool(chain, poolId);
-                const usd = usdPerToken1(price, quoteToken(pool.info));
-                const amount1 = swap.amountUsd / usd;
-                const lost = slippageToken1({ ...swap, amount1, amountIn: 0 }, price, pool.othersLiquidity);
+                // V4Quoter quotes the exact input the vault sends: the raw amount of the sold token.
+                const { info } = this.pool(chain, poolId);
+                const usd = usdPerToken1(price, quoteToken(info));
+                const sold = Number(BigInt(swap.amountIn)) / 10 ** (swap.zeroForOne ? info.decimals0 : info.decimals1);
+                const amount1 = swap.zeroForOne ? sold * price : sold;
+                const lost = slippageToken1(
+                  { zeroForOne: swap.zeroForOne, amount1, amountIn: sold },
+                  price,
+                  this.pool(chain, poolId).othersLiquidity,
+                );
                 return lost * usd * (this.quoterFactor ?? 1);
               },
             },
@@ -439,15 +465,18 @@ export class FakeWorld {
           this.onExecute?.();
           if (this.executeFails === "before") throw new Error("executor unreachable");
           if (terms.notAfter !== null && this.now > Date.parse(terms.notAfter)) {
-            throw new Error("the move's reference expired");
+            this.refused.set(decision.meetingId, "expired");
+            if (this.executeFails === "after") throw new Error("connection reset");
+            return { status: "refused" as const, reason: "expired" as const, detail: `past ${terms.notAfter}` };
           }
           this.executed.push({ decision, intent: move.intent, move, terms });
           if (this.executeFails === "after") throw new Error("connection reset");
-          return { txHash: keccak256(toHex(`tx:${decision.meetingId}`)) };
+          return { status: "accepted" as const, txHash: keccak256(toHex(`tx:${decision.meetingId}`)) };
         },
         handoffStatus: async (_chain, meetingId) => {
           if (this.statusFails) throw new Error("executor unreachable");
-          return this.executed.some((e) => e.decision.meetingId === meetingId) ? "accepted" : "not-found";
+          if (this.executed.some((e) => e.decision.meetingId === meetingId)) return "accepted";
+          return this.refused.get(meetingId) ?? "not-found";
         },
         requestSignature: async (draft) => {
           this.signatures.push(draft);

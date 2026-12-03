@@ -5,7 +5,7 @@
  * failure is thrown.
  */
 import type { ChainKey, Hex } from "@familiar/shared";
-import { concat, decodeFunctionResult, parseAbi, slice, toFunctionSelector } from "viem";
+import { concat, decodeFunctionData, decodeFunctionResult, parseAbi, slice, toFunctionSelector } from "viem";
 import type { MoveIntent, MovePreview, MoveSimulator, PreparedMove, SimulationResult } from "./ports.ts";
 import { revertDataFromError } from "./revert.ts";
 
@@ -17,6 +17,30 @@ export const VAULT_MOVE_ABI = parseAbi([
   "function previewRebalance(MoveRequest m) view returns (bytes violation, uint256 swapValue, uint256 vaultValue)",
 ]);
 const [REBALANCE, PREVIEW] = VAULT_MOVE_ABI.filter((x) => x.type === "function").map((f) => toFunctionSelector(f));
+
+/**
+ * Why prepared bytes are not `FamiliarVault.rebalance` for this intent, or null when they are: the calldata is decoded
+ * with the vault's ABI and its range, swap direction and amount compared with the intent, and nothing is attached.
+ */
+export function moveCallMismatch(move: PreparedMove, intent: MoveIntent): string | null {
+  if (move.to.toLowerCase() !== intent.vault.toLowerCase()) return `is addressed to ${move.to}, not to the vault`;
+  if (BigInt(move.value) !== 0n) return `sends ${move.value} wei with the call`;
+  let call: ReturnType<typeof decodeFunctionData<typeof VAULT_MOVE_ABI>>;
+  try {
+    call = decodeFunctionData({ abi: VAULT_MOVE_ABI, data: move.data });
+  } catch {
+    return "is not a FamiliarVault.rebalance(MoveRequest) call";
+  }
+  if (call.functionName !== "rebalance") return `calls ${call.functionName}, not rebalance`;
+  const [m] = call.args;
+  if (m.tickLower !== intent.to.tickLower || m.tickUpper !== intent.to.tickUpper) {
+    return `moves to ticks ${m.tickLower}..${m.tickUpper}, not ${intent.to.tickLower}..${intent.to.tickUpper}`;
+  }
+  if (m.swap.zeroForOne !== intent.swap.zeroForOne || m.swap.amountIn !== BigInt(intent.swap.amountIn)) {
+    return `swaps ${m.swap.amountIn} ${m.swap.zeroForOne ? "token0" : "token1"}, not ${intent.swap.amountIn} ${intent.swap.zeroForOne ? "token0" : "token1"}`;
+  }
+  return null;
+}
 
 export interface MoveCall {
   to: Hex;
@@ -60,18 +84,17 @@ export function chainSimulator(options: ChainSimulatorOptions): MoveSimulator {
       }
     },
     /**
-     * `previewRebalance` with the same `MoveRequest` the move transaction carries (same price window and swap), so the
-     * vault checks exactly what would be sent.
+     * `previewRebalance` with the `MoveRequest` of these prepared bytes (same price window and swap), so the vault
+     * checks exactly what would be sent.
      */
-    async preview(intent: MoveIntent): Promise<MovePreview> {
-      const tx = await options.encodeMove(intent);
-      if (tx.data.length < 10 || slice(tx.data, 0, 4) !== REBALANCE) {
+    async preview(move: PreparedMove): Promise<MovePreview> {
+      if (move.data.length < 10 || slice(move.data, 0, 4) !== REBALANCE) {
         throw new Error("the move transaction is not FamiliarVault.rebalance(MoveRequest)");
       }
-      const result = await clientFor(intent.chain).call({
-        account: intent.from,
-        to: tx.to,
-        data: concat([PREVIEW as Hex, slice(tx.data, 4)]),
+      const result = await clientFor(move.intent.chain).call({
+        account: move.intent.from,
+        to: move.to,
+        data: concat([PREVIEW as Hex, slice(move.data, 4)]),
       });
       const data = (result as { data?: Hex } | null)?.data;
       if (!data) throw new Error("previewRebalance returned no data");

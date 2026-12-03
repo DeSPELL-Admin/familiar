@@ -100,7 +100,7 @@ test("the vault's preview gets the same MoveRequest the move carries, and its an
     }),
   );
   const sim = chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove: encodeRebalance });
-  const preview = await sim.preview(intent);
+  const preview = await sim.preview(await sim.prepare(intent));
   assert.deepEqual(preview, { violation, swapValue: "1001", vaultValue: "10000" });
   const call = seen[0] as { from: string; to: string; data: `0x${string}` };
   assert.equal(call.from.toLowerCase(), AGENT);
@@ -110,6 +110,6 @@ test("the vault's preview gets the same MoveRequest the move carries, and its an
   assert.deepEqual(asked.args, [request]);
   // Bytes that are not the vault's rebalance are never previewed as if they were.
   const other = chainSimulator({ clients: { "unichain-sepolia": c }, encodeMove });
-  await assert.rejects(other.preview(intent), /not FamiliarVault\.rebalance/);
+  await assert.rejects(other.preview(await other.prepare(intent)), /not FamiliarVault\.rebalance/);
   assert.equal(seen.length, 1);
 });

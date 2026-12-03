@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AGENT_NAMES, AGENT_TOOLS, type CouncilDecision, TOOL_KINDS, type ToolName } from "@familiar/shared";
-import { encodeErrorResult } from "viem";
+import { decodeFunctionData, encodeErrorResult, encodeFunctionData, maxUint160 } from "viem";
 import { vaultShareBps, vaultValuation } from "./fake.ts";
-import type { CouncilPorts, MoveIntent, MovePreview } from "./ports.ts";
+import type { EconomicsInput } from "./math.ts";
+import type { CouncilPorts, MoveIntent, MovePreview, PoolInfo, PreparedMove, SwapPlan } from "./ports.ts";
 import { FAMILIAR_ERRORS } from "./revert.ts";
 import { buildWorld, VAULT } from "./scenarios.ts";
+import { VAULT_MOVE_ABI } from "./simulate.ts";
 import {
+  type CandidateEconomics,
   executeMove,
   type Hand,
   HandoffRefused,
@@ -14,6 +17,7 @@ import {
   logDecision,
   MAX_PREVIEWS,
   previewMove,
+  priceCandidate,
   requestSignature,
   simulateMove,
   ToolNotGranted,
@@ -184,6 +188,23 @@ test("execute_move: an expired reference never reaches the executor; a lost answ
   assert.ok(refused instanceof HandoffRefused && refused.expired);
   assert.equal(world.executed.length, 0);
 
+  // Fresh here, expired by the time the executor could send: the executor refuses, and that is an expired refusal.
+  const soon = { notAfter: new Date(world.now + 1000).toISOString() };
+  world.onExecute = () => {
+    world.now += 2000;
+  };
+  const late = await executeMove(kit, world.ports(), decision("m0"), move, soon, now).catch((e: unknown) => e);
+  assert.ok(late instanceof HandoffRefused && late.expired, String(late));
+  // The same refusal with the answer lost: the executor's status says it refused for expiry.
+  world.executeFails = "after";
+  const soonAgain = { notAfter: new Date(world.now + 1000).toISOString() };
+  const lost = await executeMove(kit, world.ports(), decision("m0b"), move, soonAgain, now).catch((e: unknown) => e);
+  assert.ok(lost instanceof HandoffRefused && lost.expired, String(lost));
+  assert.deepEqual([...world.refused.keys()], ["m0", "m0b"]);
+  assert.equal(world.executed.length, 0);
+  world.onExecute = null;
+  world.executeFails = null;
+
   // The executor took it but the answer was lost: asked, and it says it has the move.
   world.executeFails = "after";
   const taken = await executeMove(kit, world.ports(), decision("m2"), move, NO_EXPIRY, now);
@@ -203,12 +224,16 @@ test("execute_move: an expired reference never reaches the executor; a lost answ
 
 /**
  * A vault preview with fixed holdings and sqrt price, computed like FamiliarVault: `_valuation`, `checkShare`,
- * `_inToken1`. Only the share check applies (the range checks are the fake world's).
+ * `_inToken1`. Only the share check applies (the range checks are the fake world's). The swap is read from the
+ * prepared calldata, as the vault reads it.
  */
 function previewPort(holdings: { amount0: bigint; amount1: bigint }, sqrtPrice: bigint, limitBps: bigint) {
   const seen: bigint[] = [];
-  const preview = async (intent: MoveIntent): Promise<MovePreview> => {
-    const swap = { zeroForOne: intent.swap.zeroForOne, amountIn: BigInt(intent.swap.amountIn) };
+  const preview = async (move: PreparedMove): Promise<MovePreview> => {
+    const call = decodeFunctionData({ abi: VAULT_MOVE_ABI, data: move.data });
+    assert.equal(call.functionName, "rebalance");
+    const [request] = call.args as readonly [{ swap: { zeroForOne: boolean; amountIn: bigint } }];
+    const swap = { zeroForOne: request.swap.zeroForOne, amountIn: request.swap.amountIn };
     seen.push(swap.amountIn);
     const { swapX64, vaultX64 } = vaultValuation(holdings, sqrtPrice, swap);
     const share = vaultShareBps(holdings, sqrtPrice, swap);
@@ -225,14 +250,63 @@ function previewPort(holdings: { amount0: bigint; amount1: bigint }, sqrtPrice: 
   return { seen, preview };
 }
 
-test("a swap the vault refuses right at the tier share is trimmed by the vault's own numbers until it passes", async () => {
-  const { world } = buildWorld();
-  const base = {
-    chain: "unichain-sepolia" as const,
-    vault: VAULT,
-    from: VAULT,
-    to: { tickLower: 0, tickUpper: 60 },
+const INFO: PoolInfo = {
+  decimals0: 18,
+  decimals1: 18,
+  symbol0: "tWETH",
+  symbol1: "tUSD",
+  feePips: 3000,
+  tickSpacing: 60,
+  base: "currency0",
+};
+
+/** A move candidate priced from a plain input, with the case's swap as its plan, and the hold it is compared with. */
+async function priced(plan: SwapPlan): Promise<{ spot: CandidateEconomics; hold: CandidateEconomics }> {
+  const input: EconomicsInput = {
+    quote: "token1",
+    price: 1,
+    liquidity: 1e5,
+    current: { Pa: 0.9, Pb: 1.0 },
+    candidate: { Pa: 0.95, Pb: 1.05 },
+    hold: false,
+    inRangeRatio: 0.9,
+    activeLiquidity: 1e7,
+    volumePerHourUsd: 50_000,
+    feeRate: 0.003,
+    hourlyVol: 0.01,
+    horizonHours: 24,
+    gasUsd: 1,
   };
+  const lumen = new ToolSession("F", "c").hand("lumen");
+  return lumen.use("move_economics", {}, (fact) => {
+    const hold = priceCandidate(
+      fact,
+      "hold",
+      { ...input, hold: true, candidate: input.current, gasUsd: 0 },
+      INFO,
+      null,
+    );
+    const spot = priceCandidate(fact, "spot", input, INFO, hold);
+    return { spot: { ...spot, plan }, hold };
+  });
+}
+
+const PLANNED_BASE = {
+  chain: "unichain-sepolia" as const,
+  vault: VAULT,
+  from: VAULT,
+  to: { tickLower: 0, tickUpper: 60 },
+};
+
+async function sizeWith(port: ReturnType<typeof previewPort>, swap: SwapPlan) {
+  const { world } = buildWorld();
+  const ports: CouncilPorts = { ...world.ports(), simulator: { ...world.ports().simulator, preview: port.preview } };
+  const { spot, hold } = await priced(swap);
+  const nyx = new ToolSession("F", "c").hand("nyx");
+  return previewMove(nyx, ports, INFO, spot, hold, { ...PLANNED_BASE, swap }, 1000);
+}
+
+test("a swap the vault refuses right at the tier share is trimmed by the vault's own numbers until it passes", async () => {
   const cases = [
     {
       name: "large raw amounts: the float plan for 10% of 1e24 wei lands 8,388,608 wei over, past any fixed 1 wei trim",
@@ -249,19 +323,24 @@ test("a swap the vault refuses right at the tier share is trimmed by the vault's
   ];
   for (const k of cases) {
     const port = previewPort(k.holdings, k.sqrtPrice, 1000n);
-    const ports: CouncilPorts = { ...world.ports(), simulator: { ...world.ports().simulator, preview: port.preview } };
     const planned = BigInt(k.swap.amountIn);
     const asPlanned = { zeroForOne: k.swap.zeroForOne, amountIn: planned };
     assert.ok(vaultShareBps(k.holdings, k.sqrtPrice, asPlanned) > 1000n, `${k.name}: refused as planned`);
-    const nyx = new ToolSession("F", "c").hand("nyx");
-    const sized = await previewMove(nyx, ports, "spot", { ...base, swap: k.swap }, 1000);
-    const sent = BigInt(sized.plan.amountIn);
+    const sized = await sizeWith(port, k.swap);
+    const sent = BigInt(sized.move.intent.swap.amountIn);
     assert.equal(sized.violation, null, k.name);
     assert.ok(vaultShareBps(k.holdings, k.sqrtPrice, { ...asPlanned, amountIn: sent }) <= 1000n, k.name);
     assert.ok(sent < planned && planned - sent <= planned / 10_000n, `${k.name}: trimmed by ${planned - sent}`);
     assert.equal(sized.trimmedFrom, k.swap.amountIn);
     assert.ok(port.seen.length <= MAX_PREVIEWS, k.name);
-    assert.ok(Math.abs((sized.amount?.value ?? 0) - k.swap.amountUsd * (Number(sent) / Number(planned))) < 1e-6);
+    assert.deepEqual(sized.tried, port.seen.map(String));
+    // The bytes that passed are the ones handed on, and the candidate is priced again with that exact swap.
+    const [request] = decodeFunctionData({ abi: VAULT_MOVE_ABI, data: sized.move.data }).args as readonly [
+      { swap: { amountIn: bigint } },
+    ];
+    assert.equal(request.swap.amountIn, sent);
+    assert.equal(sized.economics?.plan.amountIn, sent.toString(), k.name);
+    assert.deepEqual(sized.move.intent.swap, sized.economics?.plan);
   }
   const k = cases[0];
   assert.ok(k);
@@ -271,37 +350,130 @@ test("a swap the vault refuses right at the tier share is trimmed by the vault's
   );
 });
 
+test("the 1% floor is previewed too: 100 refused at 10% of 990, 99 passes", async () => {
+  // The vault's numbers allow 99 (one unit less is 98, below the floor), so the floor itself is tried.
+  const port = previewPort({ amount0: 0n, amount1: 990n }, 2n ** 96n, 1000n);
+  const sized = await sizeWith(port, { zeroForOne: false, amountIn: "100", amountUsd: 100 });
+  assert.deepEqual(port.seen, [100n, 99n]);
+  assert.equal(sized.violation, null);
+  assert.equal(sized.move.intent.swap.amountIn, "99");
+  assert.equal(sized.trimmedFrom, "100");
+});
+
+test("a trimmed swap prices the move again: fees, LVR, cost and score all follow the smaller swap", async () => {
+  const { spot } = await priced({ zeroForOne: false, amountIn: "0", amountUsd: 0 });
+  const raw = BigInt(Math.floor(spot.raw.swap.amountIn * 1e18));
+  // The vault's holdings put this swap at 10.01% of it.
+  const port = previewPort({ amount0: 0n, amount1: raw * 10n - raw / 1000n }, 2n ** 96n, 1000n);
+  const sized = await sizeWith(port, { ...spot.plan, amountIn: raw.toString() });
+  const e = sized.economics;
+  assert.ok(e, "trimmed, so priced again");
+  assert.ok(BigInt(e.plan.amountIn) < raw);
+  assert.ok(e.swapAmount.value < spot.swapAmount.value);
+  assert.ok(Math.abs(e.score.value - (e.expectedFees.value - e.expectedLvr.value - e.moveCost.value)) < 1e-9);
+  assert.match(e.score.label, /swap trimmed to the vault's check/);
+  assert.equal(e.score.tool, "preview_move");
+});
+
 test("a swap clearly over the share, or blocked by another limit, is never shrunk to fit", async () => {
-  const { world } = buildWorld();
-  const intent = {
-    chain: "unichain-sepolia" as const,
-    vault: VAULT,
-    from: VAULT,
-    to: { tickLower: 0, tickUpper: 60 },
-    swap: { zeroForOne: false, amountIn: (105n * 10n ** 21n).toString(), amountUsd: 105_000 },
-  };
-  // 10.5% of the vault against a 10% limit: more than the 1% the vault's rounding could explain.
+  const swap = { zeroForOne: false, amountIn: (105n * 10n ** 21n).toString(), amountUsd: 105_000 };
+  // 10.5% of the vault against a 10% limit: more than the 1% the vault's rounding could explain. The 1% floor is
+  // tried once, then the swap stays as planned and the vault's refusal stands.
   const over = previewPort({ amount0: 0n, amount1: 10n ** 24n }, 2n ** 96n, 1000n);
-  const ports = { ...world.ports(), simulator: { ...world.ports().simulator, preview: over.preview } };
-  const nyx = new ToolSession("F", "c").hand("nyx");
-  const sized = await previewMove(nyx, ports, "spot", intent, 1000);
-  assert.equal(sized.plan, intent.swap);
+  const sized = await sizeWith(over, swap);
+  assert.equal(sized.move.intent.swap.amountIn, swap.amountIn);
   assert.equal(sized.trimmedFrom, null);
+  assert.equal(sized.economics, null);
   assert.equal(sized.violation?.error, "TierShareExceeded");
-  assert.equal(over.seen.length, 1);
+  assert.deepEqual(over.seen, [105n * 10n ** 21n, 105n * 10n ** 21n - (105n * 10n ** 21n) / 100n]);
   // Cooling down: the vault reports the cooldown first, so nothing says the share is the problem.
   const cooling = {
-    ...ports,
-    simulator: {
-      ...ports.simulator,
-      preview: async () => ({
-        violation: encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "CooldownActive", args: [1n] }),
-        swapValue: "1",
-        vaultValue: "10",
-      }),
-    },
+    seen: [] as bigint[],
+    preview: async () => ({
+      violation: encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "CooldownActive", args: [1n] }),
+      swapValue: "1",
+      vaultValue: "10",
+    }),
   };
-  const held = await previewMove(nyx, cooling, "spot", intent, 1000);
-  assert.equal(held.plan, intent.swap);
+  const held = await sizeWith(cooling, swap);
+  assert.equal(held.move.intent.swap.amountIn, swap.amountIn);
   assert.equal(held.violation?.error, "CooldownActive");
+  assert.deepEqual(held.tried, [swap.amountIn]);
+});
+
+test("bytes that are not the vault's rebalance for the intent are never previewed, simulated or handed over", async () => {
+  const { world } = buildWorld();
+  const swap = { zeroForOne: true, amountIn: "5000", amountUsd: 5 };
+  const intent: MoveIntent = { ...PLANNED_BASE, swap };
+  const request = {
+    tickLower: 0,
+    tickUpper: 60,
+    swap: { zeroForOne: true, amountIn: 5000n, minAmountOut: 0n },
+    minSqrtPriceX96: 0n,
+    maxSqrtPriceX96: maxUint160,
+  };
+  const good = world.prepare(intent);
+  const cases: [string, PreparedMove, RegExp][] = [
+    [
+      "the view instead of the move",
+      { ...good, data: encodeFunctionData({ abi: VAULT_MOVE_ABI, functionName: "previewRebalance", args: [request] }) },
+      /calls previewRebalance, not rebalance/,
+    ],
+    [
+      "another swap amount",
+      {
+        ...good,
+        data: encodeFunctionData({
+          abi: VAULT_MOVE_ABI,
+          functionName: "rebalance",
+          args: [{ ...request, swap: { ...request.swap, amountIn: 50_000n } }],
+        }),
+      },
+      /swaps 50000 token0, not 5000 token0/,
+    ],
+    [
+      "another range",
+      {
+        ...good,
+        data: encodeFunctionData({
+          abi: VAULT_MOVE_ABI,
+          functionName: "rebalance",
+          args: [{ ...request, tickLower: 60, tickUpper: 120 }],
+        }),
+      },
+      /moves to ticks 60\.\.120, not 0\.\.60/,
+    ],
+    ["value attached", { ...good, value: "1" }, /sends 1 wei with the call/],
+    ["not ABI calldata", { ...good, data: "0xdeadbeef" }, /is not a FamiliarVault\.rebalance\(MoveRequest\) call/],
+  ];
+  const nyx = new ToolSession("F", "c").hand("nyx");
+  const kit = new ToolSession("F", "c").hand("kit");
+  const decision = {
+    meetingId: "m",
+    chain: intent.chain,
+    vault: VAULT,
+    action: "move",
+    route: "execute",
+    to: intent.to,
+  } as CouncilDecision;
+  const { spot, hold } = await priced(swap);
+  for (const [name, bad, reason] of cases) {
+    const ports: CouncilPorts = {
+      ...world.ports(),
+      simulator: { ...world.ports().simulator, prepare: async () => bad },
+    };
+    await assert.rejects(previewMove(nyx, ports, INFO, spot, hold, intent, 1000), reason, name);
+    const sim = await simulateMove(nyx, ports, "spot", intent, bad);
+    assert.equal(sim.ok, false, name);
+    assert.match(sim.gate.reason, reason, name);
+    await assert.rejects(
+      executeMove(kit, ports, decision, bad, NO_EXPIRY, () => world.now),
+      (e: unknown) => e instanceof HandoffRefused && reason.test(e.message),
+      name,
+    );
+  }
+  assert.equal(world.previewed.length + world.simulated.length + world.executed.length, 0);
+  // The real thing passes all three, with the same bytes.
+  const sized = await previewMove(nyx, world.ports(), INFO, spot, hold, intent, 1000);
+  assert.equal(sized.move.data, good.data);
 });

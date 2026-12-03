@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AGENT_TOOLS, type Fact, type MeetingRecord, type SourcedNumber, TOOL_KINDS } from "@familiar/shared";
+import { encodeErrorResult } from "viem";
 import { Council, meetingOutcome } from "./council.ts";
 import { templateProblems } from "./facts.ts";
 import { callsBy, demoAnswer, demoModel, SNAPSHOT_BLOCK } from "./fake.ts";
 import { type ModelRequest, ScriptedModel } from "./model.ts";
-import type { MoveIntent } from "./ports.ts";
+import { FAMILIAR_ERRORS } from "./revert.ts";
 import {
   buildWorld,
   cooldown,
@@ -278,7 +279,7 @@ test("Nyx simulates the exact move first; an out-of-limit revert is decoded onto
       record.toolCalls.findIndex((t) => t.agent === "kit"),
   );
   assert.deepEqual(kitActs, ["request_signature", "log_decision"], "Kit acts first, then logs what happened");
-  const { swap, ...sent } = s.world.simulated.at(-1) ?? {};
+  const { swap, ...sent } = s.world.simulated.at(-1)?.intent ?? {};
   assert.deepEqual(sent, {
     chain: "unichain-sepolia",
     vault: VAULT,
@@ -305,18 +306,20 @@ test("an in-limit move is simulated, then the same prepared transaction is execu
   assert.equal(s.world.executed.length, 1);
   const sent = s.world.executed[0];
   assert.deepEqual(sent?.intent.to, record.decision.to);
-  assert.equal(sent?.move.data, s.world.prepare(s.world.simulated.at(-1) as MoveIntent).data, "simulated bytes = sent");
+  assert.equal(sent?.move.data, s.world.simulated.at(-1)?.data, "simulated bytes = sent");
   assert.deepEqual(
     record.toolCalls.filter((t) => t.agent === "kit").map((t) => t.tool),
     ["execute_move", "log_decision"],
   );
   assert.equal(record.outcome, "handed-over");
   assert.equal(s.world.logged.at(-1)?.outcome, "handed-over", "the HCS log says the move was handed over");
-  // Nyx asks the vault's own check (previewRebalance) before simulating, with the swap that is then simulated.
+  // Nyx asks the vault's own check (previewRebalance) before quoting and simulating, on the same bytes that are
+  // simulated and sent.
   const nyxTools = record.toolCalls.filter((t) => t.agent === "nyx").map((t) => t.tool);
   assert.ok(nyxTools.indexOf("preview_move") < nyxTools.indexOf("simulate_move"));
   assert.ok(s.world.previewed.length > 0);
-  assert.deepEqual(s.world.previewed.at(-1)?.swap, s.world.simulated.at(-1)?.swap);
+  assert.equal(s.world.previewed.at(-1)?.data, s.world.simulated.at(-1)?.data);
+  assert.equal(s.world.previewed.at(-1)?.data, sent?.move.data);
 });
 
 test("a replayed swap far from the reference is blocked as possible manipulation", async () => {
@@ -780,4 +783,89 @@ test("a pool with the dollar token as currency0 reads the reference and values t
     !plain.world.executed[0]?.intent.swap.zeroForOne,
     "the same trade, the other direction",
   );
+});
+
+test("the executor refuses a move whose Pyth price ran out before it could send: the owner is asked, and the log says so", async () => {
+  // 59 s old at every check here (Hedera allows 60 s), 2 s more at the executor: expired there, after our last check.
+  const s = buildWorld(
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 59 } },
+    { tier: 3, center: 2870 },
+  );
+  s.world.onExecute = () => {
+    s.world.now += 2000;
+  };
+  const record = await council(s).council.meet({
+    ...request(s.world, s.poolId),
+    wake: "user-request",
+    userMessage: "Move now.",
+  });
+  assert.equal(record.decision.action, "move");
+  assert.equal(record.decision.route, "signature");
+  assert.equal(record.outcome, "signature-requested");
+  assert.equal(s.world.executed.length, 0, "nothing was sent");
+  assert.deepEqual([...s.world.refused.values()], ["expired"], "the executor refused it for the expired price");
+  const handoff = record.toolCalls.find((t) => t.tool === "execute_move");
+  assert.equal(handoff?.ok, false);
+  assert.match(handoff?.error ?? "", /the executor refused the move/);
+  const expired = record.decision.blocks.find((g) => g.reason.startsWith("Checked again at the hand-off"));
+  assert.match(expired?.reason ?? "", /the Pyth price expired at 2026-12-05T03:00:01\.000Z, before the move was sent/);
+  assert.equal(s.world.signatures.length, 1);
+  assert.ok(s.world.signatures[0]?.reasons.includes(expired?.reason ?? ""), "the card says why");
+  const logged = s.world.logged.at(-1);
+  assert.equal(logged?.decision.route, "signature", "the HCS log agrees with the card");
+  assert.equal(logged?.outcome, "signature-requested");
+  assert.match(s.world.replies.at(-1)?.text ?? "", /asked for your signature/);
+});
+
+test("a swap trimmed to the vault's check is the one quoted, scored, shown and sent", async () => {
+  const s = trendMove();
+  s.world.quoterFactor = 1;
+  const ports = s.world.ports();
+  // The vault refuses each candidate's first swap by its rounding (10.05% of the vault against 10%), then accepts.
+  const refusedOnce = new Set<number>();
+  const planned = new Map<number, string>();
+  const preview: typeof ports.simulator.preview = async (move) => {
+    const key = move.intent.to.tickLower;
+    if (!refusedOnce.has(key)) {
+      refusedOnce.add(key);
+      planned.set(key, move.intent.swap.amountIn);
+      return {
+        violation: encodeErrorResult({ abi: FAMILIAR_ERRORS, errorName: "TierShareExceeded", args: [1005n, 1000n] }),
+        swapValue: "1005",
+        vaultValue: "10000",
+      };
+    }
+    return ports.simulator.preview(move);
+  };
+  const c = new Council({
+    ports: { ...ports, simulator: { ...ports.simulator, preview } },
+    model: demoModel(),
+    now: () => NOW,
+  });
+  const record = await c.meet(s.request);
+  const d = record.decision;
+  assert.equal(d.route, "execute");
+  const sent = s.world.executed[0]?.intent.swap;
+  assert.ok(sent && d.to);
+  const before = BigInt(planned.get(d.to.tickLower) ?? "0");
+  assert.ok(BigInt(sent.amountIn) < before, `trimmed: ${sent.amountIn} < ${before}`);
+  // The quote was asked for the swap that is sent.
+  const quote = record.toolCalls.find(
+    (t) => t.tool === "quote_slippage" && (t.input as { candidate?: string }).candidate === d.candidate,
+  );
+  assert.equal((quote?.input as { amountIn?: string } | undefined)?.amountIn, sent.amountIn);
+  // The candidate table, the decision and the hand-off name the same swap; the score adds up from its parts.
+  const row = record.candidates.find((x) => x.id === d.candidate);
+  assert.ok(row);
+  assert.equal(row.swapAmount.value, d.numbers.moveAmount?.value);
+  assert.ok(Math.abs(row.swapAmount.value - sent.amountUsd) < 1e-9);
+  assert.equal(row.swapAmount.tool, "preview_move");
+  const label = record.facts.find((f) => f.id === row.expectedFees.fact)?.label;
+  assert.match(label ?? "", /swap trimmed to the vault's check/);
+  assert.ok(Math.abs(row.score.value - (row.expectedFees.value - row.expectedLvr.value - row.moveCost.value)) < 1e-6);
+  // The limits were checked again on the trimmed swap.
+  const limitChecks = record.toolCalls.filter(
+    (t) => t.tool === "check_limits" && (t.input as { candidate?: string }).candidate === d.candidate,
+  );
+  assert.equal(limitChecks.length, 2);
 });

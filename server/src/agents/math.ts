@@ -88,26 +88,25 @@ export function rebalanceSwap(holdings: Amounts, P: number, Pa: number, Pb: numb
 
 /**
  * Price-impact loss in token1 (excluding the pool fee) of the rebalancing swap against constant liquidity L at price
- * P. Assumes the swap stays inside the current liquidity band; if L cannot fill it, the whole amount counts as lost.
+ * P. The vault swaps an exact input (`V4PoolAdapter`: `amountIn` in, whatever comes out), so the loss is the input's
+ * value at P minus the output's. Assumes the swap stays inside the current liquidity band; with no liquidity the whole
+ * input counts as lost.
  */
 export function slippageToken1(swap: RebalanceSwap, P: number, L: number): number {
-  if (swap.amount1 <= 0) return 0;
-  if (L <= 0) return swap.amount1;
+  if (!(swap.amountIn > 0)) return 0;
+  const valueIn = swap.zeroForOne ? swap.amountIn * P : swap.amountIn;
+  if (L <= 0) return valueIn;
   const sp = Math.sqrt(P);
   if (swap.zeroForOne) {
-    // Need +dy of token1 out; the price falls.
-    const dy = swap.amount1;
-    const spAfter = sp - dy / L;
-    if (spAfter <= 0) return swap.amount1;
-    const xIn = L * (1 / spAfter - 1 / sp);
-    return Math.max(0, xIn * P - dy);
+    // Token0 in, the price falls: 1/sqrt(P) rises by amountIn / L.
+    const spAfter = 1 / (1 / sp + swap.amountIn / L);
+    const out1 = L * (sp - spAfter);
+    return Math.max(0, valueIn - out1);
   }
-  // Need +dx of token0 out; the price rises.
-  const dx = swap.amount1 / P;
-  const invAfter = 1 / sp - dx / L;
-  if (invAfter <= 0) return swap.amount1;
-  const yIn = L * (1 / invAfter - sp);
-  return Math.max(0, yIn - dx * P);
+  // Token1 in, the price rises: sqrt(P) rises by amountIn / L.
+  const spAfter = sp + swap.amountIn / L;
+  const out0 = L * (1 / sp - 1 / spAfter);
+  return Math.max(0, valueIn - out0 * P);
 }
 
 /** Which pool token is the USD-like quote. */
@@ -223,6 +222,11 @@ export interface EconomicsInput {
   gasUsd: number;
   /** Overrides the constant-liquidity slippage estimate (for example with a V4Quoter result), USD. */
   slippageUsd?: number;
+  /**
+   * The swap actually sent, when it is smaller than the one the new range's mix needs (trimmed to the vault's tier
+   * share check). Same direction; the token it falls short of limits the new position.
+   */
+  swap?: RebalanceSwap;
 }
 
 export interface Economics {
@@ -263,13 +267,22 @@ export function scoreCandidate(input: EconomicsInput): Economics {
   let slippage1 = 0;
   let newLiquidity = L;
   if (!input.hold) {
-    swap = rebalanceSwap(holdings, P, candidate.Pa, candidate.Pb);
+    const needed = rebalanceSwap(holdings, P, candidate.Pa, candidate.Pb);
+    const sent = input.swap && input.swap.zeroForOne === needed.zeroForOne ? input.swap : needed;
+    swap = sent.amount1 < needed.amount1 ? sent : needed;
     gasUsd = input.gasUsd;
     swapFee1 = swap.amount1 * input.feeRate;
     slippage1 = input.slippageUsd === undefined ? slippageToken1(swap, P, others) : input.slippageUsd / usd;
     const remaining = Math.max(0, vaultValue1 - swapFee1 - slippage1);
     const perL = valuePerLiquidity(P, candidate.Pa, candidate.Pb);
-    newLiquidity = perL > 0 ? remaining / perL : 0;
+    // A smaller swap than needed leaves the bought token short: the position is limited by it and the rest stays idle.
+    let filled = 1;
+    if (swap !== needed && perL > 0) {
+      const target = positionAmounts(vaultValue1 / perL, P, candidate.Pa, candidate.Pb);
+      const bought = needed.zeroForOne ? target.amount1 : target.amount0 * P;
+      filled = bought > 0 ? Math.max(0, 1 - (needed.amount1 - swap.amount1) / bought) : 1;
+    }
+    newLiquidity = perL > 0 ? (remaining / perL) * filled : 0;
   }
   const swapFeeUsd = swapFee1 * usd;
   const slippage = slippage1 * usd;

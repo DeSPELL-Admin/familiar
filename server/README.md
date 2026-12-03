@@ -96,7 +96,8 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
 3. **Score per candidate** over the scoring horizon H (24 pool hours):
    `score = expected fees − expected LVR − move cost`, where fees = volume/h × fee rate × (our L / active L) × in-range
    ratio × H, LVR = σ²/4 × L√P × in-range ratio × H, and move cost = gas + swap fee + slippage of the rebalancing swap
-   (hold costs 0; a V4Quoter quote, when there is one, replaces the slippage estimate in the cost and the score).
+   (hold costs 0; a V4Quoter quote, when there is one, replaces the slippage estimate in the cost and the score). The
+   vault swaps an exact input, so the slippage is the input's value minus the output's at the pool price.
    The vault value counts idle balances too, as the vault contract does. Price history ends at the snapshot's block.
    The in-range ratio comes from a rolling backtest over the price history.
 4. **Nyx's gates.** A failed gate either forces **hold** or sends the move to the owner's **signature**:
@@ -112,11 +113,13 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    | `simulation` | the same move reverts in `eth_call`; the decoded revert is shown verbatim on the signature card | signature |
 
    The share is an estimate from the snapshot price; the vault values the swap at the pool price when the move runs,
-   in integers rounded against the swap. Before simulating, Nyx asks the vault itself (`preview_move`, the vault's
-   `previewRebalance`). When the vault refuses a swap right at the tier share, the swap is trimmed to the amount the
-   vault's own numbers allow, one unit less, and previewed again (at most 4 previews, at most 1% trimmed). A swap
-   further over the share, or blocked by another limit, is not shrunk: the simulation shows the vault's revert and the
-   owner decides.
+   in integers rounded against the swap. Before quoting and simulating, Nyx asks the vault itself (`preview_move`, the
+   vault's `previewRebalance` on the prepared move bytes) for each move whose estimated gain clears the threshold.
+   When the vault refuses a swap right at the tier share, the swap is trimmed to the amount the vault's own numbers
+   allow, one unit less (the 1% floor is tried last), and previewed again (at most 4 previews, at most 1% trimmed).
+   A trimmed swap is priced again and its limits checked again, so the quote, the gates, the candidate table and the
+   decision describe the swap that is sent. A swap further over the share, or blocked by another limit, is not shrunk:
+   the simulation shows the vault's revert and the owner decides.
 
    Being out of range is not a reason to move on its own: with no candidate clearing the threshold, the vault holds.
 5. **Kit chooses** among the moves within one threshold of the best gain (and hold, when Nyx objects and the best gain
@@ -127,10 +130,13 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
 7. **Kit acts, then logs.** Kit hands the move to the executor or files a signature request with the reasons, and
    only then logs the meeting to HCS through `log_decision`, so the public log says what happened (`outcome`: held,
    handed-over, handoff-unknown, not-sent, signature-requested, signature-failed). The move transaction is prepared
-   once per candidate: Nyx simulates those bytes and the executor gets the same bytes, with a deadline (`notAfter`)
-   at the re-checked Pyth price's expiry. If that deadline has passed when Kit hands the move over, nothing is sent
-   and the move goes to the owner's signature instead. When the executor's answer is lost, Kit asks it about the
-   meeting (`handoffStatus`) rather than assume either way; with no answer the outcome is `handoff-unknown`. The
+   once per candidate: the vault previews those bytes, Nyx simulates them and the executor gets the same bytes, with
+   a deadline (`notAfter`) at the re-checked Pyth price's expiry. Before each of the three, the calldata is decoded
+   with the vault's ABI and must be `rebalance` with the decision's range, swap direction and amount, and no value.
+   If the deadline has passed when Kit hands the move over, or the executor refuses it because it passed before
+   sending, nothing is sent and the move goes to the owner's signature instead. When the executor's answer is lost,
+   Kit asks it about the meeting (`handoffStatus`: accepted, refused as expired, or never seen) rather than assume
+   either way; with no answer the outcome is `handoff-unknown`. The
    record keeps the reference the decision rests on (the re-check, when there was one). The HCS copy is public, so it
    never carries the owner's chat text; when Nyx and Kit read a chat message, the public copy holds code-written
    statements from the same facts and their own words stay in the private meeting store.

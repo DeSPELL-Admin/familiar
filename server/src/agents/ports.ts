@@ -135,8 +135,11 @@ export interface MovePreview {
 export interface MoveSimulator {
   prepare(intent: MoveIntent): Promise<PreparedMove>;
   simulate(move: PreparedMove): Promise<SimulationResult>;
-  /** The vault's own limit check for a move, without sending anything (`previewRebalance`). */
-  preview(intent: MoveIntent): Promise<MovePreview>;
+  /**
+   * The vault's own limit check for a prepared move, without sending anything: `previewRebalance` with the same
+   * `MoveRequest` the move transaction carries.
+   */
+  preview(move: PreparedMove): Promise<MovePreview>;
 }
 
 /** V4Quoter (eth_call). Optional: without it the slippage is estimated from the active liquidity. */
@@ -170,18 +173,26 @@ export interface HandoffTerms {
   notAfter: string | null;
 }
 
+/**
+ * The executor's answer. `refused` is definite: nothing was sent. `expired` means `notAfter` had passed when the
+ * executor checked; the move then goes to the owner.
+ */
+export type HandoffResult =
+  | { status: "accepted"; txHash: Hex | null }
+  | { status: "refused"; reason: "expired" | "other"; detail: string };
+
 /** Kit's side effects. */
 export interface Actuators {
   /**
    * Hands the prepared (and simulated) move transaction to the executor (T8), which sends it as it is, never after
    * `terms.notAfter`. The meeting id is the idempotency key: the same meeting never sends twice.
    */
-  execute(decision: CouncilDecision, move: PreparedMove, terms: HandoffTerms): Promise<{ txHash: Hex | null }>;
+  execute(decision: CouncilDecision, move: PreparedMove, terms: HandoffTerms): Promise<HandoffResult>;
   /**
-   * Whether the executor took the move for this meeting. Asked when `execute` failed, since a lost answer does not
-   * mean nothing was sent.
+   * What became of the hand-off for this meeting. Asked when `execute` failed, since a lost answer does not mean
+   * nothing was sent: accepted, refused because `notAfter` had passed, or never seen.
    */
-  handoffStatus(chain: ChainKey, meetingId: string): Promise<"accepted" | "not-found">;
+  handoffStatus(chain: ChainKey, meetingId: string): Promise<"accepted" | "expired" | "not-found">;
   requestSignature(draft: SignatureRequestDraft): Promise<{ requestId: string }>;
   logDecision(record: MeetingRecord): Promise<{ ref: string | null }>;
   lowerTier(chain: ChainKey, vault: Hex, toTier: Tier, reason: string): Promise<void>;
