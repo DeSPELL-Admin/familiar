@@ -1,0 +1,160 @@
+/* Signature card (DES-829): the move the owner signs, shrinks or rejects, and the tier raise in the same frame. */
+.signc {
+  border-color: #4a3317;
+}
+.signc.done {
+  border-color: #1f4a37;
+}
+.signc.no {
+  border-color: var(--line);
+}
+.signc .hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.signc .hd b {
+  font-size: 14px;
+  white-space: nowrap;
+}
+.signc .cur {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.signc .cur b {
+  color: var(--text);
+}
+.signc .strip svg {
+  display: block;
+  overflow: visible;
+}
+.signc .mm {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.signc .pricebox .v {
+  font-size: 20px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.signc .simrow b {
+  color: var(--text);
+}
+.signc .rlims {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+  padding-top: 4px;
+}
+.signc .rlims .l {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.signc .rlims .l b {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.signc .rlims .l b.over {
+  color: var(--coral);
+}
+.signc .meter {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  position: relative;
+  overflow: hidden;
+}
+.signc .meter i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 3px;
+}
+.signc .simrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--coral-soft);
+  border: 1px solid #4a1f26;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.signc .simrow.ok {
+  background: var(--mint-soft);
+  border-color: #1f4a37;
+}
+.signc .simrow code.err {
+  font:
+    600 12px ui-monospace,
+    Menlo,
+    monospace;
+  color: var(--coral);
+}
+.signc .acts {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.signc .btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+.signc .expires {
+  margin-left: auto;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.signc .expires .cd {
+  font-family: var(--serif);
+  font-size: 22px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.signc .signnote {
+  font-size: 12.5px;
+  color: var(--amber);
+}
+.signc .signnote.dim {
+  color: var(--muted);
+}
+.signc .links {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.signc .tiers .kv .v {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (max-width: 640px) {
+  .signc .rlims {
+    grid-template-columns: 1fr;
+  }
+  .signc .expires {
+    margin-left: 0;
+    width: 100%;
+  }
+}

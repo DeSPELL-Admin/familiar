@@ -3,6 +3,7 @@
 import {
   type AgentName,
   type AgentStatement,
+  type ChainKey,
   type MeetingRecord,
   TIERS,
   type Tier,
@@ -25,6 +26,7 @@ import { fmt, pct, usd } from "../lib/format.ts";
 import { Avatar } from "./characters.tsx";
 import { AgentMessage } from "./chat.tsx";
 import { Icon, Pips } from "./icons.tsx";
+import { SignFrame } from "./sign-card.tsx";
 import "./council.css";
 
 /** Price text that reads at any price level: 2,940 for ETH, 0.2814 for HBAR. */
@@ -237,18 +239,21 @@ export function OutcomeCard({ logged }: { logged: Logged<Extract<Logged["entry"]
 
 /**
  * One council meeting from the HCS log. Folded, it shows Kit's call and what happened; unfolded, the whole meeting:
- * Lumen's read, the candidate scores, Nyx's checks and Kit's reasons.
+ * Lumen's read, the candidate scores, Nyx's checks and Kit's reasons. `sign` is the live signature card of a meeting
+ * that asked for the owner's signature (DES-829); it takes the logged outcome's place.
  */
 export function MeetingBlock({
   logged,
   index,
   open,
   onToggle,
+  sign,
 }: {
   logged: Logged<Extract<Logged["entry"], { kind: "decision" }>>;
   index: number;
   open: boolean;
   onToggle(): void;
+  sign?: ReactNode;
 }) {
   const record = logged.entry.record;
   const by = (agent: AgentName) => record.statements.find((s) => s.agent === agent);
@@ -286,10 +291,10 @@ export function MeetingBlock({
         </>
       )}
       {kit ? (
-        <Statement statement={kit} card={<OutcomeCard logged={logged} />} />
+        <Statement statement={kit} card={sign ?? <OutcomeCard logged={logged} />} />
       ) : (
         // An entry without Kit's line still shows what happened, with the reason from the decision.
-        <AgentMessage agent="kit" card={<OutcomeCard logged={logged} />}>
+        <AgentMessage agent="kit" card={sign ?? <OutcomeCard logged={logged} />}>
           {record.decision.reasons.kit || "What the council did:"}
         </AgentMessage>
       )}
@@ -416,48 +421,89 @@ export function TierSheet({
   );
 }
 
-/** `replaced`: the tier changed (or another raise started) before this card was answered, so it no longer applies. */
-export type RaiseStatus = "waiting" | "signing" | "signed" | "rejected" | "replaced";
+/**
+ * `replaced`: the tier changed (or another raise started) before this card was answered, so it no longer applies.
+ * `sending`: the owner's `setTier` left MetaMask; the chain and the scorer have not answered yet.
+ */
+export type RaiseStatus = "waiting" | "signing" | "sending" | "signed" | "rejected" | "replaced";
 
-/** The signature card for a raise: what the agents may then do alone, and the sign button. */
+/**
+ * The signature card for a raise, in the same frame as a move's (DES-829): what the agents may then do alone, and the
+ * sign button. For a real vault the owner's MetaMask sends the vault's `setTier` (no deadline: the chain has none for
+ * it); the demo and simulated vaults answer in `SimulatedTierSign`.
+ */
 export function RaiseCard({
+  chain,
   from,
   to,
   cap,
   value,
   status,
   simulated,
+  note,
+  links,
   onSign,
   onReject,
 }: {
+  chain: ChainKey;
   from: Tier;
   to: Tier;
   cap: Tier;
   value: number | null;
   status: RaiseStatus;
   simulated: boolean;
+  note?: { text: string; dim?: boolean } | null;
+  links?: ReactNode;
   onSign(): void;
   onReject(): void;
 }) {
   const t = tierPolicy(to);
+  const open = status === "waiting" || status === "signing";
+  const badge =
+    status === "signed" ? (
+      <span className="pill mint">
+        <Icon.check />
+        Signed · Tier {to}
+      </span>
+    ) : status === "sending" ? (
+      <span className="pill amber">Signed · confirming</span>
+    ) : status === "rejected" ? (
+      <span className="pill grey">Rejected · stays Tier {from}</span>
+    ) : status === "replaced" ? (
+      <span className="pill grey">Replaced · the tier changed</span>
+    ) : (
+      <span className="pill amber">Needs your signature</span>
+    );
   return (
-    <div className="card ocard" data-card="raise">
-      <div className="hd">
-        <b>Raise to Tier {to}</b>
-        {status === "signed" ? (
-          <span className="pill mint">
-            <Icon.check />
-            Signed · Tier {to}
-          </span>
-        ) : status === "rejected" ? (
-          <span className="pill grey">Rejected · stays Tier {from}</span>
-        ) : status === "replaced" ? (
-          <span className="pill grey">Replaced · the tier changed</span>
-        ) : (
-          <span className="pill amber">Needs your signature</span>
-        )}
-      </div>
-      <div>
+    <SignFrame
+      card="raise"
+      tone={open || status === "sending" ? "wait" : status === "signed" ? "done" : "no"}
+      chain={chain}
+      title={`Raise to Tier ${to}`}
+      badge={badge}
+      note={note ?? null}
+      links={links}
+      actions={
+        open ? (
+          <>
+            {simulated && <span className="pill amber">Simulated</span>}
+            <button
+              type="button"
+              className={`btn primary${status === "signing" ? " pending" : ""}`}
+              onClick={onSign}
+              disabled={status === "signing"}
+            >
+              <Icon.lock />
+              Sign in MetaMask
+            </button>
+            <button type="button" className="btn ghost" onClick={onReject} disabled={status === "signing"}>
+              Reject
+            </button>
+          </>
+        ) : null
+      }
+    >
+      <div className="tiers">
         <div className="kv">
           <span className="k">Tier</span>
           <span className="v num">
@@ -485,24 +531,7 @@ export function RaiseCard({
           </div>
         )}
       </div>
-      {(status === "waiting" || status === "signing") && (
-        <div className="acts3">
-          {simulated && <span className="pill amber">Simulated</span>}
-          <button
-            type="button"
-            className={`btn primary${status === "signing" ? " pending" : ""}`}
-            onClick={onSign}
-            disabled={status === "signing"}
-          >
-            <Icon.lock />
-            Sign in MetaMask
-          </button>
-          <button type="button" className="btn" onClick={onReject} disabled={status === "signing"}>
-            Reject
-          </button>
-        </div>
-      )}
-    </div>
+    </SignFrame>
   );
 }
 
