@@ -444,6 +444,7 @@ export function RaiseCard({
   links,
   onSign,
   onReject,
+  onCheck,
 }: {
   chain: ChainKey;
   from: Tier;
@@ -456,6 +457,8 @@ export function RaiseCard({
   links?: ReactNode;
   onSign(): void;
   onReject(): void;
+  /** Sent, and the chain did not show it in time: look again (the scorer logs it once it is in). */
+  onCheck?: (() => void) | undefined;
 }) {
   const t = tierPolicy(to);
   const open = status === "waiting" || status === "signing";
@@ -500,6 +503,10 @@ export function RaiseCard({
               Reject
             </button>
           </>
+        ) : status === "sending" && onCheck ? (
+          <button type="button" className="btn" onClick={onCheck}>
+            Check again
+          </button>
         ) : null
       }
     >

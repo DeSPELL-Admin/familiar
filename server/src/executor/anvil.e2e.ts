@@ -22,6 +22,7 @@ import type { CouncilDecision, Hex, ReferencePrice } from "@familiar/shared";
 import {
   createPublicClient,
   createWalletClient,
+  custom,
   decodeErrorResult,
   defineChain,
   encodeFunctionData,
@@ -658,6 +659,49 @@ test("the card's numbers: chain id, tier and the move's view come from the execu
   );
 });
 
+test("when the pool's tokens do not answer, the request is still made: no card numbers, and the owner signs the exact move", async () => {
+  // symbol() and decimals() fail, as on a flaky RPC; every other call goes to the chain.
+  const tokenCalls = ["0x95d89b41", "0x313ce567"];
+  const flaky = custom({
+    async request({ method, params }: { method: string; params?: unknown[] }) {
+      const call = (params?.[0] ?? {}) as { data?: string; input?: string };
+      const data = method === "eth_call" ? (call.data ?? call.input ?? "") : "";
+      if (tokenCalls.some((selector) => data.startsWith(selector))) throw new Error("the token did not answer");
+      return client.request({ method, params } as never);
+    },
+  });
+  const blind = new Executor({
+    wallets,
+    chains: { [CHAIN]: { ...link()[CHAIN], transport: flaky } },
+    reference: { read: () => truth },
+    log: () => {},
+  });
+  await recentre();
+  await passCooldown();
+  const intent = moveIntent(await read(), 150, 2_000n);
+  const { requestId } = await blind.requestSignature({
+    kind: "move",
+    meetingId: `anvil-${++meeting}`,
+    chain: CHAIN,
+    vault,
+    to: intent.to,
+    toTier: null,
+    swap: intent.swap,
+    reasons: [],
+    revert: null,
+  });
+  const request = blind.signatureRequest(requestId);
+  assert.ok(request?.move);
+  assert.equal(request.move.view, null, "no numbers for the card");
+  assert.equal(request.move.overLimit, true);
+  const sent = await blind.submitSignature(requestId, await signApproval(request.move.typedData));
+  const receipt = await client.waitForTransactionReceipt({ hash: sent.txHash as Hex });
+  const [event] = parseEventLogs({ abi: VAULT_ABI, logs: receipt.logs, eventName: "Rebalanced" });
+  assert.equal(event?.args.mover, 2, "mover = Signature");
+  assert.deepEqual((await read()).range, intent.to);
+  say(`no token answers: ${requestId} made without card numbers, signed and sent (tx ${sent.txHash})`);
+});
+
 test("the owner rejects: nothing is sent, and the request takes no signature or shrink after", async () => {
   const request = await overLimitRequest(150, 2_000n);
   const typed = request.move?.typedData;
@@ -792,7 +836,8 @@ test("a request within the tier came for another reason (no fresh reference): it
     reasons: ["There is no reference price for this pool"],
     revert: null,
   });
-  assert.equal(executor.signatureRequest(requestId)?.move?.view.violation, null, "the move is within Tier 1");
+  assert.equal(executor.signatureRequest(requestId)?.move?.overLimit, false, "the move is within Tier 1");
+  assert.equal(executor.signatureRequest(requestId)?.move?.view?.violation, null);
   await referenceAtPool();
   const nonce = await agentNonce();
   for (const answer of [await fitOf(requestId), await fitOf(requestId, intent.to)]) {

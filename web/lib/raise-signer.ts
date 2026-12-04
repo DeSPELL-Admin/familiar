@@ -44,6 +44,14 @@ export async function raiseWithWallet(
     return { status: "waiting", note: step.message, closed: step.closed };
   }
   onSent(hash);
+  return finishRaise(chain, vault, hash);
+}
+
+/**
+ * After the owner's `setTier` left MetaMask: wait for it on the chain, then have the scorer check and log it. Also the
+ * card's "Check again" when the chain was slow the first time.
+ */
+export async function finishRaise(chain: ChainKey, vault: string, hash: Hex): Promise<RaiseOutcome> {
   const txUrl = explorerTxUrl(chain, hash);
   let ok: boolean;
   try {

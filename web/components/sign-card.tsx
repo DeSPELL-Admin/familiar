@@ -1,7 +1,8 @@
 "use client";
 
 import { CHAINS, type ChainKey } from "@familiar/shared";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { createCardMemory } from "../lib/card-memory.ts";
 import { fmt, usd } from "../lib/format.ts";
 import { ownerOn, signTypedData, WalletStep } from "../lib/owner-wallet.ts";
 import {
@@ -225,7 +226,26 @@ const BADGE: Record<Exclude<CardState, "waiting">, { cls: string; text: string; 
   replaced: { cls: "grey", text: "Replaced · the vault moved" },
 };
 
-type Busy = null | "sign" | "fit" | "do" | "reject";
+type Busy = "sign" | "fit" | "do" | "reject";
+type Note = { text: string; dim?: boolean };
+
+/** Each card's busy step, note and shrunk move, by request id: they survive the card moving into its meeting. */
+const memory = createCardMemory<Busy, Note, FitPlan>();
+
+function useCardMemory(id: string) {
+  const subscribe = useCallback((listener: () => void) => memory.subscribe(id, listener), [id]);
+  const kept = useSyncExternalStore(
+    subscribe,
+    () => memory.get(id),
+    () => memory.get(id),
+  );
+  return {
+    ...kept,
+    setBusy: (busy: Busy | null) => memory.set(id, { busy }),
+    setNote: (note: Note | null) => memory.set(id, { note }),
+    setFit: (fit: FitPlan | null) => memory.set(id, { fit }),
+  };
+}
 
 /**
  * The card for a move over the tier's limits (DES-829): the plan against today's range, the limits it breaks and what
@@ -241,22 +261,21 @@ export function MoveSignCard({
 }) {
   const wallet = useWallet();
   const now = useNow(isLive(request));
-  const [busy, setBusy] = useState<Busy>(null);
-  const [note, setNote] = useState<{ text: string; dim?: boolean } | null>(null);
-  const [fit, setFit] = useState<FitPlan | null>(null);
+  const { busy, note, fit, setBusy, setNote, setFit } = useCardMemory(request.id);
   const move = request.move;
   if (!move) return null;
   const state = cardState(request, now);
   const waiting = state === "waiting";
   // What the card shows: the shrunk move once the owner asked for it (or the agent sent it), else Kit's plan.
   const shrunk = waiting ? fit : request.via === "alone" ? request.fit : null;
+  // Null when the server could not read the pool's tokens: the card shows the move in ticks.
   const view = shrunk?.view ?? move.view;
-  const plan = shrunk ? shrunk.view.to : move.view.to;
+  const plan = view?.to ?? null;
   const tone =
     waiting || state.startsWith("sending") ? "wait" : state === "signed" || state === "alone" ? "done" : "no";
   const left = secondsLeft(request.deadline, now);
 
-  async function run(kind: Exclude<Busy, null>, step: () => Promise<void>) {
+  async function run(kind: Busy, step: () => Promise<void>) {
     setBusy(kind);
     setNote(null);
     try {
@@ -317,9 +336,10 @@ export function MoveSignCard({
       {BADGE[state].text}
     </span>
   );
-  const unit = `${view.quote} per ${view.base}`;
-  const revert = request.revert ?? move.view.violation;
+  const unit = view ? `${view.quote} per ${view.base}` : "";
+  const revert = request.revert ?? move.view?.violation ?? null;
   const lock = busy !== null;
+  const why = request.reasons[0];
 
   return (
     <SignFrame
@@ -329,9 +349,11 @@ export function MoveSignCard({
       title="Move range"
       badge={badge}
       current={
-        <>
-          Current <b>{priceLabel(view.price)}</b> {unit}
-        </>
+        view ? (
+          <>
+            Current <b>{priceLabel(view.price)}</b> {unit}
+          </>
+        ) : undefined
       }
       note={
         note ??
@@ -341,15 +363,28 @@ export function MoveSignCard({
         waiting ? (
           <>
             {shrunk ? (
-              <button
-                type="button"
-                className={`btn primary${busy === "do" ? " pending" : ""}`}
-                disabled={lock}
-                onClick={() => void doIt(shrunk.to)}
-              >
-                <Icon.check />
-                Do it · no signature
-              </button>
+              <>
+                <button
+                  type="button"
+                  className={`btn primary${busy === "do" ? " pending" : ""}`}
+                  disabled={lock}
+                  onClick={() => void doIt(shrunk.to)}
+                >
+                  <Icon.check />
+                  Do it · no signature
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={lock}
+                  onClick={() => {
+                    setFit(null);
+                    setNote(null);
+                  }}
+                >
+                  Back to the plan
+                </button>
+              </>
             ) : (
               <>
                 <button
@@ -361,14 +396,17 @@ export function MoveSignCard({
                   <Icon.lock />
                   Sign in MetaMask
                 </button>
-                <button
-                  type="button"
-                  className={`btn${busy === "fit" ? " pending" : ""}`}
-                  disabled={lock}
-                  onClick={() => void shrink()}
-                >
-                  Shrink to fit
-                </button>
+                {/* A move within the tier came for another reason (no fresh reference): only signed or rejected. */}
+                {move.overLimit && (
+                  <button
+                    type="button"
+                    className={`btn${busy === "fit" ? " pending" : ""}`}
+                    disabled={lock}
+                    onClick={() => void shrink()}
+                  >
+                    Shrink to fit
+                  </button>
+                )}
               </>
             )}
             <button type="button" className="btn ghost" disabled={lock} onClick={() => void reject()}>
@@ -380,24 +418,37 @@ export function MoveSignCard({
       }
       links={request.explorerUrl ? <TxLink chain={request.chain} url={request.explorerUrl} /> : null}
     >
-      <RangeStrip view={view} plan={plan} faded={state === "rejected" || state === "expired" || state === "replaced"} />
-      <div className="mm">
-        <div className="pricebox">
-          <small>Min price</small>
-          <span className="v" data-price="min">
-            {priceLabel(plan.min)}
-          </span>
-          <span className="unit">{unit}</span>
+      {view && plan ? (
+        <>
+          <RangeStrip
+            view={view}
+            plan={plan}
+            faded={state === "rejected" || state === "expired" || state === "replaced"}
+          />
+          <div className="mm">
+            <div className="pricebox">
+              <small>Min price</small>
+              <span className="v" data-price="min">
+                {priceLabel(plan.min)}
+              </span>
+              <span className="unit">{unit}</span>
+            </div>
+            <div className="pricebox">
+              <small>Max price</small>
+              <span className="v" data-price="max">
+                {priceLabel(plan.max)}
+              </span>
+              <span className="unit">{unit}</span>
+            </div>
+          </div>
+          <Limits view={view} />
+        </>
+      ) : (
+        <div className="signnote dim" data-no-view>
+          The pool's prices did not load, so here is the move in ticks: {move.from.tickLower}..{move.from.tickUpper} →{" "}
+          {move.to.tickLower}..{move.to.tickUpper}. Your signature covers exactly this move.
         </div>
-        <div className="pricebox">
-          <small>Max price</small>
-          <span className="v" data-price="max">
-            {priceLabel(plan.max)}
-          </span>
-          <span className="unit">{unit}</span>
-        </div>
-      </div>
-      <Limits view={view} />
+      )}
       {waiting &&
         (shrunk ? (
           <div className="simrow ok">
@@ -407,13 +458,19 @@ export function MoveSignCard({
               <b>{usd(shrunk.view.swapMax, 0)}</b>
             </span>
           </div>
+        ) : revert ? (
+          <div className="simrow">
+            <code className="tool">simulate_move</code>
+            <span>Without your signature it reverts:</span>
+            <code className="err">{revert.error}</code>
+            <span>{revert.reason}</span>
+          </div>
         ) : (
-          revert && (
-            <div className="simrow">
-              <code className="tool">simulate_move</code>
-              <span>Without your signature it reverts:</span>
-              <code className="err">{revert.error}</code>
-              <span>{revert.reason}</span>
+          !move.overLimit &&
+          why && (
+            <div className="simrow" data-why>
+              <span>Within Tier {request.fromTier}, but it comes to you:</span>
+              <span>{why}</span>
             </div>
           )
         ))}

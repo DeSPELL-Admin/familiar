@@ -49,8 +49,18 @@ export interface SignatureRequest {
   createdAt: string;
   deadline: string;
   fromTier: Tier;
+  /** Why the council asked the owner (Kit's reasons), first one first. */
+  reasons: string[];
   revert: { error: string; reason: string } | null;
-  move: { from: TickRange; to: TickRange; typedData: TypedDataJson; view: MoveView } | null;
+  move: {
+    from: TickRange;
+    to: TickRange;
+    typedData: TypedDataJson;
+    /** False: the move is within the tier and came to the owner for another reason (it can only be signed or rejected). */
+    overLimit: boolean;
+    /** The card's numbers; null when the server could not read the pool's tokens. */
+    view: MoveView | null;
+  } | null;
   via: "signature" | "alone" | null;
   fit: FitPlan | null;
   status: SignatureStatus;
@@ -117,7 +127,12 @@ export function readSignatureRequest(x: unknown): SignatureRequest | null {
   const move = x.move;
   const okMove =
     move === null ||
-    (isObject(move) && isRange(move.from) && isRange(move.to) && isTypedData(move.typedData) && isMoveView(move.view));
+    (isObject(move) &&
+      isRange(move.from) &&
+      isRange(move.to) &&
+      isTypedData(move.typedData) &&
+      typeof move.overLimit === "boolean" &&
+      (move.view === null || isMoveView(move.view)));
   const ok =
     isStr(x.id) &&
     (x.kind === "move" || x.kind === "raise-tier") &&
@@ -129,6 +144,8 @@ export function readSignatureRequest(x: unknown): SignatureRequest | null {
     isTime(x.createdAt) &&
     isTime(x.deadline) &&
     isTier(x.fromTier) &&
+    Array.isArray(x.reasons) &&
+    x.reasons.every(isStr) &&
     (x.revert === null || isReason(x.revert)) &&
     okMove &&
     (x.via === null || x.via === "signature" || x.via === "alone") &&
@@ -285,6 +302,15 @@ export function cardState(r: Pick<SignatureRequest, "status" | "via" | "deadline
 /** True while the card still changes on its own (an answer on its way, or a wait that can run out). */
 export function isLive(r: Pick<SignatureRequest, "status">): boolean {
   return r.status === "pending" || r.status === "sent";
+}
+
+/** Kit's line over a request that stands on its own in the thread: past the tier, or within it for another reason. */
+export function whySign(r: Pick<SignatureRequest, "fromTier" | "reasons" | "move">): string {
+  if (!r.move || r.move.overLimit) {
+    return `This move is past what Tier ${r.fromTier} lets us do alone, so it needs your signature.`;
+  }
+  const reason = r.reasons[0]?.trim().replace(/\.$/, "");
+  return `This move is within Tier ${r.fromTier}, but we won't make it alone, so it needs your signature.${reason ? ` Why: ${reason}.` : ""}`;
 }
 
 /** A request that belongs to no logged meeting stands on its own in the thread; the rest sit in their meeting. */

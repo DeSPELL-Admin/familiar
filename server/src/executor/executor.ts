@@ -187,8 +187,16 @@ export interface SignatureRequestRecord {
     nonce: string;
     digest: Hex;
     typedData: ReturnType<typeof typedDataJson>;
-    /** The card's numbers for it, from the executor's limit check at the block the request was made. */
-    view: MoveView;
+    /**
+     * Whether the vault refused the agent this move alone at the block the request was made (the tier's limits, or its
+     * wait between moves). False: it came to the owner for another reason, such as no fresh reference.
+     */
+    overLimit: boolean;
+    /**
+     * The card's numbers for it, from the executor's limit check at the block the request was made; null when the
+     * pool's tokens could not be read (the owner still sees and signs the exact move).
+     */
+    view: MoveView | null;
   } | null;
   /**
    * How it went: "signature" (the agent wallet sent the owner's signed move), "alone" (the owner took Shrink to fit
@@ -649,6 +657,16 @@ export class Executor {
       if (onChain !== digest) {
         throw new Error(`the vault's digest ${onChain} differs from the typed data's ${digest}; not asking the owner`);
       }
+      const judged = judgeMove(vault, request);
+      let view: MoveView | null = null;
+      try {
+        view = moveView(vault, await this.#poolTokens(client, vault), request, judged);
+      } catch (error) {
+        // The card's numbers are not worth the request: without them the owner still signs the exact move.
+        this.#log(
+          `no card numbers for ${draft.chain}:${draft.vault}: ${error instanceof Error ? error.message : error}`,
+        );
+      }
       record.move = {
         from: vault.range,
         to: draft.to,
@@ -656,7 +674,8 @@ export class Executor {
         nonce: vault.nonce.toString(),
         digest,
         typedData: typedDataJson(approval),
-        view: moveView(vault, await this.#poolTokens(client, vault), request, judgeMove(vault, request)),
+        overLimit: judged.violation !== "0x",
+        view,
       };
     }
     this.#signatures.set(record.id, record);
@@ -862,7 +881,7 @@ export class Executor {
       record.detail = "the vault moved after the request, so this approval no longer holds";
       throw new Refusal("other", record.detail);
     }
-    if (move.view.violation === null) {
+    if (!move.overLimit) {
       throw new Refusal(
         "other",
         `this move is within Tier ${record.fromTier}; it came to you for another reason (${record.reasons[0] ?? "the council's checks"}), so it can only be signed or rejected`,

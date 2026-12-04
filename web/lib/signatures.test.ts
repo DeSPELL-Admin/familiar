@@ -9,6 +9,7 @@ import {
   type SignatureRequest,
   secondsLeft,
   unplaced,
+  whySign,
 } from "./signatures.ts";
 
 const NOW = Date.parse("2026-12-04T10:00:00.000Z");
@@ -44,6 +45,7 @@ function request(over: Partial<SignatureRequest> = {}): SignatureRequest {
     createdAt: at(-60),
     deadline: at(540),
     fromTier: 1,
+    reasons: [],
     revert: VIEW.violation,
     move: {
       from: { tickLower: -60, tickUpper: 60 },
@@ -59,6 +61,7 @@ function request(over: Partial<SignatureRequest> = {}): SignatureRequest {
         primaryType: "Rebalance",
         message: { nonce: "0" },
       },
+      overLimit: true,
       view: VIEW,
     },
     via: null,
@@ -98,14 +101,42 @@ test("the card's state: who moved it, and the endings", () => {
 
 test("a request the card can read passes; a missing or odd field drops it", () => {
   const ok = request();
-  const wire = JSON.parse(JSON.stringify({ ...ok, agent: "0x01", reasons: [], toTier: null }));
+  const wire = JSON.parse(JSON.stringify({ ...ok, agent: "0x01", toTier: null }));
   assert.equal(readSignatureRequest(wire)?.id, ok.id);
   assert.equal(readSignatureRequest({ ...wire, deadline: "soon" }), null);
   assert.equal(readSignatureRequest({ ...wire, status: "lost" }), null);
   assert.equal(readSignatureRequest({ ...wire, chain: "mainnet" }), null);
   assert.equal(readSignatureRequest({ ...wire, move: { ...wire.move, view: { ...VIEW, price: "3000" } } }), null);
   assert.equal(readSignatureRequest({ ...wire, fit: { to: { tickLower: 0 }, view: VIEW } }), null);
+  assert.equal(readSignatureRequest({ ...wire, reasons: undefined }), null);
+  assert.equal(readSignatureRequest({ ...wire, reasons: [1] }), null);
+  assert.equal(readSignatureRequest({ ...wire, move: { ...wire.move, overLimit: undefined } }), null);
   assert.equal(readSignatureRequest(null), null);
+});
+
+test("a request without the card's numbers (the server could not read the pool's tokens) still shows and signs", () => {
+  const wire = JSON.parse(JSON.stringify({ ...request(), agent: "0x01", toTier: null }));
+  const read = readSignatureRequest({ ...wire, move: { ...wire.move, view: null } });
+  assert.equal(read?.move?.view, null);
+  assert.deepEqual(read?.move?.typedData, wire.move.typedData);
+});
+
+test("Kit's line says why the owner signs: past the tier, or within it for the council's reason", () => {
+  assert.equal(whySign(request()), "This move is past what Tier 1 lets us do alone, so it needs your signature.");
+  const move = request().move;
+  assert.ok(move);
+  const within = request({
+    move: { ...move, overLimit: false },
+    reasons: ["There is no reference price for this pool."],
+  });
+  assert.equal(
+    whySign(within),
+    "This move is within Tier 1, but we won't make it alone, so it needs your signature. Why: There is no reference price for this pool.",
+  );
+  assert.equal(
+    whySign({ ...within, reasons: [] }),
+    "This move is within Tier 1, but we won't make it alone, so it needs your signature.",
+  );
 });
 
 test("a meeting's request sits in it; one without a logged meeting stands alone", () => {

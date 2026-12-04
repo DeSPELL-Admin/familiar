@@ -1,6 +1,6 @@
 "use client";
 
-import { type Tier, tierPolicy } from "@familiar/shared";
+import { type Hex, type Tier, tierPolicy } from "@familiar/shared";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { MAX_CHAT_TEXT, sendChat } from "../lib/council-chat.ts";
 import {
@@ -16,8 +16,8 @@ import {
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
-import { explorerTxUrl, raiseWithWallet } from "../lib/raise-signer.ts";
-import { requestForMeeting, type SignatureRequest, unplaced } from "../lib/signatures.ts";
+import { explorerTxUrl, finishRaise, type RaiseOutcome, raiseWithWallet } from "../lib/raise-signer.ts";
+import { requestForMeeting, type SignatureRequest, unplaced, whySign } from "../lib/signatures.ts";
 import { localTierPort, useLocalTierChanges } from "../lib/tier-port.ts";
 import { useSignatureRequests } from "../lib/use-signature-requests.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
@@ -58,6 +58,7 @@ type SessionItem =
       /** A real vault's raise (DES-829): the wallet's last word and the `setTier` transaction once sent. */
       note?: { text: string; dim?: boolean } | null;
       txUrl?: string | null;
+      hash?: Hex | null;
     };
 type RaiseItem = Extract<SessionItem, { kind: "raise" }>;
 
@@ -133,7 +134,7 @@ function Council({ vref }: { vref: VaultRef }) {
   }, [added]);
 
   const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
-  const setRaise = (key: string, status: RaiseStatus, more: Pick<RaiseItem, "note" | "txUrl"> = {}) =>
+  const setRaise = (key: string, status: RaiseStatus, more: Pick<RaiseItem, "note" | "txUrl" | "hash"> = {}) =>
     setSession((xs) => xs.map((x) => (x.key === key && x.kind === "raise" ? { ...x, status, ...more } : x)));
 
   async function changeTier(to: Tier, said: string | null) {
@@ -206,10 +207,22 @@ function Council({ vref }: { vref: VaultRef }) {
   async function signRaise(key: string) {
     const item = session.find((x) => x.key === key);
     if (item?.kind !== "raise" || retire(item)) return;
-    setRaise(key, "signing", { note: null, txUrl: null });
+    setRaise(key, "signing", { note: null, txUrl: null, hash: null });
     const out = await raiseWithWallet(wallet, vref.chain, vref.vault, item.to, (hash) =>
-      setRaise(key, "sending", { txUrl: explorerTxUrl(vref.chain, hash) }),
+      setRaise(key, "sending", { txUrl: explorerTxUrl(vref.chain, hash), hash }),
     );
+    showRaise(key, out);
+  }
+
+  /** The chain was slow to show the owner's `setTier`: look for it again, and have the scorer log it once it is in. */
+  async function checkRaise(key: string) {
+    const item = session.find((x) => x.key === key);
+    if (item?.kind !== "raise" || !item.hash) return;
+    setRaise(key, "sending", { note: null });
+    showRaise(key, await finishRaise(vref.chain, vref.vault, item.hash));
+  }
+
+  function showRaise(key: string, out: RaiseOutcome) {
     if (out.status === "waiting") setRaise(key, "waiting", { note: { text: out.note, dim: out.closed } });
     else if (out.status === "failed") setRaise(key, "waiting", { note: { text: out.note }, txUrl: out.txUrl });
     else setRaise(key, out.status, { note: out.note ? { text: out.note } : null, txUrl: out.txUrl });
@@ -361,7 +374,7 @@ function Council({ vref }: { vref: VaultRef }) {
                   agent="kit"
                   card={<MoveSignCard request={t.request} onUpdate={signatures.put} />}
                 >
-                  This move is past what Tier {t.request.fromTier} lets us do alone, so it needs your signature.
+                  {whySign(t.request)}
                 </AgentMessage>
               );
             }
@@ -405,6 +418,7 @@ function Council({ vref }: { vref: VaultRef }) {
                       setSigning(it.key);
                     }}
                     onReject={() => void answerSign(it.key, false)}
+                    onCheck={it.hash && it.note ? () => void checkRaise(it.key) : undefined}
                   />
                 }
               />

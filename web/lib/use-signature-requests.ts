@@ -2,6 +2,7 @@
 
 import type { ChainKey } from "@familiar/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPoller } from "./poller.ts";
 import { isLive, listSignatureRequests, type SignatureRequest } from "./signatures.ts";
 
 export type SignatureRequestsState =
@@ -33,30 +34,24 @@ export function useSignatureRequests(
       setState({ state: "idle" });
       return;
     }
-    let stop = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
     setState({ state: "loading" });
-    const read = async () => {
-      if (timer) clearTimeout(timer);
-      timer = null;
-      const answer = await listSignatureRequests(chain, vault);
-      if (stop) return;
-      let live = false;
-      if (answer.ok) {
-        live = answer.value.some(isLive);
+    const poller = createPoller({
+      read: () => listSignatureRequests(chain, vault),
+      apply: (answer) => {
+        if (!answer.ok) {
+          // A failed re-read keeps the cards already shown.
+          setState((prev) => (prev.state === "ready" ? prev : { state: "off", reason: answer.error }));
+          return IDLE_MS;
+        }
         setState({ state: "ready", requests: answer.value });
-      } else {
-        // A failed re-read keeps the cards already shown.
-        setState((prev) => (prev.state === "ready" ? prev : { state: "off", reason: answer.error }));
-      }
-      timer = setTimeout(() => void read(), live ? LIVE_MS : IDLE_MS);
-    };
-    poke.current = () => void read();
-    void read();
+        return answer.value.some(isLive) ? LIVE_MS : IDLE_MS;
+      },
+    });
+    poke.current = poller.poke;
+    poller.poke();
     return () => {
-      stop = true;
+      poller.stop();
       poke.current = () => {};
-      if (timer) clearTimeout(timer);
     };
   }, [chain, vault, enabled]);
 
