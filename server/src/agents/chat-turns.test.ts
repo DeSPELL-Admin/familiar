@@ -12,8 +12,10 @@ const CHAIN = "unichain-sepolia" as const;
 const OTHER_VAULT: Hex = "0x00000000000000000000000000000000000000c3";
 
 /** A live-like chat on the trend scenario's fake world: the real council (demo model) and the live actuators. */
-function setup(over: Partial<ChatTurnsOptions> & { tier?: Tier; hasRange?: boolean; noSnapshot?: boolean } = {}) {
-  const { tier, hasRange, noSnapshot, ...options } = over;
+function setup(
+  over: Partial<ChatTurnsOptions> & { tier?: Tier; hasRange?: boolean; noSnapshot?: boolean; paused?: boolean } = {},
+) {
+  const { tier, hasRange, noSnapshot, paused, ...options } = over;
   const s = trendMove();
   const { world } = s;
   const observed: { meeting: MeetingRecord; ref: string | null }[] = [];
@@ -47,6 +49,7 @@ function setup(over: Partial<ChatTurnsOptions> & { tier?: Tier; hasRange?: boole
     tierCeiling: s.request.preset,
     lastMoveAt: 0,
     cooldownSec: 0,
+    agent: paused ? "0x0000000000000000000000000000000000000000" : "0x00000000000000000000000000000000000a9e17",
   };
   const lines: string[] = [];
   let ids = 0;
@@ -299,4 +302,18 @@ test("chat turns: close refuses new turns with 503 and settles once the running 
   await closing;
   assert.equal(turns.turn(running.id)?.status, "done");
   assert.equal(observed.length, 1, "its meeting was scored before close settled");
+});
+
+test('chat turns: while the owner has paused the council (agent 0), a question and "move now" get the paused reply', async () => {
+  const { turns, requests, world } = setup({ paused: true });
+  const before = world.vault(CHAIN, VAULT).range;
+  for (const text of ["Why this range?", "Move now."]) {
+    const turn = await turns.send({ chain: CHAIN, vault: VAULT, text });
+    const done = turn.status === "running" ? await until(turns, turn.id) : turn;
+    assert.equal(done.status, "done", text);
+    assert.equal(done.reply?.text, "The council is paused. Resume it to let it meet.", text);
+    assert.equal(done.meeting, null, text);
+  }
+  assert.equal(requests.length, 0, "no answer from the last meeting, no meeting");
+  assert.deepEqual(world.vault(CHAIN, VAULT).range, before);
 });

@@ -139,7 +139,7 @@ test("meeting store keeps the last meeting per vault", async () => {
 });
 
 /** A vault-view client for the runner, answering from the fake world's vault. */
-function viewClient(world: FakeWorld, over: { hasRange?: boolean; tierCeiling?: number } = {}) {
+function viewClient(world: FakeWorld, over: { hasRange?: boolean; tierCeiling?: number; paused?: boolean } = {}) {
   return {
     async getBlockNumber() {
       return 1n;
@@ -155,6 +155,9 @@ function viewClient(world: FakeWorld, over: { hasRange?: boolean; tierCeiling?: 
         tierCeiling: over.tierCeiling ?? v.tier,
         lastMoveAt: 0n,
         limit: { shareBps: 0, moveMultiple: 0, cooldown: 0 },
+        agent: over.paused
+          ? "0x0000000000000000000000000000000000000000"
+          : "0x00000000000000000000000000000000000a9e17",
       };
       if (!(args.functionName in answers)) throw new Error(`unexpected ${args.functionName}`);
       return answers[args.functionName];
@@ -227,6 +230,14 @@ test("meeting runner: a woken vault meets at its tier ceiling and width; the sco
     log: (l) => lines.push(l),
   });
   assert.equal(await noRange(job(s.request.snapshot.poolId), s.request.snapshot), null);
+  // Paused by the owner (agent 0): no meeting until resumed.
+  const paused = meetingRunner({
+    council,
+    clients: { [CHAIN]: viewClient(world, { paused: true }) },
+    scorer,
+    log: (l) => lines.push(l),
+  });
+  assert.equal(await paused(job(s.request.snapshot.poolId), s.request.snapshot), null);
   // A vault on a chain the council is not on (no executor there) is passed over, not failed on every wake.
   const executed = world.executed.length;
   assert.equal(await run({ ...job(s.request.snapshot.poolId), chain: "hedera-testnet" }, s.request.snapshot), null);
@@ -234,6 +245,7 @@ test("meeting runner: a woken vault meets at its tier ceiling and width; the sco
   assert.equal(scorer.observed.length, 1);
   assert.match(lines.join("\n"), /no pool snapshot yet, not met/);
   assert.match(lines.join("\n"), /no position yet, not met/);
+  assert.match(lines.join("\n"), /council paused \(no agent on the vault\), not met/);
   assert.match(lines.join("\n"), /hedera-testnet .*: the council is not on for hedera-testnet, not met/);
 });
 
