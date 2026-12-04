@@ -291,7 +291,7 @@ export class FakeWorld {
       liquidity: BigInt(Math.round((pool.othersLiquidity + ours) * LIQUIDITY_SCALE(info))).toString(),
       price,
       reference: pool.reference ?? {
-        source: chain === "hedera-testnet" ? ("pyth" as const) : ("mainnet-replay" as const),
+        source: chain === "hedera-testnet" ? ("chainlink" as const) : ("mainnet-replay" as const),
         // Quote per base, like the replayer.
         price: info.base === "currency0" ? price : 1 / price,
         at: new Date(this.now).toISOString(),
@@ -571,7 +571,7 @@ export function demoAnswer(request: ModelRequest): unknown {
       if (has("reference-missing")) {
         return {
           verdict: "oppose",
-          statement: `The Pyth price is ${ref(f("Pyth price age"))} old, so we have no fresh reference. The owner should sign any move.`,
+          statement: `The Chainlink price is ${ref(f("Chainlink price age"))} old, so we have no fresh reference. The owner should sign any move.`,
         };
       }
       if (has("cooldown")) {

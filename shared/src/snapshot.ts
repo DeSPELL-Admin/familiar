@@ -18,15 +18,16 @@ export interface ReferencePrice {
   source: ReferencePriceSource;
   price: number;
   /**
-   * ISO-8601 time of the price. Pyth: its publishTime. Mainnet replay: the original mainnet minute being replayed
-   * (replay runs 30x faster than that history, see ReplayerChainStatus.replay).
+   * ISO-8601 time of the price. Chainlink: the round's `updatedAt`. Mainnet replay: the original mainnet minute being
+   * replayed (replay runs 30x faster than that history, see ReplayerChainStatus.replay). Whether it still counts is
+   * `referenceFreshness` (reference.ts).
    */
   at: string;
 }
 
 /**
  * What the price replayer is doing on one chain. Served at GET /replay.
- * "paused" means it stopped swapping on purpose (stale or unreachable Pyth, failed swap) and says why.
+ * "paused" means it stopped swapping on purpose (stale or unreadable Chainlink feed, failed swap) and says why.
  */
 export interface ReplayerChainStatus {
   chain: ChainKey;
@@ -37,8 +38,6 @@ export interface ReplayerChainStatus {
   /** Our pool's price at the last step, same unit as the reference. */
   poolPrice?: number;
   lastSwapTx?: Hex;
-  /** Hedera only: the last Pyth `updatePriceFeeds` transaction sent before a swap. */
-  lastPythUpdateTx?: Hex;
   /** Unichain only: position in the recorded history. */
   replay?: {
     /** Recorded minutes per wall-clock minute (30 = 1 minute every 2 seconds). */
@@ -69,7 +68,7 @@ export interface PoolSnapshot {
   liquidity: BigIntString;
   /** Human price of token1 per token0, derived from sqrtPriceX96. */
   price: number;
-  /** Price the pool is steered towards: Pyth on Hedera, mainnet history replay on Unichain. Quote per base. */
+  /** Price the pool is steered towards: Chainlink on Hedera, mainnet history replay on Unichain. Quote per base. */
   reference: ReferencePrice;
   /** Last-hour volume divided by the usual hourly volume (1 = normal). */
   volume1hRatio: number;

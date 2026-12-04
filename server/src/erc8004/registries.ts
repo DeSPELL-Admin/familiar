@@ -18,9 +18,15 @@ export const OFFICIAL_REGISTRIES: Registries = {
   reputation: "0x8004B663056A597Dffe9eCcC1965A193B7388713",
 };
 
-/** Each chain's registries when the env names none; null = none deployed yet. */
+/** Ours on Unichain Sepolia (contracts/deployments/1301-erc8004.json, deployed 2026-12-04). */
+export const UNICHAIN_SEPOLIA_REGISTRIES: Registries = {
+  identity: "0x3884Baee7c2EDe2727F716efBB50A4E6e53467FC",
+  reputation: "0xB7beB978A8B25fAFE3010B0beCA823a00391894D",
+};
+
+/** Each chain's registries when the env names none. */
 export const DEFAULT_REGISTRIES: Record<ChainKey, Registries | null> = {
-  "unichain-sepolia": null,
+  "unichain-sepolia": UNICHAIN_SEPOLIA_REGISTRIES,
   "hedera-testnet": OFFICIAL_REGISTRIES,
 };
 

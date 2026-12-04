@@ -6,6 +6,7 @@ import {
   type Chain,
   encodeFunctionData,
   type Hex,
+  type LocalAccount,
   type PublicClient,
   type Transport,
   type WalletClient,
@@ -313,24 +314,36 @@ export class PoolDriver {
   }
 
   /**
-   * Simulates first so a revert costs nothing, prepares the transaction (gas, nonce, fees), signs and sends it from the
-   * replayer wallet, and waits for the receipt. `beforeWrite` runs after preparing and again after signing, each time
-   * right before the next step, so nothing slow sits between its last check and the broadcast; throw from it to send
-   * nothing.
+   * Simulates first so a revert costs nothing, checks the RPC serves the configured chain, prepares the transaction
+   * (gas, nonce, fees), signs it locally and sends it from the replayer wallet, and waits for the receipt.
+   * `beforeWrite` runs after preparing and again after signing, each time right before the next step, and no RPC call
+   * sits between its first check and the broadcast (viem's `walletClient.signTransaction` would ask the RPC for the
+   * chain id there), so a slow RPC cannot carry an expired price past it; throw from it to send nothing.
    */
   async send(call: ContractCall, beforeWrite?: () => void): Promise<Hex> {
-    const { account } = this.walletClient;
+    const { account, chain } = this.walletClient;
+    const local = account as Partial<LocalAccount>;
+    if (!local.signTransaction)
+      throw new Error("the replayer wallet must be a local account (a private key), so it signs without the RPC");
     await this.publicClient.simulateContract({ ...call, account });
+    const rpcChainId = await this.walletClient.getChainId();
+    if (rpcChainId !== chain.id) {
+      throw new Error(`the RPC serves chain ${rpcChainId}, not ${chain.id} (${this.pool.chain}); nothing was sent`);
+    }
     const prepared = await this.walletClient.prepareTransactionRequest({
       account,
-      chain: this.walletClient.chain,
+      chain,
       to: call.address,
       data: encodeFunctionData({ abi: call.abi, functionName: call.functionName, args: call.args }),
       ...(call.value === undefined ? {} : { value: call.value }),
     });
     beforeWrite?.();
-    // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what signTransaction takes; viem's generics do not line up here.
-    const serializedTransaction = await this.walletClient.signTransaction(prepared as any);
+    const { account: _account, chain: _chain, ...transaction } = prepared;
+    const serializedTransaction = await local.signTransaction(
+      // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what a local account signs; viem's generics do not line up here.
+      { ...transaction, chainId: chain.id } as any,
+      { serializer: chain.serializers?.transaction },
+    );
     beforeWrite?.();
     const hash = await this.walletClient.sendRawTransaction({ serializedTransaction });
     const receipt = await this.publicClient.waitForTransactionReceipt({ hash });

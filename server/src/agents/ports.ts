@@ -79,9 +79,8 @@ export interface VaultReader {
 export type ReferenceQuote = ReferencePrice;
 
 /**
- * Hedera: the latest Pyth (Hermes) value the replayer follows; it posts to the on-chain Pyth contract only when the
- * pool drifts, so the on-chain publishTime is often older than a minute. Unichain: the replay source price.
- * null when there is none.
+ * Hedera: the latest Chainlink HBAR/USD round the replayer read (`at` = its updatedAt; a quiet market updates it once
+ * per 24 h heartbeat). Unichain: the replay source price. null when there is none.
  */
 export interface ReferencePrices {
   read(chain: ChainKey, poolId: Hex): Promise<ReferenceQuote | null>;
@@ -168,8 +167,8 @@ export interface TrackRecord {
 /** What the executor must hold to when it sends a handed-over move. */
 export interface HandoffTerms {
   /**
-   * ISO time after which the move must not be sent: the reference price it was checked against (Pyth, 60 s) expires
-   * then. null when the reference does not expire (the Unichain replay price).
+   * ISO time after which the move must not be sent: the reference price it was checked against expires then
+   * (Chainlink: its time + 90 000 s, shared `referenceValidUntilMs`). null when the reference does not expire (the Unichain replay price).
    */
   notAfter: string | null;
 }

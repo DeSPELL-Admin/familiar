@@ -1,0 +1,3 @@
+# Own workspace root: keeps pnpm from treating this spike as part of the repo's workspace, so
+# `pnpm install` here installs this package from its own lockfile.
+packages: []
