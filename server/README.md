@@ -99,7 +99,10 @@ Meetings cost a Claude call and an HCS entry each, so only a signal or the owner
   At that first check a signal the last meeting woke for stays handled (a range signal only if the range has not moved
   since); any other signal on then is new and waits for the gap. A meeting that starts before the first check (the
   owner's chat right after a restart) read the pool, so what is on at that check counts as handled. With HCS off every
-  vault starts with no last meeting.
+  vault starts with no last meeting. Two limits, each at most one meeting per vault per restart: the record keeps one
+  wake reason, so after a meeting the owner called (or one woken for two signals) a signal still on is new and meets
+  once the gap is over; and a signal that cleared and came back before the restart counts as the one already met on,
+  so it waits until it clears again.
 - **A signal wakes once.** A signal still on after the meeting that handled it does not call another; it wakes again
   after it clears and comes back, on a market shift, or when the owner asks. A vault parked out of range therefore
   holds by rule until something changes.
