@@ -327,7 +327,7 @@ wallet; the move itself was sent by the vault's agent wallet:
 
 The scorer scored the move at 15:01 UTC: +0.68% against holding ($1,970.32 moved vs $1,956.88 held). The moved range
 earned $19.52 of fees, most of them from the demo swaps. Without any of its fees the move would have been $6.07 behind
-holding; without the demo swaps' fees alone, about $4.5 behind (the rest came from one replayer swap at 14:47 UTC). So
+holding; without the demo swaps' fees alone, about $4.6 behind (the rest came from one replayer swap at 14:47 UTC). So
 this score shows the scoring at work on a flow the team made, not a market result. The price stayed in the new range
 the whole time (Lumen had forecast 72%), and the Tier stayed at 3, the owner's ceiling. The scorer wrote one ERC-8004
 result each for Kit, Lumen and Nyx under #227 (see [Deployments](#deployments)).
