@@ -12,7 +12,8 @@ const MAX_BODY = 4 * 1024;
  */
 export function waitMs(method: "GET" | "POST", path: string): number {
   if (method === "POST") return 60_000;
-  return /^\/signatures\/[^/?]+\/fit$/.test(path) || /^\/scorer\/raise(\?|$)/.test(path) ? 30_000 : 8000;
+  // The owner's range plan (`/moves/plan`) reads the vault, the pool and the limits as Shrink to fit does.
+  return /^\/signatures\/[^/?]+\/fit$/.test(path) || /^\/(scorer\/raise|moves\/plan)(\?|$)/.test(path) ? 30_000 : 8000;
 }
 
 /** Reads a request body, stopping as soon as it passes `MAX_BODY` bytes. Null when it is larger. */
