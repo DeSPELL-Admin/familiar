@@ -26,7 +26,7 @@ is trusted with more, and you can set that back at any time.
 price histogram; type "a bit narrower". Enter the deposit, pick the **Medium moves** preset, and sign with MetaMask.
 
 **Caption:** Testnet pools have no outside traders. Prices are replayed from Unichain mainnet history (Unichain) and
-follow live Pyth HBAR/USD (Hedera). All fees come from replayed trades.
+follow the live Chainlink HBAR/USD feed (Hedera). All fees come from replayed trades.
 
 **Narration:**
 I pick a pool, and choose the range in chat: the card shows how often each width would have stayed in range last
@@ -57,7 +57,7 @@ Sign in MetaMask. The move executes and the hook passes it. Then the same flow o
 Now volatility jumps and the agents want a bigger move. Nyx simulates it, and the hook would revert: the swap is over
 this Tier's share. So it becomes a signature card, with the reason and a deadline. I sign in MetaMask, and the hook
 lets my signed move through. Without my signature, nothing happens. The same contracts run on Hedera, where the agent
-acts on a pool that follows live Pyth prices.
+acts on a pool that follows live Chainlink prices.
 
 ## 2:05 — Scorecard and Tier up (≈30 s)
 

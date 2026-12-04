@@ -215,7 +215,7 @@ goes through our hook pool or (later) a hookless pool.
 | The vault applies the same check after the pool call (guard on hookless pools) | [`FamiliarVault.sol#L325-L342`](contracts/src/FamiliarVault.sol#L325-L342) |
 | The factory deploys its own hook with CREATE2 and accepts only its own hook, or no hook | [`FamiliarVaultFactory.sol#L65-L105`](contracts/src/FamiliarVaultFactory.sol#L65-L105) |
 | Hook address mining with `HookMiner` (deployer = factory) | [`PoolSteps.sol#L194-L209`](contracts/script/base/PoolSteps.sol#L194-L209) |
-| Pool state from PoolManager `extsload` (no StateView needed) | [`server/src/replayer/driver.ts#L162-L176`](server/src/replayer/driver.ts#L162-L176) |
+| Pool state from PoolManager `extsload` (no StateView needed) | [`server/src/replayer/driver.ts#L163-L177`](server/src/replayer/driver.ts#L163-L177) |
 | `Swap` events → pool snapshots | [`server/src/collector/logs.ts`](server/src/collector/logs.ts) |
 | Uncollected fees from PoolManager storage (as v4's StateLibrary) for scoring | [`server/src/scorer/fees.ts`](server/src/scorer/fees.ts) |
 
@@ -348,7 +348,7 @@ review.
 | Path | What it is | Issue | Pull request |
 |---|---|---|---|
 | Repository layout, `scripts/with-key.mjs`, CI, `docs/`, `shared/src/chains.ts` | Skeleton, key injection for deploys, checks | DES-815 | [#1](https://github.com/DeSPELL-Admin/familiar/pull/1) |
-| [`server/src/replayer/`](server/src/replayer/), `server/data/` | Price replayer (Unichain mainnet replay, Hedera Chainlink) | DES-821 | [#2](https://github.com/DeSPELL-Admin/familiar/pull/2) |
+| [`server/src/replayer/`](server/src/replayer/), `server/data/` | Price replayer (Unichain mainnet replay, Hedera Chainlink) | DES-821 | [#2](https://github.com/DeSPELL-Admin/familiar/pull/2), [#20](https://github.com/DeSPELL-Admin/familiar/pull/20) |
 | [`contracts/src/`](contracts/src/) (vault, hook, factory, limits library, adapter), `contracts/test/` | Contracts and their tests | DES-816 | [#4](https://github.com/DeSPELL-Admin/familiar/pull/4) |
 | [`contracts/script/`](contracts/script/), `contracts/deployments/` | Deploy scripts for v4 on Hedera, our pools and vaults | DES-818 | [#5](https://github.com/DeSPELL-Admin/familiar/pull/5) |
 | [`server/src/agents/`](server/src/agents/) (council, tools, prompts, revert decoder, simulation) | Agent council: Lumen, Nyx, Kit | DES-819 | [#6](https://github.com/DeSPELL-Admin/familiar/pull/6) |
