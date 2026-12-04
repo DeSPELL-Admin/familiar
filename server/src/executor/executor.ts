@@ -9,6 +9,9 @@
  * - Over-limit move (route "signature"): builds the exact `MoveRequest` the owner approves and its EIP-712 typed data
  *   with the vault's current nonce and a deadline. With the owner's signature the agent wallet sends
  *   `rebalanceWithSignature`.
+ * - The signature card (DES-829): the owner may instead reject the request, or take "Shrink to fit": the largest move in
+ *   the same direction the agent may make alone, checked and sent like an in-limit move. (A tier raise is the owner's
+ *   own `setTier`, which the scorer builds and checks: DES-828's /scorer/raise and /scorer/owner-tier.)
  * - ERC-8004: registers the agent wallet as the agent's identity (gas from the agent wallet).
  *
  * It acts only for vaults the chain's FamiliarVaultFactory created (`isVault`), and only through the agent wallet of the
@@ -44,6 +47,7 @@ import {
   isAddressEqual,
   keccak256,
   type PublicClient,
+  parseAbi,
   parseEventLogs,
   RpcError,
   RpcRequestError,
@@ -65,12 +69,21 @@ import {
   decodeRebalance,
   encodeRebalance,
   judgeMove,
+  type LimitJudgement,
   type MoveRequest,
   protectionMismatch,
   SIGNATURE_WINDOW,
   type WindowRule,
 } from "./encode.ts";
 import { type AgentIdentity, agentRegistrationUri, IDENTITY_ABI, REGISTERED_EVENT } from "./identity.ts";
+import { fitMove, type MoveView, moveView, type PoolToken, type PoolTokens, poolPrice, quoteOf } from "./plan.ts";
+import {
+  REFERENCE_LIMITS,
+  type ReferenceLimits,
+  type ReferenceReader,
+  referenceNotAfter,
+  referenceRefusal,
+} from "./reference.ts";
 import { rebalanceDigest, typedDataJson } from "./signature.ts";
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
 import type { AgentWallet, AgentWallets } from "./wallets.ts";
@@ -100,6 +113,16 @@ export interface ExecutorOptions {
   sendLookupDelaysMs?: number[];
   /** How long one wait for a sent transaction's receipt lasts (default 5 minutes). */
   receiptTimeoutMs?: number;
+  /**
+   * The reference price the council checks pools against (the replayer's). A shrunk move ("Shrink to fit") goes out as
+   * the agent's own, so it gets the agent's reference checks first; without a reference no shrunk move is shown or sent.
+   */
+  reference?: ReferenceReader;
+  /**
+   * The limits of those checks (default the council's: 2% from the reference, and the shared rule's age limit for the
+   * source, Chainlink 90 000 s; the Unichain replay price never ages).
+   */
+  referenceLimits?: ReferenceLimits;
   /** Pause before waiting again after an RPC error in that wait (default 5 s). */
   receiptRetryMs?: number;
   log?: (line: string) => void;
@@ -136,7 +159,15 @@ export interface ExecutionRecord {
   settledAt: string | null;
 }
 
-export type SignatureStatus = "pending" | "sent" | "confirmed" | "reverted" | "expired" | "superseded";
+export type SignatureStatus = "pending" | "sent" | "confirmed" | "reverted" | "expired" | "superseded" | "rejected";
+
+/** A move the agent may send alone at the vault's tier ("Shrink to fit"), as read at one block. */
+export interface FitPlan {
+  to: TickRange;
+  swap: { zeroForOne: boolean; amountIn: string; minAmountOut: string };
+  view: MoveView;
+  blockNumber: string;
+}
 
 /** What the owner is asked to sign, and what became of it. */
 export interface SignatureRequestRecord {
@@ -144,15 +175,19 @@ export interface SignatureRequestRecord {
   kind: SignatureRequestDraft["kind"];
   meetingId: string | null;
   chain: ChainKey;
+  /** The chain's id: the EIP-712 domain's, and the one the owner's wallet must be on. */
+  chainId: number;
   vault: Hex;
   owner: Hex;
   /** The agent wallet that sends the signed move. */
   agent: Hex;
   createdAt: string;
-  /** ISO time after which the vault refuses the signature. */
+  /** ISO time after which the request is over; for a move, the vault refuses the signature after it (block time). */
   deadline: string;
   reasons: string[];
   revert: DecodedRevert | null;
+  /** The vault's tier when the request was made, and the tier a raise-tier draft asks for. */
+  fromTier: Tier;
   toTier: Tier | null;
   /** The move, for kind "move": the exact request and the EIP-712 typed data for `eth_signTypedData_v4`. */
   move: {
@@ -162,7 +197,23 @@ export interface SignatureRequestRecord {
     nonce: string;
     digest: Hex;
     typedData: ReturnType<typeof typedDataJson>;
+    /**
+     * Whether the vault refused the agent this move alone at the block the request was made (the tier's limits, or its
+     * wait between moves). False: it came to the owner for another reason, such as no fresh reference.
+     */
+    overLimit: boolean;
+    /**
+     * The card's numbers for it, from the executor's limit check at the block the request was made; null when the
+     * pool's tokens could not be read (the owner still sees and signs the exact move).
+     */
+    view: MoveView | null;
   } | null;
+  /**
+   * How it went: "signature" (the agent wallet sent the owner's signed move), "alone" (the owner took Shrink to fit
+   * and the agent sent that smaller move within the tier, `fit`). Null while nothing was sent.
+   */
+  via: "signature" | "alone" | null;
+  fit: FitPlan | null;
   status: SignatureStatus;
   detail: string | null;
   txHash: Hex | null;
@@ -189,8 +240,8 @@ export interface AgentStatus {
   )[];
 }
 
-/** A refusal: nothing was sent. */
-class Refusal extends Error {
+/** A refusal: nothing was sent (as opposed to a chain or RPC failure). */
+export class Refusal extends Error {
   readonly reason: "expired" | "limit" | "other";
 
   constructor(reason: "expired" | "limit" | "other", detail: string) {
@@ -217,6 +268,8 @@ const AGENT_ID_WINDOWS = 50;
 const AGENT_ID_MISS_MS = 60_000;
 /** Gas limit headroom over the estimate. Hedera charges at least 80% of the limit, so it stays small. */
 const GAS_HEADROOM = (gas: bigint) => (gas * 12n) / 10n;
+const TOKEN_ABI = parseAbi(["function symbol() view returns (string)", "function decimals() view returns (uint8)"]);
+const ZERO_ADDRESS: Hex = "0x0000000000000000000000000000000000000000";
 
 export class Executor {
   readonly #wallets: AgentWallets;
@@ -231,6 +284,8 @@ export class Executor {
   readonly #receiptTimeout: number;
   readonly #receiptRetry: number;
   readonly #log: (line: string) => void;
+  readonly #reference: ReferenceReader | null;
+  readonly #referenceLimits: ReferenceLimits;
   readonly #executions = new Map<string, { record: ExecutionRecord; done: Promise<HandoffResult> }>();
   readonly #signatures = new Map<string, SignatureRequestRecord>();
   readonly #signatureByMeeting = new Map<string, string>();
@@ -243,6 +298,8 @@ export class Executor {
   readonly #moving = new Map<string, Hex>();
   /** A registration sent for an agent wallet (`chain:wallet`) whose receipt was not seen yet. */
   readonly #registering = new Map<string, Hex>();
+  /** Each pool's tokens (`chain:poolId`), for the card's prices. */
+  readonly #tokens = new Map<string, Promise<PoolTokens>>();
 
   constructor(options: ExecutorOptions) {
     this.#wallets = options.wallets;
@@ -255,6 +312,8 @@ export class Executor {
     this.#receiptTimeout = options.receiptTimeoutMs ?? 300_000;
     this.#receiptRetry = options.receiptRetryMs ?? 5_000;
     this.#log = options.log ?? ((line) => console.log(`[executor] ${line}`));
+    this.#reference = options.reference ?? null;
+    this.#referenceLimits = options.referenceLimits ?? REFERENCE_LIMITS;
   }
 
   /** The chains this executor can send on. */
@@ -424,10 +483,39 @@ export class Executor {
     }
     record.agent = agent.address;
 
-    // The limit check, twice at the same block: ours (the contract's rule in integers) and the vault's own.
+    const ours = await this.#checkAlone(client, vault, m, (check) => {
+      record.check = check;
+    });
+
+    const hash = await this.#sendMove(vault, move.data, () => this.#checkNotAfter(terms));
+    record.status = "sent";
+    record.txHash = hash;
+    record.explorerUrl = txUrl(intent.chain, hash);
+    record.sentAt = iso(this.#now());
+    this.#log(`sent ${intent.chain}:${decision.meetingId} ${record.explorerUrl} (share ${ours.shareBps} bps)`);
+    void this.#settle(intent.chain, hash, record, vault, () => {
+      record.status = "refused";
+      record.refusal = "other";
+      record.detail = "the transaction never reached the chain, so nothing was sent";
+      record.settledAt = iso(this.#now());
+    });
+    return { status: "accepted", txHash: hash };
+  }
+
+  /**
+   * The limit check of a move the agent sends alone, twice at the same block: ours (the contract's rule in integers) and
+   * the vault's own (`previewRebalance`), then the price window and the swap protection. Throws a refusal unless both
+   * say it fits; `onCheck` gets the numbers either way.
+   */
+  async #checkAlone(
+    client: PublicClient,
+    vault: VaultSnapshot,
+    m: MoveRequest,
+    onCheck: (check: NonNullable<ExecutionRecord["check"]>) => void,
+  ): Promise<LimitJudgement> {
     const ours = judgeMove(vault, m);
     const preview = await this.#preview(client, vault, m);
-    record.check = {
+    onCheck({
       blockNumber: vault.blockNumber.toString(),
       tier: vault.tier,
       limitBps: vault.limit.shareBps,
@@ -436,7 +524,7 @@ export class Executor {
       vaultValue: ours.vaultValue.toString(),
       violation: ours.violation,
       previewViolation: "revert" in preview ? preview.revert : preview.violation,
-    };
+    });
     if ("revert" in preview) {
       throw new Refusal("other", `the vault refuses the move: ${decodeRevert(preview.revert).reason}`);
     }
@@ -454,20 +542,7 @@ export class Executor {
     if (!ours.inWindow) throw new Refusal("other", "the pool price is outside the move's price window");
     const loose = protectionMismatch(vault, m, this.#agentWindow);
     if (loose) throw new Refusal("other", `the prepared move ${loose}`);
-
-    const hash = await this.#sendMove(vault, move.data, () => this.#checkNotAfter(terms));
-    record.status = "sent";
-    record.txHash = hash;
-    record.explorerUrl = txUrl(intent.chain, hash);
-    record.sentAt = iso(this.#now());
-    this.#log(`sent ${intent.chain}:${decision.meetingId} ${record.explorerUrl} (share ${ours.shareBps} bps)`);
-    void this.#settle(intent.chain, hash, record, vault, () => {
-      record.status = "refused";
-      record.refusal = "other";
-      record.detail = "the transaction never reached the chain, so nothing was sent";
-      record.settledAt = iso(this.#now());
-    });
-    return { status: "accepted", txHash: hash };
+    return ours;
   }
 
   /** `Actuators.handoffStatus`: what became of a meeting's hand-off. */
@@ -578,6 +653,7 @@ export class Executor {
       kind: draft.kind,
       meetingId: draft.meetingId,
       chain: draft.chain,
+      chainId: await this.#chainId(draft.chain),
       vault: draft.vault,
       owner: vault.owner,
       agent: agent.address,
@@ -585,8 +661,11 @@ export class Executor {
       deadline: iso(Number(deadline) * 1000),
       reasons: draft.reasons,
       revert: draft.revert,
+      fromTier: vault.tier as Tier,
       toTier: draft.toTier,
       move: null,
+      via: null,
+      fit: null,
       status: "pending",
       detail: null,
       txHash: null,
@@ -615,6 +694,16 @@ export class Executor {
       if (onChain !== digest) {
         throw new Error(`the vault's digest ${onChain} differs from the typed data's ${digest}; not asking the owner`);
       }
+      const judged = judgeMove(vault, request);
+      let view: MoveView | null = null;
+      try {
+        view = moveView(vault, await this.#poolTokens(client, vault), request, judged);
+      } catch (error) {
+        // The card's numbers are not worth the request: without them the owner still signs the exact move.
+        this.#log(
+          `no card numbers for ${draft.chain}:${draft.vault}: ${error instanceof Error ? error.message : error}`,
+        );
+      }
       record.move = {
         from: vault.range,
         to: draft.to,
@@ -622,6 +711,8 @@ export class Executor {
         nonce: vault.nonce.toString(),
         digest,
         typedData: typedDataJson(approval),
+        overLimit: judged.violation !== "0x",
+        view,
       };
     }
     this.#signatures.set(record.id, record);
@@ -669,9 +760,9 @@ export class Executor {
 
   async #submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord> {
     const record = this.signatureRequest(id);
-    if (!record) throw new Error(`no signature request ${id}`);
-    if (record.kind !== "move" || !record.move) throw new Error("only move requests carry a signature");
-    if (record.status !== "pending") throw new Error(`the request is ${record.status}`);
+    if (!record) throw new Refusal("other", `no signature request ${id}`);
+    if (record.kind !== "move" || !record.move) throw new Refusal("other", "only move requests carry a signature");
+    if (record.status !== "pending") throw new Refusal("other", `the request is ${record.status}`);
     const { typedData } = record.move;
     const request = typedMessageToRequest(typedData.message);
     const deadline = BigInt(typedData.message.deadline);
@@ -690,14 +781,16 @@ export class Executor {
       },
       signature,
     }).catch(() => null);
-    if (!signer || !isAddressEqual(signer, record.owner)) throw new Error("the signature is not the vault owner's");
+    if (!signer || !isAddressEqual(signer, record.owner)) {
+      throw new Refusal("other", "the signature is not the vault owner's");
+    }
 
     const client = this.client(record.chain);
     const vault = await readVault(client, record.chain, record.vault);
     if (vault.nonce.toString() !== record.move.nonce || !sameRange(vault.range, record.move.from)) {
       record.status = "superseded";
       record.detail = "the vault moved after the request, so this approval no longer holds";
-      throw new Error(record.detail);
+      throw new Refusal("other", record.detail);
     }
     const agent = await this.#agentFor(vault);
     const data = encodeFunctionData({
@@ -706,20 +799,202 @@ export class Executor {
       args: [request, deadline, signature],
     });
     const hash = await this.#sendMove(vault, data, () => {
-      if (BigInt(Math.floor(this.#now() / 1000)) > deadline) throw new Error("the signature's deadline passed");
+      if (BigInt(Math.floor(this.#now() / 1000)) > deadline)
+        throw new Refusal("expired", "the signature's deadline passed");
     });
     record.status = "sent";
+    record.via = "signature";
     record.txHash = hash;
     record.explorerUrl = txUrl(record.chain, hash);
     this.#log(`sent signed move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
     void this.#settle(record.chain, hash, record, vault, () => {
       // Nothing landed and the approval still holds: the owner's signature can be sent again before its deadline.
       record.status = "pending";
+      record.via = null;
       record.txHash = null;
       record.explorerUrl = null;
       record.detail = "the transaction never reached the chain; the signature can be sent again";
     });
     return record;
+  }
+
+  /** The owner rejected a pending request: nothing is sent, and the request takes no answer after this. */
+  rejectSignature(id: string): Promise<SignatureRequestRecord> {
+    return this.#serial(`signature:${id}`, async () => {
+      const record = this.#pending(id);
+      record.status = "rejected";
+      record.detail = "the owner rejected it; nothing was sent";
+      this.#log(`rejected ${record.id} (${record.kind}) for ${record.chain}:${record.vault}`);
+      return record;
+    });
+  }
+
+  /**
+   * "Shrink to fit" for a pending move request: the largest move toward the requested range the agent may make alone
+   * at the vault's tier now (null with the reason when there is none). Nothing is sent.
+   */
+  async fitPreview(id: string): Promise<{ fit: FitPlan | null; reason: string | null }> {
+    const record = this.#pending(id);
+    if (!record.move) throw new Refusal("other", "only a move request can shrink to fit");
+    const client = this.client(record.chain);
+    const vault = await readVault(client, record.chain, record.vault);
+    const tokens = await this.#poolTokens(client, vault);
+    this.#fitGuard(record, record.move, vault, tokens);
+    const found = fitMove(vault, tokens, record.move.to, this.#agentWindow);
+    if (!found.fit) return { fit: null, reason: found.reason };
+    const fit = await this.#fitPlan(client, vault, found.fit.request, found.fit.judged);
+    // Not serialized with the answers (a preview only reads): one that landed meanwhile stands, and no fit is shown.
+    this.#stillPending(record);
+    return { fit, reason: null };
+  }
+
+  /**
+   * The owner took the shrunk move (`to`, as `fitPreview` showed it): the agent wallet sends it alone, after the same
+   * checks as any in-limit move, and the signature request is answered with it. Throws (nothing sent) when the request
+   * is not pending, or the fit at this block is another range (the price or the vault moved: the owner looks again).
+   */
+  sendFit(id: string, to: TickRange): Promise<SignatureRequestRecord> {
+    return this.#serial(`signature:${id}`, async () => {
+      const record = this.#pending(id);
+      if (!record.move) throw new Refusal("other", "only a move request can shrink to fit");
+      const client = this.client(record.chain);
+      const vault = await readVault(client, record.chain, record.vault);
+      const agent = await this.#agentFor(vault);
+      const tokens = await this.#poolTokens(client, vault);
+      const freshUntil = this.#fitGuard(record, record.move, vault, tokens);
+      const found = fitMove(vault, tokens, record.move.to, this.#agentWindow);
+      if (!found.fit) throw new Refusal("limit", `nothing smaller fits now: ${found.reason}`);
+      if (!sameRange(found.fit.to, to)) {
+        throw new Refusal(
+          "other",
+          `the move that fits is now ${found.fit.to.tickLower}..${found.fit.to.tickUpper}, not ${to.tickLower}..${to.tickUpper}; look again`,
+        );
+      }
+      const m = found.fit.request;
+      await this.#checkAlone(client, vault, m, () => {});
+      const plan = await this.#fitPlan(client, vault, m, found.fit.judged);
+      // The checks, the gas estimate and the send queue take time: the request's deadline and when the reference stops
+      // counting (Chainlink) are checked again right before the move leaves, as for a meeting's move.
+      const hash = await this.#sendMove(vault, encodeRebalance(m), () => {
+        this.#stillPending(record);
+        if (freshUntil !== null && !(this.#now() <= freshUntil)) {
+          throw new Refusal(
+            "expired",
+            `the reference price expired at ${iso(freshUntil)}, before the shrunk move was sent`,
+          );
+        }
+      });
+      record.status = "sent";
+      record.via = "alone";
+      record.fit = plan;
+      record.txHash = hash;
+      record.explorerUrl = txUrl(record.chain, hash);
+      record.detail = null;
+      this.#log(`sent shrunk move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
+      void this.#settle(record.chain, hash, record, vault, () => {
+        record.status = "pending";
+        record.via = null;
+        record.fit = null;
+        record.txHash = null;
+        record.explorerUrl = null;
+        record.detail = "the shrunk move never reached the chain; nothing moved";
+        this.#expire(record);
+      });
+      return record;
+    });
+  }
+
+  /** A request that still takes an answer (pending and not past its deadline). */
+  #pending(id: string): SignatureRequestRecord {
+    const record = this.signatureRequest(id);
+    if (!record) throw new Refusal("other", `no signature request ${id}`);
+    this.#stillPending(record);
+    return record;
+  }
+
+  /** Throws, leaving the request as it is, once it no longer takes an answer: answered, superseded or past its deadline. */
+  #stillPending(record: SignatureRequestRecord): void {
+    this.#expire(record);
+    if (record.status !== "pending") throw new Refusal("other", `the request is ${record.status}`);
+  }
+
+  /**
+   * What a shrunk move must pass before it is shown or sent, besides the tier's limits: the request still stands (the
+   * vault's nonce and range are as when it was made; otherwise it is superseded), it came to the owner over the tier's
+   * limits (a move within them came for another reason, such as no fresh reference, and is only signed or rejected),
+   * and the pool price passes the agent's reference checks, since the agent sends the move as its own. Returns when the
+   * reference stops counting (a Chainlink price), or null when it never does (the Unichain replay price).
+   */
+  #fitGuard(
+    record: SignatureRequestRecord,
+    move: NonNullable<SignatureRequestRecord["move"]>,
+    vault: VaultSnapshot,
+    tokens: PoolTokens,
+  ): number | null {
+    // The chain was read before this: an answer that landed meanwhile (signed, shrunk, rejected) is not overwritten.
+    this.#stillPending(record);
+    if (vault.nonce.toString() !== move.nonce || !sameRange(vault.range, move.from)) {
+      record.status = "superseded";
+      record.detail = "the vault moved after the request, so this approval no longer holds";
+      throw new Refusal("other", record.detail);
+    }
+    if (!move.overLimit) {
+      throw new Refusal(
+        "other",
+        `this move is within Tier ${record.fromTier}; it came to you for another reason (${record.reasons[0] ?? "the council's checks"}), so it can only be signed or rejected`,
+      );
+    }
+    const p = poolPrice(vault.pool.sqrtPriceX96, tokens);
+    const inReference = tokens.quote === "token1" ? p : 1 / p;
+    let quote: ReturnType<ReferenceReader["read"]> = null;
+    try {
+      quote = this.#reference?.read(vault.chain, vault.pool.id) ?? null;
+    } catch {
+      quote = null;
+    }
+    const refused = referenceRefusal(vault.chain, quote, inReference, this.#now(), this.#referenceLimits);
+    if (refused) throw new Refusal("other", refused);
+    return referenceNotAfter(quote, this.#referenceLimits);
+  }
+
+  async #fitPlan(client: PublicClient, vault: VaultSnapshot, m: MoveRequest, judged: LimitJudgement): Promise<FitPlan> {
+    return {
+      to: { tickLower: m.tickLower, tickUpper: m.tickUpper },
+      swap: {
+        zeroForOne: m.swap.zeroForOne,
+        amountIn: m.swap.amountIn.toString(),
+        minAmountOut: m.swap.minAmountOut.toString(),
+      },
+      view: moveView(vault, await this.#poolTokens(client, vault), m, judged),
+      blockNumber: vault.blockNumber.toString(),
+    };
+  }
+
+  /** The pool's two tokens, their symbols and decimals (a native currency is the chain's own, 18 decimals). */
+  #poolTokens(client: PublicClient, vault: VaultSnapshot): Promise<PoolTokens> {
+    const key = `${vault.chain}:${vault.pool.id}`;
+    let known = this.#tokens.get(key);
+    if (!known) {
+      const token = async (address: Hex): Promise<PoolToken> => {
+        if (isAddressEqual(address, ZERO_ADDRESS)) {
+          return { address, symbol: CHAINS[vault.chain].nativeSymbol, decimals: 18 };
+        }
+        const [symbol, decimals] = await Promise.all([
+          client.readContract({ address, abi: TOKEN_ABI, functionName: "symbol" }),
+          client.readContract({ address, abi: TOKEN_ABI, functionName: "decimals" }),
+        ]);
+        return { address, symbol, decimals: Number(decimals) };
+      };
+      known = Promise.all([token(vault.pool.token0), token(vault.pool.token1)]).then(([token0, token1]) => ({
+        token0,
+        token1,
+        quote: quoteOf(token0.symbol, token1.symbol),
+      }));
+      // A failed read is not kept: the next request reads again.
+      known.catch(() => this.#tokens.delete(key));
+      this.#tokens.set(key, known);
+    }
+    return known;
   }
 
   // ------------------------------------------------------------------------------------------------ ERC-8004 identity
@@ -970,7 +1245,8 @@ export class Executor {
 
   /**
    * Signs and sends one transaction from an agent wallet, one at a time per wallet and chain (nonces). `beforeSend`
-   * runs right before the transaction leaves and may still refuse it. A failed send counts as not sent only when the
+   * runs before signing and again after it, right before the transaction leaves, so nothing sits between its last
+   * check and the broadcast; it may still refuse the transaction (it must only check, as it runs twice). A failed send counts as not sent only when the
    * node answered with an error and the transaction's hash (known before sending) is still unknown after a few lookups;
    * a lost answer (timeout, dropped connection, a gateway error) or a lookup that cannot answer counts as sent, because
    * a second move is worse than a wrong "sent".
@@ -1009,6 +1285,8 @@ export class Executor {
       beforeSend?.();
       // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what signTransaction takes.
       const serialized = await wallet.signTransaction(prepared as any);
+      // Signing is local but still takes time: a deadline may pass during it, so check once more (as the replayer does).
+      beforeSend?.();
       const hash = keccak256(serialized);
       try {
         await client.sendRawTransaction({ serializedTransaction: serialized });
