@@ -21,16 +21,16 @@ is trusted with more, and you can set that back at any time.
 
 ## 0:20 — Create a vault and choose the range (≈30 s)
 
-*On screen:* New vault: pick the ETH/USDC pool on Unichain Sepolia, pick the **Normal** preset. The chat shows the
-range card over the 7-day price histogram. Type "a bit narrower". Deposit test tokens with MetaMask.
+*On screen:* New vault: pick the ETH/USDC pool on Unichain Sepolia. The chat shows the range card over the 7-day
+price histogram; type "a bit narrower". Enter the deposit, pick the **Medium moves** preset, and sign with MetaMask.
 
 **Caption:** Testnet pools have no outside traders. Prices are replayed from Unichain mainnet history (Unichain) and
 follow live Pyth HBAR/USD (Hedera). All fees come from replayed trades.
 
 **Narration:**
-I pick a pool and a temperament. Normal lets the agents reach Tier 2, a quarter of the vault on their own. The range is
-chosen in chat: the card shows how often each width would have stayed in range last week, and I can just say "a bit
-narrower". I deposit, and the vault starts at Tier 0, so every move needs my signature.
+I pick a pool, and choose the range in chat: the card shows how often each width would have stayed in range last
+week, and I can just say "a bit narrower". I deposit and pick a preset. Medium moves lets the agents reach Tier 2, a
+quarter of the vault on their own. The vault starts at Tier 0, so every move needs my signature.
 
 ## 0:50 — The agents act alone (≈35 s)
 
@@ -60,7 +60,7 @@ acts on a pool that follows live Pyth prices.
 
 ## 2:05 — Scorecard and Tier up (≈30 s)
 
-*On screen:* The ledger: Tier step chart, rows marked "Agents alone" / "You signed" / "Scorer", filters, each row's
+*On screen:* The ledger: Tier step chart, the filters All / Alone / Signature / Tier change, each row's
 score against holding, HashScan links. The Tier rises 1 → 2 with its reason.
 
 **Narration:**
@@ -90,7 +90,7 @@ Familiar: agents earn autonomy by results, and the chain enforces the limits.
 
 Narration: about 380 words, 2:30 at 150 words per minute; with pauses for the on-screen actions, about 3:00. Count
 again after edits:
-`awk '/^\*\*Narration:\*\*/{f=1;next} /^(##|\*On screen|\*\*Caption)/{f=0} f' docs/submission/video-script.md | wc -w`
+`awk '/^\*\*Narration:\*\*/{f=1;next} /^(##|---|\*On screen|\*\*Caption)/{f=0} f' docs/submission/video-script.md | wc -w`
 
 ## Before recording
 

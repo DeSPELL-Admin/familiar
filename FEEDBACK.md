@@ -62,9 +62,9 @@ server. We did not use the v4 SDK: the server reads pools through `extsload` and
 7. **License check for a testnet deploy.** `PoolManager.sol` is BUSL-1.1. Deploying it ourselves on a testnet for a
    hackathon is non-production use, but we spent time confirming that. A sentence in the README of v4-core on
    "deploying v4 on a chain Uniswap does not support (testnets, hackathons)" would save that.
-8. **Contract size.** A vault that holds a v4 position, does the swap and checks limits is about 22.5 KB, close to the
-   24 KB limit, so a factory embedding its creation code could not fit. We moved vault creation into a linked external
-   library. (That then tripped a Foundry
+8. **Contract size.** A vault that holds a v4 position, does the swap and checks limits is about 19 KB of runtime code
+   (21.6 KB of creation code), so a factory embedding that creation code next to its own logic would pass the 24 KB
+   limit. We moved vault creation into a linked external library (22.5 KB on its own). (That then tripped a Foundry
    behavior: `forge script` deploys linked libraries before `run()` from its default sender, so first broadcasts on a
    fresh chain failed until we required `--sender`.)
 9. **Uncollected fees are invisible to a simple value read.** To compare a move with "had we held", the held side

@@ -47,8 +47,9 @@ is enforced by the chain, and every reason is public.
 
 ## How it works
 
-1. **Create a vault.** Pick a pool and a preset (Watch, Careful, Normal, Active), then a range width on a card in the
-   chat (default ±5%). Deposit test tokens with MetaMask; the same address works on both chains. A per-user agent
+1. **Create a vault.** In the chat, pick a pool, then a range width on a card (default ±5%), deposit test tokens, and
+   pick a preset: the highest Tier the record can reach ("Ask me every time", "Small moves", "Medium moves" (default),
+   "Big moves"). One MetaMask account signs; the same address works on both chains. A per-user agent
    wallet is created and becomes the vault's agent. The vault starts at **Tier 0**: every move needs your signature.
 2. **The agents wake** only when a numeric check says so: price near the range edge, out of range, volume or
    volatility at 2× normal, a routine interval, or your chat message. Nothing calls the LLM in between.
@@ -191,7 +192,8 @@ Code: [`server/src/agents/math.ts`](server/src/agents/math.ts) (the formula), [`
 `preview_move`, `simulate_move`). Only Kit acts (`execute_move`, `request_signature`, `log_decision`, `lower_tier`,
 `reply`). The model's sentences cite numbers as `{F3}` placeholders filled from tool results; a sentence with a raw
 number is rejected, retried once, then replaced by a sentence written in code. Kit's output schema only offers the
-candidates that cleared the threshold, plus hold.
+allowed candidates within one threshold of the best score; it adds hold when nothing cleared the threshold, or when Nyx
+objects and the best gain is at most twice the threshold.
 
 **Models.** Lumen and Nyx run on Claude Haiku, Kit on Claude Opus (Anthropic API,
 [`model.ts`](server/src/agents/model.ts)). If the model is unavailable, the formula decides.
@@ -285,8 +287,8 @@ user's vault. A product would keep these in a KMS or MPC signer.
   direction is depositing into existing pools with the vault enforcing limits ([next steps](#next-steps)).
 - **One scorer key** writes Tier values and ERC-8004 results on both chains.
 - **Who is asking is not checked** on the chat and signature routes: anyone who can reach the server can chat for a
-  watched vault (lower its Tier, open a meeting that can make a move within the vault's own limits) or act on a
-  signature request whose id they know. Signing an over-limit move still needs the owner's key.
+  watched vault (lower its Tier, open a meeting that can make a move within the vault's own limits) or list a
+  vault's pending signature requests (`GET /signatures?chain&vault`) and act on them. Signing an over-limit move still needs the owner's key.
 - **Memory only.** The scorer's progress, chat turns, signature requests and execution records live in memory; a restart
   counts from zero (the vault keeps its Tier, nonce and cooldown on-chain).
 - **In-limit moves have no human signature,** by design. Testnets and test funds only.

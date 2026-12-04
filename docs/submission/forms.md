@@ -11,7 +11,7 @@ The field list below follows ETHGlobal's usual submission form; check it against
 Familiar
 
 **Short description** (under 100 characters)
-AI agents that manage a Uniswap v4 LP vault and earn autonomy by results, with limits enforced on-chain.
+AI agents manage a Uniswap v4 LP vault and earn autonomy by results; a hook enforces the limits.
 
 **Description**
 Providing liquidity on Uniswap v3/v4 pays only while the price stays in your range, so someone has to watch it all day
