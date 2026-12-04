@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readChatAnswer, readChatTurn, sendChat } from "./council-chat.ts";
+import { chatBody, readChatAnswer, readChatTurn, sendChat } from "./council-chat.ts";
 
 const ID = "chat_0b5e5a0e-4a8c-4b7e-9d0c-1f2e3d4c5b6a";
 const turn = (more: Record<string, unknown>) => ({
@@ -101,4 +101,24 @@ test("sendChat is off when the server cannot be reached, and gives up on a turn 
     { fetchImpl: lost, sleep: async () => {} },
   );
   assert.equal(out.kind === "said" && /lost track/.test(out.text), true);
+});
+
+test("chatBody passes on only the checked fields", () => {
+  const vault = "0x000000000000000000000000000000000000fA01";
+  assert.deepEqual(chatBody({ chain: "unichain-sepolia", vault, text: "  why?  ", extra: 1 }), {
+    chain: "unichain-sepolia",
+    vault,
+    text: "why?",
+  });
+  assert.deepEqual(chatBody({ chain: "hedera-testnet", vault, lowerTo: 0 }), {
+    chain: "hedera-testnet",
+    vault,
+    lowerTo: 0,
+  });
+  assert.equal(chatBody({ chain: "mainnet", vault, text: "hi" }), null);
+  assert.equal(chatBody({ chain: "unichain-sepolia", vault: "0x1", text: "hi" }), null);
+  assert.equal(chatBody({ chain: "unichain-sepolia", vault, text: "hi", lowerTo: 1 }), null);
+  assert.equal(chatBody({ chain: "unichain-sepolia", vault, lowerTo: 4 }), null);
+  assert.equal(chatBody({ chain: "unichain-sepolia", vault, text: "x".repeat(501) }), null);
+  assert.equal(chatBody({ chain: "unichain-sepolia", vault, text: "   " }), null);
 });

@@ -4,7 +4,7 @@
  * while a meeting runs, by asking again with the turn's id. When the server has no council for this vault (off, the
  * vault not watched, the server down) the screen answers itself as before.
  */
-import type { ChainKey, Tier } from "@familiar/shared";
+import { CHAIN_KEYS, type ChainKey, type Tier } from "@familiar/shared";
 
 export type ChatInput = { chain: ChainKey; vault: string } & ({ text: string } | { lowerTo: Tier });
 
@@ -38,6 +38,22 @@ const STATUSES = new Set(["running", "done", "failed"]);
 
 function readMove(x: unknown): { from: Tier; to: Tier } | null {
   return isObj(x) && isTier(x.from) && isTier(x.to) ? { from: x.from, to: x.to } : null;
+}
+
+/**
+ * The chat body the web app passes on, rebuilt from checked fields only: a chain the app knows, a vault address, and
+ * either a line of 1 to 500 characters or a tier to lower to. Null for anything else.
+ */
+export function chatBody(raw: unknown): ChatInput | null {
+  if (!isObj(raw)) return null;
+  const { chain, vault, text, lowerTo } = raw;
+  if (typeof chain !== "string" || !(CHAIN_KEYS as readonly string[]).includes(chain)) return null;
+  if (typeof vault !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(vault)) return null;
+  const where = { chain: chain as ChainKey, vault };
+  if ((text === undefined) === (lowerTo === undefined)) return null;
+  if (lowerTo !== undefined) return isTier(lowerTo) ? { ...where, lowerTo } : null;
+  const line = typeof text === "string" ? text.trim() : "";
+  return line.length >= 1 && line.length <= MAX_CHAT_TEXT ? { ...where, text: line } : null;
 }
 
 /** A server turn, or null when the body is not one. */
