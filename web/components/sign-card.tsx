@@ -4,6 +4,7 @@ import { CHAINS, type ChainKey } from "@familiar/shared";
 import { type ReactNode, useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { createCardMemory } from "../lib/card-memory.ts";
 import { fmt, usd } from "../lib/format.ts";
+import { ownerSessionHeader } from "../lib/owner-session.ts";
 import { ownerOn, signTypedData, WalletStep } from "../lib/owner-wallet.ts";
 import {
   type CardState,
@@ -300,16 +301,25 @@ export function MoveSignCard({
       if (!answer.ok) throw new Error(answer.error);
       onUpdate(answer.value);
     });
+  // Rejecting and Shrink to fit answer for the owner without their signature, so the server takes the owner's session
+  // for the vault (DES-861): the one kept since the vault's creation or an earlier answer, or one signed now.
+  const session = async () => {
+    const header = await ownerSessionHeader(wallet, request.chain, request.vault, request.owner, () =>
+      setNote({ text: "Sign in to this vault in MetaMask: once, good for 24 hours.", dim: true }),
+    );
+    setNote(null);
+    return header;
+  };
   const shrink = () =>
     run("fit", async () => {
-      const answer = await previewFit(request.id);
+      const answer = await previewFit(request.id, await session());
       if (!answer.ok) throw new Error(answer.error);
       if (answer.value.fit) setFit(answer.value.fit);
       else setNote({ text: `Nothing smaller fits: ${answer.value.reason ?? "no move within the tier"}.` });
     });
   const doIt = (to: FitPlan["to"]) =>
     run("do", async () => {
-      const answer = await sendFit(request.id, to);
+      const answer = await sendFit(request.id, to, await session());
       if (!answer.ok) {
         // The vault moved or the wait started since the preview: the owner looks at a fresh one.
         setFit(null);
@@ -319,7 +329,7 @@ export function MoveSignCard({
     });
   const reject = () =>
     run("reject", async () => {
-      const answer = await rejectRequest(request.id);
+      const answer = await rejectRequest(request.id, await session());
       if (!answer.ok) throw new Error(answer.error);
       onUpdate(answer.value);
     });

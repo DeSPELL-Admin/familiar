@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { OWNER_SESSION_HEADER } from "@familiar/shared";
 import {
   cardState,
   countdownText,
   type MoveView,
+  previewFit,
   readSignatureRequest,
+  rejectRequest,
   requestForMeeting,
   type SignatureRequest,
   secondsLeft,
+  sendFit,
+  submitSignature,
   unplaced,
   whySign,
 } from "./signatures.ts";
@@ -151,4 +156,33 @@ test("a meeting's request sits in it; one without a logged meeting stands alone"
     unplaced(all, new Set(["m1"])).map((r) => r.id),
     ["sig_b", "sig_c"],
   );
+});
+
+test("rejecting and Shrink to fit carry the owner's session; the signature, which is its own check, does not", async () => {
+  const sent: { url: string; method: string; headers: Headers }[] = [];
+  const fetched = mock.method(globalThis, "fetch", async (url: string, init: RequestInit = {}) => {
+    sent.push({ url, method: init.method ?? "GET", headers: new Headers(init.headers) });
+    return Response.json({ error: "stub" }, { status: 409 });
+  });
+  try {
+    const SESSION = "eyJvd25lciI6IjB4MTIzIn0";
+    await previewFit("sig_1", SESSION);
+    await sendFit("sig_1", { tickLower: -60, tickUpper: 60 }, SESSION);
+    await rejectRequest("sig_1", SESSION);
+    await submitSignature("sig_1", `0x${"ab".repeat(65)}`);
+    assert.deepEqual(
+      sent.map((s) => [s.method, s.url, s.headers.get(OWNER_SESSION_HEADER)]),
+      [
+        ["GET", "/api/signatures/sig_1/fit", SESSION],
+        ["POST", "/api/signatures/sig_1/fit", SESSION],
+        ["POST", "/api/signatures/sig_1/reject", SESSION],
+        ["POST", "/api/signatures/sig_1", null],
+      ],
+    );
+    // A POST is JSON (the web's route stops anything else with 415); the preview sends no body and no type.
+    assert.equal(sent[0]?.headers.get("content-type"), null);
+    for (const s of sent.slice(1)) assert.equal(s.headers.get("content-type"), "application/json");
+  } finally {
+    fetched.mock.restore();
+  }
 });

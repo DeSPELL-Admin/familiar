@@ -1,4 +1,12 @@
-import { CHAIN_KEYS, type ChainKey, type Hex, isTier, type TickRange, type Tier } from "@familiar/shared";
+import {
+  CHAIN_KEYS,
+  type ChainKey,
+  type Hex,
+  isTier,
+  OWNER_SESSION_HEADER,
+  type TickRange,
+  type Tier,
+} from "@familiar/shared";
 
 /**
  * The executor's signature requests (DES-829) as the card reads them. The server is the source
@@ -161,14 +169,18 @@ export function readSignatureRequest(x: unknown): SignatureRequest | null {
 
 export type Answer<T> = { ok: true; value: T } | { ok: false; status: number; error: string };
 
-async function call<T>(url: string, read: (body: unknown) => T | null, body?: unknown): Promise<Answer<T>> {
+async function call<T>(
+  url: string,
+  read: (body: unknown) => T | null,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<Answer<T>> {
   let res: Response;
   try {
     res = await fetch(url, {
       cache: "no-store",
-      ...(body !== undefined
-        ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
-        : {}),
+      headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...headers },
+      ...(body !== undefined ? { method: "POST", body: JSON.stringify(body) } : {}),
     });
   } catch {
     return { ok: false, status: 0, error: "the page could not reach the server" };
@@ -202,13 +214,28 @@ export function listSignatureRequests(chain: ChainKey, vault: string): Promise<A
 }
 
 export const submitSignature = (id: string, signature: Hex) => call(api(id), readSignatureRequest, { signature });
-export const rejectRequest = (id: string) => call(api(id, "reject"), readSignatureRequest, {});
-export const sendFit = (id: string, to: TickRange) => call(api(id, "fit"), readSignatureRequest, { to });
-export function previewFit(id: string): Promise<Answer<{ fit: FitPlan | null; reason: string | null }>> {
-  return call(api(id, "fit"), (b) =>
-    isObject(b) && (b.fit === null || isFitPlan(b.fit)) && (b.reason === null || isStr(b.reason))
-      ? { fit: b.fit as FitPlan | null, reason: b.reason as string | null }
-      : null,
+
+/**
+ * Rejecting and Shrink to fit answer for the owner without their signature, so they carry the owner's session for the
+ * request's vault (`session`, the header value from `ownerSessionHeader`; DES-861). Without it the server answers 401.
+ */
+const asOwner = (session: string) => ({ [OWNER_SESSION_HEADER]: session });
+export const rejectRequest = (id: string, session: string) =>
+  call(api(id, "reject"), readSignatureRequest, {}, asOwner(session));
+export const sendFit = (id: string, to: TickRange, session: string) =>
+  call(api(id, "fit"), readSignatureRequest, { to }, asOwner(session));
+export function previewFit(
+  id: string,
+  session: string,
+): Promise<Answer<{ fit: FitPlan | null; reason: string | null }>> {
+  return call(
+    api(id, "fit"),
+    (b) =>
+      isObject(b) && (b.fit === null || isFitPlan(b.fit)) && (b.reason === null || isStr(b.reason))
+        ? { fit: b.fit as FitPlan | null, reason: b.reason as string | null }
+        : null,
+    undefined,
+    asOwner(session),
   );
 }
 
