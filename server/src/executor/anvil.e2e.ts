@@ -57,7 +57,16 @@ import { PoolDriver } from "../replayer/driver.ts";
 import { ViemScorerChain } from "../scorer/chain.ts";
 import { prepareVaultForAgent } from "./demo-owner.ts";
 import { AGENT_WINDOW, buildMoveRequest, encodeRebalance, judgeMove, SIGNATURE_WINDOW } from "./encode.ts";
-import { type AgentStatus, Executor, type FitPlan, GAS_HEADROOM, type SignatureRequestRecord } from "./executor.ts";
+import {
+  type AgentStatus,
+  type ExecutionRecord,
+  Executor,
+  type FitPlan,
+  GAS_HEADROOM,
+  type OwnerMovePlan,
+  type OwnerMoveResult,
+  type SignatureRequestRecord,
+} from "./executor.ts";
 import { type AgentIdentity, IDENTITY_ABI } from "./identity.ts";
 import { type PoolTokens, quoteOf, swapInto } from "./plan.ts";
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
@@ -584,9 +593,10 @@ async function poolTokens(v: VaultSnapshot): Promise<PoolTokens> {
  * The owner re-centres the vault on the pool price with a full rebalancing swap (an owner move, no limits), so its
  * holdings match its range again, as after any council move. Earlier tests moved it with test-sized swaps.
  */
-async function recentre(): Promise<void> {
+/** The owner moves the range back around the pool price (at `keepWidth` ticks wide, else its own width). */
+async function recentre(keepWidth?: number): Promise<void> {
   const v = await read();
-  const width = v.range.tickUpper - v.range.tickLower;
+  const width = keepWidth ?? v.range.tickUpper - v.range.tickLower;
   const spacing = v.pool.tickSpacing;
   const lower = Math.round((v.pool.tick - width / 2) / spacing) * spacing;
   const to = { tickLower: lower, tickUpper: lower + width };
@@ -926,6 +936,111 @@ test("a shrunk move gets the agent's reference checks: with the pool pushed off 
       200,
     );
   } finally {
+    await ownerSends("setTier", [1]);
+  }
+});
+
+test("the owner's own range: within the tier the agent sends it at once; a new width comes to the owner to sign", async () => {
+  await ownerSends("setTier", [2]);
+  const firstWidth = (await read()).range.tickUpper - (await read()).range.tickLower;
+  try {
+    await recentre();
+    await passCooldown();
+    await referenceAtPool();
+    const v = await read();
+    const spacing = v.pool.tickSpacing;
+    const width = v.range.tickUpper - v.range.tickLower;
+    const plan = async (to?: { tickLower: number; tickUpper: number }) => {
+      const ticks = to ? `&tickLower=${to.tickLower}&tickUpper=${to.tickUpper}` : "";
+      const res = await fetch(`${api}/moves/plan?chain=${CHAIN}&vault=${vault}${ticks}`, { headers: await asOwner() });
+      assert.equal(res.status, 200, await res.clone().text());
+      return (await res.json()) as OwnerMovePlan;
+    };
+    const move = async (to: { tickLower: number; tickUpper: number }, headers: Record<string, string>) =>
+      fetch(`${api}/moves`, { method: "POST", headers, body: JSON.stringify({ chain: CHAIN, vault, to }) });
+
+    // The card starts from the range the vault has now.
+    const now = await plan();
+    assert.deepEqual(now.to, v.range);
+    assert.equal(now.same, true);
+    assert.equal(now.alone, false);
+    assert.equal((await move(v.range, await asOwner())).status, 409, "nothing to move");
+
+    // One tick spacing up, same width: within Tier 2, so the agent sends it alone, at once.
+    const up = { tickLower: v.range.tickLower + spacing, tickUpper: v.range.tickUpper + spacing };
+    const within = await plan(up);
+    assert.equal(within.alone, true, within.reason ?? "");
+    assert.equal(within.violation, "0x");
+    assert.equal(within.view.violation, null);
+    assert.equal(within.fit, null);
+    const unsent = await agentNonce();
+    assert.equal((await move(up, {})).status, 401, "not without the owner's session");
+    const someone = privateKeyToAccount(generatePrivateKey());
+    assert.equal((await move(up, { [OWNER_SESSION_HEADER]: await sessionFor(vault, someone) })).status, 403);
+    assert.equal(await agentNonce(), unsent, "nothing sent without the owner's session");
+    const sentRes = await move(up, await asOwner());
+    assert.equal(sentRes.status, 200);
+    const sent = (await sentRes.json()) as OwnerMoveResult;
+    assert.equal(sent.via, "alone");
+    const execution = (sent as { execution: ExecutionRecord }).execution;
+    assert.equal(execution.status, "sent");
+    assert.match(execution.meetingId, /^owner_/);
+    const receipt = await client.waitForTransactionReceipt({ hash: execution.txHash as Hex });
+    assert.equal(receipt.status, "success");
+    assert.equal(receipt.from.toLowerCase(), agent.toLowerCase());
+    const [alone] = parseEventLogs({ abi: VAULT_ABI, logs: receipt.logs, eventName: "Rebalanced" });
+    assert.equal(alone?.args.mover, 0, "mover = Agent: within the tier, no signature");
+    assert.deepEqual((await read()).range, up);
+    await until("the owner's move is confirmed", () =>
+      executor
+        .executions({ chain: CHAIN, vault })
+        .some((e) => e.meetingId === execution.meetingId && e.status === "confirmed"),
+    );
+
+    // A wider range keeps the centre: the agents never change the width, so it comes to the owner to sign. Nothing
+    // smaller fits (the centre does not move).
+    await passCooldown();
+    await referenceAtPool();
+    const wider = { tickLower: up.tickLower - spacing, tickUpper: up.tickUpper + spacing };
+    const over = await plan(wider);
+    assert.equal(over.alone, false);
+    assert.equal(over.view.violation?.error, "WidthChanged");
+    assert.match(over.reason ?? "", new RegExp(`must stay ${width}; the agents keep the owner's width`));
+    assert.equal(over.fit, null);
+    assert.match(over.fitReason ?? "", /does not move the range far enough/);
+    const asked = await move(wider, await asOwner());
+    assert.equal(asked.status, 200);
+    const requested = (await asked.json()) as OwnerMoveResult;
+    assert.equal(requested.via, "signature");
+    const request = (requested as { request: SignatureRequestRecord }).request;
+    assert.equal(request.status, "pending");
+    assert.equal(request.meetingId, null);
+    assert.deepEqual(request.move?.to, wider);
+    assert.equal(request.move?.overLimit, true);
+    assert.equal(request.reasons[0], "You picked this range, and the agents may not move there alone");
+    assert.equal(request.revert?.error, "WidthChanged");
+    assert.equal(await agentNonce(), unsent + 1, "only the move within the tier left the agent wallet");
+    const typed = request.move?.typedData;
+    assert.ok(typed);
+    const signed = await fetch(`${api}/signatures/${request.id}`, {
+      method: "POST",
+      body: JSON.stringify({ signature: await signApproval(typed) }),
+    });
+    assert.equal(signed.status, 200);
+    const answered = (await signed.json()) as SignatureRequestRecord;
+    const signedReceipt = await client.waitForTransactionReceipt({ hash: answered.txHash as Hex });
+    assert.equal(signedReceipt.status, "success");
+    const [approved] = parseEventLogs({ abi: VAULT_ABI, logs: signedReceipt.logs, eventName: "Rebalanced" });
+    assert.equal(approved?.args.mover, 2, "mover = Signature");
+    const after = await read();
+    assert.deepEqual(after.range, wider);
+    assert.equal(after.range.tickUpper - after.range.tickLower, width + 2 * spacing, "the owner's new width");
+    say(
+      `owner's range: ${v.range.tickLower}..${v.range.tickUpper} -> ${up.tickLower}..${up.tickUpper} alone (tx ${execution.txHash}, mover Agent) -> ${wider.tickLower}..${wider.tickUpper} signed (tx ${answered.txHash}, mover Signature; plan said: ${over.reason})`,
+    );
+  } finally {
+    // The tests after this one expect the vault's first width.
+    await recentre(firstWidth);
     await ownerSends("setTier", [1]);
   }
 });

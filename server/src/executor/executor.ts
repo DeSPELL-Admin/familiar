@@ -76,7 +76,16 @@ import {
   type WindowRule,
 } from "./encode.ts";
 import { type AgentIdentity, agentRegistrationUri, IDENTITY_ABI, REGISTERED_EVENT } from "./identity.ts";
-import { fitMove, type MoveView, moveView, type PoolToken, type PoolTokens, poolPrice, quoteOf } from "./plan.ts";
+import {
+  fitMove,
+  type MoveView,
+  moveView,
+  type PoolToken,
+  type PoolTokens,
+  poolPrice,
+  quoteOf,
+  swapInto,
+} from "./plan.ts";
 import {
   REFERENCE_LIMITS,
   type ReferenceLimits,
@@ -169,6 +178,32 @@ export interface FitPlan {
   blockNumber: string;
 }
 
+/** The owner's own range ("Adjust the range"), as read at one block: what the card shows before anything is sent. */
+export interface OwnerMovePlan {
+  from: TickRange;
+  to: TickRange;
+  /** `to` is the vault's range now: nothing to move. */
+  same: boolean;
+  /** The move as the card prints it; `view.violation` is what the vault answers the agent sending it alone. */
+  view: MoveView;
+  /** The vault's answer to the agent alone, encoded ("0x" when it fits). */
+  violation: Hex;
+  /** The agent may send it alone now: within the tier, inside the price window, and past its reference checks. */
+  alone: boolean;
+  /** Why not alone: the vault's limit, the price window or the reference check; null when alone. */
+  reason: string | null;
+  /** "Shrink to fit": the largest move toward it the agent may send alone, when over the tier's limits. */
+  fit: FitPlan | null;
+  /** Why there is no shrunk move, when over the limits. */
+  fitReason: string | null;
+  blockNumber: string;
+}
+
+/** What became of the owner's range: sent by the agent alone, or a signature request for the owner. */
+export type OwnerMoveResult =
+  | { via: "alone"; execution: ExecutionRecord }
+  | { via: "signature"; request: SignatureRequestRecord };
+
 /** What the owner is asked to sign, and what became of it. */
 export interface SignatureRequestRecord {
   id: string;
@@ -256,6 +291,8 @@ export function txUrl(chain: ChainKey, hash: Hex): string {
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
+/** The pool's outermost tick (Uniswap v4 `TickMath.MAX_TICK`). */
+const MAX_TICK = 887272;
 const sameRange = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
 /**
  * Log search when an RPC refuses the whole history (the Hedera relay and Unichain's public RPC both do): one window of
@@ -948,6 +985,15 @@ export class Executor {
         `this move is within Tier ${record.fromTier}; it came to you for another reason (${record.reasons[0] ?? "the council's checks"}), so it can only be signed or rejected`,
       );
     }
+    return this.#referenceGuard(vault, tokens);
+  }
+
+  /**
+   * The agent's reference checks on the pool price, for a move the agent sends as its own outside a meeting (a shrunk
+   * move, the owner's own range). Throws a refusal when they fail; returns when the reference stops counting (a
+   * Chainlink price), or null when it never does (the Unichain replay price).
+   */
+  #referenceGuard(vault: VaultSnapshot, tokens: PoolTokens): number | null {
     const p = poolPrice(vault.pool.sqrtPriceX96, tokens);
     const inReference = tokens.quote === "token1" ? p : 1 / p;
     let quote: ReturnType<ReferenceReader["read"]> = null;
@@ -959,6 +1005,177 @@ export class Executor {
     const refused = referenceRefusal(vault.chain, quote, inReference, this.#now(), this.#referenceLimits);
     if (refused) throw new Refusal("other", refused);
     return referenceNotAfter(quote, this.#referenceLimits);
+  }
+
+  // ------------------------------------------------------------------------------------------ the owner's own range
+
+  /**
+   * What moving the vault to a range the owner picked takes ("Adjust the range"), read at one block: the rebalancing
+   * swap, the vault's answer to the agent sending it alone, and when the agent may not, the largest move toward it that
+   * it may ("Shrink to fit"). `to` null plans the range the vault has now (the card's starting point). Nothing is sent.
+   */
+  async ownerMovePlan(chain: ChainKey, vault: Hex, to: TickRange | null): Promise<OwnerMovePlan> {
+    const client = this.client(chain);
+    const snapshot = await readVault(client, chain, vault);
+    const { plan } = await this.#ownerPlan(client, snapshot, to ?? snapshot.range);
+    return plan;
+  }
+
+  /**
+   * Moves the vault to the owner's range. Within the tier (and the agent's reference checks) the agent wallet sends it
+   * alone at once, with the same checks as a meeting's move; otherwise it becomes a signature request for the owner,
+   * answered like a meeting's (sign, Shrink to fit, reject). One at a time per vault. The routes take the owner's
+   * session first: the agent's gas is the owner's.
+   */
+  ownerMove(chain: ChainKey, vault: Hex, to: TickRange): Promise<OwnerMoveResult> {
+    return this.#serial(`owner-move:${chain}:${vault.toLowerCase()}`, async () => {
+      const client = this.client(chain);
+      const snapshot = await readVault(client, chain, vault);
+      const agent = await this.#agentFor(snapshot);
+      const { plan, request, freshUntil } = await this.#ownerPlan(client, snapshot, to);
+      if (plan.same) throw new Refusal("other", "that is the vault's range now; nothing to move");
+      if (!plan.alone) {
+        const { requestId } = await this.#requestSignature(
+          {
+            kind: "move",
+            meetingId: null,
+            chain,
+            vault,
+            to,
+            toTier: null,
+            swap: {
+              zeroForOne: request.swap.zeroForOne,
+              amountIn: request.swap.amountIn.toString(),
+              amountUsd: plan.view.swap,
+            },
+            // The card shows the vault's answer (`revert`) under it; the price window or the reference say why here.
+            reasons: [
+              plan.violation !== "0x"
+                ? "You picked this range, and the agents may not move there alone"
+                : `You picked this range, and the agents may not move there alone now: ${plan.reason ?? "it needs your signature"}`,
+            ],
+            revert: plan.violation !== "0x" ? decodeRevert(plan.violation) : null,
+          },
+          null,
+        );
+        const record = this.#signatures.get(requestId);
+        if (!record) throw new Error(`signature request ${requestId} was not kept`);
+        return { via: "signature", request: record };
+      }
+      const record: ExecutionRecord = {
+        meetingId: `owner_${randomUUID()}`,
+        chain,
+        vault,
+        agent: agent.address,
+        to,
+        swap: {
+          zeroForOne: request.swap.zeroForOne,
+          amountIn: request.swap.amountIn.toString(),
+          minAmountOut: request.swap.minAmountOut.toString(),
+        },
+        status: "checking",
+        refusal: null,
+        detail: null,
+        check: null,
+        txHash: null,
+        explorerUrl: null,
+        receivedAt: iso(this.#now()),
+        sentAt: null,
+        settledAt: null,
+      };
+      await this.#checkAlone(client, snapshot, request, (check) => {
+        record.check = check;
+      });
+      // The checks and the send queue take time: the reference is checked again right before the move leaves.
+      const hash = await this.#sendMove(snapshot, encodeRebalance(request), () => {
+        if (freshUntil !== null && !(this.#now() <= freshUntil)) {
+          throw new Refusal("expired", `the reference price expired at ${iso(freshUntil)}, before the move was sent`);
+        }
+      });
+      record.status = "sent";
+      record.txHash = hash;
+      record.explorerUrl = txUrl(chain, hash);
+      record.sentAt = iso(this.#now());
+      this.#executions.set(`${chain}:${record.meetingId}`, {
+        record,
+        done: Promise.resolve({ status: "accepted", txHash: hash }),
+      });
+      this.#log(`sent the owner's range ${record.meetingId} for ${chain}:${vault}: ${record.explorerUrl}`);
+      void this.#settle(chain, hash, record, snapshot, () => {
+        record.status = "refused";
+        record.refusal = "other";
+        record.detail = "the transaction never reached the chain, so nothing was sent";
+        record.settledAt = iso(this.#now());
+      });
+      return { via: "alone", execution: record };
+    });
+  }
+
+  async #ownerPlan(
+    client: PublicClient,
+    vault: VaultSnapshot,
+    to: TickRange,
+  ): Promise<{ plan: OwnerMovePlan; request: MoveRequest; freshUntil: number | null }> {
+    if (!vault.hasRange) throw new Refusal("other", "the vault has no position yet, so there is no range to move");
+    const spacing = vault.pool.tickSpacing;
+    if (
+      !Number.isInteger(to.tickLower) ||
+      !Number.isInteger(to.tickUpper) ||
+      to.tickLower >= to.tickUpper ||
+      to.tickLower % spacing !== 0 ||
+      to.tickUpper % spacing !== 0 ||
+      to.tickLower < -MAX_TICK ||
+      to.tickUpper > MAX_TICK
+    ) {
+      throw new Refusal(
+        "other",
+        `the range ${to.tickLower}..${to.tickUpper} is not one the pool takes: lower < upper, both multiples of ${spacing}`,
+      );
+    }
+    const tokens = await this.#poolTokens(client, vault);
+    const request = buildMoveRequest(vault, to, swapInto(vault, tokens, to), this.#agentWindow);
+    const judged = judgeMove(vault, request);
+    const view = moveView(vault, tokens, request, judged);
+    const same = sameRange(to, vault.range);
+    let reason: string | null = null;
+    let freshUntil: number | null = null;
+    if (same) reason = "that is the vault's range now";
+    else if (judged.violation !== "0x") reason = decodeRevert(judged.violation).reason;
+    else if (!judged.inWindow) reason = "the pool price is outside the move's price window";
+    else {
+      try {
+        freshUntil = this.#referenceGuard(vault, tokens);
+      } catch (error) {
+        reason = errorText(error);
+      }
+    }
+    // A shrunk move goes out as the agent's own: only over the tier's limits, and only with the reference checks passed.
+    let fit: FitPlan | null = null;
+    let fitReason: string | null = null;
+    if (!same && judged.violation !== "0x") {
+      const found = fitMove(vault, tokens, to, this.#agentWindow);
+      if (found.fit) {
+        try {
+          this.#referenceGuard(vault, tokens);
+          fit = await this.#fitPlan(client, vault, found.fit.request, found.fit.judged);
+        } catch (error) {
+          fitReason = errorText(error);
+        }
+      } else fitReason = found.reason;
+    }
+    const plan: OwnerMovePlan = {
+      from: vault.range,
+      to,
+      same,
+      view,
+      violation: judged.violation,
+      alone: reason === null,
+      reason,
+      fit,
+      fitReason,
+      blockNumber: vault.blockNumber.toString(),
+    };
+    return { plan, request, freshUntil };
   }
 
   async #fitPlan(client: PublicClient, vault: VaultSnapshot, m: MoveRequest, judged: LimitJudgement): Promise<FitPlan> {
