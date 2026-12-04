@@ -117,7 +117,10 @@ export interface ExecutorOptions {
    * the agent's own, so it gets the agent's reference checks first; without a reference no shrunk move is shown or sent.
    */
   reference?: ReferenceReader;
-  /** The limits of those checks (default the council's: 2% from the reference, Pyth at most 60 s old). */
+  /**
+   * The limits of those checks (default the council's: 2% from the reference, and the shared rule's age limit for the
+   * source, Chainlink 90 000 s; the Unichain replay price never ages).
+   */
   referenceLimits?: ReferenceLimits;
   /** Pause before waiting again after an RPC error in that wait (default 5 s). */
   receiptRetryMs?: number;
@@ -842,8 +845,8 @@ export class Executor {
       const m = found.fit.request;
       await this.#checkAlone(client, vault, m, () => {});
       const plan = await this.#fitPlan(client, vault, m, found.fit.judged);
-      // The checks, the gas estimate and the send queue take time: the request's deadline and a Pyth reference's age
-      // are checked again right before the move leaves, as for a meeting's move.
+      // The checks, the gas estimate and the send queue take time: the request's deadline and when the reference stops
+      // counting (Chainlink) are checked again right before the move leaves, as for a meeting's move.
       const hash = await this.#sendMove(vault, encodeRebalance(m), () => {
         this.#stillPending(record);
         if (freshUntil !== null && !(this.#now() <= freshUntil)) {
@@ -892,7 +895,7 @@ export class Executor {
    * vault's nonce and range are as when it was made; otherwise it is superseded), it came to the owner over the tier's
    * limits (a move within them came for another reason, such as no fresh reference, and is only signed or rejected),
    * and the pool price passes the agent's reference checks, since the agent sends the move as its own. Returns when the
-   * reference stops being fresh (a Pyth price), or null when it does not age.
+   * reference stops counting (a Chainlink price), or null when it never does (the Unichain replay price).
    */
   #fitGuard(
     record: SignatureRequestRecord,
@@ -1150,7 +1153,8 @@ export class Executor {
 
   /**
    * Signs and sends one transaction from an agent wallet, one at a time per wallet and chain (nonces). `beforeSend`
-   * runs right before the transaction leaves and may still refuse it. A failed send counts as not sent only when the
+   * runs before signing and again after it, right before the transaction leaves, so nothing sits between its last
+   * check and the broadcast; it may still refuse the transaction (it must only check, as it runs twice). A failed send counts as not sent only when the
    * node answered with an error and the transaction's hash (known before sending) is still unknown after a few lookups;
    * a lost answer (timeout, dropped connection, a gateway error) or a lookup that cannot answer counts as sent, because
    * a second move is worse than a wrong "sent".
@@ -1189,6 +1193,8 @@ export class Executor {
       beforeSend?.();
       // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what signTransaction takes.
       const serialized = await wallet.signTransaction(prepared as any);
+      // Signing is local but still takes time: a deadline may pass during it, so check once more (as the replayer does).
+      beforeSend?.();
       const hash = keccak256(serialized);
       try {
         await client.sendRawTransaction({ serializedTransaction: serialized });

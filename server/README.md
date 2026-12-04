@@ -329,10 +329,15 @@ The routes send no CORS headers yet; the web calls them through its own server o
 Shrink to fit stands only where the agent could move alone, so both fit routes refuse (409, nothing sent) when: the
 vault moved since the request (its nonce or range; the request becomes `superseded`); the requested move was within
 the tier and came to the owner for another reason, such as no fresh reference (it can only be signed or rejected); or
-the pool fails the council's reference checks now (no reference from the chain's source, a Pyth price over 60 s old,
-or the pool more than 2% from the reference: possible manipulation). A request answered meanwhile (signed, shrunk,
-rejected) or past its deadline is left as it is and refused. Right before the shrunk move leaves, its request's
-deadline and a Pyth reference's age are checked again. A chain or RPC failure is a 502.
+the pool fails the council's reference checks now (no reference from the chain's source, one that no longer counts by
+the shared rule, such as a Chainlink price over 90 000 s old, or the pool more than 2% from the reference: possible
+manipulation). A request answered meanwhile (signed, shrunk, rejected) or past its deadline is left as it is and
+refused. Right before the shrunk move leaves, its request's deadline and when its reference stops counting are checked
+again. A chain or RPC failure is a 502.
+
+Every transaction from an agent wallet (a meeting's move, a signed move, a shrunk move) is checked against its
+deadline before it is signed and again after, right before it leaves, so a deadline that passes while it is signed
+still stops it.
 
 Known limitations (testnet, DES-829): the routes do not check who is asking. `GET /signatures?chain&vault` lists a
 vault's requests, ids included, to anyone; with an id, anyone can reject a request or take its shrunk move. Neither

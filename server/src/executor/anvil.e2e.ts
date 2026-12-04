@@ -79,7 +79,8 @@ const anvilChain = defineChain({
 
 const ownerKey = generatePrivateKey();
 const owner = privateKeyToAccount(ownerKey);
-const wallets = new AgentWallets(generateMnemonic(english));
+const mnemonic = generateMnemonic(english);
+const wallets = new AgentWallets(mnemonic);
 const agent = wallets.of(owner.address).address;
 const lines: string[] = [];
 const say = (line: string) => {
@@ -1066,6 +1067,44 @@ test("the executor sends only for the owner's own agent wallet, and only with ga
   });
   assert.equal(expired.status === "refused" && expired.reason, "expired");
   assert.equal(await agentNonce(), nonce, "nothing was sent");
+});
+
+test("a deadline that passes while the agent wallet signs stops the send: the last check comes after signing", async () => {
+  await passCooldown();
+  // The same agent wallets, whose signing takes long enough for the move's reference to expire meanwhile.
+  let clock = Date.now();
+  let duringSign: (() => void) | null = null;
+  class SlowSigning extends AgentWallets {
+    override signer(owner: Hex): LocalAccount {
+      const account = super.signer(owner);
+      const signTransaction = (async (...args: Parameters<LocalAccount["signTransaction"]>) => {
+        duringSign?.();
+        return account.signTransaction(...args);
+      }) as LocalAccount["signTransaction"];
+      return { ...account, signTransaction };
+    }
+  }
+  const ex = new Executor({ wallets: new SlowSigning(mnemonic), chains: link(), now: () => clock, log: () => {} });
+  const v = await read();
+  const intent = moveIntent(v, 20, 300n);
+  const move = await simulator().prepare(intent);
+  const notAfter = new Date(clock + 60_000).toISOString();
+  let signed = 0;
+  duringSign = () => {
+    signed++;
+    clock += 120_000;
+  };
+  const nonce = await agentNonce();
+  const result = await ex.execute(decisionFor(intent), move, { notAfter });
+  assert.equal(signed, 1, "the transaction was signed");
+  assert.equal(result.status === "refused" && result.reason, "expired", JSON.stringify(result));
+  assert.match(
+    result.status === "refused" ? result.detail : "",
+    /the reference price expired at .*, before the move was sent/,
+  );
+  assert.equal(await agentNonce(), nonce, "nothing was sent");
+  assert.deepEqual((await read()).range, v.range);
+  say("expired while signing: the move's reference ran out during signing, and the signed move was not sent");
 });
 
 test("the agent wallet registers itself as the agent's ERC-8004 identity, once", async () => {
