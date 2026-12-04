@@ -43,8 +43,13 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.tierchip:hover {
+button.tierchip:hover {
   border-color: var(--ember);
+}
+/* A watched vault's tier (DES-879) is text, not a control. */
+span.tierchip,
+.tierc span.big {
+  cursor: default;
 }
 .btn.ghost {
   background: transparent;
@@ -341,7 +346,7 @@
   padding: 0 2px;
   cursor: pointer;
 }
-.tierc .big:hover {
+.tierc button.big:hover {
   color: var(--ember);
 }
 .tierc .btn {
