@@ -6,11 +6,15 @@ import type { FeedPrice, LiveFeed } from "./feeds.ts";
 
 export type Log = (message: string) => void;
 
-/** Shared status bookkeeping: logs only when the state or reason changes, so a long pause is one line, not hundreds. */
+/**
+ * Shared status bookkeeping: logs only when the state or the kind of pause changes, so a long pause is one line, not
+ * hundreds, even when its reason carries a number that moves every step (a stale price's age).
+ */
 export abstract class Follower {
   status: ReplayerChainStatus;
   protected readonly log: Log;
   protected readonly now: () => number;
+  private pauseKey: string | undefined;
 
   constructor(chain: ChainKey, log: Log, now: () => number) {
     this.status = { chain, state: "following", updatedAt: new Date(now()).toISOString() };
@@ -18,10 +22,12 @@ export abstract class Follower {
     this.now = now;
   }
 
-  protected pause(reason: string): void {
-    if (this.status.state !== "paused" || this.status.reason !== reason) {
+  /** `logKey` names the kind of pause for logging (default: the reason itself); the status always gets the new reason. */
+  protected pause(reason: string, logKey: string = reason): void {
+    if (this.status.state !== "paused" || this.pauseKey !== logKey) {
       this.log(`paused, not swapping: ${reason}`);
     }
+    this.pauseKey = logKey;
     this.status = { ...this.status, state: "paused", reason, updatedAt: this.stamp() };
   }
 
@@ -125,22 +131,27 @@ export class LiveFeedFollower extends Follower {
     this.maxAgeSeconds = options.maxAgeSeconds;
   }
 
-  /** Null when `price` counts right now, else why not (prefixed with `what` when given). */
-  private unusable(price: FeedPrice, what?: string): string | null {
+  /**
+   * Null when `price` counts right now, else why not (suffixed with `what` when given) and a log key that stays the same
+   * while the problem does (the age in the reason grows every step).
+   */
+  private unusable(price: FeedPrice, what?: string): { reason: string; key: string } | null {
     const quote = { source: this.feed.source, at: isoFromUnixSeconds(price.updatedAt) };
     const freshness =
       this.maxAgeSeconds === undefined
         ? referenceFreshness(quote, this.now())
         : referenceFreshness(quote, this.now(), this.maxAgeSeconds);
     if (freshness.ok) return null;
-    return what ? `${freshness.reason}, checked before ${what}` : freshness.reason;
+    return what
+      ? { reason: `${freshness.reason}, checked before ${what}`, key: `${freshness.problem} before ${what}` }
+      : { reason: freshness.reason, key: freshness.problem };
   }
 
   /** Throws StalePriceError when `price` no longer counts; passed to the driver as `beforeWrite`. */
   private usableOrThrow(price: FeedPrice): () => void {
     return () => {
-      const reason = this.unusable(price, "signing the swap");
-      if (reason) throw new StalePriceError(reason);
+      const problem = this.unusable(price, "signing the swap");
+      if (problem) throw new StalePriceError(problem.reason, problem.key);
     };
   }
 
@@ -160,13 +171,13 @@ export class LiveFeedFollower extends Follower {
     const unusable = this.unusable(latest);
     if (!at) {
       this.dropReference();
-      this.pause(unusable ?? "the feed's update time is out of range");
+      this.pause(unusable?.reason ?? "the feed's update time is out of range");
       return;
     }
     // A stale price stays visible with its time; every consumer applies the same freshness rule to it.
     this.status = { ...this.status, reference: { source: feed.source, price: latest.price, at } };
     if (unusable) {
-      this.pause(unusable);
+      this.pause(unusable.reason, unusable.key);
       return;
     }
     try {
@@ -178,7 +189,7 @@ export class LiveFeedFollower extends Follower {
       // Reading the pool and refilling take time; do not trade on a price that stopped counting meanwhile.
       const late = this.unusable(latest, "swapping");
       if (late) {
-        this.pause(late);
+        this.pause(late.reason, late.key);
         return;
       }
       // Checked again inside the driver, after the last simulation and right before signing.
@@ -191,7 +202,7 @@ export class LiveFeedFollower extends Follower {
     } catch (error) {
       const message = shortError(error);
       const own = error instanceof StalePriceError || message.startsWith("background liquidity");
-      this.pause(own ? message : `swap failed: ${message}`);
+      this.pause(own ? message : `swap failed: ${message}`, error instanceof StalePriceError ? error.key : undefined);
     }
   }
 
@@ -208,7 +219,15 @@ function isoFromUnixSeconds(seconds: number): string {
 }
 
 /** The price stopped counting between the checks and the transaction; nothing was sent. */
-export class StalePriceError extends Error {}
+export class StalePriceError extends Error {
+  /** The kind of problem, for logging a repeated pause once. */
+  readonly key: string;
+
+  constructor(reason: string, key: string) {
+    super(reason);
+    this.key = key;
+  }
+}
 
 export function shortError(error: unknown): string {
   const message =

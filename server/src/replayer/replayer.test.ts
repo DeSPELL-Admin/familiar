@@ -266,14 +266,21 @@ test("Hedera: a Chainlink price past the heartbeat limit pauses swapping with th
   const calls: DriverCall[] = [];
   const logs: string[] = [];
   let updatedAt = NOW_S - LIMIT_S - 1;
-  const follower = liveFollower(calls, logs, async () => ({ price: 0.0495, updatedAt }));
+  let nowS = NOW_S;
+  const follower = liveFollower(
+    calls,
+    logs,
+    async () => ({ price: 0.0495, updatedAt }),
+    () => nowS * 1000,
+  );
   await follower.step();
+  nowS += 10; // the age in the reason grows every step; the pause is still one log line
   await follower.step();
   assert.equal(calls.length, 0, "no swap while stale");
   assert.equal(follower.status.state, "paused");
-  assert.equal(follower.status.reason, "The Chainlink price is 90001 s old (limit 90000 s)");
-  assert.equal(logs.length, 1, "a repeated reason is logged once");
-  updatedAt = NOW_S - 86_400;
+  assert.equal(follower.status.reason, "The Chainlink price is 90011 s old (limit 90000 s)");
+  assert.deepEqual(logs, ["paused, not swapping: The Chainlink price is 90001 s old (limit 90000 s)"]);
+  updatedAt = nowS - 86_400;
   await follower.step();
   assert.equal(follower.status.state, "following", "a day-old round is normal for a quiet market");
   assert.match(logs[1] ?? "", /resumed following/);
