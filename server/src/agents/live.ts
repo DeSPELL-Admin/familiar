@@ -388,8 +388,8 @@ export interface LiveCouncilOptions {
 export interface LiveCouncil {
   council: Council;
   meetings: MemoryMeetingStore;
-  /** For `CollectorService` `runMeeting`. Waits for the vault's turn (`exclusive`). */
-  run: (job: MeetingJob, snapshot: PoolSnapshot | null) => Promise<MeetingRecord | null>;
+  /** For `CollectorService` `runMeeting`. Waits for the vault's turn (`exclusive`), then reads the pool's snapshot. */
+  run: (job: MeetingJob, latest: () => PoolSnapshot | null) => Promise<MeetingRecord | null>;
   /**
    * The owner's chat: use this, not `council.handleMessage`, so a meeting the chat opens is scored. It does not take
    * the vault's turn itself: a caller that may open a meeting runs it inside `exclusive` (the chat route does).
@@ -426,6 +426,17 @@ export function oneMeetingPerVault(): VaultTurn {
   };
 }
 
+/**
+ * A woken vault's meeting in its turn: the pool's snapshot is read once the turn comes, so a meeting that waited for
+ * one the chat opened ("move now", minutes with Claude) meets on the pool as it is then, not as it was when woken.
+ */
+export function inVaultTurn(
+  exclusive: VaultTurn,
+  runner: (job: MeetingJob, snapshot: PoolSnapshot | null) => Promise<MeetingRecord | null>,
+): LiveCouncil["run"] {
+  return (job, latest) => exclusive(job.chain, job.vault, () => runner(job, latest()));
+}
+
 export function liveCouncil(options: LiveCouncilOptions): LiveCouncil {
   const log = options.log ?? ((line: string) => console.log(line));
   const clients: Partial<Record<ChainKey, PublicClient>> = {};
@@ -458,7 +469,7 @@ export function liveCouncil(options: LiveCouncilOptions): LiveCouncil {
   const council = new Council({ ports, model: options.model, ...(options.now ? { now: options.now } : {}) });
   const exclusive = oneMeetingPerVault();
   const runner = meetingRunner({ council, clients, scorer: options.scorer, log });
-  const run: LiveCouncil["run"] = (job, snapshot) => exclusive(job.chain, job.vault, () => runner(job, snapshot));
+  const run = inVaultTurn(exclusive, runner);
   const chat = chatHandler({ council, scorer: options.scorer, log });
   const vault: LiveCouncil["vault"] = (chain, address) => {
     const client = clients[chain];

@@ -42,13 +42,13 @@ let meet: ReturnType<typeof liveCouncil>["run"] | null = null;
 const collector = new CollectorService({
   settings: collectorSettings,
   reference,
-  runMeeting: async (job, snapshot) => {
+  runMeeting: async (job, latest) => {
     if (meet) {
-      await meet(job, snapshot);
+      await meet(job, latest);
       return;
     }
     console.log(
-      `[meeting] ${job.chain} ${job.vault} (${job.reasons.join(", ")}) snapshot ${snapshot?.hash ?? "none"}: council off`,
+      `[meeting] ${job.chain} ${job.vault} (${job.reasons.join(", ")}) snapshot ${latest()?.hash ?? "none"}: council off`,
     );
   },
 });
@@ -145,10 +145,11 @@ server.listen(config.port, config.host, () => {
 async function shutdown(signal: string): Promise<void> {
   console.log(`familiar-server received ${signal}, closing`);
   // Let an in-flight replayer step finish its transaction before exiting. The HCS writer closes once its writers are
-  // done: the meetings still running (collector.stop waits for the queue, chat.idle for the chat's), and the scorer.
+  // done: the meetings still running (collector.stop waits for the queue; chat.close refuses new chat turns, so a POST
+  // that arrives while the server closes cannot open one, and waits for the running ones), and the scorer.
   await Promise.all([
     replayer.stop(),
-    Promise.all([collector.stop(), scorer?.stop(), chat?.idle()]).then(() => hcsLog?.close()),
+    Promise.all([collector.stop(), scorer?.stop(), chat?.close()]).then(() => hcsLog?.close()),
     hcs?.stop(),
     new Promise<void>((resolve) => server.close(() => resolve())),
   ]);

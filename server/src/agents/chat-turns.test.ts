@@ -257,3 +257,30 @@ test("chat turns: only the latest `keep` ended turns are kept", async () => {
     [false, false, true, true],
   );
 });
+
+test("chat turns: close refuses new turns with 503 and settles once the running one has ended", async () => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const exclusive = oneMeetingPerVault();
+  const { turns, observed } = setup({ exclusive, waitMs: 5, watches: () => true });
+  const woken = exclusive(CHAIN, VAULT, () => held);
+  const running = await turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
+  assert.equal(running.status, "running");
+  let closed = false;
+  const closing = turns.close().then(() => {
+    closed = true;
+  });
+  await assert.rejects(
+    turns.send({ chain: CHAIN, vault: OTHER_VAULT, text: "Why?" }),
+    (e: unknown) => e instanceof ChatRefused && e.status === 503 && /shutting down/.test(e.message),
+  );
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(closed, false, "the running turn's meeting has not ended");
+  release();
+  await woken;
+  await closing;
+  assert.equal(turns.turn(running.id)?.status, "done");
+  assert.equal(observed.length, 1, "its meeting was scored before close settled");
+});

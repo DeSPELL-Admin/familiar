@@ -217,7 +217,9 @@ as the preset and its own range width, on these ports:
 After each meeting the runner hands the record, with the HCS ref Kit's `log_decision` got, to `scorer.observe`. A
 vault on a chain the executor does not send on is passed over (logged, not met). The owner's chat goes through
 `chat` (not `council.handleMessage`), so a meeting the chat opens ("move now") is scored too. One meeting per vault
-runs at a time: a woken vault's meeting and one the chat opens wait for each other.
+runs at a time: a woken vault's meeting and one the chat opens wait for each other, and a woken meeting reads the
+pool's snapshot once its turn comes. On shutdown the chat refuses new turns (503) and the HCS writer closes after the
+running ones end.
 
 ### The owner's chat (`POST /chat`)
 

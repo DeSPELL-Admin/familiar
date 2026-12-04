@@ -714,7 +714,7 @@ test("a woken vault meets on the live council: Kit moves through the executor, l
     log: (m) => lines.push(`[queue] ${m}`),
     run: async (job) => {
       wake?.meetingStarted(job);
-      await live.run(job, collector.snapshot(job.poolId));
+      await live.run(job, () => collector.snapshot(job.poolId));
     },
   });
   wake = new WakeLoop({

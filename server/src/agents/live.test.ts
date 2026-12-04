@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ChainKey, Hex, MeetingRecord, ReferencePrice, Tier } from "@familiar/shared";
+import type { ChainKey, Hex, MeetingRecord, PoolSnapshot, ReferencePrice, Tier } from "@familiar/shared";
 import type { MeetingJob } from "../collector/queue.ts";
 import { poolIdOf } from "../replayer/v4.ts";
 import { Council } from "./council.ts";
@@ -8,6 +8,7 @@ import { demoModel, type FakeWorld } from "./fake.ts";
 import {
   chatHandler,
   decisionRef,
+  inVaultTurn,
   type LivePool,
   liveActuators,
   liveCosts,
@@ -364,4 +365,35 @@ test("one meeting per vault: one vault's calls run in order, a failure does not 
   await assert.rejects(first, /a failed/);
   assert.equal(await second, "b");
   assert.deepEqual(order, ["a start", "other vault", "other chain", "a end", "b"]);
+});
+
+test("a woken vault's meeting reads the pool's snapshot when its turn comes, not while it waits", async () => {
+  const turn = oneMeetingPerVault();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  // A meeting the chat opened for the same vault holds the turn.
+  const chatMeeting = turn(CHAIN, VAULT, () => held);
+  let pool = { hash: "0xwoken" } as unknown as PoolSnapshot;
+  let reads = 0;
+  const latest = () => {
+    reads++;
+    return pool;
+  };
+  const met: (string | undefined)[] = [];
+  const run = inVaultTurn(turn, async (_job, snapshot) => {
+    met.push(snapshot?.hash);
+    return null;
+  });
+  const job: MeetingJob = { chain: CHAIN, vault: VAULT, poolId: POOL_ID, reasons: ["routine"], enqueuedAt: 0 };
+  const woken = run(job, latest);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(reads, 0, "nothing read while the chat's meeting runs");
+  pool = { hash: "0xafter-the-chat-meeting" } as unknown as PoolSnapshot; // the pool moved meanwhile
+  release();
+  await chatMeeting;
+  await woken;
+  assert.deepEqual(met, ["0xafter-the-chat-meeting"]);
+  assert.equal(reads, 1);
 });

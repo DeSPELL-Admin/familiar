@@ -113,6 +113,7 @@ export class ChatTurns {
   readonly #turns = new Map<string, ChatTurn>();
   /** The running turn per vault, with the promise that settles when it ends. */
   readonly #running = new Map<string, { id: string; done: Promise<void> }>();
+  #closed = false;
 
   constructor(options: ChatTurnsOptions) {
     this.#o = options;
@@ -123,10 +124,12 @@ export class ChatTurns {
 
   /**
    * Starts a turn and waits up to `waitMs` for it. The returned copy is `running` when it is not done by then. One turn
-   * per vault at a time (409 with the running turn's id); a chain the council is off on is 409, an unwatched vault 404.
+   * per vault at a time (409 with the running turn's id); a chain the council is off on is 409, an unwatched vault 404,
+   * and 503 once `close` was called.
    */
   async send(input: ChatInput): Promise<ChatTurn> {
     const { chain, vault } = input;
+    if (this.#closed) throw new ChatRefused(503, "the server is shutting down");
     if (!this.#o.chains.includes(chain)) throw new ChatRefused(409, `the council is not on for ${chain}`);
     if (!this.#o.watches(chain, vault)) {
       throw new ChatRefused(404, `${vault} is not a vault the server watches on ${chain}`);
@@ -182,9 +185,18 @@ export class ChatTurns {
     return turn ? structuredClone(turn) : null;
   }
 
-  /** Settles once every running turn has ended (shutdown: meetings write to the HCS log). */
+  /** Settles once every running turn has ended. */
   async idle(): Promise<void> {
     await Promise.all([...this.#running.values()].map((r) => r.done));
+  }
+
+  /**
+   * Shutdown: refuses new turns from now on (503), then settles once the running ones have ended, so the HCS log can
+   * close after it. `send` starts a turn without waiting between its checks and registering it, so none slips in.
+   */
+  close(): Promise<void> {
+    this.#closed = true;
+    return this.idle();
   }
 
   async #answer(turn: ChatTurn, route: ChatRoute, text: string): Promise<void> {

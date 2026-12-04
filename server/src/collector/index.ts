@@ -239,8 +239,11 @@ function plainChain(chain: Chain): Chain {
 export interface CollectorServiceOptions {
   settings: CollectorSettings;
   reference: ReferenceSource;
-  /** Runs one meeting for a queued vault. The snapshot is the pool's latest at the start of the meeting. */
-  runMeeting: (job: MeetingJob, snapshot: PoolSnapshot | null) => Promise<void>;
+  /**
+   * Runs one meeting for a queued vault. `latest` reads the pool's latest snapshot: call it when the meeting starts,
+   * not before (the meeting may first wait for the vault's turn).
+   */
+  runMeeting: (job: MeetingJob, latest: () => PoolSnapshot | null) => Promise<void>;
   log?: (scope: string, message: string) => void;
 }
 
@@ -274,7 +277,7 @@ export class CollectorService implements CollectorView {
       run: async (job) => {
         wake?.meetingStarted(job);
         const collector = this.#collectors.find((c) => c.chain === job.chain);
-        await options.runMeeting(job, collector?.snapshot(job.poolId) ?? null);
+        await options.runMeeting(job, () => collector?.snapshot(job.poolId) ?? null);
       },
     });
     for (const c of options.settings.chains) {
