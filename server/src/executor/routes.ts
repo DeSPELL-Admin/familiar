@@ -7,14 +7,24 @@
  *   GET  /signatures?chain&vault    the owner's signature requests, newest first
  *   GET  /signatures/:id            one request, with the EIP-712 typed data for eth_signTypedData_v4
  *   POST /signatures/:id            body {"signature"}: the owner's signature; the agent wallet sends the move
+ *   POST /signatures/:id/reject     the owner rejects the request; nothing is sent
+ *   GET  /signatures/:id/fit        "Shrink to fit": the largest move the agent may make alone instead (nothing sent)
+ *   POST /signatures/:id/fit        body {"to":{"tickLower","tickUpper"}}: the owner takes that move; the agent sends it
  *   GET  /executions?chain&vault    the agent's hand-offs and what became of them
  *
+ * A tier raise from the card is the scorer's (DES-828): GET /scorer/raise, then POST /scorer/owner-tier.
  * No key ever leaves the executor; these routes return addresses, records and transaction links.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { CHAIN_KEYS, type ChainKey, type Hex } from "@familiar/shared";
-import { getAddress, isAddress, isHex } from "viem";
-import { type AgentStatus, type ExecutionRecord, errorText, type SignatureRequestRecord } from "./executor.ts";
+import { CHAIN_KEYS, type ChainKey, type Hex, type TickRange } from "@familiar/shared";
+import { BaseError, getAddress, isAddress, isHex } from "viem";
+import {
+  type AgentStatus,
+  type ExecutionRecord,
+  errorText,
+  type FitPlan,
+  type SignatureRequestRecord,
+} from "./executor.ts";
 import type { AgentIdentity } from "./identity.ts";
 
 /** What the routes need from the executor. */
@@ -26,6 +36,9 @@ export interface ExecutorView {
   signatureRequests(filter?: { chain?: ChainKey; vault?: Hex }): SignatureRequestRecord[];
   signatureRequest(id: string): SignatureRequestRecord | null;
   submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord>;
+  rejectSignature(id: string): Promise<SignatureRequestRecord>;
+  fitPreview(id: string): Promise<{ fit: FitPlan | null; reason: string | null }>;
+  sendFit(id: string, to: TickRange): Promise<SignatureRequestRecord>;
 }
 
 class HttpError extends Error {
@@ -100,6 +113,26 @@ function filterParams(query: string): { chain?: ChainKey; vault?: Hex } {
   return filter;
 }
 
+/** The request id in the path, when the executor knows it. */
+function known(view: ExecutorView, raw: string): string {
+  const requestId = segment(raw);
+  if (!view.signatureRequest(requestId)) throw new HttpError(404, `no signature request ${requestId}`);
+  return requestId;
+}
+
+/**
+ * The executor's refusal of an answer (not pending, not the owner's, the vault moved, no fresh reference) is a 409 with
+ * its reason. A chain or RPC failure on the way (viem's errors) is not a refusal: 502, and the owner may try again.
+ */
+async function conflict<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (error instanceof BaseError) throw new HttpError(502, `the chain did not answer: ${errorText(error)}`);
+    throw new HttpError(409, errorText(error));
+  }
+}
+
 async function route(
   view: ExecutorView,
   req: IncomingMessage,
@@ -135,8 +168,7 @@ async function route(
     return;
   }
   if (root === "signatures" && id && !sub && (method === "GET" || method === "POST")) {
-    const requestId = segment(id);
-    if (!view.signatureRequest(requestId)) throw new HttpError(404, `no signature request ${requestId}`);
+    const requestId = known(view, id);
     if (method === "GET") {
       send(res, 200, view.signatureRequest(requestId));
       return;
@@ -145,11 +177,33 @@ async function route(
     if (typeof signature !== "string" || !isHex(signature) || signature.length !== 132) {
       throw new HttpError(400, "signature must be the 65-byte 0x hex eth_signTypedData_v4 returns");
     }
-    try {
-      send(res, 200, await view.submitSignature(requestId, signature));
-    } catch (error) {
-      throw new HttpError(409, errorText(error));
+    send(res, 200, await conflict(() => view.submitSignature(requestId, signature)));
+    return;
+  }
+  if (root === "signatures" && id && sub === "reject" && parts.length === 3 && method === "POST") {
+    const requestId = known(view, id);
+    send(res, 200, await conflict(() => view.rejectSignature(requestId)));
+    return;
+  }
+  if (root === "signatures" && id && sub === "fit" && parts.length === 3 && (method === "GET" || method === "POST")) {
+    const requestId = known(view, id);
+    if (method === "GET") {
+      send(res, 200, await conflict(() => view.fitPreview(requestId)));
+      return;
     }
+    const { to } = await readJson(req);
+    const range = to as Partial<TickRange> | null;
+    if (
+      typeof range !== "object" ||
+      range === null ||
+      !Number.isInteger(range.tickLower) ||
+      !Number.isInteger(range.tickUpper) ||
+      (range.tickLower as number) >= (range.tickUpper as number)
+    ) {
+      throw new HttpError(400, "to must be the range the fit showed: {tickLower, tickUpper}");
+    }
+    const target = { tickLower: range.tickLower as number, tickUpper: range.tickUpper as number };
+    send(res, 200, await conflict(() => view.sendFit(requestId, target)));
     return;
   }
   if (root === "executions" && !id && method === "GET") {

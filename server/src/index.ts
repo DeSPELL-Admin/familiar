@@ -26,7 +26,11 @@ for (const status of replayer.status()) {
 const executorSettings = loadExecutorSettingsOrOff();
 const executor =
   executorSettings.state === "on"
-    ? new Executor({ wallets: executorSettings.wallets, chains: executorSettings.chains })
+    ? new Executor({
+        wallets: executorSettings.wallets,
+        chains: executorSettings.chains,
+        reference: replayerReference(replayer),
+      })
     : null;
 if (executorSettings.state === "off") console.log(`[executor] off: ${executorSettings.reason}`);
 else for (const off of executorSettings.off) console.log(`[executor:${off.chain}] off: ${off.reason}`);
