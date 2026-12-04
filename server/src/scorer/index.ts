@@ -9,6 +9,7 @@ import type { ExecutionLookup, IdentityLookup, MoveExecution } from "./scorer.ts
 export { type ScorerChainLink, TierMoved, ViemScorerChain } from "./chain.ts";
 export { loadScorerSettings, type ScorerSettings } from "./config.ts";
 export { DEMOTION_LOSS, ladderStep, PROMOTION_WINDOW, PROMOTION_WINS } from "./ladder.ts";
+export * from "./restore.ts";
 export { handleScorerRoute, type ScorerView } from "./routes.ts";
 export * from "./scorer.ts";
 

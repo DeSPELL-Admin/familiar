@@ -173,6 +173,11 @@ export class ReputationWriter {
     return Object.keys(this.#chains) as ChainKey[];
   }
 
+  /** Each chain's ReputationRegistry this writer writes to. */
+  registries(): Partial<Record<ChainKey, Hex>> {
+    return Object.fromEntries(Object.entries(this.#chains).map(([chain, link]) => [chain, link.registries.reputation]));
+  }
+
   client(chain: ChainKey): PublicClient {
     const link = this.#chains[chain];
     if (!link) throw new Error(`reputation is off on ${chain}`);

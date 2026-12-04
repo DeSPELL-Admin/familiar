@@ -491,5 +491,11 @@ node --test src/scorer/anvil-base1.e2e.ts     # from server/: the ladder with th
 | `POST /scorer/owner-tier` | `{"chain","vault","txHash"}`: logs a tier change the owner sent (only one newer than the scorer's last look) |
 
 Hackathon limits: one scorer key writes tiers and ERC-8004 results on both chains (one send lane per chain keeps its
-nonces apart); scores, progress and records live in memory, so a restart counts from zero (the vault keeps its tier);
-the council hands decisions over with `scorer.observe` once it is connected to the server.
+nonces apart); scores, progress and records live in memory. A restart rebuilds them from what is public, once the HCS
+topic is read: each decision and hold from the topic, each agent result from the scorer's own ERC-8004 `NewFeedback`
+entries (its `feedbackURI` names the HCS message), each move's transaction from the vault's `Rebalanced` events, and
+each tier change from the topic, so the count toward the next step goes on where it was. A move still in its scoring
+time waits again and is scored once, when due. What is not public stays empty and is marked "restored from the chain
+record": a score's USD breakdown, the in-range share behind Lumen's accuracy, and Nyx's objection to a hold that was not
+scored yet. The restore reads 5 days back. The council hands decisions over with `scorer.observe` once it is connected
+to the server.

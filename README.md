@@ -350,9 +350,11 @@ them to a KMS or a TEE-based wallet provider.
 - **Who is asking is not checked** on the signature routes: anyone who can reach the server can list a vault's
   pending signature requests (`GET /signatures?chain&vault`) and act on them. Signing an over-limit move still needs
   the owner's key. The chat takes the owner's session (one signature per vault, 24 hours).
-- **Memory only.** The scorer's progress, chat turns, signature requests and execution records live in memory; a restart
-  counts from zero (the vault keeps its Tier, nonce and cooldown on-chain). The wake check's 30-minute gap is rebuilt
-  from each vault's last meeting on the HCS topic.
+- **Memory only.** Chat turns, signature requests and execution records live in memory; a restart clears them (the vault
+  keeps its Tier, nonce and cooldown on-chain). The scorer's ledger is rebuilt from what is public: decisions and tier
+  changes from the HCS topic, agent results from its ERC-8004 entries, moves from the vault's events. A score's USD
+  breakdown is not public, so it is empty after a restart. The wake check's 30-minute gap is rebuilt from each vault's
+  last meeting on the HCS topic.
 - **In-limit moves have no human signature,** by design. Testnets and test funds only.
 - **The scorer's fee model is an approximation** (volume in range × fee rate × our share of active liquidity).
 - **Rounding at the exact Tier share.** The vault rounds against the swap, so a swap sized exactly at the Tier share can

@@ -11,7 +11,15 @@ const REGISTRY: Hex = "0x0000000000000000000000000000000000008004";
 
 export class MemoryReputation implements ScoreWriter {
   readonly given: ScoreFeedback[] = [];
+  /** Per entry of `given`: its receipt and when it was written (as a chain would keep them). */
+  readonly receipts: FeedbackReceipt[] = [];
+  readonly givenAt: number[] = [];
   readonly #byKey = new Map<string, FeedbackReceipt>();
+  readonly #now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
 
   async give(score: ScoreFeedback): Promise<FeedbackReceipt> {
     const key = [score.chain, score.agentId, score.agent, score.vault.toLowerCase(), score.snapshotHash].join(":");
@@ -33,6 +41,8 @@ export class MemoryReputation implements ScoreWriter {
       link: `memory://reputation/${n}`,
     };
     this.#byKey.set(key, receipt);
+    this.receipts.push(receipt);
+    this.givenAt.push(this.#now());
     return receipt;
   }
 }
