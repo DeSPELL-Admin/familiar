@@ -62,9 +62,7 @@ https://github.com/DeSPELL-Admin/familiar
 TBD after recording. Upload the file on ETHGlobal.com: 2–4 minutes, 720p or higher, voice only (no music).
 
 **Live demo**
-https://familiar.despell.io (no wallet needed to watch the live demo vaults, read only: Hedera
-https://familiar.despell.io/vault/hedera-testnet/0x92c82EFEEbf7819b6dA5ab44b59b7D49aCC5B0BC , Unichain
-https://familiar.despell.io/vault/unichain-sepolia/0x631f853F5D758CC80DAA8dDEb94Da02bcD132E8E )
+https://familiar.despell.io
 
 **Tech used**
 Uniswap v4, Hedera (EVM, Consensus Service, Mirror Node), Unichain, Chainlink Data Feeds, ERC-8004, Claude (Anthropic
