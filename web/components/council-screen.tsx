@@ -1,0 +1,560 @@
+"use client";
+
+import { type Tier, tierPolicy } from "@familiar/shared";
+import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { MAX_CHAT_TEXT, sendChat } from "../lib/council-chat.ts";
+import {
+  aloneLimit,
+  currentTier,
+  type Logged,
+  parseTierCommand,
+  stampAfter,
+  type TierEvent,
+  tierEvents,
+  tierMove,
+  vaultValue,
+} from "../lib/council-log.ts";
+import { depositValue } from "../lib/deposit.ts";
+import { amount, usd } from "../lib/format.ts";
+import { localTierPort, useLocalTierChanges } from "../lib/tier-port.ts";
+import { useVaultLog } from "../lib/use-vault-log.ts";
+import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
+import { shortAddress } from "../lib/wallet.tsx";
+import { rangeLabel } from "./cards.tsx";
+import { Avatar } from "./characters.tsx";
+import { AgentMessage, CouncilDivider } from "./chat.tsx";
+import {
+  Erc8004Link,
+  MeetingBlock,
+  RaiseCard,
+  type RaiseStatus,
+  SimulatedTierSign,
+  TierChangeCard,
+  TierSheet,
+  timeText,
+} from "./council-cards.tsx";
+import { Icon, Pips } from "./icons.tsx";
+import { CallResult, scoredCount, useScoredCalls } from "./scored-calls.tsx";
+import { Side } from "./side.tsx";
+import { VaultGate, VaultTop } from "./vault-top.tsx";
+
+type DecisionLogged = Logged<Extract<Logged["entry"], { kind: "decision" }>>;
+
+/** Chat lines from this visit (not logged anywhere): what the owner typed and the replies. */
+type SessionItem =
+  | { key: string; at: string; kind: "user"; text: string }
+  | { key: string; at: string; kind: "agent"; agent: "kit" | "nyx" | "lumen"; text: ReactNode }
+  | { key: string; at: string; kind: "raise"; from: Tier; to: Tier; status: RaiseStatus };
+
+type TimelineItem =
+  | { at: string; kind: "meeting"; logged: DecisionLogged; index: number }
+  | { at: string; kind: "tier"; event: TierEvent; key: string }
+  | { at: string; kind: "session"; item: SessionItem }
+  | { at: string; kind: "opened" };
+
+/** Screen ②: the council's meetings for one vault, the owner's tier controls, and the tier summary on the right. */
+export function CouncilScreen({ id }: { id: string }) {
+  const state = useVaultRef(id);
+  if (state.status !== "ready") return <VaultGate id={id} state={state} />;
+  return <Council key={state.ref.id} vref={state.ref} />;
+}
+
+let seq = 0;
+const nextKey = () => `s${++seq}`;
+
+function Council({ vref }: { vref: VaultRef }) {
+  const logState = useVaultLog(vref.chain, vref.vault);
+  const local = useLocalTierChanges(vref.chain, vref.vault);
+  const log = logState.state === "ready" ? logState.log : null;
+  const decisions = useMemo(
+    () =>
+      [...(log?.decisions ?? [])].sort(
+        (a, b) => Date.parse(a.entry.record.startedAt) - Date.parse(b.entry.record.startedAt),
+      ),
+    [log],
+  );
+  const latest = decisions.at(-1)?.entry.record ?? null;
+  const cap: Tier = vref.cap ?? latest?.decision.preset ?? 3;
+  const value =
+    (latest ? vaultValue(latest) : null) ?? (vref.stored ? depositValue(vref.stored.amounts, vref.pool.price) : null);
+  const tier = currentTier(log, local, vref.startTier);
+  const events = tierEvents(log, local);
+  /** Who set the tier now: the last change, or the owner when it is still the tier they started with. */
+  const lastBy = events.at(-1)?.by ?? null;
+  const scored = useScoredCalls(vref.chain, vref.vault);
+  const lastFive = decisions.slice(-5).reverse();
+
+  const [session, setSession] = useState<SessionItem[]>([]);
+  const [open, setOpen] = useState<Set<string>>(new Set());
+  const [sheet, setSheet] = useState(false);
+  const [signing, setSigning] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  const floor = Math.max(
+    0,
+    ...decisions.map((d) => Date.parse(d.entry.record.decision.decidedAt)),
+    ...events.map((e) => Date.parse(e.at)),
+    ...session.map((x) => Date.parse(x.at)),
+  );
+  const stamp = (offset = 0) => stampAfter(floor, Date.now(), offset);
+
+  // New chat from this visit (a reply, a raise card, a tier change) lands at the end of the thread: bring it into
+  // view. Log polls that add nothing from the owner do not move the page.
+  const added = session.length + local.length;
+  const seen = useRef(added);
+  useEffect(() => {
+    const grew = added > seen.current;
+    seen.current = added;
+    if (!grew) return;
+    const id = requestAnimationFrame(() =>
+      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "smooth" }),
+    );
+    return () => cancelAnimationFrame(id);
+  }, [added]);
+
+  const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
+  const setRaise = (key: string, status: RaiseStatus) =>
+    setSession((xs) => xs.map((x) => (x.key === key && x.kind === "raise" ? { ...x, status } : x)));
+
+  async function changeTier(to: Tier, said: string | null) {
+    const userAt = stamp();
+    if (said) add({ key: nextKey(), at: userAt, kind: "user", text: said });
+    const move = tierMove(tier, to);
+    if (move === "same") {
+      add({ key: nextKey(), at: stamp(1), kind: "agent", agent: "kit", text: `We’re already at Tier ${to}.` });
+      return;
+    }
+    // One open raise at a time, and only from the tier it was made at: any other change retires the waiting cards.
+    setSession((xs) =>
+      xs.map((x) => (x.kind === "raise" && x.status === "waiting" ? { ...x, status: "replaced" } : x)),
+    );
+    if (move === "lower") {
+      await localTierPort.apply({ chain: vref.chain, vault: vref.vault, from: tier, to, signed: false, at: stamp(1) });
+      return;
+    }
+    add(
+      {
+        key: nextKey(),
+        at: stamp(1),
+        kind: "agent",
+        agent: "kit",
+        text: `Raising to Tier ${to} needs your signature. This is what we could then do alone:`,
+      },
+      { key: nextKey(), at: stamp(2), kind: "raise", from: tier, to, status: "waiting" },
+    );
+  }
+
+  async function answerSign(key: string, ok: boolean) {
+    setSigning(null);
+    const item = session.find((x) => x.key === key);
+    if (item?.kind !== "raise") return;
+    if (!ok) {
+      setRaise(key, "rejected");
+      add({ key: nextKey(), at: stamp(), kind: "agent", agent: "kit", text: `Okay, we stay at Tier ${item.from}.` });
+      return;
+    }
+    if (item.status === "replaced" || item.from !== tier || tierMove(tier, item.to) !== "raise") {
+      setRaise(key, "replaced");
+      add({
+        key: nextKey(),
+        at: stamp(),
+        kind: "agent",
+        agent: "kit",
+        text: `We’re at Tier ${tier} now, so that card no longer applies. Ask again if you still want Tier ${item.to}.`,
+      });
+      return;
+    }
+    setRaise(key, "signed");
+    await localTierPort.apply({
+      chain: vref.chain,
+      vault: vref.vault,
+      from: tier,
+      to: item.to,
+      signed: true,
+      at: stamp(),
+    });
+  }
+
+  function whyThisRange() {
+    const at = stamp();
+    add({ key: nextKey(), at, kind: "user", text: "Why this range?" });
+    const last = decisions.at(-1);
+    add({
+      key: nextKey(),
+      at: stamp(1),
+      kind: "agent",
+      agent: "kit",
+      text: last
+        ? `${last.entry.record.decision.reasons.kit} The full table is in Council #${decisions.length}.`
+        : "We haven’t met about this vault yet. The first council picks the range from the pool’s numbers.",
+    });
+  }
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    const said = text.trim();
+    if (!said) return;
+    setText("");
+    const to = parseTierCommand(said);
+    // A raise (or the tier we are at) stays on this screen: the raise card is signed here, not sent as chat.
+    if (to !== null && tierMove(tier, to) !== "lower") {
+      void changeTier(to, said);
+      return;
+    }
+    void ask(said, to);
+  }
+
+  // Chat turns still being asked about stop when the screen goes (a meeting can run for minutes).
+  const chatStop = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const c = new AbortController();
+    chatStop.current = c;
+    return () => c.abort();
+  }, []);
+
+  /**
+   * One line to the council on the server (DES-828): a question, "move now", or a lower read from the line. When the
+   * server has no council for this vault, the screen answers as before (and lowers on this screen only).
+   */
+  async function ask(said: string, lowerTo: Tier | null) {
+    const signal = chatStop.current?.signal;
+    const waiting = nextKey();
+    const kitSays = (text: ReactNode) =>
+      setSession((xs) => xs.map((x) => (x.key === waiting && x.kind === "agent" ? { ...x, text } : x)));
+    add(
+      { key: nextKey(), at: stamp(), kind: "user", text: said },
+      { key: waiting, at: stamp(1), kind: "agent", agent: "kit", text: <span className="dim">Thinking…</span> },
+    );
+    const answer = await sendChat(
+      lowerTo === null
+        ? { chain: vref.chain, vault: vref.vault, text: said }
+        : { chain: vref.chain, vault: vref.vault, lowerTo },
+      { onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>), signal },
+    );
+    if (signal?.aborted) return;
+    if (answer.kind === "said") {
+      kitSays(answer.text);
+      const raise = answer.raise;
+      if (raise) {
+        // One open raise at a time, as when the raise is typed here: the new card retires the waiting ones.
+        setSession((xs) => [
+          ...xs.map((x) => (x.kind === "raise" && x.status === "waiting" ? { ...x, status: "replaced" as const } : x)),
+          { key: nextKey(), at: stamp(2), kind: "raise", ...raise, status: "waiting" },
+        ]);
+      }
+      return;
+    }
+    if (lowerTo !== null) {
+      setSession((xs) => xs.filter((x) => x.key !== waiting));
+      await changeTier(lowerTo, null);
+      return;
+    }
+    kitSays(
+      "From here I can change your tier: try “Drop to Tier 1” or “Raise to Tier 3”. Questions to the whole council need the council running on the server.",
+    );
+  }
+
+  const timeline: TimelineItem[] = [
+    ...(vref.stored ? [{ at: vref.stored.createdAt, kind: "opened" as const }] : []),
+    ...decisions.map((logged, i) => ({
+      at: logged.entry.record.startedAt,
+      kind: "meeting" as const,
+      logged,
+      index: i + 1,
+    })),
+    ...events.map((event, i) => ({ at: event.at, kind: "tier" as const, event, key: `t${i}` })),
+    ...session.map((item) => ({ at: item.at, kind: "session" as const, item })),
+  ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+
+  const toggle = (meetingId: string) =>
+    setOpen((s) => {
+      const n = new Set(s);
+      if (n.has(meetingId)) n.delete(meetingId);
+      else n.add(meetingId);
+      return n;
+    });
+
+  const raising = signing ? session.find((x) => x.key === signing) : undefined;
+  const policy = tierPolicy(tier);
+
+  return (
+    <div className="app">
+      <Side active={vref.id} />
+      <main className="main">
+        <VaultTop
+          vref={vref}
+          tab="council"
+          extra={
+            <button type="button" className="tierchip" onClick={() => setSheet(true)} aria-label="Change tier">
+              <Pips n={tier} cap={cap} />
+              <span className="num">Tier {tier}</span>
+            </button>
+          }
+        />
+        <div className="thread" aria-live="polite">
+          {logState.state === "loading" && <div className="lognote">Reading the decision log from Hedera…</div>}
+          {logState.state === "off" && <div className="lognote">Decision log is off: {logState.reason}</div>}
+          {logState.state === "ready" && logState.skipped > 0 && (
+            <div className="lognote">
+              {logState.skipped} entr{logState.skipped === 1 ? "y" : "ies"} on the topic in another format left out.
+            </div>
+          )}
+          {timeline.map((t) => {
+            if (t.kind === "opened") {
+              return (
+                <div key="opened">
+                  <CouncilDivider text="Vault opened" />
+                  <AgentMessage agent="kit" mood="happy">
+                    We’re on it. Your range is {vref.stored ? rangeLabel(vref.stored.range, vref.pool) : "set"} and we
+                    start at Tier {vref.startTier}
+                    {vref.startTier === 0 ? ", so every move comes to you to sign first." : "."}
+                  </AgentMessage>
+                </div>
+              );
+            }
+            if (t.kind === "meeting") {
+              const mid = t.logged.entry.record.id;
+              return (
+                <MeetingBlock
+                  key={mid}
+                  logged={t.logged}
+                  index={t.index}
+                  open={open.has(mid)}
+                  onToggle={() => toggle(mid)}
+                />
+              );
+            }
+            if (t.kind === "tier") return <TierLine key={t.key} event={t.event} cap={cap} value={value} />;
+            const it = t.item;
+            if (it.kind === "user") {
+              return (
+                <div key={it.key} className="msg-u in">
+                  {it.text}
+                </div>
+              );
+            }
+            if (it.kind === "agent") {
+              return (
+                <AgentMessage key={it.key} agent={it.agent}>
+                  {it.text}
+                </AgentMessage>
+              );
+            }
+            return (
+              <AgentMessage
+                key={it.key}
+                agent="kit"
+                card={
+                  <RaiseCard
+                    from={it.from}
+                    to={it.to}
+                    cap={cap}
+                    value={value}
+                    status={it.status}
+                    simulated={localTierPort.simulated}
+                    onSign={() => {
+                      setRaise(it.key, "signing");
+                      setSigning(it.key);
+                    }}
+                    onReject={() => void answerSign(it.key, false)}
+                  />
+                }
+              />
+            );
+          })}
+          {logState.state === "ready" && decisions.length === 0 && (
+            <AgentMessage agent="lumen">
+              No council yet. We wake up when the price nears an edge, or on the routine check.
+            </AgentMessage>
+          )}
+        </div>
+        <div className="composer">
+          <div className="qr">
+            {tier > 0 && (
+              <button type="button" onClick={() => void changeTier((tier - 1) as Tier, `Drop to Tier ${tier - 1}`)}>
+                Drop to Tier {tier - 1}
+              </button>
+            )}
+            {tier < 3 && (
+              <button type="button" onClick={() => void changeTier((tier + 1) as Tier, `Raise to Tier ${tier + 1}`)}>
+                Raise to Tier {tier + 1}
+              </button>
+            )}
+            <button type="button" onClick={() => setSheet(true)}>
+              Change tier
+            </button>
+            <button type="button" onClick={whyThisRange}>
+              Why this range?
+            </button>
+          </div>
+          <form onSubmit={submit}>
+            <input
+              aria-label="Talk to the council"
+              placeholder="Talk to the council · try “tier 0”"
+              maxLength={MAX_CHAT_TEXT}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+            />
+            <button type="submit" className="send" aria-label="Send" disabled={!text.trim()}>
+              <Icon.up />
+            </button>
+          </form>
+        </div>
+      </main>
+      <aside className="right">
+        {vref.stored && (
+          <>
+            <div className="rtitle">POSITION</div>
+            <div className="card" style={{ padding: "4px 16px" }} data-card="position">
+              <div className="kv">
+                <span className="k">Deposited</span>
+                <span className="v num">{usd(depositValue(vref.stored.amounts, vref.pool.price))}</span>
+              </div>
+              <div className="kv">
+                <span className="k">{vref.pool.token0}</span>
+                <span className="v num">{amount(vref.stored.amounts[0], vref.pool.amountDecimals)}</span>
+              </div>
+              <div className="kv">
+                <span className="k">{vref.pool.token1}</span>
+                <span className="v num">{amount(vref.stored.amounts[1], 2)}</span>
+              </div>
+              <div className="kv">
+                <span className="k">Range</span>
+                <span className="v num">{rangeLabel(vref.stored.range, vref.pool)}</span>
+              </div>
+            </div>
+          </>
+        )}
+        <div className="rtitle">AUTONOMY</div>
+        <div className="card tierc" data-card="autonomy">
+          <div className="row">
+            <button
+              type="button"
+              className="big num"
+              onClick={() => setSheet(true)}
+              aria-label={`Tier ${tier}. Change tier`}
+            >
+              {tier}
+            </button>
+            <Pips n={tier} cap={cap} />
+            <span className={`pill ${lastBy === "owner" ? "lilac" : "grey"}`} style={{ marginLeft: "auto" }}>
+              {lastBy === "owner" ? "Set by you" : lastBy === "scorer" ? "By results" : "Starting tier"}
+            </span>
+          </div>
+          <div className="kv">
+            <span className="k">Alone, per move</span>
+            <span className="v num">{aloneLimit(tier, value)}</span>
+          </div>
+          <div className="kv">
+            <span className="k">Range shift</span>
+            <span className="v num">{policy.maxShift ? `${policy.maxShift}×` : "—"}</span>
+          </div>
+          <div className="kv">
+            <span className="k">Wait between</span>
+            <span className="v num">{policy.cooldownMin ? `${policy.cooldownMin} min` : "—"}</span>
+          </div>
+          <div className="kv">
+            <span className="k">Climbs by results up to</span>
+            <span className="v num">Tier {cap}</span>
+          </div>
+          <button type="button" className="btn sm" onClick={() => setSheet(true)}>
+            Change tier
+          </button>
+          <div className="note">Lowering is instant. Raising needs your signature.</div>
+        </div>
+        <div className="rtitle">YOUR AGENT</div>
+        <div className="card agentc">
+          <div className="row">
+            <Avatar agent="kit" size={30} />
+            {vref.stored ? (
+              <span>
+                <div className="mono">{shortAddress(vref.stored.agent.address)}</div>
+                <div className="sub">ERC-8004 #{vref.stored.agent.agentId} · only yours</div>
+              </span>
+            ) : (
+              <span>
+                <div className="mono">{shortAddress(vref.vault)}</div>
+                <div className="sub">Demo vault · agent of the demo run</div>
+              </span>
+            )}
+          </div>
+          <div className="row wrap">
+            <Erc8004Link label="ERC-8004 reputation" url={scored.kitEntry?.link ?? null} />
+          </div>
+        </div>
+        <div className="rtitle rt2">
+          LAST 5 CALLS VS. HOLDING
+          <span className="num">
+            {lastFive.length
+              ? `${scoredCount(
+                  scored,
+                  lastFive.map((l) => l.entry.record.id),
+                )} scored`
+              : ""}
+          </span>
+        </div>
+        <div className="card res">
+          {decisions.length === 0 ? (
+            <div className="r dim">No calls yet</div>
+          ) : (
+            lastFive.map((l) => (
+              <div key={l.entry.record.id} className="r">
+                <CallResult calls={scored} meetingId={l.entry.record.id} held={l.entry.record.outcome === "held"}>
+                  <span className="num dim">{timeText(l.entry.record.startedAt)}</span>
+                </CallResult>
+              </div>
+            ))
+          )}
+        </div>
+      </aside>
+      {sheet && (
+        <TierSheet
+          current={tier}
+          cap={cap}
+          value={value}
+          onClose={() => setSheet(false)}
+          onApply={(to) => {
+            setSheet(false);
+            void changeTier(to, null);
+          }}
+        />
+      )}
+      {raising && raising.kind === "raise" && (
+        <SimulatedTierSign
+          from={raising.from}
+          to={raising.to}
+          onAnswer={(ok) => void answerSign(raising.key, ok)}
+          onClose={() => {
+            setRaise(raising.key, "waiting");
+            setSigning(null);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** A tier change in the chat, said by the agent who owns it: Nyx for results, Kit for the owner's own changes. */
+function TierLine({ event, cap, value }: { event: TierEvent; cap: Tier; value: number | null }) {
+  const card = <TierChangeCard event={event} cap={cap} />;
+  if (event.by === "scorer") {
+    return (
+      <AgentMessage agent="nyx" mood="alert" card={card}>
+        Scored our calls against just holding. Tier {event.from} → {event.to}.{event.reason ? ` ${event.reason}.` : ""}
+      </AgentMessage>
+    );
+  }
+  if (event.to < event.from) {
+    return (
+      <AgentMessage agent="nyx" card={card}>
+        Lowered to Tier {event.to}. Lowering is always instant, no signature. Alone from now:{" "}
+        {aloneLimit(event.to, value)}.
+      </AgentMessage>
+    );
+  }
+  return (
+    <AgentMessage agent="kit" mood="happy" card={card}>
+      Signed. Tier {event.to} from the next council: alone {aloneLimit(event.to, value)}.
+      {event.to > cap ? " That’s above your cap, so Nyx watches closer." : ""}
+    </AgentMessage>
+  );
+}

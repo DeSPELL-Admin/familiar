@@ -1,0 +1,414 @@
+/**
+ * The vault's decision log as the screens read it: council meetings and tier changes from the HCS topic (DES-820,
+ * served by the server's `GET /hcs/vault`), plus tier changes the owner made in this browser that are not on the topic
+ * yet (see tier-port.ts). Pure functions only, so the chat (screen ②) and the track record share one reading.
+ */
+import {
+  type CandidateId,
+  type ChainKey,
+  type HcsEntry,
+  isTier,
+  type MeetingRecord,
+  type Tier,
+  type TierChange,
+  type TierChangeBy,
+  tierPolicy,
+  type WakeReason,
+} from "@familiar/shared";
+
+type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
+type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
+
+/** One entry as the server's Mirror Node reader returns it (chunks already joined). */
+export interface Logged<E extends HcsEntry = HcsEntry> {
+  entry: E;
+  topicId: string;
+  /** The first chunk's transaction id: HashScan opens the entry by it. */
+  transactionId: string;
+  sequenceNumbers: number[];
+  consensusTimestamp: string;
+}
+
+export interface VaultLog {
+  decisions: Logged<DecisionEntry>[];
+  tierChanges: Logged<TierChangeEntry>[];
+}
+
+/** A tier change the owner made here. Until the tier API (DES-828 · DES-829) exists it lives only in this browser. */
+export interface LocalTierChange {
+  chain: ChainKey;
+  vault: string;
+  from: Tier;
+  to: Tier;
+  /** true when the owner confirmed a raise as a signature. */
+  signed: boolean;
+  at: string;
+}
+
+export function hashscanTxUrl(transactionId: string): string {
+  return `https://hashscan.io/testnet/transaction/${transactionId}`;
+}
+
+/** "HCS #1–32" for a chunked entry, "HCS #64" for a single message. */
+export function hcsLabel(sequenceNumbers: readonly number[]): string {
+  if (sequenceNumbers.length === 0) return "HCS";
+  const lo = Math.min(...sequenceNumbers);
+  const hi = Math.max(...sequenceNumbers);
+  return lo === hi ? `HCS #${lo}` : `HCS #${lo}–${hi}`;
+}
+
+export const CANDIDATE_LABELS: Record<CandidateId, string> = {
+  hold: "Hold",
+  spot: "Center on price",
+  twap: "Center on 24h TWAP",
+  reference: "Center on reference",
+};
+
+const WAKE_LABELS: Record<WakeReason, string> = {
+  "near-edge": "Woke: near the range edge",
+  "out-of-range": "Woke: out of range",
+  "market-shift": "Woke: market moved",
+  routine: "Scheduled check",
+  "user-request": "You asked",
+  "signature-result": "Your signature came back",
+};
+
+export function wakeLabel(wake: WakeReason): string {
+  return WAKE_LABELS[wake];
+}
+
+/**
+ * Which way a decision went, for the track record filter: the agents alone, or through the owner's signature. Read
+ * from what happened (`outcome`), not from the route the council picked.
+ */
+export type DecisionKind = "alone" | "signed";
+
+export function decisionKind(record: MeetingRecord): DecisionKind {
+  return record.outcome === "signature-requested" || record.outcome === "signature-failed" ? "signed" : "alone";
+}
+
+export type PillTone = "mint" | "amber" | "coral" | "lilac" | "grey";
+
+/** The type pill and "Who" of a decision row. No signed outcome exists until the signature flow (DES-829) logs one. */
+function decisionLabels(record: MeetingRecord): { pill: [string, PillTone]; who: string } {
+  switch (record.outcome) {
+    case "signature-requested":
+      return { pill: ["Asked you", "amber"], who: "Waiting for your signature" };
+    case "signature-failed":
+      return { pill: ["Ask failed", "coral"], who: "Asking you failed" };
+    case "not-sent":
+    case "handoff-unknown":
+      return { pill: ["Alone", "mint"], who: "Agents · not sent" };
+    default:
+      return { pill: ["Alone", "mint"], who: "Agents alone" };
+  }
+}
+
+/** Price edges of the chosen candidate (`to`) and of the range it left (`hold`). */
+export function decisionRanges(record: MeetingRecord): {
+  from: [number, number] | null;
+  to: [number, number] | null;
+} {
+  const edges = (id: CandidateId): [number, number] | null => {
+    const c = record.candidates.find((x) => x.id === id);
+    return c ? [c.priceLower.value, c.priceUpper.value] : null;
+  };
+  return { from: edges("hold"), to: record.decision.action === "move" ? edges(record.decision.candidate) : null };
+}
+
+/** Vault value the meeting worked with (the `vault value` fact), if it read one. */
+export function vaultValue(record: MeetingRecord): number | null {
+  const fact = record.facts.find((f) => f.label === "vault value");
+  return fact ? fact.value : null;
+}
+
+/** One-line summary of what a meeting did. */
+export function decisionSummary(record: MeetingRecord, fmtRange: (r: [number, number]) => string): string {
+  const { to } = decisionRanges(record);
+  const target = to ? fmtRange(to) : CANDIDATE_LABELS[record.decision.candidate];
+  switch (record.outcome) {
+    case "held":
+      return "Held the range";
+    case "handed-over":
+      return `Moved range to ${target}`;
+    case "signature-requested":
+      return `Asked you to sign · move to ${target}`;
+    case "signature-failed":
+      return `Signature request failed · move to ${target}`;
+    case "not-sent":
+    case "handoff-unknown":
+      return `Move to ${target} not sent`;
+  }
+}
+
+/** The tier now: the newest change wins, whether it is on the topic or only local. */
+export function currentTier(log: VaultLog | null, local: readonly LocalTierChange[], fallback: Tier): Tier {
+  const events = tierEvents(log, local);
+  const last = events.at(-1);
+  if (last) return last.to;
+  const lastDecision = log?.decisions.at(-1);
+  return lastDecision ? lastDecision.entry.record.decision.tier : fallback;
+}
+
+/** A tier change from either source, oldest first. */
+export interface TierEvent {
+  from: Tier;
+  to: Tier;
+  by: TierChangeBy;
+  /** For the owner: whether the change was signed (raising always is). */
+  signed: boolean;
+  at: string;
+  reason: string | null;
+  hcs: { label: string; url: string } | null;
+}
+
+export function tierEvents(log: VaultLog | null, local: readonly LocalTierChange[]): TierEvent[] {
+  const onTopic = (log?.tierChanges ?? []).map((l) => fromTopic(l.entry.change, l));
+  const here = local.map(
+    (c): TierEvent => ({
+      from: c.from,
+      to: c.to,
+      by: "owner",
+      signed: c.signed,
+      at: c.at,
+      reason: null,
+      hcs: null,
+    }),
+  );
+  return [...onTopic, ...here].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+}
+
+function fromTopic(change: TierChange, logged: Logged): TierEvent {
+  return {
+    from: change.from,
+    to: change.to,
+    by: change.by,
+    signed: change.by === "owner" && change.to > change.from,
+    at: change.at,
+    reason: change.reason,
+    hcs: { label: hcsLabel(logged.sequenceNumbers), url: hashscanTxUrl(logged.transactionId) },
+  };
+}
+
+/** "Tier 3 → 2 · by results", "Tier 2 → 3 · you signed", "Tier 2 → 1 · you". */
+export function tierEventText(e: Pick<TierEvent, "from" | "to" | "by" | "signed">): string {
+  const who = e.by === "scorer" ? "by results" : e.signed ? "you signed" : "you";
+  return `Tier ${e.from} → ${e.to} · ${who}`;
+}
+
+export type LedgerFilter = "all" | "alone" | "signed" | "tier";
+
+export interface LedgerRow {
+  key: string;
+  at: string;
+  kind: "alone" | "signed" | "tier";
+  what: string;
+  /** Who acted: the agents alone, the owner (signature or tier), or the scorer. */
+  by: "agents" | "owner" | "scorer";
+  pill: [string, PillTone];
+  /** "Who" column text. */
+  who: string;
+  /** "vs. holding" column. Null until the scorer (DES-828) writes scores. */
+  result: string | null;
+  /** Why there is no result. */
+  unscored: string | null;
+  chain: ChainKey;
+  hcs: { label: string; url: string } | null;
+  meetingId: string | null;
+}
+
+export function ledgerRows(
+  chain: ChainKey,
+  log: VaultLog | null,
+  local: readonly LocalTierChange[],
+  fmtRange: (r: [number, number]) => string,
+): LedgerRow[] {
+  const rows: LedgerRow[] = [];
+  for (const l of log?.decisions ?? []) {
+    const record = l.entry.record;
+    const kind = decisionKind(record);
+    rows.push({
+      key: `d:${record.id}`,
+      at: record.decision.decidedAt,
+      kind,
+      what: decisionSummary(record, fmtRange),
+      by: kind === "signed" ? "owner" : "agents",
+      ...decisionLabels(record),
+      result: null,
+      unscored: record.outcome === "held" ? "Held · not scored" : "Not scored yet",
+      chain,
+      hcs: { label: hcsLabel(l.sequenceNumbers), url: hashscanTxUrl(l.transactionId) },
+      meetingId: record.id,
+    });
+  }
+  tierEvents(log, local).forEach((e, i) => {
+    rows.push({
+      key: `t:${e.at}:${i}`,
+      at: e.at,
+      kind: "tier",
+      what: tierEventText(e),
+      by: e.by === "scorer" ? "scorer" : "owner",
+      pill: ["Tier change", "lilac"],
+      who: e.by === "scorer" ? "Scorer" : e.signed ? "You signed" : "You",
+      result: null,
+      unscored: null,
+      chain,
+      hcs: e.hcs,
+      meetingId: null,
+    });
+  });
+  return rows.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+}
+
+export function filterRows(rows: readonly LedgerRow[], filter: LedgerFilter): LedgerRow[] {
+  return filter === "all" ? [...rows] : rows.filter((r) => r.kind === filter);
+}
+
+/**
+ * ISO time for something said or changed now, `offset` ms apart so a user line sorts before the change it caused.
+ * The demo log runs on the mainnet replay clock, which can be ahead of this one: anything new lands after the newest
+ * logged entry so the chat stays in order and the newest tier change wins.
+ */
+export function stampAfter(floorMs: number, now: number, offset = 0): string {
+  return new Date(Math.max(now, floorMs + 1000) + offset).toISOString();
+}
+
+export type TierMove = "lower" | "raise" | "same";
+
+/** Lowering is instant; raising needs the owner's signature (plan: "the owner can change the tier at any time"). */
+export function tierMove(from: Tier, to: Tier): TierMove {
+  return to < from ? "lower" : to > from ? "raise" : "same";
+}
+
+/**
+ * Reads a tier request typed in the chat: "tier 0", "drop to tier 1", "raise to tier 3 please", "단계 0으로",
+ * "2단계로 올려 줘". Only a command counts: a question ("what does tier 3 allow?") or a longer sentence that only
+ * mentions a tier is left to the council. Returns the tier asked for, or null.
+ */
+export function parseTierCommand(text: string): Tier | null {
+  const t = text.trim().toLowerCase().replace(/\s+/g, " ");
+  if (t.includes("?")) return null;
+  const en =
+    /^(?:(?:please )?(?:drop|lower|raise|set|go|move|change|switch|put)(?: (?:it|me|us|the tier))?(?: back)?(?: (?:to|down to|up to))? )?tier ?([0-3])(?: please)?[.!]?$/.exec(
+      t,
+    );
+  const ko =
+    /^(?:단계 ?([0-3])|(?<![0-9])([0-3]) ?단계)(?:로|으로)?(?: ?(?:바꿔|내려|올려|해)(?: ?줘| ?주세요)?)?[.!]?$/.exec(
+      t,
+    );
+  const digit = en?.[1] ?? ko?.[1] ?? ko?.[2];
+  return digit === undefined ? null : (Number(digit) as Tier);
+}
+
+/** "Alone, per move" for a tier: a dollar amount when the vault value is known, else the share. */
+export function aloneLimit(tier: Tier, value: number | null): string {
+  const share = tierPolicy(tier).share;
+  if (share === 0) return "You sign every move";
+  if (value === null) return `up to ${Math.round(share * 100)}% of the vault`;
+  return `up to $${Math.round(value * share).toLocaleString("en-US")}`;
+}
+
+// Checks on what the server sends back. An entry the screens cannot read is skipped instead of breaking the page:
+// old demo entries, or ones written by a newer format, can sit on the same topic.
+
+type Obj = Record<string, unknown>;
+const isObj = (x: unknown): x is Obj => typeof x === "object" && x !== null && !Array.isArray(x);
+const isTime = (x: unknown): x is string => typeof x === "string" && !Number.isNaN(Date.parse(x));
+const isNum = (x: unknown): boolean => isObj(x) && typeof x.value === "number";
+const isNumOrNull = (x: unknown): boolean => x === null || x === undefined || isNum(x);
+const AGENTS = new Set(["lumen", "nyx", "kit"]);
+const isCitation = (x: unknown): boolean => isObj(x) && typeof x.tool === "string";
+const isStatement = (x: unknown): boolean =>
+  isObj(x) &&
+  typeof x.agent === "string" &&
+  AGENTS.has(x.agent) &&
+  typeof x.text === "string" &&
+  Array.isArray(x.citations) &&
+  x.citations.every(isCitation);
+const isGate = (x: unknown): boolean =>
+  isObj(x) && typeof x.id === "string" && typeof x.reason === "string" && typeof x.passed === "boolean";
+const isFact = (x: unknown): boolean => isObj(x) && typeof x.label === "string" && typeof x.value === "number";
+/** Every number the score card prints. */
+const CANDIDATE_NUMBERS = ["priceLower", "priceUpper", "expectedFees", "expectedLvr", "moveCost", "score"] as const;
+const isCandidate = (x: unknown): boolean =>
+  isObj(x) &&
+  typeof x.id === "string" &&
+  x.id in CANDIDATE_LABELS &&
+  CANDIDATE_NUMBERS.every((k) => isNum(x[k])) &&
+  // gainOverHold and threshold are read for the chosen move only; hold can leave them out.
+  (x.id === "hold" || (isNum(x.gainOverHold) && isNum(x.threshold)));
+const OUTCOMES = new Set([
+  "held",
+  "handed-over",
+  "handoff-unknown",
+  "not-sent",
+  "signature-requested",
+  "signature-failed",
+]);
+
+function isMeetingRecord(r: unknown): r is MeetingRecord {
+  if (!isObj(r) || typeof r.id !== "string" || !isTime(r.startedAt)) return false;
+  if (typeof r.wake !== "string" || !(r.wake in WAKE_LABELS)) return false;
+  if (typeof r.outcome !== "string" || !OUTCOMES.has(r.outcome)) return false;
+  if (!Array.isArray(r.statements) || !r.statements.every(isStatement)) return false;
+  if (!isObj(r.analysis) || !isStatement(r.analysis.statement)) return false;
+  if (!isObj(r.nyx) || typeof r.nyx.verdict !== "string" || !Array.isArray(r.nyx.gates) || !r.nyx.gates.every(isGate)) {
+    return false;
+  }
+  if (!Array.isArray(r.candidates) || !r.candidates.every(isCandidate)) return false;
+  if (!Array.isArray(r.facts) || !r.facts.every(isFact)) return false;
+  const d = r.decision;
+  return (
+    isObj(d) &&
+    isTier(d.tier) &&
+    isTier(d.preset) &&
+    typeof d.route === "string" &&
+    typeof d.action === "string" &&
+    typeof d.candidate === "string" &&
+    d.candidate in CANDIDATE_LABELS &&
+    isTime(d.decidedAt) &&
+    isObj(d.reasons) &&
+    typeof d.reasons.kit === "string" &&
+    Array.isArray(d.blocks) &&
+    d.blocks.every(isGate) &&
+    isObj(d.numbers) &&
+    isNumOrNull(d.numbers.moveAmount) &&
+    isNumOrNull(d.numbers.limit)
+  );
+}
+
+function isLoggedShell(x: unknown): x is Obj & { entry: Obj } {
+  return (
+    isObj(x) &&
+    isObj(x.entry) &&
+    typeof x.transactionId === "string" &&
+    Array.isArray(x.sequenceNumbers) &&
+    x.sequenceNumbers.every((n) => typeof n === "number")
+  );
+}
+
+function isDecisionLogged(x: unknown): x is Logged<DecisionEntry> {
+  return isLoggedShell(x) && x.entry.kind === "decision" && isMeetingRecord(x.entry.record);
+}
+
+function isTierChangeLogged(x: unknown): x is Logged<TierChangeEntry> {
+  if (!isLoggedShell(x) || x.entry.kind !== "tier-change") return false;
+  const c = x.entry.change;
+  return (
+    isObj(c) &&
+    isTier(c.from) &&
+    isTier(c.to) &&
+    (c.by === "scorer" || c.by === "owner") &&
+    isTime(c.at) &&
+    (c.reason === null || typeof c.reason === "string")
+  );
+}
+
+/** The server's `/hcs/vault` answer as a log, keeping only entries the screens can read. Null when it is not a log. */
+export function readVaultLog(body: unknown): { log: VaultLog; skipped: number } | null {
+  if (!isObj(body) || !Array.isArray(body.decisions) || !Array.isArray(body.tierChanges)) return null;
+  const decisions = body.decisions.filter(isDecisionLogged);
+  const tierChanges = body.tierChanges.filter(isTierChangeLogged);
+  const skipped = body.decisions.length + body.tierChanges.length - decisions.length - tierChanges.length;
+  return { log: { decisions, tierChanges }, skipped };
+}
