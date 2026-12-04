@@ -5,6 +5,7 @@ import Link from "next/link";
 import { poolById } from "../lib/pools.ts";
 import { useVaults } from "../lib/vault-store.ts";
 import { chainKeyOf, shortAddress, useWallet } from "../lib/wallet.tsx";
+import { LIVE_VAULTS, watchedVault, watchId, watchPath } from "../lib/watch-vault.ts";
 import { Fox } from "./characters.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { ChainLogo, PairIcon } from "./tokens.tsx";
@@ -52,6 +53,25 @@ export function Side({ active }: { active: "new" | string | null }) {
             );
           })
         )}
+      </div>
+      <h6>Live vaults · read only</h6>
+      <div className="vlist">
+        {LIVE_VAULTS.map((v) => {
+          const w = watchedVault(v.chain, v.vault);
+          if (!w) return null;
+          const id = watchId(w.chain, w.vault);
+          return (
+            <Link key={id} className={`vitem${active === id ? " on" : ""}`} href={watchPath(w.chain, w.vault)}>
+              <PairIcon token0={w.pool.token0} token1={w.pool.token1} chain={w.chain} size={26} />
+              <span style={{ minWidth: 0 }}>
+                <div className="t">
+                  {w.pool.token0} / {w.pool.token1}
+                </div>
+                <div className="s mono">{shortAddress(w.vault)}</div>
+              </span>
+            </Link>
+          );
+        })}
       </div>
       {connected && wallet.account ? (
         <div className="wallet">

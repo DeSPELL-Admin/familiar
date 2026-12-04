@@ -4,8 +4,9 @@ import { CHAINS } from "@familiar/shared";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { pct } from "../lib/format.ts";
-import { DEMO_VAULTS, demoVaultRef, type VaultRef, type VaultRefState } from "../lib/vault-ref.ts";
+import type { VaultRef, VaultRefState } from "../lib/vault-ref.ts";
 import { shortAddress, useWallet } from "../lib/wallet.tsx";
+import { LIVE_VAULTS, watchedVault, watchPath } from "../lib/watch-vault.ts";
 import { AgentMessage } from "./chat.tsx";
 import { Side } from "./side.tsx";
 import { ChainLogo, PairIcon } from "./tokens.tsx";
@@ -30,15 +31,23 @@ export function VaultTop({ vref, tab, extra }: { vref: VaultRef; tab: "council" 
             </span>
           )}
           {vref.stored?.simulated && <span className="pill amber">Simulated vault</span>}
+          {vref.watch && (
+            <span
+              className="pill grey"
+              title={`Vault ${vref.vault}: anyone can watch it; only its owner's wallet acts`}
+            >
+              Read only
+            </span>
+          )}
         </div>
       </div>
       <span className="toptail">
         {extra}
         <nav className="seg" aria-label="Vault views">
-          <Link className={tab === "council" ? "on" : ""} href={`/vaults/${vref.id}`}>
+          <Link className={tab === "council" ? "on" : ""} href={vref.path}>
             Council
           </Link>
-          <Link className={tab === "ledger" ? "on" : ""} href={`/vaults/${vref.id}/ledger`}>
+          <Link className={tab === "ledger" ? "on" : ""} href={`${vref.path}/ledger`}>
             Track record
           </Link>
         </nav>
@@ -75,14 +84,14 @@ export function VaultGate({ id, state }: { id: string; state: Exclude<VaultRefSt
               )}
             </AgentMessage>
             <AgentMessage agent="lumen">
-              Or watch a council at work on a demo vault, read from the HCS log:{" "}
-              {DEMO_VAULTS.map((d, i) => {
-                const ref = demoVaultRef(d.id);
-                return ref ? (
-                  <span key={d.id}>
+              Or watch a council at work on a live vault, no wallet needed:{" "}
+              {LIVE_VAULTS.map((v, i) => {
+                const w = watchedVault(v.chain, v.vault);
+                return w ? (
+                  <span key={v.vault}>
                     {i > 0 && " · "}
-                    <Link href={`/vaults/${d.id}`} style={{ color: "var(--ember)" }}>
-                      {ref.pool.token0} / {ref.pool.token1} on {CHAINS[ref.chain].name}
+                    <Link href={watchPath(w.chain, w.vault)} style={{ color: "var(--ember)" }}>
+                      {w.pool.token0} / {w.pool.token1} on {CHAINS[w.chain].name}
                     </Link>
                   </span>
                 ) : null;
