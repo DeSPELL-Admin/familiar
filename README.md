@@ -60,7 +60,7 @@ is enforced by the chain, and every reason is public.
 5. **Everything is logged** to one HCS topic: the snapshot hash, the three agents' statements, every tool call, the
    decision and what happened.
 6. **The scorer** compares each executed move with "had we held" over the prices that actually passed. 4 of the last
-   5 moves better than holding → one Tier up (never above the preset's ceiling). Any move more than 1% worse → one Tier
+   5 scored moves since the last Tier change better than holding → one Tier up (never above the preset's ceiling). Any move more than 1% worse → one Tier
    down at once. Each score also goes to the agent wallet's ERC-8004 reputation.
 7. **You stay in charge.** Lowering the Tier takes one chat line and applies at once. Raising takes your signature.
    The agents can never raise their own Tier.
@@ -211,7 +211,7 @@ goes through our hook pool or (later) a hookless pool.
 | Vault → PoolManager: `unlock`, `modifyLiquidity`, `swap`, settle | [`V4PoolAdapter.sol#L140-L198`](contracts/src/adapters/V4PoolAdapter.sol#L140-L198) |
 | Agent move, owner move, owner-signed move (EIP-712) | [`FamiliarVault.sol#L189-L212`](contracts/src/FamiliarVault.sol#L189-L212) |
 | The vault applies the same check after the pool call (guard on hookless pools) | [`FamiliarVault.sol#L325-L342`](contracts/src/FamiliarVault.sol#L325-L342) |
-| The factory deploys its own hook with CREATE2 and only accepts that hook | [`FamiliarVaultFactory.sol#L65-L105`](contracts/src/FamiliarVaultFactory.sol#L65-L105) |
+| The factory deploys its own hook with CREATE2 and accepts only its own hook, or no hook | [`FamiliarVaultFactory.sol#L65-L105`](contracts/src/FamiliarVaultFactory.sol#L65-L105) |
 | Hook address mining with `HookMiner` (deployer = factory) | [`PoolSteps.sol#L194-L209`](contracts/script/base/PoolSteps.sol#L194-L209) |
 | Pool state from PoolManager `extsload` (no StateView needed) | [`server/src/replayer/driver.ts#L162-L176`](server/src/replayer/driver.ts#L162-L176) |
 | `Swap` events → pool snapshots | [`server/src/collector/logs.ts`](server/src/collector/logs.ts) |
@@ -397,7 +397,7 @@ its variables are set, and says why in its status route.
 |---|---|
 | `pnpm verify` | The gate: Biome lint + `forge fmt --check`, typecheck, unit tests (`node --test`, `forge test`), builds |
 | `pnpm test` | Unit tests in every package, including `forge test` |
-| `pnpm --filter @familiar/server test:anvil` | Executor and scorer end to end against the real contracts on anvil |
+| `pnpm --filter @familiar/server test:anvil` | Executor, scorer and ERC-8004 end to end against the real contracts on anvil |
 | `pnpm --filter @familiar/server council:demo` | Agent meetings on a scripted model and fake chain, one HTML page per scenario |
 | `pnpm format` | Apply Biome and `forge fmt` |
 | `pnpm docker:server` | Build the server image |
@@ -420,8 +420,25 @@ The deploy key is never stored in this repo or passed as an argument. Run deploy
 [`scripts/with-key.mjs`](scripts/with-key.mjs), which reads the team's injected key file and hands the key to the
 command as `DEPLOYER_PRIVATE_KEY` (masked in output; nothing else from the key file reaches the command). Load the
 project env first so Forge can resolve RPC URLs. From `contracts/`:
-`node --env-file=../.env.local --env-file=<team key file> ../scripts/with-key.mjs -- forge script <script> --rpc-url unichain_sepolia --broadcast`.
-Order: `DeployV4` → `DeployFamiliar` → `CreatePool` → `CreateVault`; each writes `contracts/deployments/<chainId>.json`.
+
+```sh
+node --env-file=../.env.local --env-file=<team key file> ../scripts/with-key.mjs -- \
+  forge script script/<Script>.s.sol --rpc-url unichain_sepolia --broadcast --slow --sender <deployer address>
+```
+
+On Hedera use `--rpc-url hedera_testnet` and add `--legacy`. `--sender` is required: Forge deploys the linked vault
+library from it before `run()`, and `DeployFamiliar` checks this. Each script's header has its exact command.
+
+1. On Unichain Sepolia only: record Uniswap's PoolManager (`0x00B036B58a818B1BC34d502D3fE730Db729e62AC`) as
+   `poolManager` in `contracts/deployments/1301.json`. Otherwise `DeployV4` deploys a PoolManager of its own.
+2. `DeployV4`: on Hedera, the unmodified v4-core 1.0.2 PoolManager; on both chains, the v4-core test routers.
+3. `DeployFamiliar` with `SCORER_ADDRESS` set to the address of the server's `SCORER_PRIVATE_KEY`. The factory fixes
+   it, and every vault takes Tier updates only from it (it defaults to the deployer).
+4. `CreatePool`, then `CreateVault`.
+5. `DeployERC8004`: finds the official registries on Hedera and sends nothing; deploys them on Unichain Sepolia.
+
+Steps 2–4 record addresses in `contracts/deployments/<chainId>.json`, step 5 in `<chainId>-erc8004.json`.
+Recorded contracts are reused on a re-run.
 
 ## License
 

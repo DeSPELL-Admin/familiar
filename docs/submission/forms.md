@@ -24,7 +24,7 @@ the exact transaction, and Kit (decision) picks one. Every number comes from a d
 objects and chooses.
 
 How much the agents may move alone is their Tier. A new vault starts at Tier 0, where every move needs the owner's
-MetaMask signature. Four of the last five moves beating "do nothing" raise the Tier one step (10%, 25%, 50% of the
+MetaMask signature. Four of the last five scored moves since the last Tier change beating "do nothing" raise the Tier one step (10%, 25%, 50% of the
 vault); one move more than 1% worse drops it at once. The owner can lower it with one chat line at any time; raising
 needs their signature, and the agents can never raise it themselves.
 

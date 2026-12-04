@@ -64,7 +64,7 @@ acts on a pool that follows live Pyth prices.
 score against holding, HashScan links. The Tier rises 1 → 2 with its reason.
 
 **Narration:**
-Every executed move is scored against simply holding. Four of the last five beat holding, so the scorer raises the
+Every executed move is scored against simply holding. Four of the last five since the last change beat holding, so the scorer raises the
 Tier, never past the preset's ceiling. One move more than one percent worse would drop it at once. Each change and its
 reason are on Hedera, and each score goes to the agent's ERC-8004 reputation.
 
