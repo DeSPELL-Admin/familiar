@@ -777,3 +777,10 @@ span.tierchip,
   border-color: var(--coral);
   color: #2a0d0b;
 }
+/* From 900px down the menu button sits on the left of the header row: open the menu rightwards, on screen. */
+@media (max-width: 900px) {
+  .menu {
+    left: 0;
+    right: auto;
+  }
+}
