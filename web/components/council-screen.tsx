@@ -136,7 +136,8 @@ function Council({ vref }: { vref: VaultRef }) {
   // A signed request leaves `requests` as its decision joins the log, so requests count once each, ever seen.
   const requestIds = useRef(new Set<string>());
   for (const r of requests) requestIds.current.add(r.id);
-  const lines = session.length + local.length + decisions.length + requestIds.current.size;
+  // `meetings` counts held meetings (a hold summary) as well as full ones: both are new blocks in the thread.
+  const lines = session.length + local.length + meetings.length + requestIds.current.size;
   const { follow } = useFollowBottom(lines, logState.state !== "loading" && signatures.state !== "loading");
 
   const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
