@@ -88,7 +88,7 @@ Familiar: agents earn autonomy by results, and the chain enforces the limits.
 
 ## Reading time
 
-Narration: about 375 words, 2:30 at 150 words per minute; with pauses for the on-screen actions, about 3:00. Count
+Narration: about 380 words, 2:30 at 150 words per minute; with pauses for the on-screen actions, about 3:00. Count
 again after edits:
 `awk '/^\*\*Narration:\*\*/{f=1;next} /^(##|\*On screen|\*\*Caption)/{f=0} f' docs/submission/video-script.md | wc -w`
 
