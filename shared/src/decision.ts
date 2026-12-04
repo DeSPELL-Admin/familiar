@@ -51,13 +51,15 @@ export const TOOL_KINDS: Record<ToolName, ToolKind> = {
 };
 
 /**
- * Why the agents were woken (T6 wake check, or the chat). `routine` (a timed check) no longer wakes them (DES-828);
- * it stays for meetings recorded before.
+ * Why the agents were woken (T6 wake check, or the chat). `new-vault` is a vault's first meeting (no meeting of it on
+ * the decision log yet). `routine` (a timed check) no longer wakes them (DES-828); it stays for meetings recorded
+ * before.
  */
 export type WakeReason =
   | "near-edge"
   | "out-of-range"
   | "market-shift"
+  | "new-vault"
   | "routine"
   | "user-request"
   | "signature-result";

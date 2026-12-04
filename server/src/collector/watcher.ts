@@ -137,7 +137,10 @@ export class WakeLoop {
           `${collector.chain} ${short(vault)}: decision log not read after ${waitMs / 60_000} min, checking without the last meeting`,
         );
       }
-      memory = last ? restoredMemory(now, last) : newVaultMemory(now);
+      // Null: the log was read and has no meeting of the vault, so it is new and meets once.
+      memory = last
+        ? restoredMemory(now, last)
+        : newVaultMemory(now, last === null && this.#o.lastMeeting !== undefined);
       this.#memory.set(key, memory);
     }
     const preset = presetById(isTier(view.tierCeiling) ? view.tierCeiling : 0);
