@@ -1,7 +1,8 @@
 # Demo video script (target 3:00)
 
-Recorded by a person, in English, in their own voice. No text-to-speech or AI voice (ElevenLabs included), no video
-speed-up, 720p or higher, 2–4 minutes. Waiting can be cut; mark each cut with a short "· cut ·" title.
+Recorded by a person, in English, in their own voice. Voice only: no music, no text-to-speech or AI voice (ElevenLabs
+included). No video speed-up, 720p or higher, 2–4 minutes. Waiting can be cut; mark each cut with a short "· cut ·"
+title. Upload the video on ETHGlobal.com with the project submission.
 
 Scene order follows the plan's demo script: start → choose the range → the agents act alone → over-limit signature →
 scorecard and Tier up → the owner lowers the Tier.

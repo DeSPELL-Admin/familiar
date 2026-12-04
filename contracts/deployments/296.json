@@ -1,0 +1,18 @@
+{
+  "backgroundTickLower": 25470,
+  "backgroundTickUpper": 36450,
+  "baseToken": "0x1A987ae5d0AEc46c83802ee0AECFb297C3c0b779",
+  "chainId": 296,
+  "demoVault": "0x92c82EFEEbf7819b6dA5ab44b59b7D49aCC5B0BC",
+  "factory": "0x9290dcdc60E31f0C731FD9Cc13bc44A7411B8623",
+  "fee": 3000,
+  "hook": "0x38Cb1825634A4ecd3CC74187BA93DB0D09812A00",
+  "modifyLiquidityRouter": "0x5ADeF82529f086B300E0D971cDfa31fD65BDda58",
+  "owner": "0xAA1Ad3E8D3529356aC58E28feD9080Ff530f07ee",
+  "poolId": "0xbf3145f9993a79f0d5203b4cf96315610f6fe92997311712a58c853f1c0d16dd",
+  "poolManager": "0x4a48f3554Ea195A6D5C6917FF6156168330ecC21",
+  "quoteToken": "0x1511521c11e8ad27aA19729aC9FAcD0F3e39aeBF",
+  "scorer": "0xAA1Ad3E8D3529356aC58E28feD9080Ff530f07ee",
+  "swapRouter": "0xE1Fea23bC4f69D8eC14247eea4eF61cA70a01f90",
+  "tickSpacing": 10
+}
