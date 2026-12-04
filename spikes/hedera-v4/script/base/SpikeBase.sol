@@ -33,6 +33,7 @@ abstract contract SpikeBase is Script {
         if (predicted.code.length > 0) return predicted;
         (bool ok, bytes memory ret) = CREATE2_DEPLOYER.call(abi.encodePacked(salt, initCode));
         require(ok && ret.length == 20, "SpikeBase: CREATE2 deploy failed");
+        // forge-lint: disable-next-line(unsafe-typecast)
         deployed = address(bytes20(ret));
         require(deployed == predicted, "SpikeBase: CREATE2 address mismatch");
         require(deployed.code.length > 0, "SpikeBase: no code at deployed address");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
+import {VmSafe} from "forge-std/Vm.sol";
 import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
@@ -123,14 +124,22 @@ abstract contract V4Steps is SpikeBase {
         if (sqrtPriceNow == 0) {
             core.manager.initialize(p.key, TickMath.getSqrtPriceAtTick(hbarIsToken0 ? initTick : -initTick));
         }
-        (, int24 currentTick,,) = core.manager.getSlot0(p.id);
-        p.tickLower = _floorToSpacing(currentTick - (hbarIsToken0 ? WIDE_BELOW : WIDE_ABOVE));
-        p.tickUpper = _floorToSpacing(currentTick + (hbarIsToken0 ? WIDE_ABOVE : WIDE_BELOW));
+        bool hasLiquidity = core.manager.getLiquidity(p.id) != 0;
+        string memory recorded = _recordedJson();
+        if (hasLiquidity && _recordedPoolIs(recorded, p.id)) {
+            // A re-run keeps the range the background liquidity was actually added over.
+            p.tickLower = int24(vm.parseJsonInt(recorded, ".backgroundTickLower"));
+            p.tickUpper = int24(vm.parseJsonInt(recorded, ".backgroundTickUpper"));
+        } else {
+            (, int24 currentTick,,) = core.manager.getSlot0(p.id);
+            p.tickLower = _floorToSpacing(currentTick - (hbarIsToken0 ? WIDE_BELOW : WIDE_ABOVE));
+            p.tickUpper = _floorToSpacing(currentTick + (hbarIsToken0 ? WIDE_ABOVE : WIDE_BELOW));
+        }
 
         _fund(MockERC20(p.tHBAR), holder, core);
         _fund(MockERC20(p.tUSD), holder, core);
 
-        if (core.manager.getLiquidity(p.id) == 0) {
+        if (!hasLiquidity) {
             core.liquidityRouter
                 .modifyLiquidity(
                     p.key,
@@ -180,7 +189,16 @@ abstract contract V4Steps is SpikeBase {
     }
 
     /// @dev deployments/<chainId>.json: the config file later steps and the server read addresses from.
+    /// A dry run (no --broadcast) leaves the file alone. A step that deploys no probe or no pool keeps the ones an
+    /// earlier run recorded, so running DeployV4 or CreatePool alone does not drop them.
     function _writeDeployments(address owner, address probe, Core memory core, Pool memory p) internal {
+        if (vm.isContext(VmSafe.ForgeContext.ScriptDryRun)) return;
+        string memory recorded = _recordedJson();
+        if (probe == address(0) && _hasKey(recorded, ".transientProbe")) {
+            probe = vm.parseJsonAddress(recorded, ".transientProbe");
+        }
+        if (p.hook == address(0) && _hasKey(recorded, ".poolId")) p = _recordedPool(recorded);
+
         string memory obj = "deployment";
         vm.serializeUint(obj, "chainId", block.chainid);
         vm.serializeAddress(obj, "owner", owner);
@@ -199,5 +217,29 @@ abstract contract V4Steps is SpikeBase {
             json = vm.serializeBytes32(obj, "poolId", PoolId.unwrap(p.id));
         }
         vm.writeJson(json, _deploymentsPath());
+    }
+
+    /// @dev The current deployments file, or "" when there is none yet.
+    function _recordedJson() internal view returns (string memory) {
+        string memory path = _deploymentsPath();
+        return vm.isFile(path) ? vm.readFile(path) : "";
+    }
+
+    function _hasKey(string memory json, string memory key) internal view returns (bool) {
+        return bytes(json).length != 0 && vm.keyExistsJson(json, key);
+    }
+
+    function _recordedPoolIs(string memory json, PoolId id) internal view returns (bool) {
+        return _hasKey(json, ".poolId") && _hasKey(json, ".backgroundTickLower")
+            && vm.parseJsonBytes32(json, ".poolId") == PoolId.unwrap(id);
+    }
+
+    function _recordedPool(string memory json) internal pure returns (Pool memory p) {
+        p.tHBAR = vm.parseJsonAddress(json, ".tHBAR");
+        p.tUSD = vm.parseJsonAddress(json, ".tUSD");
+        p.hook = vm.parseJsonAddress(json, ".hook");
+        p.id = PoolId.wrap(vm.parseJsonBytes32(json, ".poolId"));
+        p.tickLower = int24(vm.parseJsonInt(json, ".backgroundTickLower"));
+        p.tickUpper = int24(vm.parseJsonInt(json, ".backgroundTickUpper"));
     }
 }
