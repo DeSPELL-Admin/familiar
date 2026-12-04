@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decodeFunctionData, encodeFunctionResult, getAddress, type Hex, parseUnits, zeroAddress } from "viem";
+import {
+  decodeFunctionData,
+  encodeFunctionResult,
+  getAddress,
+  type Hex,
+  pad,
+  parseAbi,
+  parseUnits,
+  toHex,
+  zeroAddress,
+} from "viem";
 import { DEPLOYMENTS, TOKEN_ABI } from "./onchain.ts";
 import {
   depositCall,
@@ -11,7 +21,9 @@ import {
   percentBps,
   previewWithdraw,
   type ReadCall,
+  rangeSplit,
   readHoldings,
+  readPoolRange,
   revokeAgentCall,
   VAULT_OWNER_ABI,
   withdrawCall,
@@ -183,4 +195,46 @@ test("an approval is settled once the RPC shows the allowance, so the deposit is
   assert.equal(await approve?.settled?.(), false);
   allowance = e18("0.1");
   assert.equal(await approve?.settled?.(), true);
+});
+
+/** A vault with its ticks, a factory naming the PoolManager, and the PoolManager's Slot0 word for the pool. */
+function fakePool(o: { lower: number; upper: number; sqrtPriceX96: bigint }): ReadCall {
+  const MANAGER: Hex = "0x00000000000000000000000000000000000000dd";
+  const abi = parseAbi([
+    "function tickLower() view returns (int24)",
+    "function tickUpper() view returns (int24)",
+    "function poolManager() view returns (address)",
+    "function extsload(bytes32 slot) view returns (bytes32)",
+  ]);
+  return async ({ to, data }) => {
+    const fn = decodeFunctionData({ abi, data }).functionName;
+    if (to === VAULT && fn === "tickLower") return encodeFunctionResult({ abi, functionName: fn, result: o.lower });
+    if (to === VAULT && fn === "tickUpper") return encodeFunctionResult({ abi, functionName: fn, result: o.upper });
+    if (fn === "poolManager") return encodeFunctionResult({ abi, functionName: fn, result: MANAGER });
+    // Slot0: sqrtPriceX96 in the low 160 bits, the tick above it (left at 0 here; the price is read from sqrtPrice).
+    if (to === MANAGER && fn === "extsload") return pad(toHex(o.sqrtPriceX96), { size: 32 });
+    throw new Error(`unexpected ${fn} on ${to}`);
+  };
+}
+
+test("an empty vault takes the split from its range at the pool price, on either token order", async () => {
+  const Q96 = 2n ** 96n;
+  // Unichain: tETH is token0; 50² = 2,500 tUSD per tETH; ticks 77000..79000 ≈ 2,208..2,697 (2,500 sits in the upper
+  // part, so the range wants more tUSD: 0.1 tETH pairs with about 405 tUSD, worked out by hand from the v4 formulas).
+  const u = await readPoolRange(eth, VAULT, fakePool({ lower: 77_000, upper: 79_000, sqrtPriceX96: 50n * Q96 }));
+  assert.ok(Math.abs(u.price - 2500) < 1e-6, `price ${u.price}`);
+  assert.ok(u.range.lo < 2300 && u.range.lo > 2200 && u.range.hi > 2600 && u.range.hi < 2700, JSON.stringify(u.range));
+  const [x, y] = rangeSplit(u);
+  assert.ok(x > 0 && y > 0);
+  const add = pairedAmounts(0, 0.1, [x, y]);
+  assert.ok(add && add[1] > 400 && add[1] < 410, `0.1 tETH pairs with ${add?.[1]} tUSD`);
+  // Hedera: tUSD is token0, 2² = 4 tHBAR per tUSD, so 0.25 tUSD per tHBAR; ticks 13000..15000 ≈ 0.223..0.273.
+  const h = await readPoolRange(hbar, VAULT, fakePool({ lower: 13_000, upper: 15_000, sqrtPriceX96: 2n * Q96 }));
+  assert.ok(Math.abs(h.price - 0.25) < 1e-9, `price ${h.price}`);
+  assert.ok(h.range.lo > 0.22 && h.range.lo < 0.23 && h.range.hi > 0.27 && h.range.hi < 0.28, JSON.stringify(h.range));
+  assert.ok(rangeSplit(h).every((n) => n > 0));
+  // Above the range the deposit is all quote: the base box is not needed.
+  const above = rangeSplit({ price: 3000, range: u.range });
+  assert.equal(above[0], 0);
+  assert.equal(pairedAmounts(0, 1, above), null);
 });

@@ -1,5 +1,14 @@
 import type { Hex } from "@familiar/shared";
-import { decodeFunctionResult, encodeFunctionData, formatUnits, parseAbi, parseUnits, zeroAddress } from "viem";
+import {
+  decodeFunctionResult,
+  encodeAbiParameters,
+  encodeFunctionData,
+  formatUnits,
+  keccak256,
+  parseAbi,
+  parseUnits,
+  zeroAddress,
+} from "viem";
 import { CHAIN_PARAMS } from "./chain-params.ts";
 import type { Amounts } from "./deposit.ts";
 import {
@@ -11,6 +20,7 @@ import {
   TOKEN_ABI,
   toUnits,
 } from "./onchain.ts";
+import { amountsPerLiquidity, type PriceRange } from "./range.ts";
 
 /**
  * The owner's own liquidity on a vault (DES-890): add more (`deposit`), take some or all out (`withdraw(shareBps)`,
@@ -23,7 +33,17 @@ export const VAULT_OWNER_ABI = parseAbi([
   "function setAgent(address newAgent)",
   "function agent() view returns (address)",
   "function totalValue() view returns (uint256 amount0, uint256 amount1, uint256 valueInToken1)",
+  "function tickLower() view returns (int24)",
+  "function tickUpper() view returns (int24)",
 ]);
+
+const POOL_READ_ABI = parseAbi([
+  "function poolManager() view returns (address)",
+  "function extsload(bytes32 slot) view returns (bytes32)",
+]);
+
+/** PoolManager storage slot of `pools` (v4-core StateLibrary.POOLS_SLOT). */
+const POOLS_SLOT = 6n;
 
 export const BPS = 10_000;
 
@@ -100,6 +120,56 @@ export async function readHoldings(d: PoolDeployment, vault: Hex, read: ReadCall
     price: token1PerToken0 && token1PerToken0 > 0 ? quotePerBase(d, token1PerToken0) : null,
     agent: decodeFunctionResult({ abi: VAULT_OWNER_ABI, functionName: "agent", data: agent }),
   };
+}
+
+/** The vault's range and the pool's price now, on screen ([base, quote] prices: quote per base). */
+export interface PoolRange {
+  price: number;
+  range: PriceRange;
+}
+
+/**
+ * The vault's ticks and the pool's price, for a vault that holds nothing to take the split from (after a 100%
+ * withdraw): the price from the pool's Slot0 through the PoolManager the factory names.
+ */
+export async function readPoolRange(d: PoolDeployment, vault: Hex, read: ReadCall): Promise<PoolRange> {
+  const call = async (to: Hex, functionName: "tickLower" | "tickUpper") =>
+    decodeFunctionResult({
+      abi: VAULT_OWNER_ABI,
+      functionName,
+      data: await read({ to, data: encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName }) }),
+    });
+  const [lower, upper, manager] = await Promise.all([
+    call(vault, "tickLower"),
+    call(vault, "tickUpper"),
+    read({ to: d.factory, data: encodeFunctionData({ abi: POOL_READ_ABI, functionName: "poolManager" }) }).then(
+      (data) => decodeFunctionResult({ abi: POOL_READ_ABI, functionName: "poolManager", data }),
+    ),
+  ]);
+  const slot = keccak256(encodeAbiParameters([{ type: "bytes32" }, { type: "uint256" }], [d.poolId, POOLS_SLOT]));
+  const word = decodeFunctionResult({
+    abi: POOL_READ_ABI,
+    functionName: "extsload",
+    data: await read({
+      to: manager,
+      data: encodeFunctionData({ abi: POOL_READ_ABI, functionName: "extsload", args: [slot] }),
+    }),
+  });
+  const sqrtPriceX96 = BigInt(word) & ((1n << 160n) - 1n);
+  if (sqrtPriceX96 === 0n) throw new Error("the pool has no price yet");
+  // Human token1 per token0: raw price scaled by the decimals.
+  const [dec0, dec1] = baseIsToken0(d) ? [d.baseDecimals, d.quoteDecimals] : [d.quoteDecimals, d.baseDecimals];
+  const scale = 10 ** (dec0 - dec1);
+  const human = (raw: number) => quotePerBase(d, raw * scale);
+  const a = human(1.0001 ** lower);
+  const b = human(1.0001 ** upper);
+  return { price: human((Number(sqrtPriceX96) / 2 ** 96) ** 2), range: { lo: Math.min(a, b), hi: Math.max(a, b) } };
+}
+
+/** The split [base, quote] of a deposit into `range` at `price` (per unit of liquidity: only the ratio matters). */
+export function rangeSplit({ price, range }: PoolRange): Amounts {
+  const { x, y } = amountsPerLiquidity(price, range);
+  return [x, y];
 }
 
 /** A vault the owner closed: nothing left in it and no agent. */

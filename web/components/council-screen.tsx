@@ -292,7 +292,9 @@ function Council({ vref }: { vref: VaultRef }) {
     const said = op === "add" ? "Add liquidity" : op === "remove" ? "Remove liquidity" : "Close vault";
     const intro =
       op === "add"
-        ? "Same range as the vault, so the split follows what it holds now. Type either token."
+        ? empty
+          ? "The vault is empty, so the split follows its range at today's price. Type either token."
+          : "Same range as the vault, so the split follows what it holds now. Type either token."
         : op === "remove"
           ? "How much comes out? It goes straight to your wallet, with the fees earned so far."
           : "Closing takes everything out and takes our permission away. The log stays on Hedera.";

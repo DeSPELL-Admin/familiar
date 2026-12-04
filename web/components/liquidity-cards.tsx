@@ -1,7 +1,7 @@
 "use client";
 
 import { CHAINS, type ChainKey, type Hex } from "@familiar/shared";
-import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
 import { type Amounts, depositValue, exceedsBalance } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
 import type { PoolDeployment } from "../lib/onchain.ts";
@@ -9,11 +9,14 @@ import {
   BPS,
   depositSteps,
   type OwnerStep,
+  type PoolRange,
   pairedAmounts,
   percentBps,
   previewWithdraw,
   publicRead,
+  rangeSplit,
   readHoldings,
+  readPoolRange,
   revokeAgentCall,
   type VaultHoldings,
   type WithdrawPreview,
@@ -55,50 +58,143 @@ export interface LiquidityDone {
 
 type Phase = "edit" | "sending" | "done" | "cancel";
 
-/** The owner's transactions one after another through MetaMask, each waited for on the chain. */
+/** A transaction MetaMask sent whose outcome the card could not see yet, and the steps after it. */
+interface Pending {
+  hash: Hex;
+  steps: OwnerStep[];
+  index: number;
+}
+
+type Sent = { ok: true } | { ok: false; note: string; pending: Pending | null };
+
+interface SendHandlers {
+  signal: AbortSignal;
+  onStep(label: string, n: number, of: number): void;
+  onSent(url: string): void;
+}
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * The owner's transactions one after another through MetaMask, each waited for on the chain. When one was sent but
+ * its receipt could not be seen (another network, a slow chain), it comes back as `pending`: the card checks that hash
+ * again instead of sending the transaction a second time. `resume` continues from such a pending transaction.
+ */
 async function sendSteps(
   wallet: WalletState,
   t: LiquidityTarget,
   steps: OwnerStep[],
-  onStep: (label: string, n: number) => void,
-  onSent: (url: string) => void,
-): Promise<string | null> {
-  for (const [i, step] of steps.entries()) {
-    onStep(step.label, i + 1);
+  h: SendHandlers,
+  resume?: Pending,
+): Promise<Sent> {
+  const all = resume ? resume.steps : steps;
+  let from = 0;
+  if (resume) {
+    const out = await confirm(t, resume, h.signal);
+    if (out) return out;
+    from = resume.index + 1;
+  }
+  for (let i = from; i < all.length; i++) {
+    const step = all[i];
+    if (!step) break;
+    if (h.signal.aborted) return { ok: false, note: "Stopped.", pending: null };
+    h.onStep(step.label, i + 1, all.length);
     let hash: Hex;
     try {
       const account = await ownerOn(wallet, t.owner, t.chain, CHAINS[t.chain].chainId);
       hash = await sendCall(account, { to: step.call.to, data: step.call.data });
     } catch (e) {
-      return e instanceof WalletStep ? e.message : e instanceof Error ? e.message : String(e);
+      return { ok: false, note: e instanceof WalletStep ? e.message : message(e), pending: null };
     }
-    onSent(explorerTxUrl(t.chain, hash));
-    try {
-      if (!(await receiptOk(hash, t.chain))) return `${step.label} reverted on chain; nothing after it was sent.`;
-    } catch (e) {
-      return e instanceof Error ? e.message : String(e);
-    }
-    // The next transaction is estimated by whichever node answers: wait until the chain's RPC shows this one.
-    if (step.settled && i < steps.length - 1) await settle(step.settled);
+    h.onSent(explorerTxUrl(t.chain, hash));
+    const out = await confirm(t, { hash, steps: all, index: i }, h.signal);
+    if (out) return out;
   }
+  return { ok: true };
+}
+
+/** Waits for a sent step: null when it went through (and the RPC shows it), else what the card says. */
+async function confirm(t: LiquidityTarget, p: Pending, signal: AbortSignal): Promise<Sent | null> {
+  const step = p.steps[p.index];
+  const label = step?.label ?? "The transaction";
+  try {
+    if (!(await receiptOk(p.hash, t.chain, { signal }))) {
+      return { ok: false, note: `${label} reverted on chain; nothing after it was sent.`, pending: null };
+    }
+  } catch (e) {
+    return { ok: false, note: `${label} was sent. ${message(e)}`, pending: p };
+  }
+  // The next transaction is estimated by whichever node answers: wait until the chain's RPC shows this one.
+  if (step?.settled && p.index < p.steps.length - 1) await settle(step.settled, signal);
   return null;
 }
 
 /** Polls `check` until it holds or 30 seconds pass (then the next step goes anyway, and says so if it fails). */
-async function settle(check: () => Promise<boolean>): Promise<void> {
+async function settle(check: () => Promise<boolean>, signal: AbortSignal): Promise<void> {
   const end = Date.now() + 30_000;
-  while (Date.now() < end) {
+  while (Date.now() < end && !signal.aborted) {
     if (await check().catch(() => false)) return;
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
 }
 
-function usePhase() {
+/**
+ * A card's sending state. `send` runs the steps (or, with no steps, checks the pending transaction again) and says
+ * whether all went through; leaving the page stops it before anything else is asked of MetaMask.
+ */
+function useSender(wallet: WalletState, t: LiquidityTarget) {
   const [phase, setPhase] = useState<Phase>("edit");
   const [note, setNote] = useState<string | null>(null);
   const [step, setStep] = useState<{ label: string; n: number; of: number } | null>(null);
   const [links, setLinks] = useState<string[]>([]);
-  return { phase, setPhase, note, setNote, step, setStep, links, setLinks };
+  const [pending, setPending] = useState<Pending | null>(null);
+  const stop = useRef<AbortController | null>(null);
+  useEffect(() => () => stop.current?.abort(), []);
+
+  async function send(steps: OwnerStep[] | null): Promise<boolean> {
+    const ctl = new AbortController();
+    stop.current = ctl;
+    setPhase("sending");
+    setNote(null);
+    const out = await sendSteps(
+      wallet,
+      t,
+      steps ?? [],
+      {
+        signal: ctl.signal,
+        onStep: (label, n, of) => setStep({ label, n, of }),
+        onSent: (url) => setLinks((xs) => [...xs, url]),
+      },
+      steps ? undefined : (pending ?? undefined),
+    );
+    if (ctl.signal.aborted) return false;
+    setStep(null);
+    if (out.ok) {
+      setPending(null);
+      setPhase("done");
+      return true;
+    }
+    setPending(out.pending);
+    setNote(out.note);
+    setPhase("edit");
+    return false;
+  }
+  /** Back to editing, e.g. when reading before the steps failed. */
+  function fail(text: string) {
+    setPhase("edit");
+    setNote(text);
+  }
+  return { phase, setPhase, note, step, links, pending, send, fail };
+}
+
+/** The card's note: the step in flight, else what went wrong. */
+function sendNote(s: ReturnType<typeof useSender>, error: string | null) {
+  if (error) return { text: `The vault could not be read: ${error}` };
+  if (s.step) {
+    const of = s.step.of > 1 ? ` (${s.step.n} of ${s.step.of})` : "";
+    return { text: `${s.step.label}${of}: confirm in MetaMask, then it waits for the chain…`, dim: true };
+  }
+  return s.note ? { text: s.note } : null;
 }
 
 function Links({ chain, links }: { chain: ChainKey; links: string[] }) {
@@ -183,6 +279,29 @@ function usePreview(t: LiquidityTarget, holdings: VaultHoldings | null, shareBps
   return preview?.bps === shareBps ? preview.p : null;
 }
 
+/**
+ * The split a deposit follows and the price it is valued at: the vault's holdings, or, when it holds nothing (after a
+ * 100% withdraw), its range at the pool's price, so the tokens go back into the range.
+ */
+function useSplit(t: LiquidityTarget, holdings: VaultHoldings | null, heldPrice: number, heldError: string | null) {
+  const empty = holdings !== null && !(holdings.amounts[0] > 0) && !(holdings.amounts[1] > 0);
+  const [pool, setPool] = useState<PoolRange | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!empty) return;
+    let stop = false;
+    readPoolRange(t.deployment, t.vault, publicRead(t.deployment))
+      .then((r) => !stop && setPool(r))
+      .catch((e: unknown) => !stop && setError(message(e)));
+    return () => {
+      stop = true;
+    };
+  }, [empty, t.deployment, t.vault]);
+  if (!holdings) return { split: null, price: heldPrice, error: heldError };
+  if (!empty) return { split: holdings.amounts, price: heldPrice, error: heldError };
+  return { split: pool ? rangeSplit(pool) : null, price: pool?.price ?? heldPrice, error: heldError ?? error };
+}
+
 /* ── Remove liquidity ─────────────────────────────────────────────── */
 
 export function RemoveCard({
@@ -196,7 +315,7 @@ export function RemoveCard({
   fallbackPrice: number;
   onDone(done: LiquidityDone): void;
 }) {
-  const s = usePhase();
+  const s = useSender(wallet, t);
   const [percent, setPercent] = useState(50);
   const { holdings, price, error } = useHoldings(t, fallbackPrice);
   const bps = percentBps(percent);
@@ -210,26 +329,15 @@ export function RemoveCard({
 
   async function remove() {
     if (!preview || !shown) return;
-    s.setPhase("sending");
-    s.setNote(null);
-    const note = await sendSteps(
-      wallet,
-      t,
-      [{ label: all ? "Remove all liquidity" : `Remove ${percent}% of liquidity`, call: withdrawCall(t.vault, bps) }],
-      (label, n) => s.setStep({ label, n, of: 1 }),
-      (url) => s.setLinks((xs) => [...xs, url]),
-    );
-    s.setStep(null);
-    if (note) {
-      s.setPhase("edit");
-      s.setNote(note);
-      return;
-    }
-    s.setPhase("done");
-    onDone({ op: "remove", amounts: shown, fees, shareBps: bps, value: out ?? 0 });
+    const steps = s.pending
+      ? null
+      : [{ label: all ? "Remove all liquidity" : `Remove ${percent}% of liquidity`, call: withdrawCall(t.vault, bps) }];
+    if (await s.send(steps)) onDone({ op: "remove", amounts: shown, fees, shareBps: bps, value: out ?? 0 });
   }
 
   const open = s.phase === "edit" || s.phase === "sending";
+  // A sent withdraw not yet seen on the chain: the share stays as sent until it is checked.
+  const fixed = !open || s.phase === "sending" || s.pending !== null;
   return (
     <SignFrame
       card="remove"
@@ -247,15 +355,7 @@ export function RemoveCard({
         ) : null
       }
       current={t.range}
-      note={
-        error
-          ? { text: `The vault could not be read: ${error}` }
-          : s.step
-            ? { text: `${s.step.label}: confirm in MetaMask, then it waits for the chain…`, dim: true }
-            : s.note
-              ? { text: s.note }
-              : null
-      }
+      note={sendNote(s, error)}
       links={s.links.length ? <Links chain={t.chain} links={s.links} /> : undefined}
       actions={
         open ? (
@@ -263,11 +363,11 @@ export function RemoveCard({
             <button
               type="button"
               className={`btn primary${s.phase === "sending" ? " pending" : ""}`}
-              disabled={s.phase === "sending" || !preview || empty}
+              disabled={s.phase === "sending" || !preview || (empty && !s.pending)}
               onClick={() => void remove()}
             >
               <Icon.lock />
-              {all ? "Remove all in MetaMask" : "Sign in MetaMask"}
+              {s.pending ? "Check again" : all ? "Remove all in MetaMask" : "Sign in MetaMask"}
             </button>
             <button
               type="button"
@@ -291,7 +391,7 @@ export function RemoveCard({
                 key={p}
                 type="button"
                 className={percent === p ? "on" : ""}
-                disabled={!open || s.phase === "sending"}
+                disabled={fixed}
                 onClick={() => setPercent(p)}
               >
                 {p === 100 ? "Max" : `${p}%`}
@@ -306,7 +406,7 @@ export function RemoveCard({
           min={1}
           max={100}
           value={percent}
-          disabled={!open || s.phase === "sending"}
+          disabled={fixed}
           style={{ "--p": `${percent}%` } as CSSProperties}
           onChange={(e) => setPercent(Number(e.target.value))}
         />
@@ -344,10 +444,12 @@ export function AddCard({
   fallbackPrice: number;
   onDone(done: LiquidityDone): void;
 }) {
-  const s = usePhase();
-  const { holdings, price, error } = useHoldings(t, fallbackPrice);
+  const s = useSender(wallet, t);
+  const { holdings, price: heldPrice, error: holdingsError } = useHoldings(t, fallbackPrice);
+  const { split, price, error } = useSplit(t, holdings, heldPrice, holdingsError);
   const [amounts, setAmounts] = useState<Amounts>([0, 0]);
-  const [valid, setValid] = useState(true);
+  // Each box on its own: a box left with text that is not a number keeps the button off.
+  const [valid, setValid] = useState<[boolean, boolean]>([true, true]);
   const [balances, setBalances] = useState<Amounts | null>(null);
   useEffect(() => {
     let stop = false;
@@ -360,44 +462,32 @@ export function AddCard({
   }, [t.deployment, t.owner]);
 
   const type = (index: 0 | 1, n: number) => {
-    if (!holdings) return;
-    setAmounts(pairedAmounts(index, n, holdings.amounts) ?? [0, 0]);
+    if (!split) return;
+    setAmounts(pairedAmounts(index, n, split) ?? [0, 0]);
   };
   const value = depositValue(amounts, price);
   const over = balances !== null && exceedsBalance(amounts, balances);
-  const ready = valid && !over && value > 0 && holdings !== null;
-  const unused = (i: 0 | 1) => holdings !== null && !(holdings.amounts[i] > 0);
+  const ready = valid[0] && valid[1] && !over && value > 0 && split !== null;
+  const unused = (i: 0 | 1) => split !== null && !(split[i] > 0);
 
   async function addLiquidity() {
-    s.setPhase("sending");
-    s.setNote(null);
+    if (s.pending) {
+      if (await s.send(null)) onDone({ op: "add", amounts, fees: null, value });
+      return;
+    }
     let steps: OwnerStep[];
     try {
       steps = await depositSteps(t.deployment, t.vault, t.owner, amounts, publicRead(t.deployment));
     } catch (e) {
-      s.setPhase("edit");
-      s.setNote(`The allowance could not be read: ${e instanceof Error ? e.message : String(e)}`);
+      s.fail(`The allowance could not be read: ${message(e)}`);
       return;
     }
-    const note = await sendSteps(
-      wallet,
-      t,
-      steps,
-      (label, n) => s.setStep({ label, n, of: steps.length }),
-      (url) => s.setLinks((xs) => [...xs, url]),
-    );
-    s.setStep(null);
-    if (note) {
-      s.setPhase("edit");
-      s.setNote(note);
-      return;
-    }
-    s.setPhase("done");
-    onDone({ op: "add", amounts, fees: null, value });
+    if (await s.send(steps)) onDone({ op: "add", amounts, fees: null, value });
   }
 
   const open = s.phase === "edit" || s.phase === "sending";
-  const locked = !open || s.phase === "sending";
+  // Sent but not yet seen on the chain: the amounts stay as sent until it is checked.
+  const locked = !open || s.phase === "sending" || s.pending !== null;
   return (
     <SignFrame
       card="add"
@@ -415,20 +505,7 @@ export function AddCard({
         ) : null
       }
       current={t.range}
-      note={
-        error
-          ? { text: `The vault could not be read: ${error}` }
-          : s.step
-            ? {
-                text: `${s.step.label} (${s.step.n} of ${s.step.of}): confirm in MetaMask, then it waits for the chain…`,
-                dim: true,
-              }
-            : s.note
-              ? { text: s.note }
-              : over
-                ? { text: "That’s more than your wallet holds." }
-                : null
-      }
+      note={sendNote(s, error) ?? (over ? { text: "That’s more than your wallet holds." } : null)}
       links={s.links.length ? <Links chain={t.chain} links={s.links} /> : undefined}
       actions={
         open ? (
@@ -436,11 +513,11 @@ export function AddCard({
             <button
               type="button"
               className={`btn primary${s.phase === "sending" ? " pending" : ""}`}
-              disabled={s.phase === "sending" || !ready}
+              disabled={s.phase === "sending" || (!ready && !s.pending)}
               onClick={() => void addLiquidity()}
             >
               <Icon.lock />
-              Sign in MetaMask
+              {s.pending ? "Check again" : "Sign in MetaMask"}
             </button>
             <button
               type="button"
@@ -467,7 +544,7 @@ export function AddCard({
             locked={locked || unused(i)}
             {...(unused(i) ? { note: "Not needed while the price is outside the range" } : {})}
             onAmount={(n) => type(i, n)}
-            onValid={setValid}
+            onValid={(ok) => setValid((v) => (i === 0 ? [ok, v[1]] : [v[0], ok]))}
           />
         ))}
         <div className="kv">
@@ -495,7 +572,7 @@ export function CloseCard({
   logLink: ReactNode;
   onDone(done: LiquidityDone): void;
 }) {
-  const s = usePhase();
+  const s = useSender(wallet, t);
   const { holdings, price, error } = useHoldings(t, fallbackPrice);
   const preview = usePreview(t, holdings, BPS);
   const empty = holdings !== null && holdings.amounts[0] === 0 && holdings.amounts[1] === 0;
@@ -504,36 +581,24 @@ export function CloseCard({
 
   async function close() {
     if (!holdings || !shown) return;
-    s.setPhase("sending");
-    s.setNote(null);
+    const done = () => onDone({ op: "close", amounts: shown, fees, value: depositValue(shown, price) });
+    if (s.pending) {
+      if (await s.send(null)) done();
+      return;
+    }
     // Read again: a retry after a half-done close sends only what is left.
     let now: VaultHoldings;
     try {
       now = await readHoldings(t.deployment, t.vault, publicRead(t.deployment));
     } catch (e) {
-      s.setPhase("edit");
-      s.setNote(`The vault could not be read: ${e instanceof Error ? e.message : String(e)}`);
+      s.fail(`The vault could not be read: ${message(e)}`);
       return;
     }
     const steps: OwnerStep[] = [];
     if (now.amounts[0] > 0 || now.amounts[1] > 0)
       steps.push({ label: "Remove all liquidity", call: withdrawCall(t.vault, BPS) });
     if (BigInt(now.agent) !== 0n) steps.push({ label: "Revoke the agent", call: revokeAgentCall(t.vault) });
-    const note = await sendSteps(
-      wallet,
-      t,
-      steps,
-      (label, n) => s.setStep({ label, n, of: steps.length }),
-      (url) => s.setLinks((xs) => [...xs, url]),
-    );
-    s.setStep(null);
-    if (note) {
-      s.setPhase("edit");
-      s.setNote(note);
-      return;
-    }
-    s.setPhase("done");
-    onDone({ op: "close", amounts: shown, fees, value: depositValue(shown, price) });
+    if (await s.send(steps)) done();
   }
 
   const open = s.phase === "edit" || s.phase === "sending";
@@ -553,18 +618,7 @@ export function CloseCard({
           <span className="pill grey">Kept</span>
         ) : null
       }
-      note={
-        error
-          ? { text: `The vault could not be read: ${error}` }
-          : s.step
-            ? {
-                text: `${s.step.label} (${s.step.n} of ${s.step.of}): confirm in MetaMask, then it waits for the chain…`,
-                dim: true,
-              }
-            : s.note
-              ? { text: s.note }
-              : null
-      }
+      note={sendNote(s, error)}
       links={s.links.length ? <Links chain={t.chain} links={s.links} /> : undefined}
       actions={
         open ? (
@@ -576,7 +630,7 @@ export function CloseCard({
               onClick={() => void close()}
             >
               <Icon.lock />
-              Close vault in MetaMask
+              {s.pending ? "Check again" : "Close vault in MetaMask"}
             </button>
             <button
               type="button"

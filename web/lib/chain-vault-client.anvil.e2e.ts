@@ -35,7 +35,9 @@ import {
   pairedAmounts,
   previewWithdraw,
   type ReadCall,
+  rangeSplit,
   readHoldings,
+  readPoolRange,
   revokeAgentCall,
   withdrawCall,
 } from "./owner-liquidity.ts";
@@ -298,7 +300,7 @@ const balances = async () =>
     ),
   );
 
-test("the owner adds liquidity, removes 25% as previewed, then closes the vault and revokes the agent", async () => {
+test("the owner adds liquidity, removes 25% as previewed, empties and refills it, then closes the vault and revokes the agent", async () => {
   assert.ok(opened, "the first test opened a vault");
   const vault = opened;
   const before = await readHoldings(deployment, vault, anvilRead);
@@ -342,6 +344,22 @@ test("the owner adds liquidity, removes 25% as previewed, then closes the vault 
   const left = await readHoldings(deployment, vault, anvilRead);
   const kept = left.amounts[0] / added.amounts[0];
   assert.ok(kept > 0.749 && kept < 0.751, `75% stays (${kept})`);
+
+  // All out, then back in: an empty vault takes the split from its range at the pool price.
+  await ownerSends(withdrawCall(vault, BPS));
+  const emptied = await readHoldings(deployment, vault, anvilRead);
+  assert.deepEqual(emptied.amounts, [0, 0]);
+  const pool = await readPoolRange(deployment, vault, anvilRead);
+  assert.ok(Math.abs(pool.price / (before.price ?? 0) - 1) < 0.01, `pool price ${pool.price} vs ${before.price}`);
+  const back = pairedAmounts(0, 0.01, rangeSplit(pool));
+  assert.ok(back && back[1] > 0, "in range: both tokens");
+  for (const step of await depositSteps(deployment, vault, user.address, back, anvilRead)) await ownerSends(step.call);
+  const refilled = await readHoldings(deployment, vault, anvilRead);
+  const used = [refilled.amounts[0] / back[0], refilled.amounts[1] / back[1]];
+  assert.ok(
+    used.every((r) => r > 0.98 && r <= 1.0000001),
+    `the range took both tokens as split (${used.join(", ")})`,
+  );
 
   // Close: everything out, then the agent revoked. The agent can no longer move it.
   await ownerSends(withdrawCall(vault, BPS));
