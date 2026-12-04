@@ -81,8 +81,18 @@ export function readScorerVault(body: unknown): ScorerVault | null {
   };
 }
 
-/** A share of the vault as a signed percent: 0.0042 → "+0.42%". */
-export const pct = (share: number, digits = 2) => `${share >= 0 ? "+" : "−"}${Math.abs(share * 100).toFixed(digits)}%`;
+/** A share as the percent shown, rounded to `digits` places; -0 when a small loss rounds away. */
+const shown = (share: number, digits: number) => Number((share * 100).toFixed(digits));
+
+/**
+ * A share of the vault as a signed percent: 0.0042 → "+0.42%". One that rounds to zero is "0.00%", with no sign: a
+ * loss of 0.0012% is not shown as a loss of nothing.
+ */
+export const pct = (share: number, digits = 2) => {
+  const value = shown(share, digits);
+  const text = `${Math.abs(value).toFixed(digits)}%`;
+  return value > 0 ? `+${text}` : value < 0 ? `−${text}` : text;
+};
 
 /** Moves scored against holding: how many, how many beat it, and the results added up. */
 export function beatHolding(view: ScorerVault | null): { scored: number; beat: number; total: number | null } {
@@ -96,7 +106,11 @@ export function beatHolding(view: ScorerVault | null): { scored: number; beat: n
 
 export type ResultTone = "mint" | "coral" | "dim";
 
-const toneOf = (share: number): ResultTone => (share > 0 ? "mint" : share < 0 ? "coral" : "dim");
+/** The tone of a share as `pct` shows it: one that rounds to zero is neither gain nor loss. */
+export const toneOf = (share: number, digits = 2): ResultTone => {
+  const value = shown(share, digits);
+  return value > 0 ? "mint" : value < 0 ? "coral" : "dim";
+};
 
 /** The "vs. holding" cell of a decision row: the score, or why there is none yet. */
 export function resultCell(d: ScoredDecision | undefined, time: (iso: string) => string): [string, ResultTone] | null {

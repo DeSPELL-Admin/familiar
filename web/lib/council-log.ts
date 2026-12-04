@@ -235,6 +235,8 @@ export interface LedgerRow {
   key: string;
   at: string;
   kind: "alone" | "signed" | "tier";
+  /** A meeting that kept the range. Still "alone" like in the design: the agents decided it alone, but moved nothing. */
+  held: boolean;
   what: string;
   /** Who acted: the agents alone, the owner (signature or tier), or the scorer. */
   by: "agents" | "owner" | "scorer";
@@ -264,6 +266,7 @@ export function ledgerRows(
       key: `d:${record.id}`,
       at: record.decision.decidedAt,
       kind,
+      held: record.outcome === "held",
       what: decisionSummary(record, fmtRange),
       by: kind === "signed" ? "owner" : "agents",
       ...decisionLabels(record),
@@ -279,6 +282,7 @@ export function ledgerRows(
       key: `h:${l.entry.id}`,
       at: l.entry.hold.decidedAt,
       kind: "alone",
+      held: true,
       what: "Held the range",
       by: "agents",
       pill: ["Alone", "mint"],
@@ -295,6 +299,7 @@ export function ledgerRows(
       key: `t:${e.at}:${i}`,
       at: e.at,
       kind: "tier",
+      held: false,
       what: tierEventText(e),
       by: e.by === "scorer" ? "scorer" : "owner",
       pill: ["Tier change", "lilac"],
@@ -307,6 +312,25 @@ export function ledgerRows(
     });
   });
   return rows.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+}
+
+/**
+ * The ledger's top counts: every meeting with the holds among them, and the moves, alone or via a signature. A hold
+ * moved nothing, so it is counted with the meetings only.
+ */
+export function ledgerCounts(rows: readonly LedgerRow[]): {
+  meetings: number;
+  held: number;
+  alone: number;
+  signed: number;
+} {
+  const meetings = rows.filter((r) => r.kind !== "tier");
+  return {
+    meetings: meetings.length,
+    held: meetings.filter((r) => r.held).length,
+    alone: meetings.filter((r) => r.kind === "alone" && !r.held).length,
+    signed: meetings.filter((r) => r.kind === "signed").length,
+  };
 }
 
 export function filterRows(rows: readonly LedgerRow[], filter: LedgerFilter): LedgerRow[] {
