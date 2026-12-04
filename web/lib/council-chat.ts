@@ -40,6 +40,11 @@ function readMove(x: unknown): { from: Tier; to: Tier } | null {
   return isObj(x) && isTier(x.from) && isTier(x.to) ? { from: x.from, to: x.to } : null;
 }
 
+/** True for a JSON media type (`application/json`, with or without parameters), as the server's chat route takes. */
+export function isJsonType(contentType: string | null): boolean {
+  return (contentType ?? "").split(";")[0]?.trim().toLowerCase() === "application/json";
+}
+
 /**
  * The chat body the web app passes on, rebuilt from checked fields only: a chain the app knows, a vault address, and
  * either a line of 1 to 500 characters or a tier to lower to. Null for anything else.
@@ -135,11 +140,18 @@ export interface SendOptions {
   pollMs?: number;
   /** How long to keep asking for a running turn before giving up. */
   maxWaitMs?: number;
+  /** Stops the calls and the asking again (the screen left): the answer is then "off" and the screen drops it. */
+  signal?: AbortSignal | undefined;
 }
 
-async function call(f: typeof fetch, url: string, init?: RequestInit): Promise<[number, unknown]> {
+async function call(
+  f: typeof fetch,
+  signal: AbortSignal | undefined,
+  url: string,
+  init?: RequestInit,
+): Promise<[number, unknown]> {
   try {
-    const res = await f(url, { cache: "no-store", ...init });
+    const res = await f(url, { cache: "no-store", ...init, signal: signal ?? null });
     return [res.status, await res.json().catch(() => null)];
   } catch {
     return [502, { error: "server_unreachable", reason: "the Familiar server did not answer" }];
@@ -152,18 +164,21 @@ export async function sendChat(input: ChatInput, o: SendOptions = {}): Promise<C
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const pollMs = o.pollMs ?? 2000;
   const maxWaitMs = o.maxWaitMs ?? 15 * 60_000;
-  const [status, body] = await call(f, "/api/chat", {
+  const stopped: ChatAnswer = { kind: "off", reason: "the screen stopped asking" };
+  const [status, body] = await call(f, o.signal, "/api/chat", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(input),
   });
+  if (o.signal?.aborted) return stopped;
   let answer = readChatAnswer(status, body);
   if (answer.kind !== "running") return answer;
   o.onRunning?.();
   const id = answer.id;
   for (let waited = 0; waited < maxWaitMs; waited += pollMs) {
     await sleep(pollMs);
-    const [s, b] = await call(f, `/api/chat/${id}`);
+    if (o.signal?.aborted) return stopped;
+    const [s, b] = await call(f, o.signal, `/api/chat/${id}`);
     // A lost read (server restart, network) is asked again; a turn the server no longer has is reported.
     if (s === 404) break;
     if (s !== 200) continue;

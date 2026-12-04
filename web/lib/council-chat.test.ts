@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chatBody, readChatAnswer, readChatTurn, sendChat } from "./council-chat.ts";
+import { chatBody, isJsonType, readChatAnswer, readChatTurn, sendChat } from "./council-chat.ts";
 
 const ID = "chat_0b5e5a0e-4a8c-4b7e-9d0c-1f2e3d4c5b6a";
 const turn = (more: Record<string, unknown>) => ({
@@ -121,4 +121,27 @@ test("chatBody passes on only the checked fields", () => {
   assert.equal(chatBody({ chain: "unichain-sepolia", vault, lowerTo: 4 }), null);
   assert.equal(chatBody({ chain: "unichain-sepolia", vault, text: "x".repeat(501) }), null);
   assert.equal(chatBody({ chain: "unichain-sepolia", vault, text: "   " }), null);
+});
+
+test("isJsonType takes only a JSON media type, as the server does", () => {
+  assert.equal(isJsonType("application/json"), true);
+  assert.equal(isJsonType("Application/JSON; charset=utf-8"), true);
+  assert.equal(isJsonType("text/plain"), false);
+  assert.equal(isJsonType("application/x-www-form-urlencoded"), false);
+  assert.equal(isJsonType(null), false);
+});
+
+test("sendChat stops asking once the screen has gone", async () => {
+  const stop = new AbortController();
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls++;
+    return new Response(JSON.stringify(turn({ kind: "action", status: "running", reply: null })), { status: 202 });
+  }) as unknown as typeof fetch;
+  const out = await sendChat(
+    { chain: "unichain-sepolia", vault: "0x1", text: "move now" },
+    { fetchImpl, sleep: async () => stop.abort(), signal: stop.signal },
+  );
+  assert.equal(out.kind, "off");
+  assert.equal(calls, 1);
 });

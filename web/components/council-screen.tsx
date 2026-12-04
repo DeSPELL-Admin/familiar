@@ -203,11 +203,20 @@ function Council({ vref }: { vref: VaultRef }) {
     void ask(said, to);
   }
 
+  // Chat turns still being asked about stop when the screen goes (a meeting can run for minutes).
+  const chatStop = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const c = new AbortController();
+    chatStop.current = c;
+    return () => c.abort();
+  }, []);
+
   /**
    * One line to the council on the server (DES-828): a question, "move now", or a lower read from the line. When the
    * server has no council for this vault, the screen answers as before (and lowers on this screen only).
    */
   async function ask(said: string, lowerTo: Tier | null) {
+    const signal = chatStop.current?.signal;
     const waiting = nextKey();
     const kitSays = (text: ReactNode) =>
       setSession((xs) => xs.map((x) => (x.key === waiting && x.kind === "agent" ? { ...x, text } : x)));
@@ -219,11 +228,19 @@ function Council({ vref }: { vref: VaultRef }) {
       lowerTo === null
         ? { chain: vref.chain, vault: vref.vault, text: said }
         : { chain: vref.chain, vault: vref.vault, lowerTo },
-      { onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>) },
+      { onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>), signal },
     );
+    if (signal?.aborted) return;
     if (answer.kind === "said") {
       kitSays(answer.text);
-      if (answer.raise) add({ key: nextKey(), at: stamp(2), kind: "raise", ...answer.raise, status: "waiting" });
+      const raise = answer.raise;
+      if (raise) {
+        // One open raise at a time, as when the raise is typed here: the new card retires the waiting ones.
+        setSession((xs) => [
+          ...xs.map((x) => (x.kind === "raise" && x.status === "waiting" ? { ...x, status: "replaced" as const } : x)),
+          { key: nextKey(), at: stamp(2), kind: "raise", ...raise, status: "waiting" },
+        ]);
+      }
       return;
     }
     if (lowerTo !== null) {
