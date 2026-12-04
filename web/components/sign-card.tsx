@@ -4,7 +4,7 @@ import { CHAINS, type ChainKey } from "@familiar/shared";
 import { type ReactNode, useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { createCardMemory } from "../lib/card-memory.ts";
 import { fmt, usd } from "../lib/format.ts";
-import { ownerSessionHeader } from "../lib/owner-session.ts";
+import { clearOwnerSession, ownerSessionHeader } from "../lib/owner-session.ts";
 import { ownerOn, signTypedData, WalletStep } from "../lib/owner-wallet.ts";
 import {
   type CardState,
@@ -310,10 +310,16 @@ export function MoveSignCard({
     setNote(null);
     return header;
   };
+  // On these routes 401/403 is always the session: the server refused the kept one (its clock, or the vault changed
+  // hands). Forget it, so the next try signs a new one instead of sending the refused one until it ends.
+  const refused = (answer: { status: number; error: string }) => {
+    if (answer.status === 401 || answer.status === 403) clearOwnerSession(request.chain, request.vault);
+    return new Error(answer.error);
+  };
   const shrink = () =>
     run("fit", async () => {
       const answer = await previewFit(request.id, await session());
-      if (!answer.ok) throw new Error(answer.error);
+      if (!answer.ok) throw refused(answer);
       if (answer.value.fit) setFit(answer.value.fit);
       else setNote({ text: `Nothing smaller fits: ${answer.value.reason ?? "no move within the tier"}.` });
     });
@@ -323,14 +329,14 @@ export function MoveSignCard({
       if (!answer.ok) {
         // The vault moved or the wait started since the preview: the owner looks at a fresh one.
         setFit(null);
-        throw new Error(answer.error);
+        throw refused(answer);
       }
       onUpdate(answer.value);
     });
   const reject = () =>
     run("reject", async () => {
       const answer = await rejectRequest(request.id, await session());
-      if (!answer.ok) throw new Error(answer.error);
+      if (!answer.ok) throw refused(answer);
       onUpdate(answer.value);
     });
 
