@@ -1,4 +1,4 @@
-import { chatBody, isJsonType } from "../../../lib/council-chat.ts";
+import { CHAT_SESSION_HEADER, chatBody, chatSessionHeader, isJsonType } from "../../../lib/council-chat.ts";
 import { serverUrl } from "../../../lib/server-proxy.ts";
 
 /** A chat body is a line of up to 500 characters and the vault: anything larger is not one. */
@@ -27,11 +27,10 @@ async function readSmall(req: Request): Promise<string | null> {
 }
 
 /**
- * The owner's chat line to the council on the server (`POST /chat`, DES-828). Only the checked fields are passed on.
- * The server waits up to 20 seconds for Kit's answer and then answers 202 with the running turn, so this waits a
- * little longer than that.
- *
- * Who is asking is not checked here, as on the server's chat and signature routes (a known limit in the server README).
+ * The owner's chat line to the council on the server (`POST /chat`, DES-828). Only the checked fields are passed on,
+ * with the owner's session header (`x-familiar-session`) when it is one base64url value. The server checks the session
+ * (401 without one, 403 when it is not the vault owner's for this vault); this route does not. The server waits up to
+ * 20 seconds for Kit's answer and then answers 202 with the running turn, so this waits a little longer than that.
  */
 export async function POST(req: Request): Promise<Response> {
   // As on the server: a page on another site can only POST JSON here after a CORS preflight, which this app never
@@ -54,11 +53,12 @@ export async function POST(req: Request): Promise<Response> {
       { status: 400 },
     );
   }
+  const session = chatSessionHeader(req.headers.get(CHAT_SESSION_HEADER));
   try {
     const res = await fetch(`${serverUrl()}/chat`, {
       method: "POST",
       cache: "no-store",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(session ? { [CHAT_SESSION_HEADER]: session } : {}) },
       body: JSON.stringify(input),
       signal: AbortSignal.timeout(30_000),
     });

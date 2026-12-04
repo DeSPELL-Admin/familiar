@@ -287,9 +287,9 @@ them to a KMS or a TEE-based wallet provider.
   a real market it would compete with the deep existing pool for the same pair and get almost no trades. The product
   direction is depositing into existing pools with the vault enforcing limits ([next steps](#next-steps)).
 - **One scorer key** writes Tier values and ERC-8004 results on both chains.
-- **Who is asking is not checked** on the chat and signature routes: anyone who can reach the server can chat for a
-  watched vault (lower its Tier, open a meeting that can make a move within the vault's own limits) or list a
-  vault's pending signature requests (`GET /signatures?chain&vault`) and act on them. Signing an over-limit move still needs the owner's key.
+- **Who is asking is not checked** on the signature routes: anyone who can reach the server can list a vault's
+  pending signature requests (`GET /signatures?chain&vault`) and act on them. Signing an over-limit move still needs
+  the owner's key. The chat takes the owner's session (one signature per vault, 24 hours).
 - **Memory only.** The scorer's progress, chat turns, signature requests and execution records live in memory; a restart
   counts from zero (the vault keeps its Tier, nonce and cooldown on-chain).
 - **In-limit moves have no human signature,** by design. Testnets and test funds only.
@@ -311,7 +311,7 @@ them to a KMS or a TEE-based wallet provider.
   much weight its proposals get.
 - **Advanced settings.** Let owners set preferences (width, wake distance, risk) that the agents consult and apply only
   when they judge it safe (dec-2026-12-03-021); owners without them keep the preset defaults.
-- The owner's session on every route that acts for an owner (agent registration has it), persistent storage, separate
+- The owner's session on every route that acts for an owner (agent registration and the chat have it), persistent storage, separate
   scorer keys per chain, and KMS or TEE-based signing.
 
 ## How AI was used
@@ -413,7 +413,7 @@ its variables are set, and says why in its status route.
 | `pnpm format` | Apply Biome and `forge fmt` |
 | `pnpm docker:server` | Build the server image |
 
-CI runs `pnpm verify` and a server image `/health` check on every pull request.
+CI runs `pnpm verify`, a server image `/health` check and a web image render check on every pull request.
 
 ### Server image
 
@@ -424,6 +424,38 @@ docker build -f server/Dockerfile -t familiar-server .
 docker run --rm -p 3402:3402 --env-file .env.local familiar-server
 curl http://127.0.0.1:3402/health
 ```
+
+### Deploy to the VM
+
+The live app runs on one GCP VM (e2-medium, Ubuntu 24.04, Docker compose): [`deploy/compose.yaml`](deploy/compose.yaml)
+starts the server, the web app ([`web/Dockerfile`](web/Dockerfile), Next.js standalone) and Caddy in front. Caddy serves
+the web app at `/` and passes only `/health` to the server. The browser talks to the web app alone; its `/api` routes
+reach the server over the compose network (`SERVER_URL=http://server:3402`), so the server is not exposed and there is
+no CORS to configure.
+
+```sh
+scripts/deploy-vm.sh            # ships the committed HEAD (git archive over ssh), builds on the VM, checks / and /health
+scripts/put-server-env.sh \
+  --as CAPTURE_PRIVATE_KEY=SCORER_PRIVATE_KEY,HEDERA_OPERATOR_KEY,REPLAYER_PRIVATE_KEY \
+  <env file>...                 # once, or when a secret changes; prints names only, never values
+```
+
+`put-server-env.sh` merges the files in order, sends only the server names from `.env.example` that have a value,
+and lists the names the live app still needs. Non-secret settings (council model, Hedera pool, factory, HCS topic) are
+committed in [`deploy/server-settings.env`](deploy/server-settings.env); Unichain is off there because the replayer
+would spend the testnet ETH every few seconds.
+
+On the VM, in the `ubuntu` user's home:
+
+| Path | What |
+|---|---|
+| `~/familiar/src/` | The repository at the deployed commit (`REVISION`), synced on every deploy |
+| `~/familiar/server.env` | The server's secrets (mode 600). Only on the VM: not in the repository, the images or the web bundle |
+| `~/familiar/site.env` | `SITE_ADDRESS=<domain>` once DNS points at the VM; Caddy then gets the HTTPS certificate by itself and redirects HTTP to HTTPS. Without it, plain HTTP on port 80 for any host |
+
+Every service restarts `unless-stopped` and Docker starts on boot, so a VM reboot brings the app back. Logs:
+`ssh familiar-dev 'cd ~/familiar/src && docker compose -f deploy/compose.yaml logs -f'`. The server keeps chats and
+signature requests in memory, so a redeploy clears them.
 
 ### Testnet deploys
 
