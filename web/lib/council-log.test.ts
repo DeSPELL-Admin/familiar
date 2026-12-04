@@ -7,6 +7,7 @@ import {
   filterRows,
   hcsLabel,
   type LocalTierChange,
+  ledgerCounts,
   ledgerRows,
   meetingItems,
   parseTierCommand,
@@ -215,6 +216,35 @@ test("ledgerRows puts newest first and tells alone, signed and tier changes apar
   assert.equal(rows[4]?.hcs?.url, "https://hashscan.io/testnet/transaction/0.0.11716147@1.0");
   assert.equal(rows[1]?.hcs, null, "a browser-only change has no proof link");
   assert.equal(rows[3]?.what, "Tier 3 → 2 · by results");
+});
+
+test("ledgerCounts counts the moves alone or via a signature; a hold is a meeting only", () => {
+  assert.deepEqual(ledgerCounts(ledgerRows("unichain-sepolia", LOG, LOCAL, fmt)), {
+    meetings: 3,
+    held: 1,
+    alone: 1,
+    signed: 1,
+  });
+  const log: VaultLog = {
+    ...LOG,
+    holds: [
+      logged(holdSummary("h1", "2026-12-04T02:30:00Z", 2), [8]),
+      logged(holdSummary("h2", "2026-12-04T06:00:00Z", 1), [30]),
+    ],
+  };
+  const rows = ledgerRows("unichain-sepolia", log, LOCAL, fmt);
+  assert.deepEqual(
+    rows.filter((r) => r.held).map((r) => r.meetingId),
+    ["h2", "m3", "h1"],
+    "full holds and hold summaries alike",
+  );
+  assert.deepEqual(ledgerCounts(rows), { meetings: 5, held: 3, alone: 1, signed: 1 });
+  assert.deepEqual(
+    filterRows(rows, "alone").map((r) => r.meetingId),
+    ["h2", "m3", "h1", "m1"],
+    "the Alone filter keeps the holds, as in the design",
+  );
+  assert.deepEqual(ledgerCounts([]), { meetings: 0, held: 0, alone: 0, signed: 0 });
 });
 
 test("filterRows keeps only the asked kind", () => {
