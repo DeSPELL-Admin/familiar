@@ -2,8 +2,8 @@
 
 > English translation of the planning document written before the event (2026-12-02/03, Korean original).
 > Numbers are first defaults and will be tuned during testing. Later decisions override this plan;
-> see [decisions.md](decisions.md). In particular, the Hedera pool follows a live Pyth price instead of a
-> mainnet replay (dec-2026-12-03-020).
+> see [decisions.md](decisions.md). In particular, the Hedera pool follows a live oracle price instead of a
+> mainnet replay (dec-2026-12-03-020): the Chainlink HBAR/USD feed, since Pyth dropped Hedera (DES-821, 12-04).
 
 ## One line
 

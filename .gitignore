@@ -9,6 +9,10 @@ node_modules/
 contracts/out/
 contracts/cache/
 contracts/broadcast/*/31337/
+# The server executor's anvil test: one chain id per run (3133700000 + port), removed afterwards
+contracts/deployments/31337*.json
+contracts/broadcast/*/31337*/
+contracts/broadcast/**/dry-run/
 
 # Next.js
 .next/

@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { test } from "node:test";
-import { createPublicClient, createWalletClient, custom, defineChain, type Hex, toFunctionSelector } from "viem";
+import {
+  createPublicClient,
+  createWalletClient,
+  custom,
+  defineChain,
+  type Hex,
+  parseTransaction,
+  toFunctionSelector,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
 import { PoolDriver, type PoolState, planSwap, type SwapPlan } from "./driver.ts";
-import type { LiveFeed } from "./feeds.ts";
-import { type Follower, HistoryFollower, LiveFeedFollower, PythFollower } from "./followers.ts";
+import { CHAINLINK_HBAR_USD_HEDERA_TESTNET, ChainlinkFeed, type FeedPrice, type LiveFeed } from "./feeds.ts";
+import { type Follower, HistoryFollower, LiveFeedFollower } from "./followers.ts";
 import { loadReplayerSettings, loadReplayerSettingsOrOff, RECORD_PATH, Replayer, resolvePool } from "./index.ts";
 import {
   MAX_SQRT_PRICE,
@@ -18,7 +26,6 @@ import {
   sqrtPriceX96ToPrice,
   usableTick,
 } from "./pool-math.ts";
-import { HermesClient, type HermesError, PYTH_FEEDS } from "./pyth.ts";
 import { bucketByMinute, formatRecord, loadRecord, type PriceRecord, parseRecord } from "./record.ts";
 import { parseLiquidity } from "./seed-liquidity.ts";
 import { BACKGROUND_SALT, decodeSlot0, poolIdOf, poolLiquiditySlot } from "./v4.ts";
@@ -165,51 +172,11 @@ test("the committed Unichain record covers 14 days of minutes from mainnet", () 
   for (const price of record.prices) assert.ok(price > 100 && price < 100_000);
 });
 
-// --- Hermes and followers --------------------------------------------------------------------------------------
+// --- Chainlink feed and the live follower ---------------------------------------------------------------------
 
-const HBAR = PYTH_FEEDS["HBAR/USD"];
 const NOW_S = 1_796_320_000;
-
-function hermesBody(publishTime: number) {
-  return {
-    binary: { encoding: "hex", data: ["504e4155"] },
-    parsed: [{ id: HBAR.slice(2), price: { price: "8055012", conf: "5531", expo: -8, publish_time: publishTime } }],
-  };
-}
-
-function fakeFetch(handler: () => Response | Promise<Response>): typeof fetch {
-  return (async () => handler()) as typeof fetch;
-}
-
-test("Hermes client sends the API key and parses the update", async () => {
-  let seenAuth: string | null = null;
-  const hermes = new HermesClient({
-    apiKey: "k",
-    fetch: (async (_url: string, init?: RequestInit) => {
-      seenAuth = new Headers(init?.headers).get("authorization");
-      return Response.json(hermesBody(NOW_S));
-    }) as typeof fetch,
-  });
-  const update = await hermes.latest(HBAR);
-  assert.equal(seenAuth, "Bearer k");
-  assert.ok(Math.abs(update.price.price - 0.08055012) < 1e-12);
-  assert.equal(update.price.publishTime, NOW_S);
-  assert.deepEqual(update.updateData, ["0x504e4155"]);
-});
-
-test("Hermes 401 and network failures become HermesError", async () => {
-  const unauthorized = new HermesClient({ fetch: fakeFetch(() => new Response("unauthorized", { status: 401 })) });
-  await assert.rejects(
-    unauthorized.latest(HBAR),
-    (error: HermesError) => error.reason === "http" && /401/.test(error.message),
-  );
-  const down = new HermesClient({
-    fetch: fakeFetch(() => {
-      throw new TypeError("fetch failed");
-    }),
-  });
-  await assert.rejects(down.latest(HBAR), (error: HermesError) => error.reason === "unreachable");
-});
+/** The shared rule's limit for Chainlink (heartbeat 86 400 s + 1 h). */
+const LIMIT_S = 90_000;
 
 interface DriverCall {
   kind: string;
@@ -234,19 +201,13 @@ function fakeDriver(calls: DriverCall[], poolReference: number) {
     async read() {
       return { ...state };
     },
-    async send(call: { functionName: string; value?: bigint }) {
-      calls.push({ kind: "send", detail: { fn: call.functionName, value: call.value } });
-      return "0xpyth" as Hex;
-    },
-    async simulateSwap() {
-      calls.push({ kind: "simulateSwap" });
-    },
     async refillIfThin(): Promise<{ before: bigint; txHash: Hex } | undefined> {
       return undefined;
     },
-    async swap() {
+    async swap(_plan: SwapPlan, beforeWrite?: () => void) {
       calls.push({ kind: "swap" });
-      state.referencePrice = 0.08055012;
+      beforeWrite?.();
+      state.referencePrice = 0.0495;
       return "0xswap" as Hex;
     },
     async stepTowards(reference: number) {
@@ -262,78 +223,154 @@ function fakeDriver(calls: DriverCall[], poolReference: number) {
   };
 }
 
-function pythFollower(calls: DriverCall[], logs: string[], hermesFetch: typeof fetch, nowS = NOW_S): Follower {
-  return new PythFollower({
+function fakeFeed(read: () => Promise<FeedPrice>): LiveFeed {
+  return { label: "Chainlink HBAR/USD", source: "chainlink", latest: read };
+}
+
+function liveFollower(
+  calls: DriverCall[],
+  logs: string[],
+  read: () => Promise<FeedPrice>,
+  now: () => number = () => NOW_S * 1000,
+  driverOverrides: Record<string, unknown> = {},
+): Follower {
+  return new LiveFeedFollower({
     // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
-    driver: fakeDriver(calls, 0.07) as any,
-    // biome-ignore lint/suspicious/noExplicitAny: only readContract(getUpdateFee) is used.
-    publicClient: { readContract: async () => 1n } as any,
-    hermes: new HermesClient({ fetch: hermesFetch }),
-    feedId: HBAR,
-    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
-    feeValueScale: 10n ** 10n,
+    driver: { ...fakeDriver(calls, 0.07), ...driverOverrides } as any,
+    feed: fakeFeed(read),
     log: (message) => logs.push(message),
-    now: () => nowS * 1000,
+    now,
   });
 }
 
-test("Hedera: a checked swap is preceded by a Pyth update in the same flow, paying the fee in weibars", async () => {
+test("Hedera: each step swaps toward the Chainlink price, and the status says where it came from", async () => {
   const calls: DriverCall[] = [];
   const logs: string[] = [];
-  const follower = pythFollower(
-    calls,
-    logs,
-    fakeFetch(() => Response.json(hermesBody(NOW_S - 3))),
-  );
+  const follower = liveFollower(calls, logs, async () => ({ price: 0.0495, updatedAt: NOW_S - 600 }));
   await follower.step();
   assert.deepEqual(
     calls.map((call) => call.kind),
-    ["prepare", "simulateSwap", "send", "prepare", "swap"],
+    ["prepare", "swap"],
   );
-  assert.deepEqual(calls[2]?.detail, { fn: "updatePriceFeeds", value: 10n ** 10n });
   assert.equal(follower.status.state, "following");
-  assert.equal(follower.status.reference?.source, "pyth");
-  assert.equal(follower.status.lastPythUpdateTx, "0xpyth");
+  assert.deepEqual(follower.status.reference, {
+    source: "chainlink",
+    price: 0.0495,
+    at: new Date((NOW_S - 600) * 1000).toISOString(),
+  });
   assert.equal(follower.status.lastSwapTx, "0xswap");
-  assert.match(logs.at(-1) ?? "", /pyth tx 0xpyth swap tx 0xswap/);
+  assert.match(logs.at(-1) ?? "", /^Chainlink HBAR\/USD 0\.0495\d* \(updated 600 s ago\) pool .* swap tx 0xswap$/);
 });
 
-test("Hedera: a Pyth price older than 60 s pauses swapping with the reason, then resumes when fresh", async () => {
+test("Hedera: a Chainlink price past the heartbeat limit pauses swapping with the reason, then resumes when fresh", async () => {
   const calls: DriverCall[] = [];
   const logs: string[] = [];
-  let publishTime = NOW_S - 61;
-  const follower = pythFollower(
+  let updatedAt = NOW_S - LIMIT_S - 1;
+  let nowS = NOW_S;
+  const follower = liveFollower(
     calls,
     logs,
-    fakeFetch(() => Response.json(hermesBody(publishTime))),
+    async () => ({ price: 0.0495, updatedAt }),
+    () => nowS * 1000,
   );
   await follower.step();
+  nowS += 10; // the age in the reason grows every step; the pause is still one log line
   await follower.step();
-  assert.equal(calls.length, 0, "no update or swap while stale");
+  assert.equal(calls.length, 0, "no swap while stale");
   assert.equal(follower.status.state, "paused");
-  assert.match(follower.status.reason ?? "", /stale: published 61 s ago/);
-  assert.equal(logs.length, 1, "a repeated reason is logged once");
-  publishTime = NOW_S - 2;
+  assert.equal(follower.status.reason, "The Chainlink price is 90011 s old (limit 90000 s)");
+  assert.deepEqual(logs, ["paused, not swapping: The Chainlink price is 90001 s old (limit 90000 s)"]);
+  updatedAt = nowS - 86_400;
   await follower.step();
-  assert.equal(follower.status.state, "following");
+  assert.equal(follower.status.state, "following", "a day-old round is normal for a quiet market");
   assert.match(logs[1] ?? "", /resumed following/);
   assert.ok(calls.some((call) => call.kind === "swap"));
 });
 
-test("Hedera: an unreachable Hermes pauses swapping with the reason", async () => {
+test("Hedera: a feed that cannot be read, or is timed ahead of our clock, pauses swapping with the reason", async () => {
   const calls: DriverCall[] = [];
   const logs: string[] = [];
-  const follower = pythFollower(
-    calls,
-    logs,
-    fakeFetch(() => {
-      throw new TypeError("fetch failed");
-    }),
-  );
+  const unreadable = liveFollower(calls, logs, async () => {
+    throw new Error("could not read the Chainlink HBAR/USD feed: HTTP request failed");
+  });
+  await unreadable.step();
+  assert.equal(unreadable.status.state, "paused");
+  assert.equal(unreadable.status.reason, "could not read the Chainlink HBAR/USD feed: HTTP request failed");
+  const ahead = liveFollower(calls, logs, async () => ({ price: 0.0495, updatedAt: NOW_S + 6 }));
+  await ahead.step();
+  assert.equal(ahead.status.state, "paused");
+  assert.match(ahead.status.reason ?? "", /^The Chainlink price is timed 6 s ahead of our clock/);
+  assert.equal(calls.length, 0);
+});
+
+test("Hedera: after a failed read or a round with an impossible time, no old price is left as the reference", async () => {
+  const calls: DriverCall[] = [];
+  const logs: string[] = [];
+  let read: () => Promise<FeedPrice> = async () => ({ price: 0.0495, updatedAt: NOW_S - 600 });
+  const follower = liveFollower(calls, logs, () => read());
+  const reference = () => follower.status.reference; // read fresh each time (assert.equal narrows the field)
+  await follower.step();
+  assert.equal(reference()?.price, 0.0495);
+
+  read = async () => {
+    throw new Error("could not read the Chainlink HBAR/USD feed: answer is 0");
+  };
   await follower.step();
   assert.equal(follower.status.state, "paused");
-  assert.match(follower.status.reason ?? "", /Hermes unavailable/);
-  assert.equal(calls.length, 0);
+  assert.equal(follower.status.reference, undefined, "the collector must not serve the last good price");
+
+  await follower.step(); // the same failure again: still paused, still no reference
+  assert.equal(reference(), undefined);
+  read = async () => ({ price: 0.0496, updatedAt: NOW_S - 600 });
+  await follower.step();
+  assert.equal(follower.status.state, "following");
+  assert.equal(reference()?.price, 0.0496);
+
+  read = async () => ({ price: 0.0497, updatedAt: 1e20 }); // past the Date range: toISOString would throw
+  const swaps = calls.filter((call) => call.kind === "swap").length;
+  await follower.step();
+  assert.equal(follower.status.state, "paused");
+  assert.equal(follower.status.reason, "The Chainlink price has no usable time");
+  assert.equal(follower.status.reference, undefined);
+  assert.equal(calls.filter((call) => call.kind === "swap").length, swaps, "no swap on it");
+});
+
+test("Hedera: a price that stops counting while the pool is read is not traded", async () => {
+  const calls: DriverCall[] = [];
+  let nowS = NOW_S;
+  const base = fakeDriver(calls, 0.07);
+  const follower = liveFollower(
+    calls,
+    [],
+    async () => ({ price: 0.0495, updatedAt: NOW_S - LIMIT_S + 1 }),
+    () => nowS * 1000,
+    {
+      async prepare(reference: number) {
+        const result = await base.prepare(reference);
+        nowS += 5; // reading the pool took long enough for the round to pass the limit
+        return result;
+      },
+    },
+  );
+  await follower.step();
+  assert.deepEqual(
+    calls.map((call) => call.kind),
+    ["prepare"],
+  );
+  assert.equal(follower.status.state, "paused");
+  assert.equal(follower.status.reason, "The Chainlink price is 90004 s old (limit 90000 s), checked before swapping");
+});
+
+test("Hedera: a swap that would revert pauses with the reason", async () => {
+  const calls: DriverCall[] = [];
+  const follower = liveFollower(calls, [], async () => ({ price: 0.0495, updatedAt: NOW_S - 10 }), undefined, {
+    async swap() {
+      throw new Error("PriceLimitAlreadyExceeded");
+    },
+  });
+  await follower.step();
+  assert.equal(follower.status.state, "paused");
+  assert.match(follower.status.reason ?? "", /^swap failed: PriceLimitAlreadyExceeded/);
 });
 
 test("Unichain: each step targets the recorded minute playing now", async () => {
@@ -370,10 +407,13 @@ const POOL_JSON = JSON.stringify({
 });
 
 test("settings: off by default, empty values count as unset", () => {
-  const settings = loadReplayerSettings({ REPLAYER_ENABLED: "", UNICHAIN_REPLAY_POOL: "", PYTH_API_KEY: "" }, 5);
+  const settings = loadReplayerSettings(
+    { REPLAYER_ENABLED: "", UNICHAIN_REPLAY_POOL: "", HEDERA_CHAINLINK_FEED: "" },
+    5,
+  );
   assert.equal(settings.enabled, false);
   assert.equal(settings.unichain, undefined);
-  assert.equal(settings.pythApiKey, undefined);
+  assert.equal(settings.hederaFeed, CHAINLINK_HBAR_USD_HEDERA_TESTNET);
   assert.equal(settings.speed, 30);
   assert.equal(settings.startedAtMs, 5);
   assert.equal(settings.unichainIntervalMs, 2000);
@@ -493,35 +533,6 @@ test("a replayer without settings reports both chains off with the reason and st
   assert.ok(history.volatility7d > 0 && history.volatility24h > 0);
 });
 
-test("Hedera: a swap that would revert is caught before paying for the Pyth update", async () => {
-  const calls: DriverCall[] = [];
-  const logs: string[] = [];
-  const follower = new PythFollower({
-    driver: {
-      ...fakeDriver(calls, 0.07),
-      async simulateSwap() {
-        throw new Error("PriceLimitAlreadyExceeded");
-      },
-      // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
-    } as any,
-    // biome-ignore lint/suspicious/noExplicitAny: only readContract(getUpdateFee) is used.
-    publicClient: { readContract: async () => 1n } as any,
-    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 3))) }),
-    feedId: HBAR,
-    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
-    feeValueScale: 10n ** 10n,
-    log: (message) => logs.push(message),
-    now: () => NOW_S * 1000,
-  });
-  await follower.step();
-  assert.deepEqual(
-    calls.map((call) => call.kind),
-    ["prepare"],
-  );
-  assert.equal(follower.status.state, "paused");
-  assert.match(follower.status.reason ?? "", /PriceLimitAlreadyExceeded/);
-});
-
 test("settings errors turn the replayer off instead of stopping the server", async () => {
   const settings = loadReplayerSettingsOrOff(
     { REPLAYER_ENABLED: "true", HEDERA_REPLAY_POOL: "{", REPLAY_SPEED: "0" },
@@ -549,69 +560,6 @@ test("runEvery leaves no abort listeners behind", async () => {
   await loop;
   assert.equal(steps, 20);
   assert.equal(getEventListeners(controller.signal, "abort").length, 0);
-});
-
-test("Hedera: a price that goes stale during the checks is not posted or traded", async () => {
-  const calls: DriverCall[] = [];
-  let nowS = NOW_S;
-  const follower = new PythFollower({
-    driver: {
-      ...fakeDriver(calls, 0.07),
-      async simulateSwap() {
-        calls.push({ kind: "simulateSwap" });
-        nowS += 5; // the simulation took long enough for the price to age past 60 s
-      },
-      // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
-    } as any,
-    // biome-ignore lint/suspicious/noExplicitAny: only readContract(getUpdateFee) is used.
-    publicClient: { readContract: async () => 1n } as any,
-    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 59))) }),
-    feedId: HBAR,
-    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
-    feeValueScale: 10n ** 10n,
-    log: () => {},
-    now: () => nowS * 1000,
-  });
-  await follower.step();
-  assert.deepEqual(
-    calls.map((call) => call.kind),
-    ["prepare", "simulateSwap"],
-  );
-  assert.equal(follower.status.state, "paused");
-  assert.match(follower.status.reason ?? "", /went stale before posting it: published 64 s ago/);
-});
-
-test("Hedera: a price that goes stale while the Pyth update is mined is not traded", async () => {
-  const calls: DriverCall[] = [];
-  let nowS = NOW_S;
-  const base = fakeDriver(calls, 0.07);
-  const follower = new PythFollower({
-    driver: {
-      ...base,
-      async send(call: { functionName: string; value?: bigint }) {
-        const hash = await base.send(call);
-        nowS += 5; // the receipt came back after the price passed 60 s
-        return hash;
-      },
-      // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
-    } as any,
-    // biome-ignore lint/suspicious/noExplicitAny: only readContract(getUpdateFee) is used.
-    publicClient: { readContract: async () => 1n } as any,
-    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 59))) }),
-    feedId: HBAR,
-    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
-    feeValueScale: 10n ** 10n,
-    log: () => {},
-    now: () => nowS * 1000,
-  });
-  await follower.step();
-  assert.deepEqual(
-    calls.map((call) => call.kind),
-    ["prepare", "simulateSwap", "send", "prepare"],
-  );
-  assert.equal(follower.status.state, "paused");
-  assert.match(follower.status.reason ?? "", /went stale before swapping .*published 64 s ago/);
-  assert.ok(follower.status.lastPythUpdateTx, "the posted update is still recorded");
 });
 
 test("thin background liquidity is added again before the step, and a failed refill pauses with its reason", async () => {
@@ -665,15 +613,22 @@ const word = (value: bigint) => `0x${value.toString(16).padStart(64, "0")}` as H
 
 /**
  * Real viem public and wallet clients whose JSON-RPC is answered here: eth_call by function selector, a legacy-fee
- * chain, and receipts that always succeed. `onEstimate` runs on every eth_estimateGas (to make it slow).
+ * chain, and receipts that always succeed. `onEstimate` runs on every eth_estimateGas (to make it slow). `events`
+ * records every RPC method in order (tests add their own marks); `chainId` is what the RPC claims to serve (296).
  */
-function mockRpc(options: { calls: Record<string, (data: Hex) => Hex>; onEstimate?: (selector: Hex) => void }) {
+function mockRpc(options: {
+  calls: Record<string, (data: Hex) => Hex>;
+  onEstimate?: (selector: Hex) => void;
+  chainId?: number;
+}) {
   const broadcast: Hex[] = [];
+  const events: string[] = [];
   const request = async ({ method, params }: { method: string; params?: unknown[] }): Promise<unknown> => {
+    events.push(method);
     const tx = (params?.[0] ?? {}) as { data?: Hex };
     switch (method) {
       case "eth_chainId":
-        return "0x128";
+        return `0x${(options.chainId ?? 296).toString(16)}`;
       case "eth_call": {
         const answer = options.calls[(tx.data ?? "0x").slice(0, 10)];
         if (!answer) throw new Error(`unexpected eth_call ${tx.data?.slice(0, 10)}`);
@@ -726,6 +681,7 @@ function mockRpc(options: { calls: Record<string, (data: Hex) => Hex>; onEstimat
   const account = privateKeyToAccount(`0x${"11".repeat(32)}`);
   return {
     broadcast,
+    events,
     publicClient: createPublicClient({ chain, transport, pollingInterval: 5 }),
     walletClient: createWalletClient({ chain, transport, account }),
   };
@@ -753,21 +709,40 @@ function mockPool(chain: "hedera-testnet" | "unichain-sepolia") {
   } as const;
 }
 
-test("Hedera with real viem clients: gas estimation that pushes the price past 60 s sends no swap", async () => {
+test("ChainlinkFeed scales the answer by the feed's decimals, read once, and rejects an unusable round", async () => {
+  let answer = 4946674n;
+  let decimalsReads = 0;
+  const rpc = mockRpc({
+    calls: {
+      [selector("decimals()")]: () => {
+        decimalsReads++;
+        return word(8n);
+      },
+      [selector("latestRoundData()")]: () =>
+        `0x${[word(47736n), word(answer), word(BigInt(NOW_S - 12)), word(BigInt(NOW_S)), word(47736n)].map((w) => w.slice(2)).join("")}` as Hex,
+    },
+  });
+  const feed = new ChainlinkFeed({ publicClient: rpc.publicClient, address: CHAINLINK_HBAR_USD_HEDERA_TESTNET });
+  const first = await feed.latest();
+  assert.ok(Math.abs(first.price - 0.04946674) < 1e-12);
+  assert.equal(first.updatedAt, NOW_S);
+  await feed.latest();
+  assert.equal(decimalsReads, 1);
+  answer = 0n;
+  await assert.rejects(feed.latest(), /^Error: could not read the Chainlink HBAR\/USD feed: answer is 0$/);
+});
+
+test("Hedera with real viem clients: gas estimation that pushes the price past the limit sends no swap", async () => {
   let nowS = NOW_S;
+  const swapSelector = selector("swap((address,address,uint24,int24,address),(bool,int256,uint160),(bool,bool),bytes)");
   const rpc = mockRpc({
     calls: {
       [selector("extsload(bytes32)")]: () => SLOT0_PRICE_ONE,
       [selector("allowance(address,address)")]: () => word(2n ** 256n - 1n),
-      [selector("getUpdateFee(bytes[])")]: () => word(1n),
-      [selector("updatePriceFeeds(bytes[])")]: () => "0x",
-      [selector("swap((address,address,uint24,int24,address),(bool,int256,uint160),(bool,bool),bytes)")]: () =>
-        word(0n),
+      [swapSelector]: () => word(0n),
     },
     onEstimate: (sel) => {
-      if (sel === selector("swap((address,address,uint24,int24,address),(bool,int256,uint160),(bool,bool),bytes)")) {
-        nowS += 5; // gas estimation for the swap is slow: 59 s -> 64 s
-      }
+      if (sel === swapSelector) nowS += 5; // gas estimation for the swap is slow: limit - 1 s -> limit + 4 s
     },
   });
   const driver = new PoolDriver({
@@ -777,22 +752,58 @@ test("Hedera with real viem clients: gas estimation that pushes the price past 6
     maxInput: { currency0: 10n ** 14n, currency1: 10n ** 14n },
     deadband: 0.002,
   });
-  const follower = new PythFollower({
+  const follower = new LiveFeedFollower({
     driver,
-    publicClient: rpc.publicClient,
-    hermes: new HermesClient({ fetch: fakeFetch(() => Response.json(hermesBody(NOW_S - 59))) }),
-    feedId: HBAR,
-    pyth: "0xA2aa501b19aff244D90cc15a4Cf739D2725B5729",
-    feeValueScale: 10n ** 10n,
+    feed: fakeFeed(async () => ({ price: 1.5, updatedAt: NOW_S - LIMIT_S + 1 })),
     log: () => {},
     now: () => nowS * 1000,
   });
   await follower.step();
-  assert.equal(rpc.broadcast.length, 1, "only the Pyth update was broadcast, not the swap");
+  assert.equal(rpc.broadcast.length, 0, "the swap was not broadcast");
   assert.equal(follower.status.state, "paused");
-  assert.match(follower.status.reason ?? "", /went stale before swapping .*published 64 s ago/);
+  assert.equal(
+    follower.status.reason,
+    "The Chainlink price is 90004 s old (limit 90000 s), checked before signing the swap",
+  );
   assert.equal(follower.status.lastSwapTx, undefined);
-  assert.ok(follower.status.lastPythUpdateTx);
+});
+
+test("PoolDriver.send: no RPC call between the price check and the broadcast; a wrong chain sends nothing", async () => {
+  const swapSelector = selector("swap((address,address,uint24,int24,address),(bool,int256,uint160),(bool,bool),bytes)");
+  const calls = {
+    [selector("extsload(bytes32)")]: () => SLOT0_PRICE_ONE,
+    [selector("allowance(address,address)")]: () => word(2n ** 256n - 1n),
+    [swapSelector]: () => word(0n),
+  };
+  const driverOn = (rpc: ReturnType<typeof mockRpc>) =>
+    new PoolDriver({
+      pool: mockPool("hedera-testnet"),
+      publicClient: rpc.publicClient,
+      walletClient: rpc.walletClient,
+      maxInput: { currency0: 10n ** 14n, currency1: 10n ** 14n },
+      deadband: 0.002,
+    });
+
+  const rpc = mockRpc({ calls });
+  const driver = driverOn(rpc);
+  const { plan } = await driver.prepare(1.5);
+  assert.ok(plan);
+  rpc.events.length = 0;
+  await driver.swap(plan, () => rpc.events.push("check"));
+  const first = rpc.events.indexOf("check");
+  assert.ok(first > 0);
+  assert.deepEqual(rpc.events.slice(first, first + 3), ["check", "check", "eth_sendRawTransaction"]);
+  assert.equal(parseTransaction(rpc.broadcast[0] as Hex).chainId, 296);
+
+  const wrong = mockRpc({ calls, chainId: 1 });
+  const wrongDriver = driverOn(wrong);
+  const { plan: wrongPlan } = await wrongDriver.prepare(1.5);
+  assert.ok(wrongPlan);
+  await assert.rejects(
+    wrongDriver.swap(wrongPlan),
+    /the RPC serves chain 1, not 296 \(hedera-testnet\); nothing was sent/,
+  );
+  assert.equal(wrong.broadcast.length, 0);
 });
 
 test("PoolDriver.refillIfThin: only under half, cooldown, count limit, and failures before sending do not count", async () => {
@@ -845,31 +856,4 @@ test("PoolDriver.refillIfThin: only under half, cooldown, count limit, and failu
   nowMs = 3000;
   await assert.rejects(driver.refillIfThin(), /refill limit reached \(2 since start\)/);
   assert.equal(rpc.broadcast.length, 2);
-});
-
-test("a feed without on-chain posting (push oracle) is followed with no post transaction", async () => {
-  const calls: DriverCall[] = [];
-  const logs: string[] = [];
-  const feed: LiveFeed = {
-    label: "Chainlink HBAR/USD",
-    endpoint: "Chainlink aggregator",
-    postName: "unused",
-    source: "pyth",
-    latest: async () => ({ price: 0.0495, publishTime: NOW_S - 30 }),
-  };
-  const follower = new LiveFeedFollower({
-    // biome-ignore lint/suspicious/noExplicitAny: a structural fake for the driver.
-    driver: fakeDriver(calls, 0.07) as any,
-    feed,
-    log: (line) => logs.push(line),
-    now: () => NOW_S * 1000,
-  });
-  await follower.step();
-  assert.deepEqual(
-    calls.map((call) => call.kind),
-    ["prepare", "simulateSwap", "swap"],
-  );
-  assert.equal(follower.status.lastPythUpdateTx, undefined);
-  assert.equal(follower.status.reference?.price, 0.0495);
-  assert.match(logs.at(-1) ?? "", /^Chainlink HBAR\/USD 0\.0495\d* \(age 30 s\) pool .* swap tx 0xswap$/);
 });

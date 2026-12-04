@@ -1,0 +1,33 @@
+# Time-boxed spike (DES-818): does Uniswap v4 deploy and run on Hedera testnet (chain 296)?
+# Solidity dependencies come from pnpm (node_modules), same as contracts/ in the repo skeleton.
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+out = "out"
+libs = ["node_modules"]
+solc_version = "0.8.26"
+# Uniswap v4 needs transient storage (EIP-1153), available from Cancun.
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+bytecode_hash = "none"
+remappings = [
+  "forge-std/=node_modules/forge-std/src/",
+  "@uniswap/v4-core/=node_modules/@uniswap/v4-core/",
+  "@uniswap/v4-periphery/=node_modules/@uniswap/v4-periphery/",
+  "solmate/=node_modules/@uniswap/v4-core/lib/solmate/",
+  "@openzeppelin/=node_modules/@uniswap/v4-core/lib/openzeppelin-contracts/",
+]
+# PoolManager is deployed from the official v4-core 1.0.2 build artifact (via-IR, 44,444,444 runs, 24,009 bytes),
+# so it is byte-for-byte the bytecode Uniswap ships. Deploy scripts record addresses under deployments/.
+fs_permissions = [
+  { access = "read", path = "./node_modules/@uniswap/v4-core/out" },
+  { access = "read-write", path = "./deployments" },
+]
+
+[fmt]
+line_length = 120
+
+[rpc_endpoints]
+hedera_testnet = "https://testnet.hashio.io/api"

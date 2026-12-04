@@ -15,11 +15,11 @@ rather than reaching into each other.
 
 | Folder (planned) | Part | Issue |
 |---|---|---|
-| `src/replayer/` | Price replayer (Unichain mainnet replay, Hedera Pyth). See below | T5 |
-| `src/collector/` | Swap log subscription per chain, pool snapshots, wake checks, queue | T6 |
+| `src/replayer/` | Price replayer (Unichain mainnet replay, Hedera Chainlink). See below | T5 |
+| `src/collector/` | Swap log subscription per chain, pool snapshots, wake checks, queue. See below | T6 |
 | `src/agents/` | Agent council: analysis, risk, decision (Claude) | T7 |
-| `src/executor/` | Permission check, per-user agent wallets | T8 |
-| `src/hcs/` | HCS decision and ledger topic | T9 |
+| `src/executor/` | Permission check, executor, per-user agent wallets. See below | T8 |
+| `src/hcs/` | HCS decision log: one topic for decisions and tier changes, read back from the Mirror Node. See below | T9 |
 | `src/scorer/` | Scoring against "hold" and the Tier ladder | T10 |
 
 Existing files: `src/index.ts` (entry), `src/config.ts` (env), `src/http.ts` (HTTP routes; add yours here).
@@ -34,8 +34,8 @@ the replayer wallet; each swap uses the target price as its `sqrtPriceLimitX96`,
 | `record-unichain.ts` | Records the Unichain mainnet ETH/USDC v4 pool into `data/unichain-eth-usdc-1m.csv` (`node src/replayer/record-unichain.ts --days 14`) |
 | `clock.ts` | Maps wall time onto the record: 7-day look-back, then 1 recorded minute per 2 s, looping. Realized volatility |
 | `driver.ts` | Reads a pool (PoolManager `extsload`, no StateView needed), plans and sends the swap, adds background liquidity |
-| `pyth.ts` | Hermes client (`PYTH_API_KEY` as a Bearer token) and the Pyth contract calls |
-| `followers.ts` | One step per chain: Unichain follows the record, Hedera posts the Pyth update then swaps, pausing on stale prices |
+| `feeds.ts` | The live reference source: Chainlink HBAR/USD `latestRoundData` on Hedera |
+| `followers.ts` | One step per chain: Unichain follows the record, Hedera follows the Chainlink price, pausing when it stops counting (shared `referenceFreshness`) |
 | `index.ts` | Settings from env, the running `Replayer`, status and 7-day history for agents |
 | `seed-liquidity.ts` | Adds the wide background position: `node --env-file=<env> src/replayer/seed-liquidity.ts --chain unichain-sepolia --liquidity 5e17 [--dry-run]` |
 
@@ -53,3 +53,356 @@ acceptable here: it is test tokens and the vaults' own positions are unaffected.
 amount again around the current price when it falls under half, so removed (or out-of-range) background liquidity comes
 back within one step. Refills are at least 10 minutes apart and at most 3 per run; past that the replayer pauses with
 the reason, so someone removing the position on repeat cannot pull the wallet's tokens out one refill at a time. A product would hold it through PositionManager or its own contract.
+
+## Collector and wake check (`src/collector/`)
+
+Turns pool swaps into snapshots and decides, with plain numbers and no LLM, when a vault's agents meet.
+
+| File | Does |
+|---|---|
+| `logs.ts` | One log feed per chain for PoolManager `Swap` and factory `VaultCreated`: `eth_getLogs` on Unichain, Mirror Node contract logs on Hedera |
+| `history.ts` | Swap history per pool in pool time: last-hour volume and volatility against the usual hour, 24-hour volatility |
+| `snapshot.ts` | Builds the shared `PoolSnapshot` (same shape on both chains) and its hash (keccak256 of canonical JSON) |
+| `collector.ts` | `ChainCollector`: reads the pool once (`extsload`), backfills, then rebuilds the snapshot on every swap of our pools |
+| `chain.ts` | Contract reads: pool state, and each vault's range, tier, preset, `lastMoveAt` and `limit().cooldown` |
+| `wake.ts` | The wake check: out of range, near the preset's wake distance, volume or volatility at 2x, routine; cooldown |
+| `queue.ts` | Meeting queue: out of range first, one meeting per vault, at most `MEETING_CONCURRENCY` at once |
+| `watcher.ts` | The wake loop (every `WAKE_INTERVAL_SECONDS`): reads every vault, checks it, queues meetings, keeps the wake log |
+| `index.ts` | Settings from env and `CollectorService`, which runs all of the above |
+
+Only our pools are watched: the pool in each chain's `*_REPLAY_POOL` line. The log filters ask the node for that pool's
+`Swap` events only (topic1 = pool id), so other pools on a shared PoolManager cost nothing. `eth_getLogs` ranges are
+1,000 blocks (the public Unichain Sepolia RPC limit); a range that fails is retried on the next poll without losing the
+ranges read before it. Vaults come from that line's `demoVault`, `*_VAULTS`, and the factory's `VaultCreated` log (at
+most `COLLECTOR_MAX_VAULTS` of those). After a start the factory's older `VaultCreated` logs, back
+`COLLECTOR_VAULT_LOOKBACK_HOURS`, are scanned a few ranges per poll, so vaults created before a restart are watched again.
+
+A snapshot needs a reference price. Unichain's is the replay record's; Hedera's comes from the running replayer's Chainlink
+read, so with the replayer off Hedera pools wait and say why.
+
+The cooldown is the vault's own: `lastMoveAt + limit().cooldown`, read from the contract on every check; the server
+keeps none. Market signals and routine checks inside it are not acted on, and each is written once to the wake log with
+the time the vault is ready. A routine check with no swap and no range or tier change since the last meeting records
+"hold" without a meeting. Pool time runs at `REPLAY_SPEED` on Unichain (one pool hour every 2 minutes at 30x), so the
+volume and volatility windows are pool hours; wake distance and routine interval are the preset's, in wall minutes.
+
+HTTP: `GET /collector` returns each chain's pools (latest snapshot, or why there is none, and how far behind the last
+swap it is), the queue (running, waiting in order, next) and the latest wake log entries.
+
+With `COUNCIL_MODEL` set, each queued vault meets on the agent council (below); unset, the server logs each meeting it
+would start.
+
+## Agent council (`src/agents/`)
+
+Three agents meet when a vault is woken: **Lumen** (analysis) proposes ranges, **Nyx** (risk) checks them, **Kit**
+(decision) picks one and acts. Every number in a meeting comes from a tool; the model (Claude) only reads, objects and
+chooses, and its sentences cite numbers as `{F3}` placeholders that are filled from tool results. A sentence with a raw
+number or an unknown placeholder is rejected, retried once, then replaced by a sentence written in code.
+
+```sh
+pnpm --filter @familiar/server council:demo [out-dir]   # scripted model, fake chain; writes one HTML page per scenario
+```
+
+| File | What it holds |
+|---|---|
+| `council.ts` | `Council.meet()` (one meeting → one decision), `Council.handleMessage()` (chat routing), shared analysis cache |
+| `tools.ts` | The 16 tools; each runs through an agent's `Hand`, which refuses tools outside that agent's set and records every call |
+| `math.ts` | Position math, LVR, exit time, backtest and the move score |
+| `facts.ts` | Fact book (`A#` analysis, `F#` meeting, `Q#` chat), placeholder checks and rendering |
+| `revert.ts` | Decodes `eth_call` revert data (every FamiliarVault, FamiliarHook and factory error, v4 `WrappedError`) into the sentence on the signature card |
+| `simulate.ts` | `simulate_move` and `preview_move` against a real chain: the same move transaction (and its `previewRebalance` twin), sent with `eth_call` from the agent wallet |
+| `chat.ts` | Routes a chat line: question (Kit answers), act now (opens a meeting), lower / raise tier |
+| `model.ts`, `prompts.ts` | Claude client (structured JSON output), a scripted model for tests, system prompts and output schemas |
+| `ports.ts` | What the council needs from other parts (collector, replayer, vault reader, executor, HCS, store) |
+| `fake.ts`, `scenarios.ts`, `demo.ts`, `render.ts` | Fake chain and scripted answers for tests and the demo, plus an HTML view of a meeting |
+
+Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
+
+| Agent | Tools | Kind |
+|---|---|---|
+| Lumen | `pool_state`, `price_history`, `market_stats`, `backtest_range`, `move_economics` | read |
+| Nyx | `reference_price`, `track_record`, `check_limits` | read |
+| Nyx | `quote_slippage`, `preview_move`, `simulate_move` | simulate (`eth_call`, no state change) |
+| Kit | `execute_move`, `request_signature`, `log_decision`, `lower_tier`, `reply` | act |
+
+### How a meeting decides
+
+1. **Analysis, once per pool and snapshot.** Lumen reads the pool, 7 days of hourly prices and the market stats, and
+   proposes range centers (spot, 24 h TWAP, reference). Vaults on the same pool and snapshot share this analysis.
+2. **Candidates.** Hold, plus one range per proposed center at the vault's width (preset or user width; the width is
+   kept when moving).
+3. **Score per candidate** over the scoring horizon H (24 pool hours):
+   `score = expected fees − expected LVR − move cost`, where fees = volume/h × fee rate × (our L / active L) × in-range
+   ratio × H, LVR = σ²/4 × L√P × in-range ratio × H, and move cost = gas + swap fee + slippage of the rebalancing swap
+   (hold costs 0; a V4Quoter quote, when there is one, replaces the slippage estimate in the cost and the score). The
+   vault swaps an exact input, so the slippage is the input's value minus the output's at the pool price.
+   The vault value counts idle balances too, as the vault contract does. Price history ends at the snapshot's block.
+   The in-range ratio comes from a rolling backtest over the price history.
+4. **Nyx's gates.** A failed gate either forces **hold** or sends the move to the owner's **signature**:
+
+   | Gate | Fails when | Effect |
+   |---|---|---|
+   | `reference-deviation` | pool price is more than 2% from the reference (possible manipulation) | hold |
+   | `reference-missing` | no reference, unreadable, from the wrong source for the chain, or a Chainlink price older than 90 000 s (shared `referenceFreshness`) | signature |
+   | `cooldown` | the vault moved within its tier's cooldown | hold |
+   | `economics` | gain over hold ≤ threshold, threshold = max(2 × move cost, 0.1% of vault value) | hold (that candidate) |
+   | `limits` | the move breaks the tier's width or shift limit (FamiliarLimits order) | signature |
+   | `limits` (share) | our estimate of the swap's share of the vault is over the tier's share | signature, or a note only when the vault's own check passes in simulation |
+   | `simulation` | the same move reverts in `eth_call`; the decoded revert is shown verbatim on the signature card | signature |
+
+   The share is an estimate from the snapshot price; the vault values the swap at the pool price when the move runs,
+   in integers rounded against the swap. Before quoting and simulating, Nyx asks the vault itself (`preview_move`, the
+   vault's `previewRebalance` on the prepared move bytes) for each move whose estimated gain clears the threshold.
+   When the vault refuses a swap right at the tier share, the swap is trimmed to the amount the vault's own numbers
+   allow (its valuation and the limit named in its `TierShareExceeded`, which is the vault's limit now even when the
+   tier changed since the state was read), one unit less, and previewed again: at most 4 previews, at most 1% trimmed,
+   and the last preview left tries that 1% floor. Each try is encoded with its raw amount and USD value together. A
+   trimmed swap is priced again and its limits checked again, so the quote, the gates, the candidate table and the
+   decision describe the swap that is sent. A limit the vault names in any candidate's preview that differs from the
+   state read is the vault's limit for the whole meeting: every candidate's limits are checked again against it. A swap further over
+   the share, or blocked by another limit, is not shrunk: the simulation shows the vault's revert and the owner
+   decides.
+
+   When a later tool replaces a number (an estimate by a quote, a planned swap by the trimmed one, a limit by the
+   vault's own), the record keeps both and lists the replaced ones in `superseded`. Nyx and Kit only see and may only
+   cite the final numbers; a statement citing a replaced one is asked again and then written by code.
+
+   Being out of range is not a reason to move on its own: with no candidate clearing the threshold, the vault holds.
+5. **Kit chooses** among the moves within one threshold of the best gain (and hold, when Nyx objects and the best gain
+   is under twice the threshold). The model's output schema only offers those options; a choice outside them holds.
+   If the model is unavailable, the formula decides (the first option).
+6. **Last checks.** Right before a move could go out alone, Nyx reads the reference again (the models take time; a
+   Chainlink price fresh at the start can be stale by now), and a move without a passing simulation never goes out alone.
+7. **Kit acts, then logs.** Kit hands the move to the executor or files a signature request with the reasons, and
+   only then logs the meeting to HCS through `log_decision`, so the public log says what happened (`outcome`: held,
+   handed-over, handoff-unknown, not-sent, signature-requested, signature-failed). The move transaction is prepared
+   once per candidate: the vault previews those bytes, Nyx simulates them and the executor gets the same bytes, with
+   a deadline (`notAfter`) at the re-checked reference price's expiry. Before each of the three, the calldata is decoded
+   with the vault's ABI and must be `rebalance` with the decision's range, swap direction and amount, and no value.
+   If the deadline has passed when Kit hands the move over, or the executor refuses it because it passed before
+   sending, nothing is sent and the move goes to the owner's signature instead. When the executor's answer is lost,
+   Kit asks it about the meeting (`handoffStatus`: accepted, refused as expired, or never seen) rather than assume
+   either way; with no answer the outcome is `handoff-unknown`. The
+   record keeps the reference the decision rests on (the re-check, when there was one). The HCS copy is public, so it
+   never carries the owner's chat text; when Nyx and Kit read a chat message, the public copy holds code-written
+   statements from the same facts and their own words stay in the private meeting store.
+
+Chat: only Kit answers questions, from the latest meeting's final facts (the decision's numbers first) and what
+actually happened after it (sent, waiting for a signature, failed). Only a whole message that is a plain instruction acts: "Move now" / "지금 옮겨" opens a
+meeting, "I might move now" or "maybe move it later" does not. Anything that reads as a question ("Why did my tier
+go down?", "왜 옮겨"), a negation ("Don't move now", "옮기지 마") or a quote is answered and never changes the tier or
+the range.
+A failed `simulate_move` or `quote_slippage` call (RPC error, not a revert) sends the move to the owner's signature;
+a failed `preview_move` leaves the swap as planned and the simulation decides.
+
+Prices: the pool price is token1 per token0; the replayer's reference is quote per base (`ReferencePrice`), so a pool
+with the dollar token as currency0 compares 1 / pool price with the reference. USD values use the quote token.
+
+### On the server (`live.ts`)
+
+`COUNCIL_MODEL=claude` (needs `ANTHROPIC_API_KEY`) or `scripted` (the tests' fixed answers, no model calls) turns the
+council on for the chains the executor sends on; unset, it is off. Each queued vault then meets with its tier ceiling
+as the preset and its own range width, on these ports:
+
+| Port | From |
+|---|---|
+| `pools` | Decimals and symbols read once per pool, fee and tick spacing from the pool line; hourly bars from the collector's swap history (about a day of pool time, only swaps up to the snapshot's block, ending when that snapshot was taken) |
+| `vaults`, `simulator` | The vault contract (`chainVaultReader`), `eth_call` of the executor's `rebalance` bytes |
+| `reference` | The replayer's price (`replayerReference`) |
+| `costs` | 600,000 gas at the node's gas price, valued at the reference (the pools' base is the gas token) |
+| `record` | The scorer's recent scored decisions |
+| `act` | The executor (moves and signature requests), `HcsLog.logDecision`, `Scorer.lowerTier` for "lower my tier", replies logged (the chat route answers from the turn's own record) |
+| `meetings` | The last meeting per vault, in memory |
+
+After each meeting the runner hands the record, with the HCS ref Kit's `log_decision` got, to `scorer.observe`. A
+vault on a chain the executor does not send on is passed over (logged, not met). The owner's chat goes through
+`chat` (not `council.handleMessage`), so a meeting the chat opens ("move now") is scored too. One meeting per vault
+runs at a time: a woken vault's meeting and one the chat opens wait for each other, and a woken meeting reads the
+pool's snapshot once its turn comes. On shutdown the chat refuses new turns (503) and the HCS writer closes after the
+running ones end.
+
+### The owner's chat (`POST /chat`)
+
+The council screen sends each chat line to the server and gets Kit's answer back as a turn (`chat-turns.ts`,
+`chat-routes.ts`). On when the council is (`COUNCIL_MODEL`); 503 with the reason otherwise.
+
+| Route | What |
+|---|---|
+| `POST /chat` | `{"chain","vault","text"}`: one chat line (1 to 500 characters), or `{"chain","vault","lowerTo"}`: the tier sheet's lower (0 to 3), sent as "Lower my tier to N.". Answers the turn: 200 when it is done or failed, 202 while it runs |
+| `GET /chat/:id` | One turn (`chat_<uuid>`), until its `status` is not `running` |
+
+A turn's `kind` is the server's reading of the line (`routeMessage`): `question` (Kit answers from the last meeting),
+`lower-tier` (the council's `lower_tier`, then the scorer's `lowerTierForOwner`; `tier` is `{from, to}` once sent),
+`raise-tier` (nothing is sent: `raise` is `{from, to}` and the owner raises it from the card with
+`GET /scorer/raise` and `POST /scorer/owner-tier`) or `action` ("move now": a meeting on the pool's latest snapshot,
+in the vault's turn; `meeting` names it with its HCS ref, to match the decision in `GET /hcs/vault`). `reply` is
+Kit's answer, `error` the first line of a failure. With Claude and the HCS log a meeting takes minutes, so `POST`
+waits up to 20 seconds and then answers 202. Lines the server does not read as an order ("Drop to Tier 1") are
+questions; the screen sends its own tier commands as `lowerTo`, or as "Lower my tier to N." / "Raise my tier to N.".
+
+Refused: 409 while the vault's last turn runs (`turn` names it), 404 for a vault the collector does not watch, 409 for
+a chain the council is off on, 429 when four turns run at once, 415 for a body not sent as `application/json`. Turns live in memory (the latest 200) and keep no
+owner text; the server log has the turn's id and kind, not the line.
+
+Known limit (as on the signature routes): who is asking is not checked. Anyone who can reach the server can chat for
+any watched vault, so lower its tier or open a meeting (model calls, and a move within the vault's own limits). A
+turn id is only in the answer to its `POST`. A `POST` must say `content-type: application/json` (415 otherwise), so a
+page on another site cannot send one from the owner's browser: that needs a CORS preflight the server never allows.
+
+The line reaches a model only as quoted data. `routeMessage` (no model) picks the kind; a question is one structured
+answer with no tools; a lower uses the tier parsed from the line; in a meeting the agents choose among candidates the
+tools computed, and a failed check binds.
+
+## Executor and agent wallets (`src/executor/`)
+
+The only part of the server that holds keys and sends vault transactions. It is off unless `AGENT_WALLET_MNEMONIC` is
+set, and a chain is off unless its `*_VAULT_FACTORY` is set (names in `.env.example`). A malformed value turns off what
+it belongs to, with the reason in the log, and the rest of the server runs: an address that is not one, its chain; a
+mnemonic that is not one, the executor.
+
+```sh
+pnpm --filter @familiar/server test:anvil     # the executor against the real contracts on anvil (needs anvil, forge)
+pnpm --filter @familiar/server executor:demo status|move|sign <chain> <vault>   # one step on a testnet vault
+pnpm --filter @familiar/server executor:demo register <chain> <owner>
+```
+
+**Agent wallets.** One BIP-39 mnemonic derives every owner's agent wallet at `m/44'/60'/<a>'/0/<b>`, where `a` and
+`b` are two 31-bit numbers cut from HMAC-SHA256(a key derived from the seed, owner address). The wallet is the same on
+both chains (one secp256k1 key), survives restarts and server moves, and needs no backup beyond the mnemonic. Nobody
+can compute `(a, b)` without the seed, so nobody can pick an address that lands on another owner's wallet, and 62 bits
+leave no search to run through the server's routes either; two owners share one by chance with probability about
+users² / 2⁶³ (one in ten million at a million users). The wallet is:
+
+- the vault's `agent` (in-limit moves) and the sender of owner-signed moves (`rebalanceWithSignature`);
+- the agent's ERC-8004 identity: it calls `register(agentURI)` on each chain's Identity registry itself. A registration
+  whose receipt was not seen is waited on, not sent again; an identity registered before is found from the registry's
+  `Registered` log (back about 50,000 blocks, window by window, on an RPC that caps log ranges);
+- gas only. The owner sends it gas from MetaMask when creating the vault (the web shows its address and balance from
+  `GET /agents/:owner`); the server has no funding key.
+
+Only the executor holds `AgentWallets`. The council and its model see addresses and the executor's answers, never a key;
+the wallets object prints as `[AgentWallets]` and errors never echo the mnemonic. Create the mnemonic with
+`node server/src/executor/new-seed.ts <file>`: it writes `AGENT_WALLET_MNEMONIC=…` to a new file (mode 600, never
+overwrites) and prints nothing of it. Losing it loses every agent wallet; replacing it means `setAgent` on every vault.
+
+**An in-limit move** (council route `execute`): Kit hands over the `rebalance` bytes Nyx simulated. The executor checks
+that the bytes are the decision's move, that the vault was made by the chain's factory (`isVault`: a contract posing as
+a vault could otherwise make another owner's agent wallet pay gas) and that its agent is the owner's agent wallet. It
+reads the vault at the newest block, runs the limit check itself (`limits.ts`, an integer port of `FamiliarLimits`:
+tier from the contract, share = swap value ÷ vault value at the pool price, swap rounded up and vault down) and asks
+the vault (`previewRebalance`) at the same block; both must pass and agree. It then simulates, checks the wallet can pay
+the gas, checks the reference deadline once more and sends. The bytes' own protection is checked too, whoever encoded
+them: a price window at most twice the agent's half window and a `minAmountOut` no lower than that window gives. Any
+doubt refuses, and a refusal means nothing was sent.
+A move over the limits is refused with the vault's reason and the council takes it to the owner's signature. Each
+meeting is handed over at most once, and one move per vault is on its way at a time: until it lands, another move for
+that vault (an agent move, a second answer to a signature request, an approval of another request) is refused instead
+of sent to revert. A move stays on its way through RPC errors while its receipt is awaited; only a receipt, or the
+node not knowing the transaction after a whole receipt wait (5 minutes), ends it, and in the second case the wallet's
+next transaction takes its nonce, so the two cannot both land. A failed send counts as not sent only when the node
+answered with an error, still does not show the transaction 15 seconds later, and the wallet's nonce has not moved; a
+lost answer (timeout, dropped connection, gateway error) counts as sent (a second move is worse). When a move
+confirms, the vault's pending signature requests it moved past show `superseded`.
+
+**A move over the limits** (route `signature`): the executor builds the exact `MoveRequest` (a wider price window than
+the agent's: ±min(width, 200) ticks) with the vault's current nonce and a 15-minute deadline (from the later of server
+and block time), checks its EIP-712 digest equals the vault's `rebalanceDigest`, and stores the request. The owner signs
+the typed data with `eth_signTypedData_v4`; the agent wallet sends `rebalanceWithSignature`. A request the vault moved
+past (nonce or range changed) is `superseded`; one past its deadline is `expired`.
+
+Price window and `minAmountOut` (`encode.ts`): half window = min(100, max(tick spacing, width / 2)) ticks around the
+pool price; `minAmountOut` = the input at the window's worst price, less the pool fee and 1%.
+
+| Route | |
+|---|---|
+| `GET /agents/:owner` | agent wallet address, gas balance and ERC-8004 registration per chain |
+| `POST /agents/:owner/identity` | `{"chain"?}`: registers the agent wallet (every chain when left out); only for an owner with a vault |
+| `GET /signatures?chain&vault`, `GET /signatures/:id` | signature requests with the typed data to sign |
+| `POST /signatures/:id` | `{"signature"}`: the agent wallet sends the signed move |
+| `GET /executions?chain&vault` | hand-offs, the executor's and the vault's checks, transaction links |
+
+The routes send no CORS headers yet; the web calls them through its own server or adds them (DES-827, DES-829).
+Records live in memory: a restart forgets them, and the vault's nonce, cooldown and deadlines keep a forgotten
+hand-off or approval from turning into a second move.
+
+**Testnet scenes** (DES-826 feature test). `src/executor/demo-owner.ts` plays the owner: run through
+`scripts/with-key.mjs` with the seed file, it signs with the injected deployer key and brings a vault the deployer owns
+to where the executor can move it (the tier, the owner's agent wallet as `agent`, gas in that wallet), each step only
+while still needed, with gas limits from the RPC's estimate (on Hedera that includes creating the agent wallet's
+account). `src/executor/demo.ts` then runs one executor step per call from the agent wallet: `status`, `move` (an
+in-limit move routed to execute), `sign` (a signature request) and `register` (ERC-8004). Both take the server's
+settings and read the seed only through `--env-file`.
+
+## HCS decision log (`src/hcs/`)
+
+Every council decision and every tier change goes to one Hedera Consensus Service topic on Hedera testnet, for both
+chains. Anyone can read the topic from the Mirror Node and recompute the scores that moved a vault's tier.
+
+- **Entry format** (`@familiar/shared` `hcs.ts`, tag `familiar/1`): one JSON document per entry, header first
+  (`p`, `kind`, `id`, `chain`, `vault`) so the first chunk on HashScan says what it is.
+  - `decision`: the council's public meeting record in full: the snapshot hash it was decided on, the three agents'
+    statements and reasons, every tool call and fact, the decision (action, route, tier, wake) and the outcome. The
+    owner's chat text is never in it (`userMessage` is null).
+  - `tier-change`: from, to, `by` (`scorer` or `owner`), a reason written by code, the meeting ids the scorer based it
+    on, and the transaction hash when there is one.
+- **Chunks:** HCS takes 1024 bytes per message. A longer entry goes out with the Hedera SDK's own chunking
+  (`TopicMessageSubmitTransaction.setMaxChunks`, one transaction per chunk, each with the first transaction id, its
+  number and the total). A meeting record is about 32 KB, so 30-odd chunks; the cap is 64. Hedera Agent Kit's
+  `submit_topic_message_tool` keeps the SDK default of 20 chunks and returns only the first chunk's receipt, so the log
+  uses the SDK directly.
+- **Writing** (`log.ts`, `sdk.ts`): `HcsLog` implements the council's `logDecision` and the `TierChangeLog` port. Entries
+  go out one at a time; the ref is `<topicId>@<lowest sequence>-<highest>` (chunks can reach consensus out of order, so
+  the first transaction id is what names an entry exactly). The topic's submit key is our account's key and
+  it has no admin key, so only we can write and nobody can delete it.
+- **Reading** (`mirror.ts`): `MirrorTopicReader` pages through `GET /api/v1/topics/{id}/messages`, keeps only messages
+  our account paid for, joins chunks that share a first transaction id in number order, and skips anything that is not
+  a Familiar entry. A chunk set still missing a part waits for the next read, and is dropped once the topic is 1000
+  messages past its first chunk (a write that failed half way). `vault(chain, vault)` returns a vault's
+  decisions and tier changes: the scorecard's data. The server reads the topic every `HCS_POLL_SECONDS` and serves
+  `GET /hcs` (status) and `GET /hcs/vault?chain=&vault=`. Reading needs `HEDERA_TOPIC_ID` and `HEDERA_ACCOUNT_ID`; a
+  malformed setting (or a non-testnet `HEDERA_MIRROR_NODE_URL`) turns HCS off with the reason and leaves the rest of the
+  server running.
+- **Scripts:** `create-topic.ts` (once, with the key through `scripts/with-key.mjs`), `pnpm hcs:demo` (council demo
+  meetings written to an in-memory topic and read back; `--live` writes to the real topic), `pnpm hcs:read` (prints the
+  joined entries).
+
+## Scorer and the Tier ladder (`src/scorer/`)
+
+Scores every executed move against "had we held" and moves the vault's Tier (0–3, `FamiliarVault.tier`) by results,
+up to the ceiling the owner chose. It is off unless `SCORER_PRIVATE_KEY` is set; that key must be the `scorer` the vault
+factory was deployed with (DeployFamiliar's `SCORER_ADDRESS`), and the same key writes the ERC-8004 results (DES-831).
+
+```sh
+pnpm --filter @familiar/server test:anvil     # includes src/scorer/anvil.e2e.ts: the whole ladder on anvil
+```
+
+- **When:** a move is scored `SCORER_UNICHAIN_MINUTES` (default 8, four pool hours of the 30x replay) or
+  `SCORER_HEDERA_MINUTES` (default 30) after its block, once the collector has read the pool's swaps that far. A hold is
+  recorded and never scored; a move that never ran (signature refused, expired, refused) is not scored.
+- **How:** the position the move left and the position it replaced are run through the same model over the prices
+  that actually passed (`model.ts`): the end value at the last price plus fees (volume in range × fee rate × our share
+  of the active liquidity). The held side includes the fees it had earned and not collected (read from PoolManager
+  storage as v4's StateLibrary does, `fees.ts`): the vault's own `totalValue` leaves them out, and the move collected
+  them. Gas is left out (the agent wallet pays it).
+- **Ladder** (`ladder.ts`), per vault: 4 of the last 5 moves scored since the last tier change beat holding → one step
+  up, never above the ceiling. Any move more than 1% worse than holding → one step down at once, and the owner is told
+  in chat. Both go through `setTierByScore`.
+- **The owner decides.** Lowering in chat is immediate: the scorer key sends `lowerTierForOwner` (the contract lets it
+  only lower). Raising is the owner's own `setTier` (`GET /scorer/raise` gives the transaction, the web's signature card
+  sends it, `POST /scorer/owner-tier` reports the hash). Every change is on the vault (`tier`, `tierSource`) and in the
+  HCS log (`tier-change`, `by` scorer or owner); the owner's chat words never reach the log.
+- **Agent results** (ERC-8004, not used for the tier): three entries per scored move on the owner's agent wallet
+  identity, `tag1` Kit, Lumen or Nyx and `tag2` the vault, integer values with 6 decimals. Kit = the vault's result;
+  Lumen = 1 − |forecast − actual time in range|; Nyx = what was done − the plan it opposed or cut, and the vault's
+  result when it let the plan through.
+
+| Route | |
+|---|---|
+| `GET /scorer` | decisions waiting, pending and scored; the chains served |
+| `GET /scorer/vault?chain&vault` | the ladder: tier, ceiling, count toward the next step, every score and tier change |
+| `GET /scorer/raise?chain&vault&tier` | the `setTier` transaction the owner signs |
+| `POST /scorer/owner-tier` | `{"chain","vault","txHash"}`: logs a tier change the owner sent (only one newer than the scorer's last look) |
+
+Hackathon limits: one scorer key writes tiers and ERC-8004 results on both chains (one send lane per chain keeps its
+nonces apart); scores, progress and records live in memory, so a restart counts from zero (the vault keeps its tier);
+the council hands decisions over with `scorer.observe` once it is connected to the server.

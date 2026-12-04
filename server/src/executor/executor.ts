@@ -1,0 +1,1104 @@
+/**
+ * The executor (DES-826): the only part of the server that holds agent keys and sends transactions for vaults.
+ *
+ * - In-limit move (council route "execute"): Kit hands over the prepared `rebalance` bytes Nyx simulated. The executor
+ *   reads the vault again, checks that the vault's agent is this owner's agent wallet, runs the limit check itself
+ *   (exact integer port of FamiliarLimits) and asks the vault (`previewRebalance`) at the same block, simulates the
+ *   bytes, checks the wallet can pay the gas, and sends them from the owner's agent wallet. Any doubt refuses, and a
+ *   refusal is definite: nothing was sent. A move over the limits is never sent; the council takes it to the owner.
+ * - Over-limit move (route "signature"): builds the exact `MoveRequest` the owner approves and its EIP-712 typed data
+ *   with the vault's current nonce and a deadline. With the owner's signature the agent wallet sends
+ *   `rebalanceWithSignature`.
+ * - ERC-8004: registers the agent wallet as the agent's identity (gas from the agent wallet).
+ *
+ * It acts only for vaults the chain's FamiliarVaultFactory created (`isVault`), and only through the agent wallet of the
+ * vault's owner as that factory-made vault reports it. Any contract can claim an owner and an agent, so without that
+ * check a contract posing as a vault could make another owner's agent wallet spend its gas.
+ *
+ * Each meeting id is handed over at most once: the same meeting gets the first answer again, never a second send. One
+ * move per vault is on its way at a time: until it lands, another move for that vault (a second answer to the same
+ * signature request, an approval of another request, an agent move) is refused rather than sent to revert.
+ * Records live in memory; a restart forgets them, and the vault's nonce, cooldown and the owner's deadline keep a
+ * forgotten hand-off or approval from being replayed into a second move.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  CHAINS,
+  type ChainKey,
+  type CouncilDecision,
+  type DecodedRevert,
+  type Hex,
+  type SignatureRequestDraft,
+  type TickRange,
+  type Tier,
+} from "@familiar/shared";
+import {
+  BaseError,
+  type Chain,
+  createPublicClient,
+  createWalletClient,
+  decodeFunctionResult,
+  encodeFunctionData,
+  formatEther,
+  isAddressEqual,
+  keccak256,
+  type PublicClient,
+  parseEventLogs,
+  RpcError,
+  RpcRequestError,
+  recoverTypedDataAddress,
+  TransactionNotFoundError,
+  type TransactionReceipt,
+  type Transport,
+  UnknownRpcError,
+  WaitForTransactionReceiptTimeoutError,
+} from "viem";
+import type { LocalAccount } from "viem/accounts";
+import type { HandoffResult, HandoffTerms, MoveIntent, PreparedMove } from "../agents/ports.ts";
+import { decodeRevert, revertDataFromError } from "../agents/revert.ts";
+import type { MoveCall } from "../agents/simulate.ts";
+import { preparedMismatch } from "../agents/tools.ts";
+import {
+  AGENT_WINDOW,
+  buildMoveRequest,
+  decodeRebalance,
+  encodeRebalance,
+  judgeMove,
+  type MoveRequest,
+  protectionMismatch,
+  SIGNATURE_WINDOW,
+  type WindowRule,
+} from "./encode.ts";
+import { type AgentIdentity, agentRegistrationUri, IDENTITY_ABI, REGISTERED_EVENT } from "./identity.ts";
+import { rebalanceDigest, typedDataJson } from "./signature.ts";
+import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
+import type { AgentWallet, AgentWallets } from "./wallets.ts";
+
+export interface ExecutorChain {
+  chain: Chain;
+  transport: Transport;
+  /** The FamiliarVaultFactory whose vaults this executor serves on this chain. */
+  factory: Hex;
+  /** ERC-8004 Identity registry on this chain, or null when there is none yet. */
+  identityRegistry: Hex | null;
+}
+
+export interface ExecutorOptions {
+  wallets: AgentWallets;
+  chains: Partial<Record<ChainKey, ExecutorChain>>;
+  now?: () => number;
+  /** Seconds the owner has to sign an over-limit move (default 15 minutes). */
+  signatureTtlSec?: number;
+  agentWindow?: WindowRule;
+  signatureWindow?: WindowRule;
+  /**
+   * When the RPC answers a send with an error, how long to wait (ms) before each further lookup of the transaction
+   * before counting it as not sent. A relay that submits and then errs (or an RPC behind a load balancer) may only show
+   * the transaction seconds later. Default [1000, 2000, 4000, 8000].
+   */
+  sendLookupDelaysMs?: number[];
+  /** How long one wait for a sent transaction's receipt lasts (default 5 minutes). */
+  receiptTimeoutMs?: number;
+  /** Pause before waiting again after an RPC error in that wait (default 5 s). */
+  receiptRetryMs?: number;
+  log?: (line: string) => void;
+}
+
+export type ExecutionStatus = "checking" | "sent" | "confirmed" | "reverted" | "refused";
+
+/** One hand-off and what became of it. */
+export interface ExecutionRecord {
+  meetingId: string;
+  chain: ChainKey;
+  vault: Hex;
+  agent: Hex;
+  to: TickRange;
+  swap: { zeroForOne: boolean; amountIn: string; minAmountOut: string } | null;
+  status: ExecutionStatus;
+  refusal: "expired" | "limit" | "other" | null;
+  detail: string | null;
+  /** The executor's own limit check and the vault's preview, at the block they were read. */
+  check: {
+    blockNumber: string;
+    tier: number;
+    limitBps: number;
+    shareBps: string;
+    swapValue: string;
+    vaultValue: string;
+    violation: Hex;
+    previewViolation: Hex;
+  } | null;
+  txHash: Hex | null;
+  explorerUrl: string | null;
+  receivedAt: string;
+  sentAt: string | null;
+  settledAt: string | null;
+}
+
+export type SignatureStatus = "pending" | "sent" | "confirmed" | "reverted" | "expired" | "superseded";
+
+/** What the owner is asked to sign, and what became of it. */
+export interface SignatureRequestRecord {
+  id: string;
+  kind: SignatureRequestDraft["kind"];
+  meetingId: string | null;
+  chain: ChainKey;
+  vault: Hex;
+  owner: Hex;
+  /** The agent wallet that sends the signed move. */
+  agent: Hex;
+  createdAt: string;
+  /** ISO time after which the vault refuses the signature. */
+  deadline: string;
+  reasons: string[];
+  revert: DecodedRevert | null;
+  toTier: Tier | null;
+  /** The move, for kind "move": the exact request and the EIP-712 typed data for `eth_signTypedData_v4`. */
+  move: {
+    from: TickRange;
+    to: TickRange;
+    amountUsd: number | null;
+    nonce: string;
+    digest: Hex;
+    typedData: ReturnType<typeof typedDataJson>;
+  } | null;
+  status: SignatureStatus;
+  detail: string | null;
+  txHash: Hex | null;
+  explorerUrl: string | null;
+}
+
+/** An owner's agent wallet on each chain: the gas it holds and its ERC-8004 identity. */
+export interface AgentStatus {
+  owner: Hex;
+  agent: Hex;
+  chains: (
+    | {
+        chain: ChainKey;
+        /** Native balance in wei (Hedera: weibar, 18 decimals like ETH). */
+        balance: string;
+        balanceText: string;
+        registry: Hex | null;
+        /** Whether the wallet holds an identity in the registry (null without a registry). */
+        registered: boolean | null;
+        /** The identity's agent id, when this server registered or looked it up. */
+        agentId: string | null;
+      }
+    | { chain: ChainKey; error: string }
+  )[];
+}
+
+/** A refusal: nothing was sent. */
+class Refusal extends Error {
+  readonly reason: "expired" | "limit" | "other";
+
+  constructor(reason: "expired" | "limit" | "other", detail: string) {
+    super(detail);
+    this.reason = reason;
+  }
+}
+
+export function txUrl(chain: ChainKey, hash: Hex): string {
+  const base = CHAINS[chain].explorerUrl;
+  return chain === "hedera-testnet" ? `${base}/transaction/${hash}` : `${base}/tx/${hash}`;
+}
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const sameRange = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
+/** Log search when an RPC refuses the whole history: windows of this many blocks, at most this many windows. */
+const AGENT_ID_WINDOW = 1_000n;
+const AGENT_ID_WINDOWS = 50;
+/** Gas limit headroom over the estimate. Hedera charges at least 80% of the limit, so it stays small. */
+const GAS_HEADROOM = (gas: bigint) => (gas * 12n) / 10n;
+
+export class Executor {
+  readonly #wallets: AgentWallets;
+  readonly #chains: Partial<Record<ChainKey, ExecutorChain>>;
+  readonly #clients = new Map<ChainKey, PublicClient>();
+  readonly #chainIds = new Map<ChainKey, number>();
+  readonly #now: () => number;
+  readonly #ttl: bigint;
+  readonly #agentWindow: WindowRule;
+  readonly #signatureWindow: WindowRule;
+  readonly #lookupDelays: number[];
+  readonly #receiptTimeout: number;
+  readonly #receiptRetry: number;
+  readonly #log: (line: string) => void;
+  readonly #executions = new Map<string, { record: ExecutionRecord; done: Promise<HandoffResult> }>();
+  readonly #signatures = new Map<string, SignatureRequestRecord>();
+  readonly #signatureByMeeting = new Map<string, string>();
+  readonly #identities = new Map<string, AgentIdentity>();
+  readonly #locks = new Map<string, Promise<void>>();
+  /** The move on its way for each vault (`chain:vault`), until its receipt, or until the node no longer knows it. */
+  readonly #moving = new Map<string, Hex>();
+  /** A registration sent for an agent wallet (`chain:wallet`) whose receipt was not seen yet. */
+  readonly #registering = new Map<string, Hex>();
+
+  constructor(options: ExecutorOptions) {
+    this.#wallets = options.wallets;
+    this.#chains = options.chains;
+    this.#now = options.now ?? Date.now;
+    this.#ttl = BigInt(options.signatureTtlSec ?? 15 * 60);
+    this.#agentWindow = options.agentWindow ?? AGENT_WINDOW;
+    this.#signatureWindow = options.signatureWindow ?? SIGNATURE_WINDOW;
+    this.#lookupDelays = options.sendLookupDelaysMs ?? [1000, 2000, 4000, 8000];
+    this.#receiptTimeout = options.receiptTimeoutMs ?? 300_000;
+    this.#receiptRetry = options.receiptRetryMs ?? 5_000;
+    this.#log = options.log ?? ((line) => console.log(`[executor] ${line}`));
+  }
+
+  /** The chains this executor can send on. */
+  chains(): ChainKey[] {
+    return (Object.keys(this.#chains) as ChainKey[]).filter((k) => this.#chains[k]);
+  }
+
+  /** The agent wallet of a vault owner (same address on every chain). */
+  agentOf(owner: Hex): AgentWallet {
+    return this.#wallets.of(owner);
+  }
+
+  /** The owner's agent wallet, its gas and its identity on each chain (for the vault page). */
+  async agentStatus(owner: Hex): Promise<AgentStatus> {
+    const agent = this.#wallets.of(owner);
+    const chains = await Promise.all(
+      this.chains().map(async (chain): Promise<AgentStatus["chains"][number]> => {
+        try {
+          const client = this.client(chain);
+          const registry = this.#chains[chain]?.identityRegistry ?? null;
+          const [balance, held] = await Promise.all([
+            client.getBalance({ address: agent.address }),
+            registry
+              ? (client.readContract({
+                  address: registry,
+                  abi: IDENTITY_ABI,
+                  functionName: "balanceOf",
+                  args: [agent.address],
+                }) as Promise<bigint>)
+              : Promise.resolve(null),
+          ]);
+          return {
+            chain,
+            balance: balance.toString(),
+            balanceText: `${formatEther(balance)} ${CHAINS[chain].nativeSymbol}`,
+            registry,
+            registered: held === null ? null : held > 0n,
+            agentId: this.#identities.get(`${chain}:${agent.address.toLowerCase()}`)?.agentId ?? null,
+          };
+        } catch (error) {
+          return { chain, error: errorText(error) };
+        }
+      }),
+    );
+    return { owner: agent.owner, agent: agent.address, chains };
+  }
+
+  client(chain: ChainKey): PublicClient {
+    let client = this.#clients.get(chain);
+    if (!client) {
+      const link = this.#chains[chain];
+      if (!link) throw new Refusal("other", `the executor has no RPC for ${chain}`);
+      client = createPublicClient({ chain: link.chain, transport: link.transport }) as PublicClient;
+      this.#clients.set(chain, client);
+    }
+    return client;
+  }
+
+  async #chainId(chain: ChainKey): Promise<number> {
+    let id = this.#chainIds.get(chain);
+    if (id === undefined) {
+      id = await this.client(chain).getChainId();
+      this.#chainIds.set(chain, id);
+    }
+    return id;
+  }
+
+  // ------------------------------------------------------------------------------------------------- the agent's move
+
+  /**
+   * The vault's `rebalance` for a council intent (the simulator's `encodeMove`): the swap's `minAmountOut` and the price
+   * window come from the pool as it is now (`AGENT_WINDOW`).
+   */
+  async encodeMove(intent: MoveIntent): Promise<MoveCall> {
+    const vault = await readVault(this.client(intent.chain), intent.chain, intent.vault);
+    const m = buildMoveRequest(vault, intent.to, intent.swap, this.#agentWindow);
+    return { to: intent.vault, data: encodeRebalance(m) };
+  }
+
+  /** Kit's hand-off (`Actuators.execute`). Never throws for a refusal; a refusal is an answer. */
+  execute(decision: CouncilDecision, move: PreparedMove, terms: HandoffTerms): Promise<HandoffResult> {
+    const key = `${decision.chain}:${decision.meetingId}`;
+    const known = this.#executions.get(key);
+    if (known) return known.done;
+    const m = decodeRebalance(move.data);
+    const record: ExecutionRecord = {
+      meetingId: decision.meetingId,
+      chain: decision.chain,
+      vault: decision.vault,
+      agent: move.intent.from,
+      to: move.intent.to,
+      swap: m
+        ? {
+            zeroForOne: m.swap.zeroForOne,
+            amountIn: m.swap.amountIn.toString(),
+            minAmountOut: m.swap.minAmountOut.toString(),
+          }
+        : null,
+      status: "checking",
+      refusal: null,
+      detail: null,
+      check: null,
+      txHash: null,
+      explorerUrl: null,
+      receivedAt: iso(this.#now()),
+      sentAt: null,
+      settledAt: null,
+    };
+    const done = this.#execute(record, decision, move, m, terms).catch((error: unknown): HandoffResult => {
+      const refusal = error instanceof Refusal ? error : new Refusal("other", errorText(error));
+      record.status = "refused";
+      record.refusal = refusal.reason;
+      record.detail = refusal.message;
+      record.settledAt = iso(this.#now());
+      this.#log(`refused ${key}: ${refusal.reason}: ${refusal.message}`);
+      return { status: "refused", reason: refusal.reason, detail: refusal.message };
+    });
+    this.#executions.set(key, { record, done });
+    return done;
+  }
+
+  async #execute(
+    record: ExecutionRecord,
+    decision: CouncilDecision,
+    move: PreparedMove,
+    m: MoveRequest | null,
+    terms: HandoffTerms,
+  ): Promise<HandoffResult> {
+    const { intent } = move;
+    if (decision.action !== "move" || decision.route !== "execute" || !decision.to) {
+      throw new Refusal("other", "only a move decision routed to execute is sent by the agent alone");
+    }
+    if (
+      intent.chain !== decision.chain ||
+      !isAddressEqual(intent.vault, decision.vault) ||
+      !sameRange(intent.to, decision.to)
+    ) {
+      throw new Refusal("other", "the prepared move is for a different chain, vault or range than the decision");
+    }
+    const wrong = preparedMismatch(move, intent);
+    if (wrong || !m) throw new Refusal("other", `the prepared move ${wrong ?? "is not a rebalance call"}`);
+    this.#checkNotAfter(terms);
+
+    const client = this.client(intent.chain);
+    const vault = await readVault(client, intent.chain, intent.vault);
+    const agent = await this.#agentFor(vault);
+    if (!isAddressEqual(intent.from, agent.address)) {
+      throw new Refusal("other", `the move would be sent from ${intent.from}, not the owner's agent wallet`);
+    }
+    record.agent = agent.address;
+
+    // The limit check, twice at the same block: ours (the contract's rule in integers) and the vault's own.
+    const ours = judgeMove(vault, m);
+    const preview = await this.#preview(client, vault, m);
+    record.check = {
+      blockNumber: vault.blockNumber.toString(),
+      tier: vault.tier,
+      limitBps: vault.limit.shareBps,
+      shareBps: ours.shareBps.toString(),
+      swapValue: ours.swapValue.toString(),
+      vaultValue: ours.vaultValue.toString(),
+      violation: ours.violation,
+      previewViolation: "revert" in preview ? preview.revert : preview.violation,
+    };
+    if ("revert" in preview) {
+      throw new Refusal("other", `the vault refuses the move: ${decodeRevert(preview.revert).reason}`);
+    }
+    if (ours.violation !== "0x" || preview.violation !== "0x") {
+      const reason = decodeRevert(preview.violation !== "0x" ? preview.violation : ours.violation).reason;
+      const disagree = ours.violation !== preview.violation ? " (the executor's check and the vault's disagree)" : "";
+      throw new Refusal("limit", `${reason}${disagree}`);
+    }
+    if (ours.swapValue !== preview.swapValue || ours.vaultValue !== preview.vaultValue) {
+      throw new Refusal(
+        "other",
+        `the executor values the swap at ${ours.swapValue} of ${ours.vaultValue} and the vault at ${preview.swapValue} of ${preview.vaultValue}; not sent while they differ`,
+      );
+    }
+    if (!ours.inWindow) throw new Refusal("other", "the pool price is outside the move's price window");
+    const loose = protectionMismatch(vault, m, this.#agentWindow);
+    if (loose) throw new Refusal("other", `the prepared move ${loose}`);
+
+    const hash = await this.#sendMove(vault, move.data, () => this.#checkNotAfter(terms));
+    record.status = "sent";
+    record.txHash = hash;
+    record.explorerUrl = txUrl(intent.chain, hash);
+    record.sentAt = iso(this.#now());
+    this.#log(`sent ${intent.chain}:${decision.meetingId} ${record.explorerUrl} (share ${ours.shareBps} bps)`);
+    void this.#settle(intent.chain, hash, record, vault, () => {
+      record.status = "refused";
+      record.refusal = "other";
+      record.detail = "the transaction never reached the chain, so nothing was sent";
+      record.settledAt = iso(this.#now());
+    });
+    return { status: "accepted", txHash: hash };
+  }
+
+  /** `Actuators.handoffStatus`: what became of a meeting's hand-off. */
+  async handoffStatus(chain: ChainKey, meetingId: string): Promise<"accepted" | "expired" | "not-found"> {
+    const known = this.#executions.get(`${chain}:${meetingId}`);
+    if (!known) return "not-found";
+    const result = await known.done;
+    if (result.status === "accepted") return "accepted";
+    return result.reason === "expired" ? "expired" : "not-found";
+  }
+
+  /** Hand-offs, newest first. */
+  executions(filter: { chain?: ChainKey; vault?: Hex } = {}): ExecutionRecord[] {
+    return [...this.#executions.values()]
+      .map((e) => e.record)
+      .filter(
+        (r) => (!filter.chain || r.chain === filter.chain) && (!filter.vault || isAddressEqual(r.vault, filter.vault)),
+      )
+      .reverse();
+  }
+
+  #checkNotAfter(terms: HandoffTerms): void {
+    if (terms.notAfter !== null && !(this.#now() <= Date.parse(terms.notAfter))) {
+      throw new Refusal("expired", `the reference price expired at ${terms.notAfter}, before the move was sent`);
+    }
+  }
+
+  /** The owner's agent wallet, for a vault the factory made whose agent is that wallet. */
+  async #agentFor(vault: VaultSnapshot): Promise<AgentWallet> {
+    await this.#genuine(vault);
+    const agent = this.#wallets.of(vault.owner);
+    if (!isAddressEqual(vault.agent, agent.address)) {
+      throw new Refusal(
+        "other",
+        `the vault's agent is ${vault.agent}, not the owner's agent wallet ${agent.address}; the owner sets it with setAgent`,
+      );
+    }
+    return agent;
+  }
+
+  /** Refuses a vault the chain's factory did not create (checked at the block the vault was read). */
+  async #genuine(vault: VaultSnapshot): Promise<void> {
+    const factory = this.#chains[vault.chain]?.factory;
+    if (!factory) throw new Refusal("other", `the executor has no vault factory for ${vault.chain}`);
+    const made = await this.client(vault.chain).readContract({
+      address: factory,
+      abi: FACTORY_ABI,
+      functionName: "isVault",
+      args: [vault.vault],
+      blockNumber: vault.blockNumber,
+    });
+    if (!made) throw new Refusal("other", `${vault.vault} is not a vault of the Familiar factory ${factory}`);
+  }
+
+  /** `previewRebalance` at the block the vault was read. */
+  async #preview(
+    client: PublicClient,
+    vault: VaultSnapshot,
+    m: MoveRequest,
+  ): Promise<{ violation: Hex; swapValue: bigint; vaultValue: bigint } | { revert: Hex }> {
+    let result: { data?: Hex | undefined };
+    try {
+      result = await client.call({
+        account: vault.agent,
+        to: vault.vault,
+        data: encodeFunctionData({ abi: VAULT_ABI, functionName: "previewRebalance", args: [m] }),
+        blockNumber: vault.blockNumber,
+      });
+    } catch (error) {
+      const data = revertDataFromError(error);
+      if (data) return { revert: data };
+      throw error;
+    }
+    if (!result.data) throw new Error("previewRebalance returned no data");
+    const [violation, swapValue, vaultValue] = decodeFunctionResult({
+      abi: VAULT_ABI,
+      functionName: "previewRebalance",
+      data: result.data,
+    });
+    return { violation, swapValue, vaultValue };
+  }
+
+  // ------------------------------------------------------------------------------------------- the owner's signature
+
+  /** Kit's signature request (`Actuators.requestSignature`). Idempotent per meeting. */
+  async requestSignature(draft: SignatureRequestDraft): Promise<{ requestId: string }> {
+    const meetingKey = draft.meetingId ? `${draft.chain}:${draft.meetingId}:${draft.kind}` : null;
+    if (!meetingKey) return this.#requestSignature(draft, null);
+    // One at a time per meeting, so a second call while the first reads the chain gets the same request.
+    return this.#serial(`request:${meetingKey}`, () => this.#requestSignature(draft, meetingKey));
+  }
+
+  async #requestSignature(draft: SignatureRequestDraft, meetingKey: string | null): Promise<{ requestId: string }> {
+    const existing = meetingKey ? this.#signatureByMeeting.get(meetingKey) : undefined;
+    if (existing) return { requestId: existing };
+
+    const client = this.client(draft.chain);
+    const vault = await readVault(client, draft.chain, draft.vault);
+    // A move is sent by the agent wallet, so it must be the vault's agent; a tier raise the owner sends themselves.
+    const agent = draft.kind === "move" ? await this.#agentFor(vault) : this.#wallets.of(vault.owner);
+    if (draft.kind !== "move") await this.#genuine(vault);
+    // The vault checks the deadline against block time: count the owner's time from whichever clock is later, so a
+    // chain running ahead of this server's clock does not cut it short.
+    const nowSec = BigInt(Math.floor(this.#now() / 1000));
+    const deadline = (vault.timestamp > nowSec ? vault.timestamp : nowSec) + this.#ttl;
+    const record: SignatureRequestRecord = {
+      id: `sig_${randomUUID()}`,
+      kind: draft.kind,
+      meetingId: draft.meetingId,
+      chain: draft.chain,
+      vault: draft.vault,
+      owner: vault.owner,
+      agent: agent.address,
+      createdAt: iso(this.#now()),
+      deadline: iso(Number(deadline) * 1000),
+      reasons: draft.reasons,
+      revert: draft.revert,
+      toTier: draft.toTier,
+      move: null,
+      status: "pending",
+      detail: null,
+      txHash: null,
+      explorerUrl: null,
+    };
+    if (draft.kind === "move") {
+      if (!draft.to) throw new Error("a move signature request needs the new range");
+      const swap = draft.swap ?? { zeroForOne: false, amountIn: "0", amountUsd: 0 };
+      const request = buildMoveRequest(vault, draft.to, swap, this.#signatureWindow);
+      const approval = {
+        chainId: await this.#chainId(draft.chain),
+        vault: draft.vault,
+        from: vault.range,
+        request,
+        nonce: vault.nonce,
+        deadline,
+      };
+      const digest = rebalanceDigest(approval);
+      const onChain = (await client.readContract({
+        address: draft.vault,
+        abi: VAULT_ABI,
+        functionName: "rebalanceDigest",
+        args: [request, vault.nonce, deadline],
+        blockNumber: vault.blockNumber,
+      })) as Hex;
+      if (onChain !== digest) {
+        throw new Error(`the vault's digest ${onChain} differs from the typed data's ${digest}; not asking the owner`);
+      }
+      record.move = {
+        from: vault.range,
+        to: draft.to,
+        amountUsd: draft.swap?.amountUsd ?? null,
+        nonce: vault.nonce.toString(),
+        digest,
+        typedData: typedDataJson(approval),
+      };
+    }
+    this.#signatures.set(record.id, record);
+    if (meetingKey) this.#signatureByMeeting.set(meetingKey, record.id);
+    this.#log(`signature request ${record.id} (${draft.kind}) for ${draft.chain}:${draft.vault}`);
+    return { requestId: record.id };
+  }
+
+  signatureRequest(id: string): SignatureRequestRecord | null {
+    const record = this.#signatures.get(id);
+    if (!record) return null;
+    this.#expire(record);
+    return record;
+  }
+
+  /** Signature requests, newest first. */
+  signatureRequests(filter: { chain?: ChainKey; vault?: Hex } = {}): SignatureRequestRecord[] {
+    return [...this.#signatures.values()]
+      .filter(
+        (r) => (!filter.chain || r.chain === filter.chain) && (!filter.vault || isAddressEqual(r.vault, filter.vault)),
+      )
+      .map((r) => {
+        this.#expire(r);
+        return r;
+      })
+      .reverse();
+  }
+
+  #expire(record: SignatureRequestRecord): void {
+    if (record.status === "pending" && this.#now() > Date.parse(record.deadline)) {
+      record.status = "expired";
+      record.detail = `the owner did not sign before ${record.deadline}`;
+    }
+  }
+
+  /**
+   * The owner signed a move request: the agent wallet sends `rebalanceWithSignature` with it. Throws (nothing sent) when
+   * the request is not pending, the signature is not the owner's, or the vault moved since (the approval no longer
+   * holds: its nonce or range is gone).
+   */
+  submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord> {
+    // One answer at a time per request: a second one (a double click, a retry) waits, then finds the request sent.
+    return this.#serial(`signature:${id}`, () => this.#submitSignature(id, signature));
+  }
+
+  async #submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord> {
+    const record = this.signatureRequest(id);
+    if (!record) throw new Error(`no signature request ${id}`);
+    if (record.kind !== "move" || !record.move) throw new Error("only move requests carry a signature");
+    if (record.status !== "pending") throw new Error(`the request is ${record.status}`);
+    const { typedData } = record.move;
+    const request = typedMessageToRequest(typedData.message);
+    const deadline = BigInt(typedData.message.deadline);
+    const signer = await recoverTypedDataAddress({
+      domain: typedData.domain,
+      types: { Rebalance: typedData.types.Rebalance },
+      primaryType: "Rebalance",
+      message: {
+        ...typedData.message,
+        amountIn: request.swap.amountIn,
+        minAmountOut: request.swap.minAmountOut,
+        minSqrtPriceX96: request.minSqrtPriceX96,
+        maxSqrtPriceX96: request.maxSqrtPriceX96,
+        nonce: BigInt(typedData.message.nonce),
+        deadline,
+      },
+      signature,
+    }).catch(() => null);
+    if (!signer || !isAddressEqual(signer, record.owner)) throw new Error("the signature is not the vault owner's");
+
+    const client = this.client(record.chain);
+    const vault = await readVault(client, record.chain, record.vault);
+    if (vault.nonce.toString() !== record.move.nonce || !sameRange(vault.range, record.move.from)) {
+      record.status = "superseded";
+      record.detail = "the vault moved after the request, so this approval no longer holds";
+      throw new Error(record.detail);
+    }
+    const agent = await this.#agentFor(vault);
+    const data = encodeFunctionData({
+      abi: VAULT_ABI,
+      functionName: "rebalanceWithSignature",
+      args: [request, deadline, signature],
+    });
+    const hash = await this.#sendMove(vault, data, () => {
+      if (BigInt(Math.floor(this.#now() / 1000)) > deadline) throw new Error("the signature's deadline passed");
+    });
+    record.status = "sent";
+    record.txHash = hash;
+    record.explorerUrl = txUrl(record.chain, hash);
+    this.#log(`sent signed move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
+    void this.#settle(record.chain, hash, record, vault, () => {
+      // Nothing landed and the approval still holds: the owner's signature can be sent again before its deadline.
+      record.status = "pending";
+      record.txHash = null;
+      record.explorerUrl = null;
+      record.detail = "the transaction never reached the chain; the signature can be sent again";
+    });
+    return record;
+  }
+
+  // ------------------------------------------------------------------------------------------------ ERC-8004 identity
+
+  /**
+   * Registers the owner's agent wallet in the chain's ERC-8004 Identity registry, paid from the agent wallet's gas.
+   * Only for an owner with a vault from the factory on one of the executor's chains (registration comes with the vault,
+   * on every chain). Idempotent: a wallet that already holds an identity is not registered again.
+   */
+  async registerIdentity(chain: ChainKey, owner: Hex): Promise<AgentIdentity> {
+    const registry = this.#chains[chain]?.identityRegistry;
+    if (!registry) throw new Error(`no ERC-8004 Identity registry is configured for ${chain}`);
+    if (!(await this.#ownsVault(owner, chain))) throw new Error(`${owner} has no Familiar vault yet`);
+    const agent = this.#wallets.of(owner);
+    const key = `${chain}:${agent.address.toLowerCase()}`;
+    return this.#serial(`identity:${key}`, async () => {
+      const known = this.#identities.get(key);
+      if (known) return known;
+      const client = this.client(chain);
+      const wait = Math.min(this.#receiptTimeout, 120_000);
+      // A registration sent before whose receipt was not seen (an RPC error, a slow chain): wait for that one instead of
+      // sending a second beside it while the registry does not show the first yet.
+      const pending = this.#registering.get(key);
+      if (pending) {
+        const receipt = await this.#landing(chain, pending, wait);
+        if (receipt) return this.#registered(chain, registry, agent.address, pending, receipt);
+        this.#registering.delete(key);
+      }
+      const held = (await client.readContract({
+        address: registry,
+        abi: IDENTITY_ABI,
+        functionName: "balanceOf",
+        args: [agent.address],
+      })) as bigint;
+      if (held > 0n) {
+        const identity: AgentIdentity = {
+          chain,
+          registry,
+          address: agent.address,
+          agentId: await this.#findAgentId(client, registry, agent.address),
+          txHash: null,
+        };
+        if (identity.agentId !== null) this.#identities.set(key, identity);
+        return identity;
+      }
+      const data = encodeFunctionData({
+        abi: IDENTITY_ABI,
+        functionName: "register",
+        args: [agentRegistrationUri(agent.address)],
+      });
+      const hash = await this.#send(chain, this.#wallets.signer(owner), registry, data);
+      this.#registering.set(key, hash);
+      const receipt = await this.#landing(chain, hash, wait);
+      if (!receipt) {
+        this.#registering.delete(key);
+        throw new Error(`the registration ${txUrl(chain, hash)} never reached the chain; nothing was registered`);
+      }
+      return this.#registered(chain, registry, agent.address, hash, receipt);
+    });
+  }
+
+  /**
+   * The owner's agent wallet's ERC-8004 agent id on the chain, read only: the cached identity, or a lookup of the
+   * wallet's registration in the registry. Null when it holds none; throws when the registry cannot say which it holds.
+   * Never registers; the scorer (DES-828) asks this before writing a score.
+   */
+  async identityOf(chain: ChainKey, owner: Hex): Promise<string | null> {
+    const registry = this.#chains[chain]?.identityRegistry;
+    if (!registry) return null;
+    const agent = this.#wallets.of(owner);
+    const key = `${chain}:${agent.address.toLowerCase()}`;
+    const known = this.#identities.get(key);
+    if (known) return known.agentId;
+    const client = this.client(chain);
+    const held = (await client.readContract({
+      address: registry,
+      abi: IDENTITY_ABI,
+      functionName: "balanceOf",
+      args: [agent.address],
+    })) as bigint;
+    if (held === 0n) return null;
+    const agentId = await this.#findAgentId(client, registry, agent.address);
+    if (agentId === null)
+      throw new Error("the agent wallet holds an ERC-8004 identity whose id the RPC's logs do not show");
+    this.#identities.set(key, { chain, registry, address: agent.address, agentId, txHash: null });
+    return agentId;
+  }
+
+  /** The identity a registration's receipt shows (cached), or why it shows none. */
+  #registered(chain: ChainKey, registry: Hex, address: Hex, hash: Hex, receipt: TransactionReceipt): AgentIdentity {
+    const key = `${chain}:${address.toLowerCase()}`;
+    this.#registering.delete(key);
+    if (receipt.status !== "success") throw new Error(`the registration ${txUrl(chain, hash)} reverted`);
+    const [registered] = parseEventLogs({ abi: [REGISTERED_EVENT], logs: receipt.logs, eventName: "Registered" });
+    if (!registered) throw new Error(`the registration ${txUrl(chain, hash)} emitted no Registered event`);
+    const identity: AgentIdentity = {
+      chain,
+      registry,
+      address,
+      agentId: registered.args.agentId.toString(),
+      txHash: hash,
+    };
+    this.#identities.set(key, identity);
+    this.#log(`registered ${address} on ${chain} as agent ${identity.agentId}: ${txUrl(chain, hash)}`);
+    return identity;
+  }
+
+  /**
+   * Whether the owner has a vault from the factory on any of the executor's chains, asking `first` first. A chain whose
+   * RPC fails is skipped; only when no chain shows a vault and one could not answer does it throw.
+   */
+  async #ownsVault(owner: Hex, first: ChainKey): Promise<boolean> {
+    let failure: unknown = null;
+    for (const chain of [first, ...this.chains().filter((c) => c !== first)]) {
+      const factory = this.#chains[chain]?.factory;
+      if (!factory) continue;
+      try {
+        const vaults = await this.client(chain).readContract({
+          address: factory,
+          abi: FACTORY_ABI,
+          functionName: "vaultsOf",
+          args: [owner],
+        });
+        if (vaults.length > 0) return true;
+      } catch (error) {
+        failure ??= new Error(`could not read ${owner}'s vaults on ${chain}: ${errorText(error)}`);
+      }
+    }
+    if (failure) throw failure;
+    return false;
+  }
+
+  /**
+   * The registered identity's agent id from the registry's `Registered` log, or null when the RPC cannot say. RPCs that
+   * cap a log query's block range (the Hedera relay among them) refuse the whole history; then the newest blocks are
+   * searched window by window, back about a day (registration comes right after the vault is made).
+   */
+  async #findAgentId(client: PublicClient, registry: Hex, agent: Hex): Promise<string | null> {
+    const query = { address: registry, event: REGISTERED_EVENT, args: { owner: agent } } as const;
+    const lastId = (logs: { args: { agentId?: bigint | undefined } }[]) =>
+      logs.at(-1)?.args.agentId?.toString() ?? null;
+    try {
+      return lastId(await client.getLogs({ ...query, fromBlock: 0n }));
+    } catch {
+      // A capped range: search back below.
+    }
+    try {
+      let to = await client.getBlockNumber({ cacheTime: 0 });
+      for (let i = 0; i < AGENT_ID_WINDOWS; i++) {
+        const from = to >= AGENT_ID_WINDOW ? to - AGENT_ID_WINDOW + 1n : 0n;
+        const id = lastId(await client.getLogs({ ...query, fromBlock: from, toBlock: to }));
+        if (id !== null || from === 0n) return id;
+        to = from - 1n;
+      }
+    } catch {
+      // The RPC cannot say.
+    }
+    return null;
+  }
+
+  // ----------------------------------------------------------------------------------------------------- sending
+
+  #moveKey(vault: VaultSnapshot): string {
+    return `${vault.chain}:${vault.vault.toLowerCase()}`;
+  }
+
+  /**
+   * Sends a move for a vault from its owner's agent wallet, unless another move for that vault is still on its way:
+   * until that one lands, a second one would pass simulation against the old state and then revert on chain, paying
+   * gas (and, for a signed move, overwriting a good record with a failed one).
+   */
+  #sendMove(vault: VaultSnapshot, data: Hex, beforeSend: () => void): Promise<Hex> {
+    const key = this.#moveKey(vault);
+    return this.#serial(`move:${key}`, async () => {
+      const moving = this.#moving.get(key);
+      if (moving) {
+        throw new Refusal("other", `another move for this vault is on its way (${txUrl(vault.chain, moving)})`);
+      }
+      const hash = await this.#send(vault.chain, this.#wallets.signer(vault.owner), vault.vault, data, beforeSend);
+      this.#moving.set(key, hash);
+      return hash;
+    });
+  }
+
+  /**
+   * Signs and sends one transaction from an agent wallet, one at a time per wallet and chain (nonces). `beforeSend`
+   * runs right before the transaction leaves and may still refuse it. A failed send counts as not sent only when the
+   * node answered with an error and the transaction's hash (known before sending) is still unknown after a few lookups;
+   * a lost answer (timeout, dropped connection, a gateway error) or a lookup that cannot answer counts as sent, because
+   * a second move is worse than a wrong "sent".
+   */
+  async #send(chain: ChainKey, account: LocalAccount, to: Hex, data: Hex, beforeSend?: () => void): Promise<Hex> {
+    const link = this.#chains[chain];
+    if (!link) throw new Refusal("other", `the executor has no RPC for ${chain}`);
+    const client = this.client(chain);
+    return this.#serial(`send:${chain}:${account.address.toLowerCase()}`, async () => {
+      try {
+        await client.call({ account: account.address, to, data });
+      } catch (error) {
+        const revert = revertDataFromError(error);
+        if (revert) throw new Refusal("other", `the transaction reverts in simulation: ${decodeRevert(revert).reason}`);
+        throw error;
+      }
+      const wallet = createWalletClient({ account, chain: link.chain, transport: link.transport });
+      const gas = await client.estimateGas({ account: account.address, to, data });
+      const prepared = await wallet.prepareTransactionRequest({
+        account,
+        chain: link.chain,
+        to,
+        data,
+        gas: GAS_HEADROOM(gas),
+      });
+      const price = (prepared as { maxFeePerGas?: bigint; gasPrice?: bigint }).maxFeePerGas ?? prepared.gasPrice ?? 0n;
+      const cost = GAS_HEADROOM(gas) * price;
+      const balance = await client.getBalance({ address: account.address });
+      if (balance < cost) {
+        const unit = CHAINS[chain].nativeSymbol;
+        throw new Refusal(
+          "other",
+          `the agent wallet ${account.address} holds ${formatEther(balance)} ${unit} and needs about ${formatEther(cost)} ${unit} for gas; the owner sends gas to it`,
+        );
+      }
+      beforeSend?.();
+      // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what signTransaction takes.
+      const serialized = await wallet.signTransaction(prepared as any);
+      const hash = keccak256(serialized);
+      try {
+        await client.sendRawTransaction({ serializedTransaction: serialized });
+      } catch (error) {
+        if (
+          nodeAnswered(error) &&
+          (await this.#knows(client, hash)) === false &&
+          !(await this.#nonceUsed(client, account.address, prepared.nonce))
+        ) {
+          throw new Refusal("other", `the RPC refused the transaction: ${errorText(error)}`);
+        }
+        this.#log(`sending ${hash} on ${chain} failed (${errorText(error)}); treating it as sent`);
+      }
+      return hash;
+    });
+  }
+
+  /**
+   * Whether the node knows a transaction: looked up now and again after each of the lookup delays while it is not
+   * found. False only when every lookup said "not found"; null when a lookup could not answer.
+   */
+  async #knows(client: PublicClient, hash: Hex): Promise<boolean | null> {
+    for (let attempt = 0; ; attempt++) {
+      const known = await client.getTransaction({ hash }).then(
+        () => true,
+        (lookup: unknown) => (lookup instanceof TransactionNotFoundError ? false : null),
+      );
+      const wait = this.#lookupDelays[attempt];
+      if (known !== false || wait === undefined) return known;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+
+  /**
+   * Whether the wallet's confirmed nonce has passed `nonce`: something from the wallet (this transaction, as nothing else
+   * sends from it meanwhile) took that slot. True when the RPC cannot say.
+   */
+  async #nonceUsed(client: PublicClient, address: Hex, nonce: number | undefined): Promise<boolean> {
+    if (nonce === undefined) return true;
+    const count = await client.getTransactionCount({ address, blockTag: "latest" }).catch(() => null);
+    return count === null || count > nonce;
+  }
+
+  /**
+   * One wait for a sent transaction's receipt. Null when the whole wait passed and the node does not know the
+   * transaction (it never arrived, or was dropped): the wallet's next transaction then takes its nonce, so the two
+   * cannot both land. Throws on anything else (an RPC error, a transaction still pending): it may still land.
+   */
+  async #landing(chain: ChainKey, hash: Hex, timeout: number): Promise<TransactionReceipt | null> {
+    const client = this.client(chain);
+    try {
+      return await client.waitForTransactionReceipt({ hash, timeout });
+    } catch (error) {
+      if (error instanceof WaitForTransactionReceiptTimeoutError) {
+        const known = await client.getTransaction({ hash }).then(
+          () => true,
+          (lookup: unknown) => (lookup instanceof TransactionNotFoundError ? false : null),
+        );
+        if (known === false) return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Follows a sent move until the chain answers: its receipt, or the node no longer knowing it (`gone`). An RPC error
+   * or a transaction still pending only means waiting again, and until then the vault takes no other move. After a
+   * confirmed move, the vault's other pending approvals that no longer hold are marked superseded.
+   */
+  async #settle(
+    chain: ChainKey,
+    hash: Hex,
+    record: { status: string; detail: string | null; settledAt?: string | null },
+    vault: VaultSnapshot,
+    gone: () => void,
+  ): Promise<void> {
+    const key = this.#moveKey(vault);
+    try {
+      for (;;) {
+        try {
+          const receipt = await this.#landing(chain, hash, this.#receiptTimeout);
+          if (!receipt) {
+            gone();
+            this.#log(`${txUrl(chain, hash)} never reached the chain`);
+            return;
+          }
+          if (receipt.status === "success") await this.#supersedeStale(vault);
+          // A wait that failed before is over: its note does not describe the answer.
+          if (record.detail?.startsWith("no receipt yet: ")) record.detail = null;
+          record.status = receipt.status === "success" ? "confirmed" : "reverted";
+          if (receipt.status !== "success") record.detail = "the transaction reverted on chain";
+          if ("settledAt" in record) record.settledAt = iso(this.#now());
+          this.#log(`${record.status} ${txUrl(chain, hash)}`);
+          return;
+        } catch (error) {
+          record.detail = `no receipt yet: ${errorText(error)}`;
+          await new Promise((resolve) => setTimeout(resolve, this.#receiptRetry));
+        }
+      }
+    } finally {
+      if (this.#moving.get(key) === hash) this.#moving.delete(key);
+    }
+  }
+
+  /** Marks the vault's pending move approvals superseded when its nonce or range moved past them. */
+  async #supersedeStale(vault: VaultSnapshot): Promise<void> {
+    const pending = [...this.#signatures.values()].filter(
+      (r) => r.status === "pending" && r.move && r.chain === vault.chain && isAddressEqual(r.vault, vault.vault),
+    );
+    if (pending.length === 0) return;
+    const now = await readVault(this.client(vault.chain), vault.chain, vault.vault).catch(() => null);
+    if (!now) return;
+    for (const r of pending) {
+      if (
+        r.status === "pending" &&
+        r.move &&
+        (now.nonce.toString() !== r.move.nonce || !sameRange(now.range, r.move.from))
+      ) {
+        r.status = "superseded";
+        r.detail = "the vault moved after the request, so this approval no longer holds";
+      }
+    }
+  }
+
+  /** Runs `fn` after every earlier call with the same key has ended; the key is forgotten once its queue is empty. */
+  #serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.#locks.get(key) ?? Promise.resolve();
+    const run = previous.then(fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#locks.set(key, tail);
+    void tail.then(() => {
+      if (this.#locks.get(key) === tail) this.#locks.delete(key);
+    });
+    return run;
+  }
+}
+
+/** The `MoveRequest` inside a request's typed data (JSON strings back to integers). */
+function typedMessageToRequest(m: ReturnType<typeof typedDataJson>["message"]): MoveRequest {
+  return {
+    tickLower: m.tickLower,
+    tickUpper: m.tickUpper,
+    swap: { zeroForOne: m.zeroForOne, amountIn: BigInt(m.amountIn), minAmountOut: BigInt(m.minAmountOut) },
+    minSqrtPriceX96: BigInt(m.minSqrtPriceX96),
+    maxSqrtPriceX96: BigInt(m.maxSqrtPriceX96),
+  };
+}
+
+/**
+ * Whether a failed request got a JSON-RPC error answer from the node (it read the request and said no), as opposed to
+ * no answer at all: a timeout, a dropped connection or a gateway's HTTP error, after which the request may have arrived.
+ */
+export function nodeAnswered(error: unknown): boolean {
+  if (!(error instanceof BaseError)) return false;
+  return (
+    error.walk((e) => e instanceof RpcRequestError || (e instanceof RpcError && !(e instanceof UnknownRpcError))) !==
+    null
+  );
+}
+
+const EXPLORERS = Object.values(CHAINS).map((c) => c.explorerUrl);
+
+/**
+ * The first line of an error's short message, with the node's own words when viem keeps them apart (`details`, such as
+ * "nonce too low"): never the RPC URL or request body viem puts in the full message. Any other URL keeps only its
+ * origin (an RPC URL's path or query may hold an API key), except explorer links.
+ */
+export function errorText(error: unknown): string {
+  const text =
+    error instanceof Error ? ((error as { shortMessage?: string }).shortMessage ?? error.message) : String(error);
+  let line = text.split("\n")[0] || "unknown error";
+  const details = error instanceof BaseError ? error.details?.split("\n")[0]?.slice(0, 200) : undefined;
+  if (details && !line.includes(details)) line = `${line} (${details})`;
+  return line.replace(/https?:\/\/[^\s"'<>()]+/g, (url) => {
+    if (EXPLORERS.some((base) => url.startsWith(`${base}/`))) return url;
+    try {
+      return `${new URL(url).origin}/…`;
+    } catch {
+      return "<url>";
+    }
+  });
+}

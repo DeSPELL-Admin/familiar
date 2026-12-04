@@ -1,6 +1,21 @@
+import { ChatTurns } from "./agents/chat-turns.ts";
+import { councilModel, liveCouncil, loadCouncilSettings } from "./agents/live.ts";
+import { CollectorService, loadCollectorSettings, replayerReference } from "./collector/index.ts";
 import { loadConfig } from "./config.ts";
+import { loadReputationSettings } from "./erc8004/config.ts";
+import { loadExecutorSettingsOrOff } from "./executor/config.ts";
+import { Executor } from "./executor/executor.ts";
+import { type HcsLog, hcsLogFromEnv, loadHcsSettingsOrOff, TopicFollower, topicReader } from "./hcs/index.ts";
 import { createHttpServer } from "./http.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
+import {
+  executorExecutions,
+  executorIdentity,
+  loadScorerSettings,
+  Scorer,
+  shortReason,
+  ViemScorerChain,
+} from "./scorer/index.ts";
 
 const config = loadConfig();
 const replayer = new Replayer(loadReplayerSettingsOrOff());
@@ -8,7 +23,120 @@ replayer.start();
 for (const status of replayer.status()) {
   if (status.state === "off") console.log(`[replayer:${status.chain}] off: ${status.reason}`);
 }
-const server = createHttpServer({ replayer });
+const executorSettings = loadExecutorSettingsOrOff();
+const executor =
+  executorSettings.state === "on"
+    ? new Executor({ wallets: executorSettings.wallets, chains: executorSettings.chains })
+    : null;
+if (executorSettings.state === "off") console.log(`[executor] off: ${executorSettings.reason}`);
+else for (const off of executorSettings.off) console.log(`[executor:${off.chain}] off: ${off.reason}`);
+// ERC-8004 reputation writer (DES-831): the scorer (DES-828) hands each score to `reputation.writer.give`.
+const reputation = loadReputationSettings();
+if (reputation.state === "off") console.log(`[reputation] off: ${reputation.reason}`);
+else for (const off of reputation.off) console.log(`[reputation:${off.chain}] off: ${off.reason}`);
+// Collector, snapshots, wake check and queue (DES-825). Read-only; on for every chain with a pool line.
+const collectorSettings = loadCollectorSettings();
+const reference = replayerReference(replayer);
+// Set below once the council is on (COUNCIL_MODEL); until then a woken vault's meeting is only logged.
+let meet: ReturnType<typeof liveCouncil>["run"] | null = null;
+const collector = new CollectorService({
+  settings: collectorSettings,
+  reference,
+  runMeeting: async (job, latest) => {
+    if (meet) {
+      await meet(job, latest);
+      return;
+    }
+    console.log(
+      `[meeting] ${job.chain} ${job.vault} (${job.reasons.join(", ")}) snapshot ${latest()?.hash ?? "none"}: council off`,
+    );
+  },
+});
+collector.start();
+// HCS decision log (DES-820): read back from the Mirror Node for the scorecard; one writer for the council's decisions
+// and the scorer's tier changes, so entries go out in the order they were made.
+const hcsSettings = loadHcsSettingsOrOff();
+const hcs = hcsSettings.settings
+  ? new TopicFollower(topicReader(hcsSettings.settings), hcsSettings.settings.pollSeconds)
+  : null;
+if (hcs) hcs.start();
+else if ("reason" in hcsSettings) console.log(`[hcs] off: ${hcsSettings.reason}`);
+let hcsLog: HcsLog | null = null;
+if (hcsSettings.settings) {
+  try {
+    hcsLog = hcsLogFromEnv(hcsSettings.settings);
+  } catch (error) {
+    console.log(`[hcs] not written (decisions and tier changes): ${shortReason(error)}`);
+  }
+}
+// Scorer (DES-828): scores each executed move against holding, moves the tier ladder and logs tier changes to HCS.
+// Decisions reach it from the council (`scorer.observe`).
+const scorerSettings = loadScorerSettings(
+  Object.fromEntries(collectorSettings.chains.map((c) => [c.chain, c.spec.base])),
+);
+let scorer: Scorer | null = null;
+if (scorerSettings.state === "on") {
+  const chain = new ViemScorerChain({ account: scorerSettings.account, chains: scorerSettings.chains });
+  scorer = new Scorer({
+    chain,
+    history: collector,
+    executions: executor ? executorExecutions(executor) : { move: async () => ({ status: "pending" }) },
+    horizonMs: scorerSettings.horizonMs,
+    log: hcsLog,
+    // Each score's three agent results go to ERC-8004 under the owner's agent wallet identity (looked up, never made).
+    reputation: reputation.state === "on" ? reputation.writer : null,
+    ...(executor ? { identity: executorIdentity(executor, async (c, v) => (await chain.tiers(c, v)).owner) } : {}),
+    // The chat route answers what the owner sends; it pushes nothing. The screen shows each tier change from the HCS
+    // log, so the notice is only logged.
+    notify: async (c, v, text) => console.log(`[scorer:chat] ${c} ${v}: ${text}`),
+  });
+  scorer.start();
+  console.log(`[scorer] on as ${chain.address} for ${scorer.chains().join(", ")}`);
+  for (const off of scorerSettings.off) console.log(`[scorer:${off.chain}] off: ${off.reason}`);
+} else {
+  console.log(`[scorer] off: ${scorerSettings.reason}`);
+}
+// Agent council (DES-819) on the chains the executor sends on: woken vaults meet, Kit acts through the executor and
+// logs to HCS, and the scorer takes each decision.
+const councilSettings = loadCouncilSettings();
+// The owner's chat over HTTP (POST /chat), on when the council is.
+let chat: ChatTurns | null = null;
+const chatOff = councilSettings.state === "off" ? councilSettings.reason : "the executor is off";
+if (councilSettings.state === "off") console.log(`[council] off: ${councilSettings.reason}`);
+else if (!executor || executorSettings.state === "off") console.log("[council] off: the executor is off");
+else {
+  const live = liveCouncil({
+    model: councilModel(councilSettings.model),
+    chains: executorSettings.chains,
+    pools: Object.fromEntries(collectorSettings.chains.map((c) => [c.chain, c.spec])),
+    history: collector,
+    reference,
+    executor,
+    hcs: hcsLog,
+    scorer,
+  });
+  meet = live.run;
+  chat = new ChatTurns({
+    chat: live.chat,
+    exclusive: live.exclusive,
+    vault: live.vault,
+    chains: live.chains,
+    watches: (c, v) => collector.watches(c, v),
+    snapshot: (c, poolId) => collector.snapshot(c, poolId),
+  });
+  console.log(`[council] on (${councilSettings.model}) for ${live.chains.join(", ")}${hcsLog ? "" : ", HCS log off"}`);
+}
+const server = createHttpServer({
+  replayer,
+  collector,
+  executor,
+  executorOff: executorSettings.state === "off" ? executorSettings.reason : "",
+  ...(hcs ? { hcs: { status: () => hcs.status(), vault: (chain, vault) => hcs.reader.vault(chain, vault) } } : {}),
+  scorer,
+  scorerOff: scorerSettings.state === "off" ? scorerSettings.reason : "",
+  chat,
+  chatOff,
+});
 
 server.listen(config.port, config.host, () => {
   console.log(`familiar-server listening on http://${config.host}:${config.port}`);
@@ -16,8 +144,15 @@ server.listen(config.port, config.host, () => {
 
 async function shutdown(signal: string): Promise<void> {
   console.log(`familiar-server received ${signal}, closing`);
-  // Let an in-flight replayer step finish its transaction before exiting.
-  await Promise.all([replayer.stop(), new Promise<void>((resolve) => server.close(() => resolve()))]);
+  // Let an in-flight replayer step finish its transaction before exiting. The HCS writer closes once its writers are
+  // done: the meetings still running (collector.stop waits for the queue; chat.close refuses new chat turns, so a POST
+  // that arrives while the server closes cannot open one, and waits for the running ones), and the scorer.
+  await Promise.all([
+    replayer.stop(),
+    Promise.all([collector.stop(), scorer?.stop(), chat?.close()]).then(() => hcsLog?.close()),
+    hcs?.stop(),
+    new Promise<void>((resolve) => server.close(() => resolve())),
+  ]);
   process.exit(0);
 }
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
