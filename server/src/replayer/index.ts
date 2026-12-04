@@ -2,7 +2,7 @@
  * Price replayer (DES-821). Testnet pools have no outside trades, so the replayer wallet trades in our own pools to
  * move their prices (decision dec-2026-12-03-020):
  *   - Unichain Sepolia: replays the recorded Unichain mainnet ETH/USDC path, 1 minute of history every 2 seconds.
- *   - Hedera testnet: follows live Pyth HBAR/USD, posting each Pyth update on-chain right before the swap.
+ *   - Hedera testnet: follows the live Chainlink HBAR/USD feed on Hedera (an on-chain push oracle, read each step).
  * Every fee our pools earn comes from these replayer trades.
  */
 import type { ChainKey, ReplayerChainStatus } from "@familiar/shared";
@@ -23,9 +23,9 @@ import { privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import { DEFAULT_SPEED, ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
 import { type PoolConfig, PoolDriver, type RefillOptions } from "./driver.ts";
-import { type Follower, HistoryFollower, type Log, PythFollower, runEvery, shortError } from "./followers.ts";
+import { CHAINLINK_HBAR_USD_HEDERA_TESTNET, ChainlinkFeed } from "./feeds.ts";
+import { type Follower, HistoryFollower, LiveFeedFollower, type Log, runEvery, shortError } from "./followers.ts";
 import type { BaseCurrency } from "./pool-math.ts";
-import { HermesClient, PYTH_FEEDS, PYTH_HEDERA_TESTNET } from "./pyth.ts";
 import { loadRecord, type PriceRecord } from "./record.ts";
 import { BACKGROUND_SALT, BACKGROUND_WIDTH, erc20Abi, type PoolKey, parseLiquidityAmount, poolIdOf } from "./v4.ts";
 
@@ -75,8 +75,8 @@ export interface ReplayerSettings {
   privateKey?: Hex;
   unichain?: ChainSettings;
   hedera?: ChainSettings;
-  hermesUrl?: string;
-  pythApiKey?: string;
+  /** Chainlink HBAR/USD proxy the Hedera pool follows (HEDERA_CHAINLINK_FEED, default the Hedera testnet feed). */
+  hederaFeed: Address;
   /** Recorded seconds per wall-clock second on Unichain. */
   speed: number;
   /** Wall-clock start of the Unichain replay. Fixing it keeps the replay position across restarts. */
@@ -245,6 +245,9 @@ export function loadReplayerSettings(env: NodeJS.ProcessEnv = process.env, nowMs
     hederaIntervalMs: numberEnv(env, "HEDERA_REPLAY_INTERVAL_SECONDS", 60) * 1000,
     unichainDeadband: numberEnv(env, "UNICHAIN_REPLAY_DEADBAND", 0.0005),
     hederaDeadband: numberEnv(env, "HEDERA_REPLAY_DEADBAND", 0.002),
+    hederaFeed: env.HEDERA_CHAINLINK_FEED?.trim()
+      ? address(env.HEDERA_CHAINLINK_FEED.trim(), "HEDERA_CHAINLINK_FEED")
+      : CHAINLINK_HBAR_USD_HEDERA_TESTNET,
   };
   if (key) settings.privateKey = key as Hex;
   const background = (name: string) => {
@@ -261,8 +264,6 @@ export function loadReplayerSettings(env: NodeJS.ProcessEnv = process.env, nowMs
   if (hederaPool && hederaRpc) {
     settings.hedera = { rpcUrl: hederaRpc, spec: hederaPool, ...background("HEDERA_REPLAY_BACKGROUND_LIQUIDITY") };
   }
-  if (env.PYTH_HERMES_URL?.trim()) settings.hermesUrl = env.PYTH_HERMES_URL.trim();
-  if (env.PYTH_API_KEY?.trim()) settings.pythApiKey = env.PYTH_API_KEY.trim();
   return settings;
 }
 
@@ -357,13 +358,9 @@ export class Replayer {
           deadband: settings.hederaDeadband,
           ...refillOptions(background),
         });
-        return new PythFollower({
+        return new LiveFeedFollower({
           driver,
-          publicClient,
-          hermes: new HermesClient({ baseUrl: settings.hermesUrl, apiKey: settings.pythApiKey }),
-          feedId: PYTH_FEEDS["HBAR/USD"],
-          pyth: PYTH_HEDERA_TESTNET,
-          feeValueScale: 10n ** 10n,
+          feed: new ChainlinkFeed({ publicClient, address: settings.hederaFeed }),
           log: this.logFor("hedera-testnet"),
         });
       });

@@ -22,6 +22,8 @@ import {
   type Json,
   type MeetingRecord,
   type PoolSnapshot,
+  REFERENCE_SOURCE_LABEL,
+  referenceFreshness,
   type SignatureRequestDraft,
   type TickRange,
   type Tier,
@@ -163,7 +165,7 @@ export interface PoolState {
   /** Pool price, token1 per token0. */
   price: Fact;
   /**
-   * The reference price recorded in the snapshot (Pyth on Hedera, mainnet replay on Unichain), turned into the pool's
+   * The reference price recorded in the snapshot (Chainlink on Hedera, mainnet replay on Unichain), turned into the pool's
    * unit (token1 per token0) so it can center a range.
    */
   snapshotReference: Fact;
@@ -477,10 +479,13 @@ export function moveEconomics(
 // Nyx (risk): read and simulate only.
 
 export interface ReferenceLimits {
-  /** Largest pool-vs-reference gap before Nyx suspects manipulation (0.02 = 2%). */
+  /** Largest pool-vs-reference gap before Nyx suspects manipulation (0.02 = 2%, REFERENCE_MAX_DEVIATION). */
   maxDeviation: number;
-  /** Oldest Pyth price Nyx accepts, in seconds. Only Pyth is checked: the Unichain replay price is historic by design. */
-  maxAgeSec: number;
+  /**
+   * Oldest reference Nyx accepts, in seconds. Unset: the shared rule's limit for the source (REFERENCE_MAX_AGE_SEC:
+   * Chainlink 90 000 s; the Unichain replay price is historic by design and never stale).
+   */
+  maxAgeSec?: number;
 }
 
 export interface ReferenceCheck {
@@ -490,15 +495,12 @@ export interface ReferenceCheck {
   /** |pool price / reference - 1|, both as quote per base. null when there is no usable reference. */
   deviation: Fact | null;
   ageSec: Fact | null;
-  /** Unix ms after which this reference no longer counts (Pyth publish time + the age limit); null if it never expires. */
+  /** Unix ms after which this reference no longer counts (its time + the age limit); null if it never expires. */
   validUntil: number | null;
   status: "ok" | "missing" | "stale" | "deviates";
   /** reference-missing (forces a signature) and, with a usable reference, reference-deviation (forces hold). */
   gates: Gate[];
 }
-
-/** A Pyth publish time this far ahead of our clock is still taken as fresh (clock skew between hosts). */
-const CLOCK_SKEW_SEC = 5;
 
 export function referencePrice(
   hand: Hand<"nyx">,
@@ -535,54 +537,34 @@ export function referencePrice(
       );
     }
     const price = fact(`reference price (${quote.source})`, quote.price, "price");
-    let ageSec: Fact | null = null;
-    if (quote.source === "pyth") {
-      // Age at the moment of reading. An unreadable timestamp, or one ahead of our clock by more than a little skew,
-      // counts as no reference.
-      const age = (now() - Date.parse(quote.at)) / 1000;
-      if (!Number.isFinite(age) || age < -CLOCK_SKEW_SEC) {
-        return {
-          quote,
-          price,
-          deviation: null,
-          ageSec: null,
-          validUntil: null,
-          status: "stale",
-          gates: [
-            {
-              id: "reference-missing",
-              candidate: null,
-              passed: false,
-              effect: "signature",
-              reason:
-                "The Pyth price has no usable publish time, so there is no fresh reference and the agents will not move alone",
-              facts: [price.id],
-            },
-          ],
-        };
-      }
-      ageSec = fact("Pyth price age", Math.max(0, age), "seconds");
-      const maxAge = fact("oldest Pyth price allowed", limits.maxAgeSec, "seconds");
-      if (!(ageSec.value <= limits.maxAgeSec)) {
-        return {
-          quote,
-          price,
-          deviation: null,
-          ageSec,
-          validUntil: null,
-          status: "stale",
-          gates: [
-            {
-              id: "reference-missing",
-              candidate: null,
-              passed: false,
-              effect: "signature",
-              reason: `The Pyth price is ${formatFact(ageSec)} old (limit ${formatFact(maxAge)}), so there is no fresh reference and the agents will not move alone`,
-              facts: [ageSec.id, maxAge.id],
-            },
-          ],
-        };
-      }
+    // Whether the price still counts, by the rule the replayer and the executor use too (shared reference.ts). An
+    // unreadable time, one ahead of our clock by more than a little skew, or one past the limit counts as no reference.
+    const freshness =
+      limits.maxAgeSec === undefined
+        ? referenceFreshness(quote, now())
+        : referenceFreshness(quote, now(), limits.maxAgeSec);
+    const label = REFERENCE_SOURCE_LABEL[quote.source];
+    const ageSec = freshness.ageSec === null ? null : fact(`${label} price age`, freshness.ageSec, "seconds");
+    if (!freshness.ok) {
+      const maxAge = fact(`oldest ${label} price allowed`, freshness.maxAgeSec, "seconds");
+      return {
+        quote,
+        price,
+        deviation: null,
+        ageSec,
+        validUntil: null,
+        status: "stale",
+        gates: [
+          {
+            id: "reference-missing",
+            candidate: null,
+            passed: false,
+            effect: "signature",
+            reason: `${freshness.reason}, so there is no fresh reference and the agents will not move alone`,
+            facts: ageSec ? [ageSec.id, maxAge.id] : [price.id],
+          },
+        ],
+      };
     }
     // The reference is quote per base; the pool price is token1 per token0. Compare in the reference's unit.
     const poolInReference = fact(
@@ -598,7 +580,7 @@ export function referencePrice(
       price,
       deviation,
       ageSec,
-      validUntil: quote.source === "pyth" ? Date.parse(quote.at) + limits.maxAgeSec * 1000 : null,
+      validUntil: freshness.validUntilMs,
       status: deviates ? "deviates" : "ok",
       gates: [
         {

@@ -21,7 +21,7 @@ export interface WatchedPool {
   base: BaseCurrency;
 }
 
-/** The reference price a snapshot carries (DES-821 replayer: mainnet replay on Unichain, Pyth on Hedera). */
+/** The reference price a snapshot carries (DES-821 replayer: mainnet replay on Unichain, Chainlink on Hedera). */
 export interface ReferenceSource {
   read(chain: ChainKey, poolId: Hex): ReferencePrice | null;
 }
@@ -319,7 +319,7 @@ export class ChainCollector {
     const reference = this.#o.reference.read(this.chain, pool.watch.poolId);
     if (!reference) {
       pool.snapshot = null;
-      pool.waiting = "no reference price yet (replayer off or no Pyth/replay price)";
+      pool.waiting = "no reference price yet (replayer off or no Chainlink/replay price)";
       return;
     }
     const poolNow = this.poolTime(now);

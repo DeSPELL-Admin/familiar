@@ -275,7 +275,7 @@ test("snapshot hash: canonical JSON, same contents same hash, any change a new h
   const hedera = buildSnapshot({
     ...input,
     chain: "hedera-testnet",
-    reference: { ...input.reference, source: "pyth" },
+    reference: { ...input.reference, source: "chainlink" },
   });
   assert.deepEqual(Object.keys(hedera).sort(), Object.keys(a).sort());
 });

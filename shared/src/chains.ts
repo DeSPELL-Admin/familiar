@@ -15,7 +15,8 @@ export const CHAINS = {
     name: "Hedera Testnet",
     explorerUrl: "https://hashscan.io/testnet",
     nativeSymbol: "HBAR",
-    referencePrice: "pyth",
+    /** Chainlink HBAR/USD on Hedera testnet (DES-821: Pyth dropped Hedera; replaces Pyth from dec-2026-12-03-020). */
+    referencePrice: "chainlink",
   },
 } as const;
 

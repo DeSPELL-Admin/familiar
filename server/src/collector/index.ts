@@ -195,8 +195,7 @@ function readCollectorSettings(env: NodeJS.ProcessEnv): CollectorSettings {
 
 /**
  * Reference prices for snapshots. Unichain: the replay clock's mainnet price, available whether or not the replayer is
- * swapping. Hedera: the live Pyth price the replayer follows. Which Hedera source to use is still open (Pyth kept,
- * Chainlink, or Pyth on-chain record); whatever is chosen plugs in here.
+ * swapping. Hedera: the live Chainlink HBAR/USD price the replayer follows (read each replayer step).
  */
 export function replayerReference(replayer: {
   clock: ReplayClock;

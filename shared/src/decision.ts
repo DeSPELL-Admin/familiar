@@ -290,7 +290,7 @@ export interface MeetingRecord {
   candidates: CandidateScore[];
   /**
    * The reference check the decision rests on: the re-check right before sending when there was one (earlier reads
-   * stay in `toolCalls`). Price in the reference's unit (quote per base), age only for Pyth.
+   * stay in `toolCalls`). Price in the reference's unit (quote per base), age only for a source that can go stale (Chainlink).
    */
   reference: {
     source: ReferencePriceSource;

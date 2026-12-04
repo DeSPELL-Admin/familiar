@@ -4,6 +4,7 @@ import {
   AGENT_TOOLS,
   type Fact,
   type MeetingRecord,
+  REFERENCE_MAX_AGE_SEC,
   type SourcedNumber,
   TOOL_KINDS,
   tierPolicy,
@@ -24,11 +25,14 @@ import {
   SECOND_VAULT,
   smallGain,
   spike,
-  stalePyth,
+  staleReference,
   trendMove,
   VAULT,
   WIDTH,
 } from "./scenarios.ts";
+
+/** The shared rule's limit for Chainlink, in seconds (heartbeat 86 400 s + 1 h). */
+const LIMIT_S = REFERENCE_MAX_AGE_SEC.chainlink ?? 0;
 
 function council(s: Pick<Scenario, "world">, model = demoModel()) {
   return { model, council: new Council({ ports: s.world.ports(), model, now: () => NOW }) };
@@ -175,7 +179,7 @@ test("the preset and the owner's width are taken in, and every move keeps that w
 });
 
 test("every number in the decision comes from a recorded tool call, and the record names the tool", async () => {
-  for (const make of [trendMove, overLimit, spike, stalePyth, smallGain, cooldown]) {
+  for (const make of [trendMove, overLimit, spike, staleReference, smallGain, cooldown]) {
     const s = make();
     const { council: c } = council(s);
     const record = await c.meet(s.request);
@@ -369,19 +373,23 @@ test("a replayed swap far from the reference is blocked as possible manipulation
   assert.equal(s.world.simulated.length + s.world.executed.length + s.world.signatures.length, 0);
 });
 
-test("Hedera with a Pyth price older than 60 s has no reference: no auto-execution, the move goes to the owner", async () => {
-  const s = stalePyth();
+test("Hedera with a Chainlink price past its limit has no reference: no auto-execution, the move goes to the owner", async () => {
+  const s = staleReference();
   const record = await council(s).council.meet(s.request);
   assert.equal(record.decision.action, "move");
   assert.equal(record.decision.route, "signature");
   const block = record.decision.blocks.find((g) => g.id === "reference-missing");
-  assert.match(block?.reason ?? "", /^The Pyth price is 95 s old \(limit 60 s\)/);
+  assert.match(
+    block?.reason ?? "",
+    /^The Chainlink price is 93600 s old \(limit 90000 s\), so there is no fresh reference/,
+  );
   assert.equal(s.world.executed.length, 0);
   assert.equal(s.world.signatures[0]?.reasons[0], block?.reason);
 
-  // A fresh Pyth price executes; the Unichain replay price is historic by design and never "stale".
+  // A day-old Chainlink round still counts (a quiet market updates once per heartbeat); the Unichain replay price is
+  // historic by design and never "stale".
   const fresh = buildWorld(
-    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 20 } },
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 86_400 } },
     { tier: 3, center: 2870 },
   );
   const ok = await council(fresh).council.meet(request(fresh.world, fresh.poolId));
@@ -435,7 +443,7 @@ test("a gain under the threshold holds even out of range, and so does a running 
   assert.equal(c.world.simulated.length, 0);
 });
 
-test("a Pyth price with an unreadable or future publish time counts as no reference", async () => {
+test("a Chainlink price with an unreadable or future time counts as no reference", async () => {
   for (const at of ["1733270400", new Date(NOW + 60_000).toISOString()]) {
     const s = buildWorld(
       { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 20 } },
@@ -443,14 +451,14 @@ test("a Pyth price with an unreadable or future publish time counts as no refere
     );
     const ports = s.world.ports();
     const c = new Council({
-      ports: { ...ports, reference: { read: async () => ({ source: "pyth", price: 3000, at }) } },
+      ports: { ...ports, reference: { read: async () => ({ source: "chainlink", price: 3000, at }) } },
       model: demoModel(),
       now: () => NOW,
     });
     const record = await c.meet(request(s.world, s.poolId));
     assert.equal(record.decision.route, "signature", at);
     const block = record.decision.blocks.find((g) => g.id === "reference-missing");
-    assert.match(block?.reason ?? "", /no usable publish time/, at);
+    assert.match(block?.reason ?? "", /^The Chainlink price (has no usable time|is timed 60 s ahead of our clock)/, at);
     assert.equal(s.world.executed.length, 0);
   }
 });
@@ -532,9 +540,9 @@ test("not orders: a negation or a quote in chat never opens a meeting", async ()
   assert.equal(callsBy(model).kit, kitBefore + 2, "Kit answered both");
 });
 
-test("the Pyth price is checked again right before a move goes out alone", async () => {
+test("the Chainlink price is checked again right before a move goes out alone", async () => {
   const s = buildWorld(
-    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 45 } },
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: LIMIT_S - 15 } },
     { tier: 3, center: 2870 },
   );
   let clock = NOW;
@@ -545,9 +553,13 @@ test("the Pyth price is checked again right before a move goes out alone", async
   const c = new Council({ ports: s.world.ports(), model: slowKit, now: () => clock });
   const record = await c.meet(request(s.world, s.poolId));
   assert.equal(record.decision.action, "move");
-  assert.equal(record.decision.route, "signature", "45 s at Nyx's check, 65 s when the move would go out");
+  assert.equal(
+    record.decision.route,
+    "signature",
+    "15 s inside the limit at Nyx's check, 5 s past it when the move would go out",
+  );
   const late = record.decision.blocks.find((g) => g.reason.startsWith("Checked again before sending"));
-  assert.match(late?.reason ?? "", /The Pyth price is 65 s old \(limit 60 s\)/);
+  assert.match(late?.reason ?? "", /The Chainlink price is 90005 s old \(limit 90000 s\)/);
   assert.equal(s.world.executed.length, 0);
   assert.equal(record.toolCalls.filter((t) => t.tool === "reference_price").length, 2);
 });
@@ -677,12 +689,12 @@ test("price history stops at the snapshot's block, even when the collector is al
   assert.ok((high(after) ?? 0) < 9_999);
 });
 
-test("a Pyth price that expires between the last check and the hand-off never goes out: the owner is asked", async () => {
+test("a Chainlink price that expires between the last check and the hand-off never goes out: the owner is asked", async () => {
   const s = buildWorld(
-    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 30 } },
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: LIMIT_S - 30 } },
     { tier: 3, center: 2870 },
   );
-  // The re-check reads the clock once (the price is 30 s old); the next read, when Kit writes the decision, is 40 s
+  // The re-check reads the clock once (30 s inside the limit); the next read, when Kit writes the decision, is 40 s
   // later, so the hand-off comes 10 s after the price expired.
   let clock = NOW;
   let readsUntilJump = Number.POSITIVE_INFINITY;
@@ -705,7 +717,7 @@ test("a Pyth price that expires between the last check and the hand-off never go
   assert.equal(record.outcome, "signature-requested");
   assert.equal(s.world.executed.length, 0, "nothing reached the executor");
   const expired = record.decision.blocks.find((g) => g.reason.startsWith("Checked again at the hand-off"));
-  assert.match(expired?.reason ?? "", /the Pyth price expired at 2026-12-05T03:00:30\.000Z/);
+  assert.match(expired?.reason ?? "", /the reference price expired at 2026-12-05T03:00:30\.000Z/);
   assert.ok(s.world.signatures[0]?.reasons.includes(expired?.reason ?? ""), "the card says why");
   const logged = s.world.logged.at(-1);
   assert.equal(logged?.decision.route, "signature", "the HCS log agrees with the card");
@@ -817,10 +829,10 @@ test("a pool with the dollar token as currency0 reads the reference and values t
   );
 });
 
-test("the executor refuses a move whose Pyth price ran out before it could send: the owner is asked, and the log says so", async () => {
-  // 59 s old at every check here (Hedera allows 60 s), 2 s more at the executor: expired there, after our last check.
+test("the executor refuses a move whose Chainlink price ran out before it could send: the owner is asked, and the log says so", async () => {
+  // 1 s inside the limit at every check here, 2 s more at the executor: expired there, after our last check.
   const s = buildWorld(
-    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 59 } },
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: LIMIT_S - 1 } },
     { tier: 3, center: 2870 },
   );
   s.world.onExecute = () => {
@@ -840,7 +852,10 @@ test("the executor refuses a move whose Pyth price ran out before it could send:
   assert.equal(handoff?.ok, false);
   assert.match(handoff?.error ?? "", /the executor refused the move/);
   const expired = record.decision.blocks.find((g) => g.reason.startsWith("Checked again at the hand-off"));
-  assert.match(expired?.reason ?? "", /the Pyth price expired at 2026-12-05T03:00:01\.000Z, before the move was sent/);
+  assert.match(
+    expired?.reason ?? "",
+    /the reference price expired at 2026-12-05T03:00:01\.000Z, before the move was sent/,
+  );
   assert.equal(s.world.signatures.length, 1);
   assert.ok(s.world.signatures[0]?.reasons.includes(expired?.reason ?? ""), "the card says why");
   const logged = s.world.logged.at(-1);

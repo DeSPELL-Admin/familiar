@@ -106,7 +106,7 @@ flowchart TB
   end
   subgraph Hed["Hedera only"]
     T[("HCS topic<br/>decisions + Tier changes")]
-    P["Pyth HBAR/USD"]
+    P["Chainlink HBAR/USD"]
   end
   U <--> W
   W -- "chat · signatures" --> A
@@ -181,7 +181,7 @@ Code: [`server/src/agents/math.ts`](server/src/agents/math.ts) (the formula), [`
 | Gate | Fails when | Effect |
 |---|---|---|
 | reference deviation | pool price more than 2% from the reference price (possible manipulation) | hold |
-| reference missing | no reference, wrong source for the chain, or a Pyth price older than 60 s | signature |
+| reference missing | no reference, wrong source for the chain, or a Chainlink price older than 90 000 s | signature |
 | cooldown | the vault moved within its Tier's cooldown | hold |
 | economics | gain over hold ≤ threshold | hold (that candidate) |
 | limits | the move breaks the Tier's width, shift or share limit | signature |
@@ -231,8 +231,8 @@ What we ran into building on v4: [FEEDBACK.md](FEEDBACK.md).
   32 KB, so it is chunked (one transaction per 1 KB chunk, up to 64) with the Hedera SDK, and read back from the Mirror
   Node. Anyone can recompute the scores that moved a Tier. Topic:
   [0.0.11718992](https://hashscan.io/testnet/topic/0.0.11718992). Code: [`server/src/hcs/`](server/src/hcs/).
-- **Real-time data.** The Hedera pool follows the live Pyth HBAR/USD price; Nyx refuses to act alone on a price older
-  than 60 seconds.
+- **Real-time data.** The Hedera pool follows the live Chainlink HBAR/USD feed on Hedera; Nyx refuses to act alone on
+  a price older than the feed's 24-hour heartbeat plus an hour.
 - **Spending limits and human approval.** The Tier ladder, presets, and the hook; over-limit moves need the owner's
   signature.
 - **Several agents.** Lumen proposes, Nyx pushes back, Kit decides.
@@ -245,12 +245,12 @@ What we ran into building on v4: [FEEDBACK.md](FEEDBACK.md).
 
 Testnet pools have no outside traders, so nothing would move their price. A **price replayer** in the server trades in
 our own pools with a demo-only wallet (it never touches vaults) to steer each pool towards a reference price
-(decision dec-2026-12-03-020):
+(decision dec-2026-12-03-020; on Hedera, Chainlink replaced Pyth after Pyth dropped Hedera, DES-821):
 
 | Pool | Reference price | How |
 |---|---|---|
 | Unichain Sepolia | **Replay of Unichain mainnet history**: the Uniswap v4 ETH/USDC 0.05% pool, one close per minute over 14 days, recorded from its `Swap` events ([`server/data/unichain-eth-usdc-1m.csv`](server/data/unichain-eth-usdc-1m.csv)) | The first 7 days are look-back for the agents; the last 7 days replay at demo speed, 1 minute every 2 seconds (30×; the week takes 5.6 hours), then loop |
-| Hedera Testnet | **Live Pyth HBAR/USD** from Pyth Hermes | Before every swap the replayer posts the signed Hermes update on-chain (`updatePriceFeeds` on the Pyth contract), then swaps towards exactly that price. A price older than 60 s, or no answer from Hermes, pauses swapping with the reason in the log until a fresh price arrives |
+| Hedera Testnet | **Live Chainlink HBAR/USD** on Hedera ([`0x59bC…b4a`](https://hashscan.io/testnet/contract/0x59bC155EB6c6C415fE43255aF66EcF0523c92B4a)) | Each step the replayer reads `latestRoundData` and swaps towards that price. The feed updates itself on a 0.5% move or every 24 hours, so the pool moves in steps of about 0.5%. A price older than 90 000 s (the heartbeat plus an hour), or a feed that cannot be read, pauses swapping with the reason in the log until a usable price arrives |
 
 The replayer wallet also supplies wide background liquidity to both pools so its swaps have depth to trade against. The
 position is held by the v4-core test router (test tokens; vault positions are separate) and the replayer refills it if
@@ -270,7 +270,7 @@ Server values sit in the server's environment (a gitignored env file locally, th
 | Owner wallet | — | The owner, in MetaMask | Deposit, withdraw, sign over-limit moves, raise the Tier | — |
 | Agent wallets | `AGENT_WALLET_MNEMONIC` (one seed; each owner's wallet derived from it) | The executor only | Ask its own user's vault to move the range (within limits, or with the owner's signature). Holds gas only | Withdraw, send elsewhere, touch other vaults, raise the Tier |
 | Scorer | `SCORER_PRIVATE_KEY` | The scorer | Write Tier values by score, lower the Tier for the owner, write ERC-8004 reputation | Move positions, raise above the owner's ceiling |
-| Replayer | `REPLAYER_PRIVATE_KEY` | The price replayer (demo only) | Swap in our pools, post Pyth updates | Touch vaults |
+| Replayer | `REPLAYER_PRIVATE_KEY` | The price replayer (demo only) | Swap in our pools, add background liquidity | Touch vaults |
 | HCS writer | `HEDERA_OPERATOR_KEY` | The HCS log | Submit to our topic (its submit key; the topic has no admin key) | — |
 | Deployer | not in the server; injected per command by [`scripts/with-key.mjs`](scripts/with-key.mjs) as `DEPLOYER_PRIVATE_KEY` | A team member's machine | Testnet deploys | — |
 | LLM | `ANTHROPIC_API_KEY` | The council | Call Claude | See any wallet key |
@@ -348,7 +348,7 @@ review.
 | Path | What it is | Issue | Pull request |
 |---|---|---|---|
 | Repository layout, `scripts/with-key.mjs`, CI, `docs/`, `shared/src/chains.ts` | Skeleton, key injection for deploys, checks | DES-815 | [#1](https://github.com/DeSPELL-Admin/familiar/pull/1) |
-| [`server/src/replayer/`](server/src/replayer/), `server/data/` | Price replayer (Unichain mainnet replay, Hedera Pyth) | DES-821 | [#2](https://github.com/DeSPELL-Admin/familiar/pull/2) |
+| [`server/src/replayer/`](server/src/replayer/), `server/data/` | Price replayer (Unichain mainnet replay, Hedera Chainlink) | DES-821 | [#2](https://github.com/DeSPELL-Admin/familiar/pull/2) |
 | [`contracts/src/`](contracts/src/) (vault, hook, factory, limits library, adapter), `contracts/test/` | Contracts and their tests | DES-816 | [#4](https://github.com/DeSPELL-Admin/familiar/pull/4) |
 | [`contracts/script/`](contracts/script/), `contracts/deployments/` | Deploy scripts for v4 on Hedera, our pools and vaults | DES-818 | [#5](https://github.com/DeSPELL-Admin/familiar/pull/5) |
 | [`server/src/agents/`](server/src/agents/) (council, tools, prompts, revert decoder, simulation) | Agent council: Lumen, Nyx, Kit | DES-819 | [#6](https://github.com/DeSPELL-Admin/familiar/pull/6) |
