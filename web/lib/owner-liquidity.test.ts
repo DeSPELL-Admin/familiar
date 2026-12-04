@@ -166,3 +166,21 @@ test("an amount is sent as it prints, and MAX a float's few wei over the balance
   const deposit = decodeFunctionData({ abi: VAULT_OWNER_ABI, data: steps.at(-1)?.call.data ?? "0x" });
   assert.deepEqual(deposit.args, [0n, balance]);
 });
+
+test("an approval is settled once the RPC shows the allowance, so the deposit is not estimated against the old one", async () => {
+  let allowance = 0n;
+  const read = fakeVault({ value: [0n, 0n, 0n] });
+  const lagging: ReadCall = async (call) => {
+    if (
+      call.to === eth.baseToken &&
+      decodeFunctionData({ abi: TOKEN_ABI, data: call.data }).functionName === "allowance"
+    )
+      return encodeFunctionResult({ abi: TOKEN_ABI, functionName: "allowance", result: allowance });
+    return read(call);
+  };
+  const [approve] = await depositSteps(eth, VAULT, OWNER, [0.1, 0], lagging);
+  assert.equal(approve?.label, "Approve tETH");
+  assert.equal(await approve?.settled?.(), false);
+  allowance = e18("0.1");
+  assert.equal(await approve?.settled?.(), true);
+});

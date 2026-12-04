@@ -191,6 +191,26 @@ export function maxDeposit(balances: Amounts, holdings: Amounts): Amounts {
   return [h0 * scale, h1 * scale];
 }
 
+/**
+ * One transaction of the owner's. `settled`, when there, tells when the chain's RPC shows its effect: a node behind
+ * the one that mined an approval still estimates the next `deposit` against the old allowance and fails it.
+ */
+export interface OwnerStep {
+  label: string;
+  call: Call;
+  settled?: () => Promise<boolean>;
+}
+
+const readAllowance = async (read: ReadCall, token: Hex, owner: Hex, spender: Hex) =>
+  decodeFunctionResult({
+    abi: TOKEN_ABI,
+    functionName: "allowance",
+    data: await read({
+      to: token,
+      data: encodeFunctionData({ abi: TOKEN_ABI, functionName: "allowance", args: [owner, spender] }),
+    }),
+  });
+
 /** The steps of adding [base, quote]: approve each token the vault may not pull yet, then `deposit`. */
 export async function depositSteps(
   d: PoolDeployment,
@@ -198,11 +218,11 @@ export async function depositSteps(
   owner: Hex,
   amounts: Amounts,
   read: ReadCall,
-): Promise<{ label: string; call: Call }[]> {
+): Promise<OwnerStep[]> {
   const units = screenUnits(d, amounts);
   const tokens = [d.baseToken, d.quoteToken] as const;
   const symbols = [d.baseSymbol, d.quoteSymbol] as const;
-  const steps: { label: string; call: Call }[] = [];
+  const steps: OwnerStep[] = [];
   for (const i of [0, 1] as const) {
     if (units[i] === 0n) continue;
     const [allowance, balance] = await Promise.all(
@@ -224,7 +244,12 @@ export async function depositSteps(
     if (balance !== undefined && units[i] > balance && units[i] - balance <= units[i] / 1_000_000_000n)
       units[i] = balance;
     if ((allowance ?? 0n) < units[i]) {
-      steps.push({ label: `Approve ${symbols[i]}`, call: approveCall(tokens[i], vault, units[i]) });
+      const need = units[i];
+      steps.push({
+        label: `Approve ${symbols[i]}`,
+        call: approveCall(tokens[i], vault, need),
+        settled: async () => (await readAllowance(read, tokens[i], owner, vault)) >= need,
+      });
     }
   }
   const [amount0, amount1] = baseIsToken0(d) ? units : [units[1], units[0]];

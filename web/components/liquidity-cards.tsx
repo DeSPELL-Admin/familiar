@@ -4,10 +4,11 @@ import { CHAINS, type ChainKey, type Hex } from "@familiar/shared";
 import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
 import { type Amounts, depositValue, exceedsBalance } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
-import type { Call, PoolDeployment } from "../lib/onchain.ts";
+import type { PoolDeployment } from "../lib/onchain.ts";
 import {
   BPS,
   depositSteps,
+  type OwnerStep,
   pairedAmounts,
   percentBps,
   previewWithdraw,
@@ -58,7 +59,7 @@ type Phase = "edit" | "sending" | "done" | "cancel";
 async function sendSteps(
   wallet: WalletState,
   t: LiquidityTarget,
-  steps: { label: string; call: Call }[],
+  steps: OwnerStep[],
   onStep: (label: string, n: number) => void,
   onSent: (url: string) => void,
 ): Promise<string | null> {
@@ -77,8 +78,19 @@ async function sendSteps(
     } catch (e) {
       return e instanceof Error ? e.message : String(e);
     }
+    // The next transaction is estimated by whichever node answers: wait until the chain's RPC shows this one.
+    if (step.settled && i < steps.length - 1) await settle(step.settled);
   }
   return null;
+}
+
+/** Polls `check` until it holds or 30 seconds pass (then the next step goes anyway, and says so if it fails). */
+async function settle(check: () => Promise<boolean>): Promise<void> {
+  const end = Date.now() + 30_000;
+  while (Date.now() < end) {
+    if (await check().catch(() => false)) return;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
 }
 
 function usePhase() {
@@ -359,7 +371,7 @@ export function AddCard({
   async function addLiquidity() {
     s.setPhase("sending");
     s.setNote(null);
-    let steps: { label: string; call: Call }[];
+    let steps: OwnerStep[];
     try {
       steps = await depositSteps(t.deployment, t.vault, t.owner, amounts, publicRead(t.deployment));
     } catch (e) {
@@ -503,7 +515,7 @@ export function CloseCard({
       s.setNote(`The vault could not be read: ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
-    const steps: { label: string; call: Call }[] = [];
+    const steps: OwnerStep[] = [];
     if (now.amounts[0] > 0 || now.amounts[1] > 0)
       steps.push({ label: "Remove all liquidity", call: withdrawCall(t.vault, BPS) });
     if (BigInt(now.agent) !== 0n) steps.push({ label: "Revoke the agent", call: revokeAgentCall(t.vault) });
