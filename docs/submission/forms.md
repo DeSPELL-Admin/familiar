@@ -62,7 +62,7 @@ https://github.com/DeSPELL-Admin/familiar
 TBD after recording. Upload the file on ETHGlobal.com: 2–4 minutes, 720p or higher, voice only (no music).
 
 **Live demo**
-TBD after deploy. A link anyone can open with no login (finalists need a live deployment).
+https://familiar.despell.io
 
 **Tech used**
 Uniswap v4, Hedera (EVM, Consensus Service, Mirror Node), Unichain, Chainlink Data Feeds, ERC-8004, Claude (Anthropic
@@ -72,7 +72,7 @@ API), Foundry, Solidity, TypeScript, Node.js, viem, Next.js, MetaMask, Docker
 
 *Hedera — Smartest DeFi Agent*
 The agent wallet moves the range of a vault in our Uniswap v4 pool on Hedera Testnet, decided by the agent council
-(example transaction: TBD after deploy). The README explains setup, architecture and how the agents decide, with the
+(example transaction: https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded ; its volume came from a demo flow the team ran, disclosed in the README). The README explains setup, architecture and how the agents decide, with the
 full formula. Bonus points we cover: real-time data (the Hedera pool follows the live Chainlink HBAR/USD feed, and Nyx
 refuses to act alone on a price older than 90 000 s, the feed's 24-hour heartbeat plus an hour); spending limits and
 human approval (Tier ladder, presets, on-chain hook, owner signature for over-limit moves); an HCS audit log of every
