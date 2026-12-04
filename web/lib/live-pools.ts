@@ -39,16 +39,20 @@ export function livePrices(body: unknown, nowMs: number): LiveSetup["prices"] {
   return out;
 }
 
+/** A pool picked while the setup is still loading waits at most this long, then the vault is simulated. */
+export const LIVE_SETUP_TIMEOUT_MS = 5_000;
+
 /** Any address works for asking whether the executor runs: it answers 503 `executor_off` when it does not. */
 const PROBE_OWNER = "0x0000000000000000000000000000000000000001";
 
 /** Reads the live prices and whether the executor runs; anything unreachable counts as not live. */
 export async function readLiveSetup(get: typeof fetch = fetch, nowMs = Date.now()): Promise<LiveSetup> {
+  const init = { cache: "no-store", signal: AbortSignal.timeout(LIVE_SETUP_TIMEOUT_MS) } as const;
   const [prices, executor] = await Promise.all([
-    get("/api/pools", { cache: "no-store" })
+    get("/api/pools", init)
       .then(async (res) => (res.ok ? livePrices(await res.json(), nowMs) : {}))
       .catch(() => ({})),
-    get(`/api/agents/${PROBE_OWNER}`, { cache: "no-store" })
+    get(`/api/agents/${PROBE_OWNER}`, init)
       .then((res) => res.ok)
       .catch(() => false),
   ]);

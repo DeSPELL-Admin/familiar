@@ -76,7 +76,8 @@ function Council({ vref }: { vref: VaultRef }) {
   const latest = decisions.at(-1)?.entry.record ?? null;
   const cap: Tier = vref.cap ?? latest?.decision.preset ?? 3;
   const value =
-    (latest ? vaultValue(latest) : null) ?? (vref.stored ? depositValue(vref.stored.amounts, vref.pool.price) : null);
+    (latest ? vaultValue(latest) : null) ??
+    (vref.stored ? depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price) : null);
   const tier = currentTier(log, local, vref.startTier);
   const events = tierEvents(log, local);
   /** Who set the tier now: the last change, or the owner when it is still the tier they started with. */
@@ -407,7 +408,9 @@ function Council({ vref }: { vref: VaultRef }) {
             <div className="card" style={{ padding: "4px 16px" }} data-card="position">
               <div className="kv">
                 <span className="k">Deposited</span>
-                <span className="v num">{usd(depositValue(vref.stored.amounts, vref.pool.price))}</span>
+                <span className="v num">
+                  {usd(depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price))}
+                </span>
               </div>
               <div className="kv">
                 <span className="k">{vref.pool.token0}</span>

@@ -141,9 +141,13 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const client: VaultClient = real ? chainClient : simulatedClient;
   const pools = useMemo(() => POOLS.map((p) => withLivePrice(p, live)), [live]);
 
+  /** The live setup request; a pool picked before it answers waits for it, so the choice of client isn't a race. */
+  const liveSetup = useRef<Promise<LiveSetup> | null>(null);
   useEffect(() => {
     let on = true;
-    void readLiveSetup().then((l) => on && setLive(l));
+    const request = readLiveSetup();
+    liveSetup.current = request;
+    void request.then((l) => on && setLive(l));
     return () => {
       on = false;
     };
@@ -190,11 +194,13 @@ export function NewVaultFlow({ speed }: { speed: number }) {
 
   const pickPool = async (id: PoolOption["id"]) => {
     if (step !== STEP.pool || talking.current) return;
-    const p = pools.find((x) => x.id === id);
-    if (!p) return;
+    const base = POOLS.find((x) => x.id === id);
+    if (!base) return;
     talking.current = true; // hold chat input until the range card is in the thread
+    const setup = (await liveSetup.current) ?? live;
+    const p = withLivePrice(base, setup);
     setPool(p);
-    setReal(isRealPool(p, live));
+    setReal(isRealPool(p, setup));
     const r = rangeAround(p.price, RANGE_PRESETS.balanced.halfWidth, p.priceDecimals);
     setRange(r);
     setMode("balanced");
@@ -427,6 +433,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
       owner: draft.owner,
       range: draft.range,
       amounts: draft.amounts,
+      price: draft.pool.price,
       preset: draft.preset,
       tier: 0,
       simulated: client.simulated,

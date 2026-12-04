@@ -424,7 +424,16 @@ export function SignCard({
         <span className="v">{presetById(preset).name} · starts at Tier 0</span>
       </div>
       <FeeRows />
-      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, paddingTop: 12 }}>
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          justifyContent: "flex-end",
+          alignItems: "center",
+          gap: 8,
+          paddingTop: 12,
+        }}
+      >
         {simulated && (
           <span className="pill amber" title="The Familiar server isn’t connected, so no transaction is sent.">
             Simulated

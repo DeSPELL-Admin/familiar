@@ -41,6 +41,7 @@ test("isStoredVault drops entries missing fields the screens read", () => {
     agent: { address: "0x1", agentId: 1, registrations: [{ chain: "hedera-testnet", txHash: "0xbeef" }] },
   };
   assert.ok(isStoredVault(good));
+  assert.ok(isStoredVault({ ...good, price: 1690.5 }), "the price at opening is kept");
   for (const [why, bad] of [
     ["no owner", { ...good, owner: undefined }],
     ["preset out of range", { ...good, preset: 9 }],
@@ -50,6 +51,8 @@ test("isStoredVault drops entries missing fields the screens read", () => {
     ["amount is null", { ...good, amounts: [1, null] }],
     ["amount is a string", { ...good, amounts: ["1", 2] }],
     ["registration without hash", { ...good, agent: { ...good.agent, registrations: [{ chain: "x" }] } }],
+    ["price is a string", { ...good, price: "1690" }],
+    ["price is zero", { ...good, price: 0 }],
     ["not an object", null],
   ] as const) {
     assert.ok(!isStoredVault(bad), why);

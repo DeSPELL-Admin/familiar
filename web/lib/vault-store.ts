@@ -15,6 +15,8 @@ export interface StoredVault extends CreatedVault {
   owner: string;
   range: PriceRange;
   amounts: Amounts;
+  /** Quote per base when the vault opened (the live price may differ from the pool's sample one). */
+  price?: number;
   preset: PresetId;
   tier: number;
   simulated: boolean;
@@ -45,6 +47,7 @@ export function isStoredVault(x: unknown): x is StoredVault {
     Array.isArray(amounts) &&
     amounts.length === 2 &&
     amounts.every(isNumber) &&
+    (x.price === undefined || (isNumber(x.price) && x.price > 0)) &&
     isObject(range) &&
     isNumber(range.lo) &&
     isNumber(range.hi) &&
