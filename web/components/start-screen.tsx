@@ -1,8 +1,10 @@
 "use client";
 
+import { CHAINS } from "@familiar/shared";
 import Link from "next/link";
 import { useVaults } from "../lib/vault-store.ts";
-import { useWallet } from "../lib/wallet.tsx";
+import { shortAddress, useWallet } from "../lib/wallet.tsx";
+import { LIVE_VAULTS, watchedVault, watchPath } from "../lib/watch-vault.ts";
 import { AGENTS, type AgentKey, Avatar, Fox } from "./characters.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
 import { Icon } from "./icons.tsx";
@@ -86,12 +88,49 @@ function Hero({ onConnect, noWallet }: { onConnect(): void; noWallet: boolean })
         <Icon.wallet />
         {noWallet ? "Install MetaMask" : "Connect MetaMask"}
       </button>
+      <LiveVaults />
       <div className="foot">
         <span>Testnets only</span>
         <span>·</span>
         <span>No account, just your wallet</span>
       </div>
     </div>
+  );
+}
+
+/** The live demo vaults, open to anyone without a wallet (DES-879). */
+function LiveVaults() {
+  return (
+    <section
+      aria-label="Watch a live vault"
+      style={{ width: "100%", maxWidth: 560, display: "grid", gap: 8, textAlign: "left" }}
+    >
+      <div style={{ fontSize: 12, color: "var(--muted)" }}>Or watch a live vault first. No wallet needed.</div>
+      {LIVE_VAULTS.map((v) => {
+        const w = watchedVault(v.chain, v.vault);
+        if (!w) return null;
+        return (
+          <Link
+            key={w.vault}
+            className="card"
+            href={watchPath(w.chain, w.vault)}
+            data-live-vault={w.chain}
+            style={{ padding: "12px 14px", display: "flex", alignItems: "center", gap: 12, color: "inherit" }}
+          >
+            <PairIcon token0={w.pool.token0} token1={w.pool.token1} chain={w.chain} size={30} />
+            <span style={{ flex: 1, minWidth: 0 }}>
+              <b>
+                {w.pool.token0} / {w.pool.token1}
+              </b>
+              <span className="mono" style={{ display: "block", fontSize: 12, color: "var(--muted)" }}>
+                {CHAINS[w.chain].name} · {shortAddress(w.vault)}
+              </span>
+            </span>
+            <span className="btn sm">Watch</span>
+          </Link>
+        );
+      })}
+    </section>
   );
 }
 
