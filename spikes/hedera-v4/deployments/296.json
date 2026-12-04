@@ -1,0 +1,16 @@
+{
+  "backgroundTickLower": 25470,
+  "backgroundTickUpper": 36450,
+  "chainId": 296,
+  "fee": 3000,
+  "hook": "0xdb5B8f001B8E7E01819457b2D8A98A0c26DCC0c0",
+  "modifyLiquidityRouter": "0x5ADeF82529f086B300E0D971cDfa31fD65BDda58",
+  "owner": "0xAA1Ad3E8D3529356aC58E28feD9080Ff530f07ee",
+  "poolId": "0xbcd61e8e086dbdeea382e04bb89caed4f40b62815f13b8e9b431476cdc7f56d2",
+  "poolManager": "0x4a48f3554Ea195A6D5C6917FF6156168330ecC21",
+  "swapRouter": "0xE1Fea23bC4f69D8eC14247eea4eF61cA70a01f90",
+  "tHBAR": "0x1A987ae5d0AEc46c83802ee0AECFb297C3c0b779",
+  "tUSD": "0x1511521c11e8ad27aA19729aC9FAcD0F3e39aeBF",
+  "tickSpacing": 10,
+  "transientProbe": "0x2B05225CC2789A41d598E0e23Ce0263a97c3C0c0"
+}
