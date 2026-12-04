@@ -1,6 +1,6 @@
 "use client";
 
-import { type Tier, tierPolicy } from "@familiar/shared";
+import { type Hex, type Tier, tierPolicy } from "@familiar/shared";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { MAX_CHAT_TEXT, sendChat } from "../lib/council-chat.ts";
 import {
@@ -16,10 +16,13 @@ import {
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
+import { explorerTxUrl, finishRaise, type RaiseOutcome, raiseWithWallet } from "../lib/raise-signer.ts";
+import { requestForMeeting, type SignatureRequest, unplaced, whySign } from "../lib/signatures.ts";
 import { localTierPort, useLocalTierChanges } from "../lib/tier-port.ts";
+import { useSignatureRequests } from "../lib/use-signature-requests.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
 import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
-import { shortAddress } from "../lib/wallet.tsx";
+import { shortAddress, useWallet } from "../lib/wallet.tsx";
 import { rangeLabel } from "./cards.tsx";
 import { Avatar } from "./characters.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
@@ -36,6 +39,7 @@ import {
 import { Icon, Pips } from "./icons.tsx";
 import { CallResult, scoredCount, useScoredCalls } from "./scored-calls.tsx";
 import { Side } from "./side.tsx";
+import { MoveSignCard, TxLink } from "./sign-card.tsx";
 import { VaultGate, VaultTop } from "./vault-top.tsx";
 
 type DecisionLogged = Logged<Extract<Logged["entry"], { kind: "decision" }>>;
@@ -44,12 +48,25 @@ type DecisionLogged = Logged<Extract<Logged["entry"], { kind: "decision" }>>;
 type SessionItem =
   | { key: string; at: string; kind: "user"; text: string }
   | { key: string; at: string; kind: "agent"; agent: "kit" | "nyx" | "lumen"; text: ReactNode }
-  | { key: string; at: string; kind: "raise"; from: Tier; to: Tier; status: RaiseStatus };
+  | {
+      key: string;
+      at: string;
+      kind: "raise";
+      from: Tier;
+      to: Tier;
+      status: RaiseStatus;
+      /** A real vault's raise (DES-829): the wallet's last word and the `setTier` transaction once sent. */
+      note?: { text: string; dim?: boolean } | null;
+      txUrl?: string | null;
+      hash?: Hex | null;
+    };
+type RaiseItem = Extract<SessionItem, { kind: "raise" }>;
 
 type TimelineItem =
   | { at: string; kind: "meeting"; logged: DecisionLogged; index: number }
   | { at: string; kind: "tier"; event: TierEvent; key: string }
   | { at: string; kind: "session"; item: SessionItem }
+  | { at: string; kind: "sign"; request: SignatureRequest }
   | { at: string; kind: "opened" };
 
 /** Screen ②: the council's meetings for one vault, the owner's tier controls, and the tier summary on the right. */
@@ -78,6 +95,11 @@ function Council({ vref }: { vref: VaultRef }) {
   const value =
     (latest ? vaultValue(latest) : null) ?? (vref.stored ? depositValue(vref.stored.amounts, vref.pool.price) : null);
   const tier = currentTier(log, local, vref.startTier);
+  /** The executor and the scorer know vaults deployed on chain, not the demo vault or ones made in simulation. */
+  const real = !vref.demo && vref.stored !== null && !vref.stored.simulated;
+  const wallet = useWallet();
+  const signatures = useSignatureRequests(vref.chain, vref.vault, real);
+  const requests = signatures.state === "ready" ? signatures.requests : [];
   const events = tierEvents(log, local);
   /** Who set the tier now: the last change, or the owner when it is still the tier they started with. */
   const lastBy = events.at(-1)?.by ?? null;
@@ -112,13 +134,17 @@ function Council({ vref }: { vref: VaultRef }) {
   }, [added]);
 
   const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
-  const setRaise = (key: string, status: RaiseStatus) =>
-    setSession((xs) => xs.map((x) => (x.key === key && x.kind === "raise" ? { ...x, status } : x)));
+  const setRaise = (key: string, status: RaiseStatus, more: Pick<RaiseItem, "note" | "txUrl" | "hash"> = {}) =>
+    setSession((xs) => xs.map((x) => (x.key === key && x.kind === "raise" ? { ...x, status, ...more } : x)));
 
-  async function changeTier(to: Tier, said: string | null) {
-    const userAt = stamp();
-    if (said) add({ key: nextKey(), at: userAt, kind: "user", text: said });
+  /** `here`: change it on this screen only (the server has no council for this vault). */
+  async function changeTier(to: Tier, said: string | null, here = false) {
     const move = tierMove(tier, to);
+    // A real vault's lower, from the sheet, a chip or a line, goes to the council on the server (DES-828): the scorer
+    // sends it and the tier on screen follows the log. Without a council there it is lowered here, as before.
+    const toServer = move === "lower" && real && !here;
+    const userAt = stamp();
+    if (said && !toServer) add({ key: nextKey(), at: userAt, kind: "user", text: said });
     if (move === "same") {
       add({ key: nextKey(), at: stamp(1), kind: "agent", agent: "kit", text: `We’re already at Tier ${to}.` });
       return;
@@ -128,7 +154,16 @@ function Council({ vref }: { vref: VaultRef }) {
       xs.map((x) => (x.kind === "raise" && x.status === "waiting" ? { ...x, status: "replaced" } : x)),
     );
     if (move === "lower") {
-      await localTierPort.apply({ chain: vref.chain, vault: vref.vault, from: tier, to, signed: false, at: stamp(1) });
+      if (toServer) await ask(said, to);
+      else
+        await localTierPort.apply({
+          chain: vref.chain,
+          vault: vref.vault,
+          from: tier,
+          to,
+          signed: false,
+          at: stamp(1),
+        });
       return;
     }
     add(
@@ -152,17 +187,7 @@ function Council({ vref }: { vref: VaultRef }) {
       add({ key: nextKey(), at: stamp(), kind: "agent", agent: "kit", text: `Okay, we stay at Tier ${item.from}.` });
       return;
     }
-    if (item.status === "replaced" || item.from !== tier || tierMove(tier, item.to) !== "raise") {
-      setRaise(key, "replaced");
-      add({
-        key: nextKey(),
-        at: stamp(),
-        kind: "agent",
-        agent: "kit",
-        text: `We’re at Tier ${tier} now, so that card no longer applies. Ask again if you still want Tier ${item.to}.`,
-      });
-      return;
-    }
+    if (retire(item)) return;
     setRaise(key, "signed");
     await localTierPort.apply({
       chain: vref.chain,
@@ -172,6 +197,59 @@ function Council({ vref }: { vref: VaultRef }) {
       signed: true,
       at: stamp(),
     });
+  }
+
+  /** A raise card made at another tier no longer applies: say so instead of signing it. */
+  function retire(item: RaiseItem): boolean {
+    if (item.status !== "replaced" && item.from === tier && tierMove(tier, item.to) === "raise") return false;
+    setRaise(item.key, "replaced");
+    add({
+      key: nextKey(),
+      at: stamp(),
+      kind: "agent",
+      agent: "kit",
+      text: `We’re at Tier ${tier} now, so that card no longer applies. Ask again if you still want Tier ${item.to}.`,
+    });
+    return true;
+  }
+
+  /**
+   * A real vault's raise: the owner's MetaMask sends the scorer's `setTier` and the scorer logs it (DES-828). The tier
+   * on screen follows the log, like every other tier change.
+   */
+  async function signRaise(key: string) {
+    const item = session.find((x) => x.key === key);
+    if (item?.kind !== "raise" || retire(item)) return;
+    setRaise(key, "signing", { note: null, txUrl: null, hash: null });
+    // Waiting for the chain stops with the screen, as the chat turns do.
+    const signal = chatStop.current?.signal;
+    const out = await raiseWithWallet(
+      wallet,
+      vref.chain,
+      vref.vault,
+      item.to,
+      (hash) => setRaise(key, "sending", { txUrl: explorerTxUrl(vref.chain, hash), hash }),
+      signal,
+    );
+    if (signal?.aborted) return;
+    showRaise(key, out);
+  }
+
+  /** The chain was slow to show the owner's `setTier`: look for it again, and have the scorer log it once it is in. */
+  async function checkRaise(key: string) {
+    const item = session.find((x) => x.key === key);
+    if (item?.kind !== "raise" || !item.hash) return;
+    setRaise(key, "sending", { note: null });
+    const signal = chatStop.current?.signal;
+    const out = await finishRaise(vref.chain, vref.vault, item.hash, signal);
+    if (signal?.aborted) return;
+    showRaise(key, out);
+  }
+
+  function showRaise(key: string, out: RaiseOutcome) {
+    if (out.status === "waiting") setRaise(key, "waiting", { note: { text: out.note, dim: out.closed } });
+    else if (out.status === "failed") setRaise(key, "waiting", { note: { text: out.note }, txUrl: out.txUrl });
+    else setRaise(key, out.status, { note: out.note ? { text: out.note } : null, txUrl: out.txUrl });
   }
 
   function whyThisRange() {
@@ -215,18 +293,21 @@ function Council({ vref }: { vref: VaultRef }) {
    * One line to the council on the server (DES-828): a question, "move now", or a lower read from the line. When the
    * server has no council for this vault, the screen answers as before (and lowers on this screen only).
    */
-  async function ask(said: string, lowerTo: Tier | null) {
+  async function ask(said: string | null, lowerTo: Tier | null) {
     const signal = chatStop.current?.signal;
     const waiting = nextKey();
     const kitSays = (text: ReactNode) =>
       setSession((xs) => xs.map((x) => (x.key === waiting && x.kind === "agent" ? { ...x, text } : x)));
-    add(
-      { key: nextKey(), at: stamp(), kind: "user", text: said },
-      { key: waiting, at: stamp(1), kind: "agent", agent: "kit", text: <span className="dim">Thinking…</span> },
-    );
+    add(...(said ? [{ key: nextKey(), at: stamp(), kind: "user" as const, text: said }] : []), {
+      key: waiting,
+      at: stamp(1),
+      kind: "agent",
+      agent: "kit",
+      text: <span className="dim">Thinking…</span>,
+    });
     const answer = await sendChat(
       lowerTo === null
-        ? { chain: vref.chain, vault: vref.vault, text: said }
+        ? { chain: vref.chain, vault: vref.vault, text: said ?? "" }
         : { chain: vref.chain, vault: vref.vault, lowerTo },
       { onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>), signal },
     );
@@ -245,7 +326,7 @@ function Council({ vref }: { vref: VaultRef }) {
     }
     if (lowerTo !== null) {
       setSession((xs) => xs.filter((x) => x.key !== waiting));
-      await changeTier(lowerTo, null);
+      await changeTier(lowerTo, null, true);
       return;
     }
     kitSays(
@@ -263,6 +344,11 @@ function Council({ vref }: { vref: VaultRef }) {
     })),
     ...events.map((event, i) => ({ at: event.at, kind: "tier" as const, event, key: `t${i}` })),
     ...session.map((item) => ({ at: item.at, kind: "session" as const, item })),
+    ...unplaced(requests, new Set(decisions.map((d) => d.entry.record.id))).map((request) => ({
+      at: request.createdAt,
+      kind: "sign" as const,
+      request,
+    })),
   ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 
   const toggle = (meetingId: string) =>
@@ -313,6 +399,7 @@ function Council({ vref }: { vref: VaultRef }) {
             }
             if (t.kind === "meeting") {
               const mid = t.logged.entry.record.id;
+              const request = requestForMeeting(requests, mid);
               return (
                 <MeetingBlock
                   key={mid}
@@ -320,7 +407,19 @@ function Council({ vref }: { vref: VaultRef }) {
                   index={t.index}
                   open={open.has(mid)}
                   onToggle={() => toggle(mid)}
+                  sign={request && <MoveSignCard request={request} onUpdate={signatures.put} />}
                 />
+              );
+            }
+            if (t.kind === "sign") {
+              return (
+                <AgentMessage
+                  key={t.request.id}
+                  agent="kit"
+                  card={<MoveSignCard request={t.request} onUpdate={signatures.put} />}
+                >
+                  {whySign(t.request)}
+                </AgentMessage>
               );
             }
             if (t.kind === "tier") return <TierLine key={t.key} event={t.event} cap={cap} value={value} />;
@@ -345,17 +444,25 @@ function Council({ vref }: { vref: VaultRef }) {
                 agent="kit"
                 card={
                   <RaiseCard
+                    chain={vref.chain}
                     from={it.from}
                     to={it.to}
                     cap={cap}
                     value={value}
                     status={it.status}
-                    simulated={localTierPort.simulated}
+                    simulated={!real && localTierPort.simulated}
+                    note={it.note ?? null}
+                    links={it.txUrl ? <TxLink chain={vref.chain} url={it.txUrl} /> : undefined}
                     onSign={() => {
+                      if (real) {
+                        void signRaise(it.key);
+                        return;
+                      }
                       setRaise(it.key, "signing");
                       setSigning(it.key);
                     }}
                     onReject={() => void answerSign(it.key, false)}
+                    onCheck={it.hash && it.note ? () => void checkRaise(it.key) : undefined}
                   />
                 }
               />

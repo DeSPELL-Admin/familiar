@@ -323,6 +323,9 @@ pool price; `minAmountOut` = the input at the window's worst price, less the poo
 | `POST /agents/:owner/identity` | `{"chain"?}` with the owner's session header: registers the agent wallet (every chain when left out); only for an owner with a vault. Registering spends the agent wallet's gas, so without the header nothing is sent (401), nor with another owner's or an expired session (403) |
 | `GET /signatures?chain&vault`, `GET /signatures/:id` | signature requests with the typed data to sign |
 | `POST /signatures/:id` | `{"signature"}`: the agent wallet sends the signed move |
+| `POST /signatures/:id/reject` | the owner says no: the request ends `rejected`, nothing is sent |
+| `GET /signatures/:id/fit` | "Shrink to fit": the largest move the same way the agent may make alone (nothing sent) |
+| `POST /signatures/:id/fit` | `{"to":{"tickLower","tickUpper"}}`: the agent sends that move as its own (`execute`, the tier's limits) |
 | `GET /executions?chain&vault` | hand-offs, the executor's and the vault's checks, transaction links |
 
 **The owner's session** (`shared/src/session.ts`, also for the chat, DES-828): right after creating a vault the owner
@@ -335,6 +338,25 @@ bearer token for its lifetime: whoever holds the header acts as the owner on the
 signatures only (no ERC-1271).
 
 The routes send no CORS headers yet; the web calls them through its own server or adds them (DES-827, DES-829).
+
+Shrink to fit stands only where the agent could move alone, so both fit routes refuse (409, nothing sent) when: the
+vault moved since the request (its nonce or range; the request becomes `superseded`); the requested move was within
+the tier and came to the owner for another reason, such as no fresh reference (it can only be signed or rejected); or
+the pool fails the council's reference checks now (no reference from the chain's source, one that no longer counts by
+the shared rule, such as a Chainlink price over 90 000 s old, or the pool more than 2% from the reference: possible
+manipulation). A request answered meanwhile (signed, shrunk, rejected) or past its deadline is left as it is and
+refused. Right before the shrunk move leaves, its request's deadline and when its reference stops counting are checked
+again. A chain or RPC failure is a 502.
+
+Every transaction from an agent wallet (a meeting's move, a signed move, a shrunk move) is checked against its
+deadline before it is signed and again after, right before it leaves, so a deadline that passes while it is signed
+still stops it.
+
+Known limitations (testnet, DES-829): the routes do not check who is asking. `GET /signatures?chain&vault` lists a
+vault's requests, ids included, to anyone; with an id, anyone can reject a request or take its shrunk move. Neither
+moves money outside the tier's limits: a shrunk move is one the agent may make alone (the checks above), and a
+rejection only passes the chance up. Ids are random (`sig_` and a UUID), and a move over the limits or a tier raise
+still needs the owner's own signature or `setTier` transaction.
 Records live in memory: a restart forgets them, and the vault's nonce, cooldown and deadlines keep a forgotten
 hand-off or approval from turning into a second move.
 
