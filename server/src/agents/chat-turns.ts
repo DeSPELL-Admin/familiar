@@ -1,0 +1,284 @@
+/**
+ * The owner's chat as turns (DES-828), for the chat route: one line from the council screen (DES-830) goes to the live
+ * council and its answer is kept as a turn the screen reads back.
+ *
+ *   question    Kit answers from the last meeting (one model call)
+ *   lower-tier  the council's `lower_tier`: the scorer sends `lowerTierForOwner` at once (one transaction)
+ *   raise-tier  not sent anywhere: the answer names the tier, and the owner raises it from the screen's card with the
+ *               scorer's `setTier` (GET /scorer/raise, then POST /scorer/owner-tier). The council's own raise would
+ *               open an executor signature request the card never shows.
+ *   action      "move now": a meeting on the vault's latest pool snapshot, in the vault's turn (a woken meeting for
+ *               the same vault waits, and so does this one), scored like a woken vault's. With Claude and the HCS log
+ *               it takes minutes, so the route answers before it ends and the screen asks again by the turn's id.
+ *
+ * Turns live in memory (the latest `keep`); the owner's words are not kept in them or logged.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  type CandidateId,
+  type ChainKey,
+  type DecisionAction,
+  type DecisionRoute,
+  type Hex,
+  isTier,
+  type MeetingOutcome,
+  type MeetingRecord,
+  type PoolSnapshot,
+  type Tier,
+  type ToolCallRecord,
+} from "@familiar/shared";
+import { errorText } from "../executor/executor.ts";
+import { type ChatRoute, routeMessage } from "./chat.ts";
+import { decisionRef, type LiveCouncil, type VaultTurn } from "./live.ts";
+
+export type ChatTurnKind = ChatRoute["kind"];
+
+/** What a meeting the chat opened decided, to match with its entry in the HCS log (`record.id`). */
+export interface ChatMeeting {
+  id: string;
+  action: DecisionAction;
+  candidate: CandidateId;
+  route: DecisionRoute;
+  outcome: MeetingOutcome;
+  /** The decision's HCS ref (`<topic>@<first>-<last>`); null when the log is off or failed. */
+  hcsRef: string | null;
+}
+
+export interface ChatTurn {
+  /** `chat_<uuid>`. */
+  id: string;
+  chain: ChainKey;
+  vault: Hex;
+  kind: ChatTurnKind;
+  status: "running" | "done" | "failed";
+  startedAt: string;
+  finishedAt: string | null;
+  /** Kit's answer once the turn is done. */
+  reply: { agent: "kit"; text: string } | null;
+  /** lower-tier: the change the scorer sent (by owner). null when nothing changed (already that low). */
+  tier: { from: Tier; to: Tier } | null;
+  /** raise-tier: the raise the owner signs from the card. null when the target is not above the tier. */
+  raise: { from: Tier; to: Tier } | null;
+  /** action: the meeting this turn opened. null when it did not meet (no position, no snapshot yet). */
+  meeting: ChatMeeting | null;
+  /** failed: why, first line, URLs cut to their origin. */
+  error: string | null;
+}
+
+/** One chat line, or the tier sheet's lower (`lowerTo`), which goes to the council as "Lower my tier to N.". */
+export type ChatInput = { chain: ChainKey; vault: Hex } & ({ text: string } | { lowerTo: Tier });
+
+/** A chat the turns do not take: the status the route answers with. */
+export class ChatRefused extends Error {
+  readonly status: number;
+  readonly turn: string | null;
+
+  constructor(status: number, message: string, turn: string | null = null) {
+    super(message);
+    this.status = status;
+    this.turn = turn;
+  }
+}
+
+export interface ChatTurnsOptions {
+  chat: LiveCouncil["chat"];
+  exclusive: VaultTurn;
+  vault: LiveCouncil["vault"];
+  /** The chains the council is on. */
+  chains: readonly ChainKey[];
+  /** True for a vault the collector watches: only those meet, so only those chat. */
+  watches(chain: ChainKey, vault: Hex): boolean;
+  /** The pool's latest snapshot (the collector's). */
+  snapshot(chain: ChainKey, poolId: Hex): PoolSnapshot | null;
+  /** How long `send` waits for the turn before answering it still running. Default 20 s. */
+  waitMs?: number;
+  /** Turns running at once over every vault. Default 4. */
+  maxRunning?: number;
+  /** Turns kept to read back. Default 200. */
+  keep?: number;
+  now?: () => number;
+  newId?: () => string;
+  log?: (line: string) => void;
+}
+
+export const CHAT_TURN_ID = /^chat_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+const kit = (text: string) => ({ agent: "kit" as const, text });
+
+export class ChatTurns {
+  readonly #o: ChatTurnsOptions;
+  readonly #now: () => number;
+  readonly #newId: () => string;
+  readonly #log: (line: string) => void;
+  readonly #turns = new Map<string, ChatTurn>();
+  /** The running turn per vault, with the promise that settles when it ends. */
+  readonly #running = new Map<string, { id: string; done: Promise<void> }>();
+
+  constructor(options: ChatTurnsOptions) {
+    this.#o = options;
+    this.#now = options.now ?? Date.now;
+    this.#newId = options.newId ?? (() => `chat_${randomUUID()}`);
+    this.#log = options.log ?? ((line) => console.log(line));
+  }
+
+  /**
+   * Starts a turn and waits up to `waitMs` for it. The returned copy is `running` when it is not done by then. One turn
+   * per vault at a time (409 with the running turn's id); a chain the council is off on is 409, an unwatched vault 404.
+   */
+  async send(input: ChatInput): Promise<ChatTurn> {
+    const { chain, vault } = input;
+    if (!this.#o.chains.includes(chain)) throw new ChatRefused(409, `the council is not on for ${chain}`);
+    if (!this.#o.watches(chain, vault)) {
+      throw new ChatRefused(404, `${vault} is not a vault the server watches on ${chain}`);
+    }
+    const key = `${chain}:${vault.toLowerCase()}`;
+    const busy = this.#running.get(key);
+    if (busy) throw new ChatRefused(409, "this vault's last chat is still being answered", busy.id);
+    const max = this.#o.maxRunning ?? 4;
+    if (this.#running.size >= max) {
+      throw new ChatRefused(429, `the council is answering ${this.#running.size} chats; try again shortly`);
+    }
+    const text = "lowerTo" in input ? `Lower my tier to ${input.lowerTo}.` : input.text;
+    const route = routeMessage(text);
+    const turn: ChatTurn = {
+      id: this.#newId(),
+      chain,
+      vault,
+      kind: route.kind,
+      status: "running",
+      startedAt: new Date(this.#now()).toISOString(),
+      finishedAt: null,
+      reply: null,
+      tier: null,
+      raise: null,
+      meeting: null,
+      error: null,
+    };
+    this.#turns.set(turn.id, turn);
+    this.#log(`[chat] ${chain} ${vault}: ${turn.id} ${turn.kind}`);
+    const done = this.#answer(turn, route, text).then(
+      () => this.#finish(turn, "done", null),
+      (error: unknown) => this.#finish(turn, "failed", errorText(error)),
+    );
+    this.#running.set(key, { id: turn.id, done });
+    void done.then(() => {
+      if (this.#running.get(key)?.id === turn.id) this.#running.delete(key);
+      this.#trim();
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      done,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, this.#o.waitMs ?? 20_000);
+      }),
+    ]);
+    clearTimeout(timer);
+    return structuredClone(turn);
+  }
+
+  /** A turn by id, as it stands now. */
+  turn(id: string): ChatTurn | null {
+    const turn = this.#turns.get(id);
+    return turn ? structuredClone(turn) : null;
+  }
+
+  /** Settles once every running turn has ended (shutdown: meetings write to the HCS log). */
+  async idle(): Promise<void> {
+    await Promise.all([...this.#running.values()].map((r) => r.done));
+  }
+
+  async #answer(turn: ChatTurn, route: ChatRoute, text: string): Promise<void> {
+    const { chain, vault } = turn;
+    if (route.kind === "raise-tier") {
+      const from = (await this.#o.vault(chain, vault)).tier;
+      if (!isTier(from)) throw new Error(`the vault reports tier ${from}`);
+      const to = route.toTier ?? from + 1;
+      if (!isTier(to) || to <= from) {
+        turn.reply = kit(
+          from === 3 ? "The vault is already at Tier 3." : `Tier ${to} is not above the current Tier ${from}.`,
+        );
+        return;
+      }
+      turn.raise = { from, to };
+      turn.reply = kit(`Raising to Tier ${to} gives the agents more room, so it needs your signature.`);
+      return;
+    }
+    if (route.kind !== "action") {
+      this.#take(turn, await this.#o.chat({ chain, vault, text }));
+      return;
+    }
+    // The vault and its pool are read in the vault's turn, after any meeting before this one has moved it.
+    await this.#o.exclusive(chain, vault, async () => {
+      const view = await this.#o.vault(chain, vault);
+      if (!view.hasRange) {
+        turn.reply = kit("This vault has no position yet, so there is nothing to move.");
+        return;
+      }
+      const snapshot = this.#o.snapshot(chain, view.poolId);
+      if (!snapshot) {
+        turn.reply = kit("The server has not read this vault's pool yet, so the council cannot meet. Try again soon.");
+        return;
+      }
+      const context = {
+        snapshot,
+        preset: isTier(view.tierCeiling) ? view.tierCeiling : 0,
+        widthTicks: view.tickUpper - view.tickLower,
+      };
+      this.#take(turn, await this.#o.chat({ chain, vault, text, context }));
+    });
+  }
+
+  #take(turn: ChatTurn, result: Awaited<ReturnType<LiveCouncil["chat"]>>): void {
+    if (result.kind !== "action") {
+      turn.reply = kit(result.reply.text);
+      if (result.kind === "lower-tier") turn.tier = lowered(result.toolCalls);
+      return;
+    }
+    const meeting = result.meeting;
+    const d = meeting.decision;
+    turn.meeting = {
+      id: meeting.id,
+      action: d.action,
+      candidate: d.candidate,
+      route: d.route,
+      outcome: meeting.outcome,
+      hcsRef: decisionRef(meeting),
+    };
+    const said = meetingReply(meeting);
+    turn.reply = said === null ? null : kit(said);
+  }
+
+  #finish(turn: ChatTurn, status: "done" | "failed", error: string | null): void {
+    turn.status = status;
+    turn.error = error;
+    turn.finishedAt = new Date(this.#now()).toISOString();
+    this.#log(`[chat] ${turn.chain} ${turn.vault}: ${turn.id} ${status}${error ? `: ${error}` : ""}`);
+  }
+
+  /** Drops the oldest ended turns past `keep`. */
+  #trim(): void {
+    const keep = this.#o.keep ?? 200;
+    for (const [id, turn] of this.#turns) {
+      if (this.#turns.size <= keep) return;
+      if (turn.status !== "running") this.#turns.delete(id);
+    }
+  }
+}
+
+/** The tier change the council's `lower_tier` made, from its tool record. */
+function lowered(calls: readonly ToolCallRecord[]): { from: Tier; to: Tier } | null {
+  const output = calls.find((c) => c.tool === "lower_tier" && c.ok)?.output;
+  if (typeof output !== "object" || output === null || Array.isArray(output)) return null;
+  const { from, to } = output as Record<string, unknown>;
+  return isTier(from) && isTier(to) ? { from, to } : null;
+}
+
+/** What Kit told the owner after a meeting the chat opened (its `reply`), or Kit's statement when there was none. */
+function meetingReply(meeting: MeetingRecord): string | null {
+  const input = meeting.toolCalls.findLast((c) => c.tool === "reply")?.input;
+  if (typeof input === "object" && input !== null && !Array.isArray(input)) {
+    const { text } = input as Record<string, unknown>;
+    if (typeof text === "string") return text;
+  }
+  return meeting.statements.findLast((s) => s.agent === "kit")?.text ?? null;
+}

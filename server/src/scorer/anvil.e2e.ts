@@ -48,6 +48,7 @@ import {
   toHex,
 } from "viem";
 import { english, generateMnemonic, generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { type ChatTurn, ChatTurns } from "../agents/chat-turns.ts";
 import { Council } from "../agents/council.ts";
 import { demoModel } from "../agents/fake.ts";
 import { decisionRef, liveCouncil, MOVE_GAS } from "../agents/live.ts";
@@ -815,21 +816,108 @@ test("a woken vault meets on the live council: Kit moves through the executor, l
       `scored ${((scored.vsHold ?? 0) * 100).toFixed(3)}% vs hold, HCS ${scored.hcsRef}, ERC-8004 ${entries} entries`,
   );
 
-  // The owner's chat: Kit's lower_tier goes through the live actuator to the scorer, which sends lowerTierForOwner.
-  const before = (await read()).tier;
-  assert.ok(before > 0);
-  const snapshot = collector.snapshot(poolId);
-  assert.ok(snapshot);
-  const chat = await live.chat({
-    chain: CHAIN,
-    vault,
-    text: "Lower my tier to 0.",
-    context: { snapshot, preset: 2, widthTicks: moved.range.tickUpper - moved.range.tickLower },
+  // The owner's chat over HTTP (POST /chat, GET /chat/:id), as the council screen sends it.
+  const turns = new ChatTurns({
+    chat: live.chat,
+    exclusive: live.exclusive,
+    vault: live.vault,
+    chains: live.chains,
+    watches: (_chain, v) => collector.vaults().some((w) => w.toLowerCase() === v.toLowerCase()),
+    snapshot: (_chain, pool) => collector.snapshot(pool),
+    // A meeting is answered running, as one with Claude would be, and read back by its id.
+    waitMs: 1,
+    now: () => clock,
+    log: (line) => lines.push(line),
   });
-  assert.equal(chat.kind, "lower-tier");
-  await sameEverywhere({ tier: 0, source: "owner-request", by: "owner" });
-  const reply = lines.find((l) => l.startsWith("[council:chat]"));
-  assert.match(reply ?? "", new RegExp(`Lowered from Tier ${before} to Tier 0`));
-  assert.ok(!JSON.stringify(await tierEntries()).includes("Lower my tier"), "the chat text never reaches the log");
-  say(`chat "Lower my tier to 0." -> ${reply}`);
+  const chatServer = createHttpServer({ chat: turns, scorer });
+  await new Promise<void>((resolve) => chatServer.listen(0, "127.0.0.1", resolve));
+  const chatApi = `http://127.0.0.1:${(chatServer.address() as AddressInfo).port}`;
+  const postChat = async (body: Record<string, unknown>) => {
+    const res = await fetch(`${chatApi}/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chain: CHAIN, vault, ...body }),
+    });
+    return { status: res.status, turn: (await res.json()) as ChatTurn };
+  };
+  const turnDone = async (id: string): Promise<ChatTurn> => {
+    let turn: ChatTurn | null = null;
+    await until(
+      `chat turn ${id} is answered`,
+      async () => {
+        turn = (await (await fetch(`${chatApi}/chat/${id}`)).json()) as ChatTurn;
+        return turn.status !== "running";
+      },
+      60_000,
+    );
+    return turn as unknown as ChatTurn;
+  };
+  /** POST, then GET by the id when the answer was 202 (this test waits only 1 ms). */
+  const answered = async (body: Record<string, unknown>) => {
+    const posted = await postChat(body);
+    assert.ok(posted.status === 200 || posted.status === 202, `${posted.status} ${JSON.stringify(posted.turn)}`);
+    if (posted.status === 200) return { via: "200", turn: posted.turn };
+    return { via: "202, GET", turn: await turnDone(posted.turn.id) };
+  };
+  try {
+    // A question: Kit answers from the last meeting.
+    const asked = await answered({ text: "Why did you move?" });
+    assert.equal(asked.turn.status, "done", asked.turn.error ?? "");
+    assert.equal(asked.turn.kind, "question");
+    assert.ok(asked.turn.reply?.text);
+    say(`POST /chat "Why did you move?" -> ${asked.via} question: ${asked.turn.reply?.text}`);
+
+    // "Move now." opens a meeting in the vault's turn: answered running (202), read back done, scored and logged.
+    const ordered = await postChat({ text: "Move now." });
+    assert.equal(ordered.status, 202);
+    assert.equal(ordered.turn.kind, "action");
+    const busy = await postChat({ text: "Why?" });
+    assert.equal(busy.status, 409, "one chat per vault at a time");
+    assert.equal((busy.turn as unknown as { turn: string }).turn, ordered.turn.id);
+    const met = await turnDone(ordered.turn.id);
+    assert.equal(met.status, "done", met.error ?? "");
+    const opened = await live.meetings.latest(CHAIN, vault);
+    assert.ok(opened && met.meeting && opened.id === met.meeting.id, "the turn names the meeting it opened");
+    assert.equal(opened.wake, "user-request");
+    assert.equal(recordOf(opened.id).hcsRef, met.meeting.hcsRef, "the scorer holds it with Kit's HCS ref");
+    await reader.poll();
+    const decisions = reader.vault(CHAIN, vault).decisions;
+    assert.ok(
+      decisions.some((e) => e.entry.id === opened.id),
+      "the chat's meeting is on the topic",
+    );
+    assert.ok(!JSON.stringify(decisions).includes("Move now"), "the owner's words never reach the log");
+    say(
+      `POST /chat "Move now." -> 202 ${met.id}; GET /chat/:id -> ${met.meeting.action} ${met.meeting.candidate}, ` +
+        `${met.meeting.outcome}, HCS ${met.meeting.hcsRef}: ${met.reply?.text}`,
+    );
+
+    // The tier sheet's lower: the council's lower_tier, then the scorer's lowerTierForOwner, at once.
+    const before = (await read()).tier;
+    assert.ok(before > 0);
+    const lowered = await answered({ lowerTo: 0 });
+    assert.equal(lowered.turn.status, "done", lowered.turn.error ?? "");
+    assert.equal(lowered.turn.kind, "lower-tier");
+    assert.deepEqual(lowered.turn.tier, { from: before, to: 0 });
+    assert.match(lowered.turn.reply?.text ?? "", new RegExp(`Lowered from Tier ${before} to Tier 0`));
+    await sameEverywhere({ tier: 0, source: "owner-request", by: "owner" });
+    assert.ok(!JSON.stringify(await tierEntries()).includes("Lower my tier"), "the chat text never reaches the log");
+    say(`POST /chat {"lowerTo":0} -> ${lowered.via} Tier ${before} -> 0 by owner: ${lowered.turn.reply?.text}`);
+
+    // A raise is the owner's own setTier: the turn names it, and the card gets the transaction from the scorer.
+    const raised = await answered({ text: "Raise my tier to 2." });
+    assert.equal(raised.turn.status, "done", raised.turn.error ?? "");
+    assert.deepEqual(raised.turn.raise, { from: 0, to: 2 });
+    const tx = (await (
+      await fetch(`${chatApi}/scorer/raise?${new URLSearchParams({ chain: CHAIN, vault, tier: "2" })}`)
+    ).json()) as { to: Hex };
+    assert.equal(tx.to.toLowerCase(), vault.toLowerCase());
+    assert.equal((await read()).tier, 0, "nothing changes until the owner sends it");
+    say(
+      `POST /chat "Raise my tier to 2." -> ${raised.via} raise 0 -> 2 (card: GET /scorer/raise): ${raised.turn.reply?.text}`,
+    );
+  } finally {
+    await turns.idle();
+    await new Promise<void>((resolve) => chatServer.close(() => resolve()));
+  }
 });

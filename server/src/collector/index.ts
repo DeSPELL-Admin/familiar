@@ -386,6 +386,17 @@ export class CollectorService implements CollectorView {
     return collector.hourly(poolId, hours, atBlock);
   }
 
+  /** A pool's latest snapshot (the chat's meetings, DES-828); null before the first one. */
+  snapshot(chain: ChainKey, poolId: Hex): PoolSnapshot | null {
+    return this.#collectors.find((c) => c.chain === chain)?.snapshot(poolId) ?? null;
+  }
+
+  /** True when this vault is watched on `chain`: set in `*_VAULTS` or found from the factory's VaultCreated log. */
+  watches(chain: ChainKey, vault: Hex): boolean {
+    const collector = this.#collectors.find((c) => c.chain === chain);
+    return collector?.vaults().some((v) => v.toLowerCase() === vault.toLowerCase()) ?? false;
+  }
+
   /** A pool's swaps between two wall-clock times (the scorer's price path, DES-828). */
   swapPath(chain: ChainKey, poolId: Hex, from: number, to: number, afterBlock?: bigint): PoolPath {
     const collector = this.#collectors.find((c) => c.chain === chain);

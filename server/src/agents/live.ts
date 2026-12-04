@@ -6,7 +6,8 @@
  *
  * The ports come from the parts that own them: hourly bars and the reference price from the collector and replayer,
  * vault reads and move simulation from the chain, sends and signature requests from the executor, the public log from
- * `HcsLog`, the owner's "lower my tier" from the scorer. Kit's chat replies are only logged until the chat exists.
+ * `HcsLog`, the owner's "lower my tier" from the scorer. Kit's chat replies reach the owner as the chat route's turns
+ * (`chat-turns.ts`); the reply port only logs them.
  *
  * The council is off unless COUNCIL_MODEL is set: each meeting can call the model and send a move from the agent
  * wallet, so turning it on is a choice, not a side effect of a key being present.
@@ -23,7 +24,7 @@ import type {
 } from "@familiar/shared";
 import { isTier } from "@familiar/shared";
 import { type Chain, createPublicClient, type PublicClient, type Transport } from "viem";
-import { readVault as readVaultView } from "../collector/chain.ts";
+import { readVault as readVaultView, type VaultView } from "../collector/chain.ts";
 import type { ReferenceSource } from "../collector/collector.ts";
 import type { MeetingJob } from "../collector/queue.ts";
 import { chainVaultReader } from "../executor/vault.ts";
@@ -387,11 +388,42 @@ export interface LiveCouncilOptions {
 export interface LiveCouncil {
   council: Council;
   meetings: MemoryMeetingStore;
-  /** For `CollectorService` `runMeeting`. */
+  /** For `CollectorService` `runMeeting`. Waits for the vault's turn (`exclusive`). */
   run: (job: MeetingJob, snapshot: PoolSnapshot | null) => Promise<MeetingRecord | null>;
-  /** The owner's chat: use this, not `council.handleMessage`, so a meeting the chat opens is scored. */
+  /**
+   * The owner's chat: use this, not `council.handleMessage`, so a meeting the chat opens is scored. It does not take
+   * the vault's turn itself: a caller that may open a meeting runs it inside `exclusive` (the chat route does).
+   */
   chat: (request: ChatRequest) => Promise<ChatResult>;
+  /** One meeting per vault at a time (`oneMeetingPerVault`), shared by `run` and the chat route. */
+  exclusive: VaultTurn;
+  /** The vault as the wake check reads it, on a chain the council is on. */
+  vault: (chain: ChainKey, vault: Hex) => Promise<VaultView>;
   chains: ChainKey[];
+}
+
+export type VaultTurn = <T>(chain: ChainKey, vault: Hex, run: () => Promise<T>) => Promise<T>;
+
+/**
+ * One meeting per vault at a time: a woken vault's meeting and one the owner's chat opens ("move now") wait for each
+ * other, so two meetings never pick a move for the same vault from the same state. Calls for one vault run in order;
+ * a failed one does not stop the next. Not reentrant: a call must not wait for its own vault's turn inside `run`.
+ */
+export function oneMeetingPerVault(): VaultTurn {
+  const tails = new Map<string, Promise<void>>();
+  return <T>(chain: ChainKey, vault: Hex, run: () => Promise<T>): Promise<T> => {
+    const key = `${chain}:${vault.toLowerCase()}`;
+    const result = (tails.get(key) ?? Promise.resolve()).then(run);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    tails.set(key, tail);
+    void tail.then(() => {
+      if (tails.get(key) === tail) tails.delete(key);
+    });
+    return result;
+  };
 }
 
 export function liveCouncil(options: LiveCouncilOptions): LiveCouncil {
@@ -418,13 +450,20 @@ export function liveCouncil(options: LiveCouncilOptions): LiveCouncil {
       executor: options.executor,
       hcs: options.hcs,
       scorer: options.scorer,
-      // The owner's chat is not built yet; Kit's replies are logged.
+      // The chat route answers with the reply from the meeting or message's own record; here it is only logged.
       reply: async (chain, vault, text) => log(`[council:chat] ${chain} ${vault}: ${text}`),
     }),
     meetings,
   };
   const council = new Council({ ports, model: options.model, ...(options.now ? { now: options.now } : {}) });
-  const run = meetingRunner({ council, clients, scorer: options.scorer, log });
+  const exclusive = oneMeetingPerVault();
+  const runner = meetingRunner({ council, clients, scorer: options.scorer, log });
+  const run: LiveCouncil["run"] = (job, snapshot) => exclusive(job.chain, job.vault, () => runner(job, snapshot));
   const chat = chatHandler({ council, scorer: options.scorer, log });
-  return { council, meetings, run, chat, chains: Object.keys(clients) as ChainKey[] };
+  const vault: LiveCouncil["vault"] = (chain, address) => {
+    const client = clients[chain];
+    if (!client) return Promise.reject(new Error(`the council is not on for ${chain}`));
+    return readVaultView(client, address);
+  };
+  return { council, meetings, run, chat, exclusive, vault, chains: Object.keys(clients) as ChainKey[] };
 }

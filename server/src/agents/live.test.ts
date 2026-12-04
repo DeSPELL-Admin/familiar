@@ -17,6 +17,7 @@ import {
   MemoryMeetingStore,
   MOVE_GAS,
   meetingRunner,
+  oneMeetingPerVault,
 } from "./live.ts";
 import { trendMove, VAULT } from "./scenarios.ts";
 
@@ -331,4 +332,36 @@ test("chat: a meeting the chat opens ('Move now.') is scored like a woken vault'
   assert.equal(lowered.kind, "lower-tier");
   assert.equal(scorer.observed.length, 1, "no meeting, nothing to score");
   assert.equal(scorer.lowered.length, 1);
+});
+
+test("one meeting per vault: one vault's calls run in order, a failure does not stop the next, other vaults do not wait", async () => {
+  const turn = oneMeetingPerVault();
+  const order: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const first = turn(CHAIN, VAULT, async () => {
+    order.push("a start");
+    await held;
+    order.push("a end");
+    throw new Error("a failed");
+  });
+  const second = turn(CHAIN, VAULT.toUpperCase().replace("0X", "0x") as Hex, async () => {
+    order.push("b");
+    return "b";
+  });
+  const other = turn(CHAIN, "0x00000000000000000000000000000000000000c3", async () => {
+    order.push("other vault");
+  });
+  const sameVaultOtherChain = turn("hedera-testnet", VAULT, async () => {
+    order.push("other chain");
+  });
+  await other;
+  await sameVaultOtherChain;
+  assert.deepEqual(order, ["a start", "other vault", "other chain"]);
+  release();
+  await assert.rejects(first, /a failed/);
+  assert.equal(await second, "b");
+  assert.deepEqual(order, ["a start", "other vault", "other chain", "a end", "b"]);
 });

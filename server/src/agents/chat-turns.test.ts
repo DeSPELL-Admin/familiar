@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { ChainKey, Hex, MeetingRecord, PoolSnapshot, Tier } from "@familiar/shared";
+import type { VaultView } from "../collector/chain.ts";
+import { ChatRefused, type ChatTurn, ChatTurns, type ChatTurnsOptions } from "./chat-turns.ts";
+import { type ChatRequest, Council } from "./council.ts";
+import { demoModel } from "./fake.ts";
+import { chatHandler, decisionRef, liveActuators, oneMeetingPerVault } from "./live.ts";
+import { trendMove, VAULT } from "./scenarios.ts";
+
+const CHAIN = "unichain-sepolia" as const;
+const OTHER_VAULT: Hex = "0x00000000000000000000000000000000000000c3";
+
+/** A live-like chat on the trend scenario's fake world: the real council (demo model) and the live actuators. */
+function setup(over: Partial<ChatTurnsOptions> & { tier?: Tier; hasRange?: boolean; noSnapshot?: boolean } = {}) {
+  const { tier, hasRange, noSnapshot, ...options } = over;
+  const s = trendMove();
+  const { world } = s;
+  const observed: { meeting: MeetingRecord; ref: string | null }[] = [];
+  const lowered: { vault: Hex; toTier: Tier; message: string | undefined }[] = [];
+  const scorer = {
+    async observe(meeting: MeetingRecord, ref: string | null) {
+      observed.push({ meeting, ref });
+    },
+    async lowerTier(_chain: ChainKey, vault: Hex, toTier: Tier, message?: string) {
+      lowered.push({ vault, toTier, message });
+    },
+  };
+  const ports = world.ports();
+  const act = liveActuators({
+    executor: ports.act,
+    hcs: { logDecision: ports.act.logDecision as (r: MeetingRecord) => Promise<{ ref: string }> },
+    scorer,
+    reply: async () => {},
+  });
+  const council = new Council({ ports: { ...ports, act }, model: demoModel(), now: () => world.now });
+  const handler = chatHandler({ council, scorer, log: () => {} });
+  const requests: ChatRequest[] = [];
+  const fv = world.vault(CHAIN, VAULT);
+  const view: VaultView = {
+    vault: VAULT,
+    poolId: s.request.snapshot.poolId,
+    hasRange: hasRange ?? true,
+    tickLower: fv.range.tickLower,
+    tickUpper: fv.range.tickUpper,
+    tier: tier ?? fv.tier,
+    tierCeiling: s.request.preset,
+    lastMoveAt: 0,
+    cooldownSec: 0,
+  };
+  const lines: string[] = [];
+  let ids = 0;
+  const turns = new ChatTurns({
+    chat: async (request) => {
+      requests.push(request);
+      return handler(request);
+    },
+    exclusive: oneMeetingPerVault(),
+    vault: async () => view,
+    chains: [CHAIN],
+    watches: (chain, vault) => chain === CHAIN && vault.toLowerCase() === VAULT.toLowerCase(),
+    snapshot: (_chain, poolId): PoolSnapshot | null =>
+      noSnapshot || poolId !== view.poolId ? null : s.request.snapshot,
+    newId: () => `chat_00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}`,
+    log: (line) => lines.push(line),
+    ...options,
+  });
+  return { s, world, turns, requests, observed, lowered, lines, view };
+}
+
+async function until(turns: ChatTurns, id: string): Promise<ChatTurn> {
+  for (let i = 0; i < 200; i++) {
+    const turn = turns.turn(id);
+    if (turn && turn.status !== "running") return turn;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error(`turn ${id} still running`);
+}
+
+test("chat turns: a question gets Kit's answer, with no meeting context; the owner's words are not logged or kept", async () => {
+  const { turns, requests, lines } = setup();
+  const said = "Why this range, my secret plan?";
+  const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: said });
+  assert.equal(turn.kind, "question");
+  assert.equal(turn.status, "done");
+  assert.equal(turn.reply?.agent, "kit");
+  assert.match(turn.reply?.text ?? "", /No meeting has run for this vault yet/);
+  assert.deepEqual([turn.tier, turn.raise, turn.meeting, turn.error], [null, null, null, null]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.context, undefined);
+  assert.ok(!JSON.stringify(turn).includes("secret"), "the turn does not keep the owner's words");
+  assert.ok(!lines.join("\n").includes("secret"), "the log does not carry them either");
+  assert.deepEqual(turns.turn(turn.id), turn);
+});
+
+test("chat turns: the tier sheet's lowerTo goes to the council as 'Lower my tier to N.'; the turn carries the scorer's change", async () => {
+  const { turns, requests, lowered } = setup();
+  const turn = await turns.send({ chain: CHAIN, vault: VAULT, lowerTo: 1 });
+  assert.equal(turn.kind, "lower-tier");
+  assert.equal(turn.status, "done");
+  assert.deepEqual(turn.tier, { from: 3, to: 1 });
+  assert.equal(requests[0]?.text, "Lower my tier to 1.");
+  assert.deepEqual(lowered, [{ vault: VAULT, toTier: 1, message: "Lower my tier to 1." }]);
+  assert.match(turn.reply?.text ?? "", /Lowered from Tier 3 to Tier 1/);
+
+  // Not below the vault's tier (the fake scorer did not change it): Kit says so, nothing is sent.
+  const same = await turns.send({ chain: CHAIN, vault: VAULT, text: "Lower my tier to 3." });
+  assert.equal(same.kind, "lower-tier");
+  assert.equal(same.tier, null);
+  assert.match(same.reply?.text ?? "", /Tier 3 is not below the current Tier 3/);
+  assert.equal(lowered.length, 1);
+});
+
+test("chat turns: a raise names the tier the owner signs for on the card; nothing goes to the council or the executor", async () => {
+  const low = setup({ tier: 1 });
+  const turn = await low.turns.send({ chain: CHAIN, vault: VAULT, text: "Raise my tier to 3." });
+  assert.equal(turn.kind, "raise-tier");
+  assert.equal(turn.status, "done");
+  assert.deepEqual(turn.raise, { from: 1, to: 3 });
+  assert.match(turn.reply?.text ?? "", /Raising to Tier 3 .* needs your signature/);
+  const next = await low.turns.send({ chain: CHAIN, vault: VAULT, text: "raise my tier" });
+  assert.deepEqual(next.raise, { from: 1, to: 2 }, "no number: one step up");
+  assert.equal(low.requests.length, 0);
+  assert.equal(low.world.signatures.length, 0, "no executor signature request");
+
+  const top = setup({ tier: 3 });
+  const atTop = await top.turns.send({ chain: CHAIN, vault: VAULT, text: "Raise my tier." });
+  assert.equal(atTop.raise, null);
+  assert.equal(atTop.reply?.text, "The vault is already at Tier 3.");
+});
+
+test("chat turns: 'Move now.' meets on the pool's latest snapshot at the vault's ceiling and width, and is scored", async () => {
+  const { s, turns, requests, observed } = setup();
+  const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
+  assert.equal(turn.kind, "action");
+  assert.equal(turn.status, "done");
+  const context = requests[0]?.context;
+  assert.equal(context?.snapshot, s.request.snapshot);
+  assert.equal(context?.preset, s.request.preset, "the tier ceiling");
+  assert.equal(context?.widthTicks, s.request.widthTicks);
+  const meeting = observed[0]?.meeting;
+  assert.ok(meeting);
+  assert.equal(meeting.wake, "user-request");
+  assert.deepEqual(turn.meeting, {
+    id: meeting.id,
+    action: meeting.decision.action,
+    candidate: meeting.decision.candidate,
+    route: meeting.decision.route,
+    outcome: meeting.outcome,
+    hcsRef: decisionRef(meeting),
+  });
+  assert.ok(turn.meeting?.hcsRef);
+  const replied = meeting.toolCalls.findLast((c) => c.tool === "reply")?.input as { text: string };
+  assert.equal(turn.reply?.text, replied.text, "Kit's reply after the meeting");
+  assert.match(turn.reply?.text ?? "", /handed the move to the executor/);
+});
+
+test("chat turns: a meeting waits for the vault's turn and is answered running; GET reads it once it is done", async () => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const exclusive = oneMeetingPerVault();
+  const { turns, requests } = setup({ exclusive, waitMs: 20 });
+  // A woken meeting for the same vault holds its turn.
+  const woken = exclusive(CHAIN, VAULT, () => held);
+  const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
+  assert.equal(turn.status, "running");
+  assert.equal(turn.kind, "action");
+  assert.equal(turn.reply, null);
+  assert.equal(requests.length, 0, "the chat's meeting has not started");
+  await assert.rejects(
+    turns.send({ chain: CHAIN, vault: VAULT, text: "Why?" }),
+    (e: unknown) => e instanceof ChatRefused && e.status === 409 && e.turn === turn.id,
+  );
+  release();
+  await woken;
+  const done = await until(turns, turn.id);
+  assert.equal(done.status, "done");
+  assert.ok(done.meeting);
+  assert.equal(requests.length, 1);
+  // The vault is free again.
+  assert.equal((await turns.send({ chain: CHAIN, vault: VAULT, text: "Why?" })).status, "done");
+});
+
+test("chat turns: no position or no pool snapshot yet: Kit says so and no meeting opens", async () => {
+  const empty = setup({ hasRange: false });
+  const a = await empty.turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
+  assert.equal(a.status, "done");
+  assert.equal(a.meeting, null);
+  assert.match(a.reply?.text ?? "", /no position yet/);
+  assert.equal(empty.requests.length, 0);
+
+  const early = setup({ noSnapshot: true });
+  const b = await early.turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
+  assert.equal(b.meeting, null);
+  assert.match(b.reply?.text ?? "", /has not read this vault's pool yet/);
+  assert.equal(early.requests.length, 0);
+});
+
+test("chat turns: refused for a chain the council is off on, an unwatched vault, and too many at once", async () => {
+  const { turns } = setup();
+  await assert.rejects(
+    turns.send({ chain: "hedera-testnet", vault: VAULT, text: "Why?" }),
+    (e: unknown) => e instanceof ChatRefused && e.status === 409 && /not on for hedera-testnet/.test(e.message),
+  );
+  await assert.rejects(
+    turns.send({ chain: CHAIN, vault: OTHER_VAULT, text: "Why?" }),
+    (e: unknown) => e instanceof ChatRefused && e.status === 404,
+  );
+
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const busy = setup({
+    maxRunning: 1,
+    waitMs: 5,
+    watches: () => true,
+    chat: async () => {
+      await held;
+      throw new Error("not reached in this test");
+    },
+  });
+  const first = await busy.turns.send({ chain: CHAIN, vault: VAULT, text: "Why?" });
+  assert.equal(first.status, "running");
+  await assert.rejects(
+    busy.turns.send({ chain: CHAIN, vault: OTHER_VAULT, text: "Why?" }),
+    (e: unknown) => e instanceof ChatRefused && e.status === 429,
+  );
+  release();
+  await busy.turns.idle();
+});
+
+test("chat turns: a failed turn keeps the error's first line with URLs cut to their origin", async () => {
+  const { turns, lines } = setup({
+    chat: async () => {
+      throw new Error("the scorer could not send at https://rpc.example/v2/secret-key\nstack line");
+    },
+  });
+  const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Lower my tier to 0." });
+  assert.equal(turn.status, "failed");
+  assert.equal(turn.reply, null);
+  assert.equal(turn.error, "the scorer could not send at https://rpc.example/…");
+  assert.ok(turn.finishedAt);
+  assert.ok(!lines.join("\n").includes("secret-key"));
+});
+
+test("chat turns: only the latest `keep` ended turns are kept", async () => {
+  const { turns } = setup({ keep: 2 });
+  const ids: string[] = [];
+  for (let i = 0; i < 4; i++) ids.push((await turns.send({ chain: CHAIN, vault: VAULT, text: "Why?" })).id);
+  await turns.idle();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(
+    ids.map((id) => turns.turn(id) !== null),
+    [false, false, true, true],
+  );
+});
