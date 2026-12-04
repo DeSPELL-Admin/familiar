@@ -54,26 +54,37 @@ export function referenceMaxAgeSec(source: ReferencePriceSource): number | null 
   return REFERENCE_MAX_AGE_SEC[source];
 }
 
-/** Unix ms after which `quote` no longer counts; null for a source that never expires or a time that does not parse. */
-export function referenceValidUntilMs(
-  quote: ReferenceTime,
-  maxAgeSec = referenceMaxAgeSec(quote.source),
-): number | null {
-  if (maxAgeSec === null) return null;
-  const at = Date.parse(quote.at);
-  return Number.isFinite(at) ? at + maxAgeSec * 1000 : null;
+/**
+ * The limit that applies to `quote`: null when its source never goes stale (an override cannot change that), else the
+ * override when given, else the source's own.
+ */
+function limitFor(quote: ReferenceTime, maxAgeSec: number | undefined): number | null {
+  const own = referenceMaxAgeSec(quote.source);
+  return own === null ? null : (maxAgeSec ?? own);
 }
 
 /**
- * Whether `quote` counts at `nowMs`. `maxAgeSec` overrides the source's limit (tests, tighter callers); a source with
- * no limit is always fresh, whatever its time says.
+ * Unix ms after which `quote` no longer counts; null for a source that never expires or a time that does not parse.
+ * `maxAgeSec` overrides the limit of a source that expires.
  */
-export function referenceFreshness(
-  quote: ReferenceTime,
-  nowMs: number,
-  maxAgeSec = referenceMaxAgeSec(quote.source),
-): ReferenceFreshness {
-  if (maxAgeSec === null) return { ok: true, ageSec: null, validUntilMs: null };
+export function referenceValidUntilMs(quote: ReferenceTime, maxAgeSec?: number): number | null {
+  const limit = limitFor(quote, maxAgeSec);
+  if (limit === null) return null;
+  const at = Date.parse(quote.at);
+  return Number.isFinite(at) ? at + limit * 1000 : null;
+}
+
+/**
+ * Whether `quote` counts at `nowMs`. `maxAgeSec` overrides the limit of a source that expires (tests, tighter callers);
+ * a source with no limit (the mainnet replay) is always fresh, whatever its time says or the override.
+ */
+export function referenceFreshness(quote: ReferenceTime, nowMs: number, maxAgeSec?: number): ReferenceFreshness {
+  const limit = limitFor(quote, maxAgeSec);
+  if (limit === null) return { ok: true, ageSec: null, validUntilMs: null };
+  return freshnessWithin(quote, nowMs, limit);
+}
+
+function freshnessWithin(quote: ReferenceTime, nowMs: number, maxAgeSec: number): ReferenceFreshness {
   const label = REFERENCE_SOURCE_LABEL[quote.source];
   const at = Date.parse(quote.at);
   if (!Number.isFinite(at)) {

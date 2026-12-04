@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { test } from "node:test";
-import { createPublicClient, createWalletClient, custom, defineChain, type Hex, toFunctionSelector } from "viem";
+import {
+  createPublicClient,
+  createWalletClient,
+  custom,
+  defineChain,
+  type Hex,
+  parseTransaction,
+  toFunctionSelector,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
 import { PoolDriver, type PoolState, planSwap, type SwapPlan } from "./driver.ts";
@@ -288,6 +296,38 @@ test("Hedera: a feed that cannot be read, or is timed ahead of our clock, pauses
   assert.equal(calls.length, 0);
 });
 
+test("Hedera: after a failed read or a round with an impossible time, no old price is left as the reference", async () => {
+  const calls: DriverCall[] = [];
+  const logs: string[] = [];
+  let read: () => Promise<FeedPrice> = async () => ({ price: 0.0495, updatedAt: NOW_S - 600 });
+  const follower = liveFollower(calls, logs, () => read());
+  const reference = () => follower.status.reference; // read fresh each time (assert.equal narrows the field)
+  await follower.step();
+  assert.equal(reference()?.price, 0.0495);
+
+  read = async () => {
+    throw new Error("could not read the Chainlink HBAR/USD feed: answer is 0");
+  };
+  await follower.step();
+  assert.equal(follower.status.state, "paused");
+  assert.equal(follower.status.reference, undefined, "the collector must not serve the last good price");
+
+  await follower.step(); // the same failure again: still paused, still no reference
+  assert.equal(reference(), undefined);
+  read = async () => ({ price: 0.0496, updatedAt: NOW_S - 600 });
+  await follower.step();
+  assert.equal(follower.status.state, "following");
+  assert.equal(reference()?.price, 0.0496);
+
+  read = async () => ({ price: 0.0497, updatedAt: 1e20 }); // past the Date range: toISOString would throw
+  const swaps = calls.filter((call) => call.kind === "swap").length;
+  await follower.step();
+  assert.equal(follower.status.state, "paused");
+  assert.equal(follower.status.reason, "The Chainlink price has no usable time");
+  assert.equal(follower.status.reference, undefined);
+  assert.equal(calls.filter((call) => call.kind === "swap").length, swaps, "no swap on it");
+});
+
 test("Hedera: a price that stops counting while the pool is read is not traded", async () => {
   const calls: DriverCall[] = [];
   let nowS = NOW_S;
@@ -566,15 +606,22 @@ const word = (value: bigint) => `0x${value.toString(16).padStart(64, "0")}` as H
 
 /**
  * Real viem public and wallet clients whose JSON-RPC is answered here: eth_call by function selector, a legacy-fee
- * chain, and receipts that always succeed. `onEstimate` runs on every eth_estimateGas (to make it slow).
+ * chain, and receipts that always succeed. `onEstimate` runs on every eth_estimateGas (to make it slow). `events`
+ * records every RPC method in order (tests add their own marks); `chainId` is what the RPC claims to serve (296).
  */
-function mockRpc(options: { calls: Record<string, (data: Hex) => Hex>; onEstimate?: (selector: Hex) => void }) {
+function mockRpc(options: {
+  calls: Record<string, (data: Hex) => Hex>;
+  onEstimate?: (selector: Hex) => void;
+  chainId?: number;
+}) {
   const broadcast: Hex[] = [];
+  const events: string[] = [];
   const request = async ({ method, params }: { method: string; params?: unknown[] }): Promise<unknown> => {
+    events.push(method);
     const tx = (params?.[0] ?? {}) as { data?: Hex };
     switch (method) {
       case "eth_chainId":
-        return "0x128";
+        return `0x${(options.chainId ?? 296).toString(16)}`;
       case "eth_call": {
         const answer = options.calls[(tx.data ?? "0x").slice(0, 10)];
         if (!answer) throw new Error(`unexpected eth_call ${tx.data?.slice(0, 10)}`);
@@ -627,6 +674,7 @@ function mockRpc(options: { calls: Record<string, (data: Hex) => Hex>; onEstimat
   const account = privateKeyToAccount(`0x${"11".repeat(32)}`);
   return {
     broadcast,
+    events,
     publicClient: createPublicClient({ chain, transport, pollingInterval: 5 }),
     walletClient: createWalletClient({ chain, transport, account }),
   };
@@ -711,6 +759,44 @@ test("Hedera with real viem clients: gas estimation that pushes the price past t
     "The Chainlink price is 90004 s old (limit 90000 s), checked before signing the swap",
   );
   assert.equal(follower.status.lastSwapTx, undefined);
+});
+
+test("PoolDriver.send: no RPC call between the price check and the broadcast; a wrong chain sends nothing", async () => {
+  const swapSelector = selector("swap((address,address,uint24,int24,address),(bool,int256,uint160),(bool,bool),bytes)");
+  const calls = {
+    [selector("extsload(bytes32)")]: () => SLOT0_PRICE_ONE,
+    [selector("allowance(address,address)")]: () => word(2n ** 256n - 1n),
+    [swapSelector]: () => word(0n),
+  };
+  const driverOn = (rpc: ReturnType<typeof mockRpc>) =>
+    new PoolDriver({
+      pool: mockPool("hedera-testnet"),
+      publicClient: rpc.publicClient,
+      walletClient: rpc.walletClient,
+      maxInput: { currency0: 10n ** 14n, currency1: 10n ** 14n },
+      deadband: 0.002,
+    });
+
+  const rpc = mockRpc({ calls });
+  const driver = driverOn(rpc);
+  const { plan } = await driver.prepare(1.5);
+  assert.ok(plan);
+  rpc.events.length = 0;
+  await driver.swap(plan, () => rpc.events.push("check"));
+  const first = rpc.events.indexOf("check");
+  assert.ok(first > 0);
+  assert.deepEqual(rpc.events.slice(first, first + 3), ["check", "check", "eth_sendRawTransaction"]);
+  assert.equal(parseTransaction(rpc.broadcast[0] as Hex).chainId, 296);
+
+  const wrong = mockRpc({ calls, chainId: 1 });
+  const wrongDriver = driverOn(wrong);
+  const { plan: wrongPlan } = await wrongDriver.prepare(1.5);
+  assert.ok(wrongPlan);
+  await assert.rejects(
+    wrongDriver.swap(wrongPlan),
+    /the RPC serves chain 1, not 296 \(hedera-testnet\); nothing was sent/,
+  );
+  assert.equal(wrong.broadcast.length, 0);
 });
 
 test("PoolDriver.refillIfThin: only under half, cooldown, count limit, and failures before sending do not count", async () => {

@@ -43,6 +43,9 @@ test("the mainnet replay price never goes stale, whatever its time says", () => 
   assert.deepEqual(referenceFreshness(old, NOW), { ok: true, ageSec: null, validUntilMs: null });
   assert.deepEqual(referenceFreshness({ ...old, at: "garbled" }, NOW), { ok: true, ageSec: null, validUntilMs: null });
   assert.equal(referenceValidUntilMs(old), null);
+  // A tighter limit for the expiring sources never makes the replay expire.
+  assert.deepEqual(referenceFreshness(old, NOW, 60), { ok: true, ageSec: null, validUntilMs: null });
+  assert.equal(referenceValidUntilMs(old, 60), null);
 });
 
 test("a caller can tighten the limit, and validUntil follows it", () => {

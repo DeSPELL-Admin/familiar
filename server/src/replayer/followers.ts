@@ -127,7 +127,7 @@ export class LiveFeedFollower extends Follower {
 
   /** Null when `price` counts right now, else why not (prefixed with `what` when given). */
   private unusable(price: FeedPrice, what?: string): string | null {
-    const quote = { source: this.feed.source, at: new Date(price.updatedAt * 1000).toISOString() };
+    const quote = { source: this.feed.source, at: isoFromUnixSeconds(price.updatedAt) };
     const freshness =
       this.maxAgeSeconds === undefined
         ? referenceFreshness(quote, this.now())
@@ -150,17 +150,21 @@ export class LiveFeedFollower extends Follower {
     try {
       latest = await feed.latest();
     } catch (error) {
+      // No price now: drop the last one so the collector and Nyx do not keep serving it as the reference.
+      this.dropReference();
       this.pause(shortError(error));
       return;
     }
     const age = Math.floor(this.now() / 1000) - latest.updatedAt;
-    const reference = {
-      source: feed.source,
-      price: latest.price,
-      at: new Date(latest.updatedAt * 1000).toISOString(),
-    };
-    this.status = { ...this.status, reference };
+    const at = isoFromUnixSeconds(latest.updatedAt);
     const unusable = this.unusable(latest);
+    if (!at) {
+      this.dropReference();
+      this.pause(unusable ?? "the feed's update time is out of range");
+      return;
+    }
+    // A stale price stays visible with its time; every consumer applies the same freshness rule to it.
+    this.status = { ...this.status, reference: { source: feed.source, price: latest.price, at } };
     if (unusable) {
       this.pause(unusable);
       return;
@@ -190,6 +194,17 @@ export class LiveFeedFollower extends Follower {
       this.pause(own ? message : `swap failed: ${message}`);
     }
   }
+
+  private dropReference(): void {
+    const { reference: _reference, ...rest } = this.status;
+    this.status = rest;
+  }
+}
+
+/** ISO-8601 for unix seconds, or "" when out of the Date range or not a number (the freshness rule then says no-time). */
+function isoFromUnixSeconds(seconds: number): string {
+  const date = new Date(seconds * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : "";
 }
 
 /** The price stopped counting between the checks and the transaction; nothing was sent. */

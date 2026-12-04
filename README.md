@@ -122,7 +122,7 @@ flowchart TB
   S -- "Tier by score" --> V
   S -- "reputation" --> I
   R -- "swaps toward the reference price" --> PM
-  R -- "price update" --> P
+  P -- "latestRoundData (read)" --> R
 ```
 
 - The only always-running part is the deterministic pipeline from collector to queue. Only meetings call the LLM, and
