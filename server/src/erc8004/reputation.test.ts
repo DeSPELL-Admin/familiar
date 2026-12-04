@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { privateKeyToAccount } from "viem/accounts";
 import { loadExecutorSettings } from "../executor/config.ts";
 import { loadReputationSettings } from "./config.ts";
-import { OFFICIAL_REGISTRIES, registriesFromEnv } from "./registries.ts";
+import { OFFICIAL_REGISTRIES, registriesFromEnv, UNICHAIN_SEPOLIA_REGISTRIES } from "./registries.ts";
 import { feedbackArgs, hcsMessageUri, ReputationWriter, registryUrl, type ScoreFeedback } from "./reputation.ts";
 
 const SCORE: ScoreFeedback = {
@@ -51,8 +52,9 @@ test("feedbackURI follows the configured Mirror Node", () => {
   );
 });
 
-test("registries: Hedera defaults to the official pair, env overrides need both addresses", () => {
+test("registries: Hedera defaults to the official pair, Unichain to ours, env overrides need both addresses", () => {
   assert.deepEqual(registriesFromEnv("hedera-testnet", {}), OFFICIAL_REGISTRIES);
+  assert.deepEqual(registriesFromEnv("unichain-sepolia", {}), UNICHAIN_SEPOLIA_REGISTRIES);
   const ours = {
     UNICHAIN_ERC8004_IDENTITY: "0x00000000000000000000000000000000000000a1",
     UNICHAIN_ERC8004_REPUTATION: "0x00000000000000000000000000000000000000b2",
@@ -111,4 +113,15 @@ test("the executor reads only the Identity registry: a missing or bad reputation
   assert.equal(settings.state, "on");
   assert.ok(settings.state === "on");
   assert.equal(settings.chains["hedera-testnet"]?.identityRegistry, "0x00000000000000000000000000000000000000A1");
+});
+
+test("the Unichain default matches the deploy record", () => {
+  const record = JSON.parse(
+    readFileSync(new URL("../../../contracts/deployments/1301-erc8004.json", import.meta.url), "utf8"),
+  ) as { chainId: number; identity: string; reputation: string; official: boolean; version: string };
+  assert.deepEqual(
+    { chainId: record.chainId, identity: record.identity, reputation: record.reputation, version: record.version },
+    { chainId: 1301, ...UNICHAIN_SEPOLIA_REGISTRIES, version: "2.0.0" },
+  );
+  assert.equal(record.official, false);
 });
