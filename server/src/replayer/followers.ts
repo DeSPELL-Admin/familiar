@@ -1,18 +1,20 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import type { ChainKey, ReplayerChainStatus } from "@familiar/shared";
-import type { Hex } from "viem";
+import { type ChainKey, type ReplayerChainStatus, referenceFreshness } from "@familiar/shared";
 import type { ReplayClock } from "./clock.ts";
 import type { PoolDriver } from "./driver.ts";
-import { type FeedPrice, type LiveFeed, PythFeed, type PythFeedOptions } from "./feeds.ts";
-import { MAX_PRICE_AGE_SECONDS, priceAgeSeconds } from "./pyth.ts";
+import type { FeedPrice, LiveFeed } from "./feeds.ts";
 
 export type Log = (message: string) => void;
 
-/** Shared status bookkeeping: logs only when the state or reason changes, so a long pause is one line, not hundreds. */
+/**
+ * Shared status bookkeeping: logs only when the state or the kind of pause changes, so a long pause is one line, not
+ * hundreds, even when its reason carries a number that moves every step (a stale price's age).
+ */
 export abstract class Follower {
   status: ReplayerChainStatus;
   protected readonly log: Log;
   protected readonly now: () => number;
+  private pauseKey: string | undefined;
 
   constructor(chain: ChainKey, log: Log, now: () => number) {
     this.status = { chain, state: "following", updatedAt: new Date(now()).toISOString() };
@@ -20,10 +22,12 @@ export abstract class Follower {
     this.now = now;
   }
 
-  protected pause(reason: string): void {
-    if (this.status.state !== "paused" || this.status.reason !== reason) {
+  /** `logKey` names the kind of pause for logging (default: the reason itself); the status always gets the new reason. */
+  protected pause(reason: string, logKey: string = reason): void {
+    if (this.status.state !== "paused" || this.pauseKey !== logKey) {
       this.log(`paused, not swapping: ${reason}`);
     }
+    this.pauseKey = logKey;
     this.status = { ...this.status, state: "paused", reason, updatedAt: this.stamp() };
   }
 
@@ -103,48 +107,52 @@ export class HistoryFollower extends Follower {
 export interface LiveFeedFollowerOptions {
   driver: PoolDriver;
   feed: LiveFeed;
+  /** Overrides the source's limit from `REFERENCE_MAX_AGE_SEC` (tests). */
   maxAgeSeconds?: number;
   log: Log;
   now?: () => number;
 }
 
 /**
- * Follows a live reference price (Hedera: Pyth HBAR/USD today). When a swap is due and the feed posts on-chain (Pyth),
- * the same wallet posts the price first, then swaps toward exactly that price. Posting happens only when a swap is due
- * (each one costs HBAR), so between swaps the on-chain value can be older than 60 s; the latest price is in `status`.
- * A stale (> 60 s) or missing price pauses swapping until a fresh one arrives. The age is checked before posting,
- * before swapping, and inside the driver right before each transaction is signed and broadcast.
+ * Follows a live reference price (Hedera: Chainlink HBAR/USD). Each step reads the feed and swaps the pool toward that
+ * price. A price that no longer counts under the shared reference rule (`referenceFreshness`: too old, or timed ahead
+ * of our clock) or a feed that cannot be read pauses swapping until a usable price arrives. The rule is checked when
+ * the price is read, again before swapping, and inside the driver right before the transaction is signed and sent.
  */
 export class LiveFeedFollower extends Follower {
   private readonly driver: PoolDriver;
   private readonly feed: LiveFeed;
-  private readonly maxAgeSeconds: number;
+  private readonly maxAgeSeconds: number | undefined;
 
   constructor(options: LiveFeedFollowerOptions) {
     super(options.driver.pool.chain, options.log, options.now ?? Date.now);
     this.driver = options.driver;
     this.feed = options.feed;
-    this.maxAgeSeconds = options.maxAgeSeconds ?? MAX_PRICE_AGE_SECONDS;
+    this.maxAgeSeconds = options.maxAgeSeconds;
   }
 
-  private staleMessage(what: string, age: number): string {
-    return `${this.feed.label} went stale before ${what}: published ${age} s ago (limit ${this.maxAgeSeconds} s)`;
+  /**
+   * Null when `price` counts right now, else why not (suffixed with `what` when given) and a log key that stays the same
+   * while the problem does (the age in the reason grows every step).
+   */
+  private unusable(price: FeedPrice, what?: string): { reason: string; key: string } | null {
+    const quote = { source: this.feed.source, at: isoFromUnixSeconds(price.updatedAt) };
+    const freshness =
+      this.maxAgeSeconds === undefined
+        ? referenceFreshness(quote, this.now())
+        : referenceFreshness(quote, this.now(), this.maxAgeSeconds);
+    if (freshness.ok) return null;
+    return what
+      ? { reason: `${freshness.reason}, checked before ${what}`, key: `${freshness.problem} before ${what}` }
+      : { reason: freshness.reason, key: freshness.problem };
   }
 
-  /** Throws StalePriceError when `price` is older than the limit right now; passed to the driver as `beforeWrite`. */
-  private freshOrThrow(what: string, price: FeedPrice): () => void {
+  /** Throws StalePriceError when `price` no longer counts; passed to the driver as `beforeWrite`. */
+  private usableOrThrow(price: FeedPrice): () => void {
     return () => {
-      const age = priceAgeSeconds(price, this.now());
-      if (age > this.maxAgeSeconds) throw new StalePriceError(this.staleMessage(what, age));
+      const problem = this.unusable(price, "signing the swap");
+      if (problem) throw new StalePriceError(problem.reason, problem.key);
     };
-  }
-
-  /** Pauses and returns true when `price` is older than the limit right now. */
-  private staleBefore(what: string, price: FeedPrice): boolean {
-    const age = priceAgeSeconds(price, this.now());
-    if (age <= this.maxAgeSeconds) return false;
-    this.pause(this.staleMessage(what, age));
-    return true;
   }
 
   async step(): Promise<void> {
@@ -153,18 +161,23 @@ export class LiveFeedFollower extends Follower {
     try {
       latest = await feed.latest();
     } catch (error) {
-      this.pause(`${feed.endpoint} unavailable: ${shortError(error)}`);
+      // No price now: drop the last one so the collector and Nyx do not keep serving it as the reference.
+      this.dropReference();
+      this.pause(shortError(error));
       return;
     }
-    const age = priceAgeSeconds(latest, this.now());
-    const reference = {
-      source: feed.source,
-      price: latest.price,
-      at: new Date(latest.publishTime * 1000).toISOString(),
-    };
-    this.status = { ...this.status, reference };
-    if (age > this.maxAgeSeconds) {
-      this.pause(`${feed.label} is stale: published ${age} s ago (limit ${this.maxAgeSeconds} s)`);
+    const age = Math.floor(this.now() / 1000) - latest.updatedAt;
+    const at = isoFromUnixSeconds(latest.updatedAt);
+    const unusable = this.unusable(latest);
+    if (!at) {
+      this.dropReference();
+      this.pause(unusable?.reason ?? "the feed's update time is out of range");
+      return;
+    }
+    // A stale price stays visible with its time; every consumer applies the same freshness rule to it.
+    this.status = { ...this.status, reference: { source: feed.source, price: latest.price, at } };
+    if (unusable) {
+      this.pause(unusable.reason, unusable.key);
       return;
     }
     try {
@@ -173,67 +186,48 @@ export class LiveFeedFollower extends Follower {
       this.resume();
       this.status = { ...this.status, poolPrice: before.referencePrice, updatedAt: this.stamp() };
       if (!plan) return;
-      // Check the swap would go through before paying to post the price, so a failing swap costs nothing.
-      await driver.simulateSwap(plan);
-      let postTx: Hex | undefined;
-      let swapPlan = plan;
-      if (feed.post) {
-        // The checks above take time; do not post a price that went stale meanwhile.
-        if (this.staleBefore("posting it", latest)) return;
-        postTx = await feed.post(latest, driver, this.freshOrThrow("posting it", latest));
-        this.status = { ...this.status, lastPythUpdateTx: postTx, updatedAt: this.stamp() };
-        // Re-plan from a fresh read: the pool may have moved while the post was mined.
-        const fresh = await driver.prepare(latest.price);
-        if (!fresh.plan) {
-          this.log(
-            `${feed.label} ${latest.price.toPrecision(6)} posted, pool already within the deadband; ${feed.postName} tx ${postTx}`,
-          );
-          return;
-        }
-        swapPlan = fresh.plan;
+      // Reading the pool and refilling take time; do not trade on a price that stopped counting meanwhile.
+      const late = this.unusable(latest, "swapping");
+      if (late) {
+        this.pause(late.reason, late.key);
+        return;
       }
-      const what = postTx ? `swapping (${feed.postName} tx ${postTx} posted)` : "swapping";
-      // Mining the post takes time too; do not trade on a price that went stale while it did.
-      if (this.staleBefore(what, latest)) return;
       // Checked again inside the driver, after the last simulation and right before signing.
-      const swapTx = await driver.swap(swapPlan, this.freshOrThrow(what, latest));
+      const swapTx = await driver.swap(plan, this.usableOrThrow(latest));
       const after = await driver.read();
       this.status = { ...this.status, poolPrice: after.referencePrice, lastSwapTx: swapTx, updatedAt: this.stamp() };
-      const posted = postTx ? ` ${feed.postName} tx ${postTx}` : "";
       this.log(
-        `${feed.label} ${latest.price.toPrecision(6)} (age ${age} s) pool ${before.referencePrice.toPrecision(6)} -> ${after.referencePrice.toPrecision(6)}${posted} swap tx ${swapTx}`,
+        `${feed.label} ${latest.price.toPrecision(6)} (updated ${age} s ago) pool ${before.referencePrice.toPrecision(6)} -> ${after.referencePrice.toPrecision(6)} swap tx ${swapTx}`,
       );
     } catch (error) {
       const message = shortError(error);
       const own = error instanceof StalePriceError || message.startsWith("background liquidity");
-      this.pause(own ? message : `update or swap failed: ${message}`);
+      this.pause(own ? message : `swap failed: ${message}`, error instanceof StalePriceError ? error.key : undefined);
     }
   }
-}
 
-export interface PythFollowerOptions extends Omit<PythFeedOptions, "label"> {
-  driver: PoolDriver;
-  maxAgeSeconds?: number;
-  log: Log;
-  now?: () => number;
-}
-
-/** Hedera today: a LiveFeedFollower on Pyth HBAR/USD (Hermes + `updatePriceFeeds`). */
-export class PythFollower extends LiveFeedFollower {
-  constructor(options: PythFollowerOptions) {
-    const { driver, maxAgeSeconds, log, now, ...feed } = options;
-    super({
-      driver,
-      feed: new PythFeed(feed),
-      log,
-      ...(maxAgeSeconds === undefined ? {} : { maxAgeSeconds }),
-      ...(now === undefined ? {} : { now }),
-    });
+  private dropReference(): void {
+    const { reference: _reference, ...rest } = this.status;
+    this.status = rest;
   }
 }
 
-/** The price aged past the limit between the checks and the transaction; nothing was sent. */
-export class StalePriceError extends Error {}
+/** ISO-8601 for unix seconds, or "" when out of the Date range or not a number (the freshness rule then says no-time). */
+function isoFromUnixSeconds(seconds: number): string {
+  const date = new Date(seconds * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : "";
+}
+
+/** The price stopped counting between the checks and the transaction; nothing was sent. */
+export class StalePriceError extends Error {
+  /** The kind of problem, for logging a repeated pause once. */
+  readonly key: string;
+
+  constructor(reason: string, key: string) {
+    super(reason);
+    this.key = key;
+  }
+}
 
 export function shortError(error: unknown): string {
   const message =

@@ -29,6 +29,7 @@ import {
   type MeetingRecord,
   type PoolSnapshot,
   type PresetId,
+  REFERENCE_MAX_DEVIATION,
   type SignatureRequestDraft,
   type TickRange,
   type ToolCallRecord,
@@ -79,7 +80,7 @@ export interface CouncilOptions {
   model: AgentModel;
   /** Model per agent; defaults to DEFAULT_MODELS. */
   models?: Partial<Record<AgentName, string>>;
-  /** Unix ms. Cooldowns and the Pyth age are measured against it. */
+  /** Unix ms. Cooldowns and the reference price age are measured against it. */
   now?: () => number;
   newId?: () => string;
   /** Scoring horizon in pool hours. Default 24. */
@@ -153,7 +154,7 @@ export class Council {
     this.#newId = options.newId ?? randomUUID;
     this.#horizon = options.horizonHours ?? 24;
     this.#historyHours = options.historyHours ?? 168;
-    this.#referenceLimits = { maxDeviation: 0.02, maxAgeSec: 60, ...options.reference };
+    this.#referenceLimits = { maxDeviation: REFERENCE_MAX_DEVIATION, ...options.reference };
     this.#cacheSize = options.cacheSize ?? 64;
   }
 
@@ -479,7 +480,7 @@ export class Council {
       kitStatement = { ...renderStatement("kit", "code", fb.statement, lookupFact), fallback: override };
     }
 
-    // Last checks before a move could go out alone. The models took time: read the reference again (a Pyth price
+    // Last checks before a move could go out alone. The models took time: read the reference again (a Chainlink price
     // fresh at the start may be stale now, and the gap may have opened), and never send a move that was not simulated.
     const blocksChoice = (g: Gate) => !g.passed && (g.candidate === null || g.candidate === choice);
     // The reference the decision rests on: the re-check when there is one.
@@ -622,7 +623,7 @@ export class Council {
             candidate: null,
             passed: false,
             effect: "signature",
-            reason: `Checked again at the hand-off: the Pyth price expired at ${notAfter}, before the move was sent, so the agents will not send it alone`,
+            reason: `Checked again at the hand-off: the reference price expired at ${notAfter}, before the move was sent, so the agents will not send it alone`,
             facts: [],
           };
           gates.push(expired);
