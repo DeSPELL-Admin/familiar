@@ -1,9 +1,12 @@
 import {
   CHAINS,
   type ChainKey,
+  decodeOwnerSession,
   encodeOwnerSession,
   type Hex,
   newOwnerSession,
+  OWNER_SESSION_CLOCK_SKEW_SECONDS,
+  OWNER_SESSION_MAX_SECONDS,
   type OwnerSession,
   ownerSessionTypedData,
   type SignedOwnerSession,
@@ -55,40 +58,73 @@ const RENEW_MARGIN_S = 10 * 60;
 
 const keyOf = (chain: ChainKey, vault: string) => `${chain}:${vault.toLowerCase()}`;
 
-function readAll(): Record<string, SignedOwnerSession> {
+/** Everything stored, by key; anything that is not an object of entries reads as empty. */
+function readAll(): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(window.localStorage.getItem(KEY) ?? "{}");
-    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, SignedOwnerSession>) : {};
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
   } catch {
-    return {};
+    return {}; // no window (server render), storage blocked, or not JSON
   }
 }
 
-/** The stored session for the vault and owner while it has more than a few minutes left; otherwise null. */
+function writeAll(all: Record<string, unknown>): void {
+  try {
+    window.localStorage.setItem(KEY, JSON.stringify(all));
+  } catch {
+    // storage blocked or full: signing again next time is the only cost
+  }
+}
+
+/** A stored entry the server could accept: the header's own checks (shared) and a start before an end ≤ 24 h later. */
+function wellFormed(x: unknown): SignedOwnerSession | null {
+  if (typeof x !== "object" || x === null || Array.isArray(x)) return null;
+  try {
+    const s = decodeOwnerSession(encodeOwnerSession(x as SignedOwnerSession));
+    return s.expiresAt > s.issuedAt && s.expiresAt - s.issuedAt <= OWNER_SESSION_MAX_SECONDS ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The stored session for this vault on this chain and this owner while it has more than a few minutes left; otherwise
+ * null. An entry that is edited, broken or for anything else is ignored, never sent.
+ */
 export function storedOwnerSession(
   chain: ChainKey,
   vault: Hex,
   owner: Hex,
   nowMs = Date.now(),
 ): SignedOwnerSession | null {
-  const s = readAll()[keyOf(chain, vault)];
-  if (!s || typeof s.signature !== "string" || typeof s.expiresAt !== "number" || typeof s.owner !== "string") {
-    return null;
-  }
-  if (s.owner.toLowerCase() !== owner.toLowerCase()) return null;
-  return s.expiresAt - RENEW_MARGIN_S > nowMs / 1000 ? s : null;
+  const s = wellFormed(readAll()[keyOf(chain, vault)]);
+  if (!s) return null;
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  if (s.chain !== chain || !same(s.vault, vault) || !same(s.owner, owner)) return null;
+  const now = nowMs / 1000;
+  if (s.issuedAt > now + OWNER_SESSION_CLOCK_SKEW_SECONDS) return null;
+  return s.expiresAt - RENEW_MARGIN_S > now ? s : null;
 }
 
-/** Keeps the session for the vault (best effort: a blocked storage only means signing again next time). */
+/** Keeps the session for its vault, dropping entries that ended or are broken (best effort, see writeAll). */
 export function storeOwnerSession(s: SignedOwnerSession, nowMs = Date.now()): void {
   const all = readAll();
-  for (const [k, v] of Object.entries(all)) if (!(v.expiresAt > nowMs / 1000)) delete all[k];
-  all[keyOf(s.chain, s.vault)] = s;
-  try {
-    window.localStorage.setItem(KEY, JSON.stringify(all));
-  } catch {
-    // storage blocked or full
+  for (const [k, v] of Object.entries(all)) {
+    const kept = wellFormed(v);
+    if (!kept || !(kept.expiresAt > nowMs / 1000)) delete all[k];
   }
+  all[keyOf(s.chain, s.vault)] = s;
+  writeAll(all);
+}
+
+/** Forgets the vault's session, e.g. after the server refused it (401/403), so the next request signs a new one. */
+export function clearOwnerSession(chain: ChainKey, vault: Hex): void {
+  const all = readAll();
+  if (!(keyOf(chain, vault) in all)) return;
+  delete all[keyOf(chain, vault)];
+  writeAll(all);
 }
 
 /**
