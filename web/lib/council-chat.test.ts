@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chatBody, isJsonType, readChatAnswer, readChatTurn, sendChat } from "./council-chat.ts";
+import {
+  CHAT_SESSION_HEADER,
+  chatBody,
+  chatSessionHeader,
+  isJsonType,
+  readChatAnswer,
+  readChatTurn,
+  sendChat,
+} from "./council-chat.ts";
+import { OWNER_SESSION_HEADER } from "./owner-session.ts";
 
 const ID = "chat_0b5e5a0e-4a8c-4b7e-9d0c-1f2e3d4c5b6a";
 const turn = (more: Record<string, unknown>) => ({
@@ -144,4 +153,45 @@ test("sendChat stops asking once the screen has gone", async () => {
   );
   assert.equal(out.kind, "off");
   assert.equal(calls, 1);
+});
+
+test("sendChat sends the owner's session on the line, not on the reads by id", async () => {
+  assert.equal(CHAT_SESSION_HEADER, OWNER_SESSION_HEADER);
+  const seen: [string, string | null][] = [];
+  const answers: [number, unknown][] = [
+    [202, turn({ kind: "action", status: "running", reply: null })],
+    [200, turn({ kind: "action", reply: { agent: "kit", text: "Held." } })],
+  ];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    seen.push([url, new Headers(init?.headers).get(CHAT_SESSION_HEADER)]);
+    const [status, body] = answers.shift() ?? [500, null];
+    return new Response(JSON.stringify(body), { status });
+  }) as unknown as typeof fetch;
+  const out = await sendChat(
+    { chain: "hedera-testnet", vault: "0x1", text: "Move now." },
+    { fetchImpl, sleep: async () => {}, session: "eyJvd25lciI6IjB4In0" },
+  );
+  assert.deepEqual(out, { kind: "said", text: "Held.", raise: null });
+  assert.deepEqual(seen, [
+    ["/api/chat", "eyJvd25lciI6IjB4In0"],
+    [`/api/chat/${ID}`, null],
+  ]);
+});
+
+test("readChatAnswer: a refused owner session is said, never off (the screen must not lower by itself)", () => {
+  const missing = readChatAnswer(401, {
+    error: "sign in as the vault's owner: the x-familiar-session header is missing",
+  });
+  assert.equal(missing.kind, "said");
+  assert.match(String((missing as { text: string }).text), /Only this vault’s owner.*header is missing/);
+  const other = readChatAnswer(403, { error: "the session is for the vault 0xabc on unichain-sepolia, not this one" });
+  assert.equal(other.kind, "said");
+  assert.match(String((other as { text: string }).text), /Nothing was sent: the session is for the vault/);
+});
+
+test("chatSessionHeader passes on one base64url value only", () => {
+  assert.equal(chatSessionHeader("eyJvd25lciI6IjB4In0"), "eyJvd25lciI6IjB4In0");
+  for (const bad of [null, "", "a b", "abc=", "abc\r\nx-other: 1", "x".repeat(2049)]) {
+    assert.equal(chatSessionHeader(bad), null, String(bad).slice(0, 20));
+  }
 });

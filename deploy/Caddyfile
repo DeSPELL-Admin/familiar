@@ -1,0 +1,16 @@
+# Familiar on one host: the web app at /, the server's /health next to it. The browser only talks to the web app,
+# whose /api routes call the server over the compose network, so the server itself is never exposed.
+#
+# SITE_ADDRESS is a domain (Caddy gets and renews the HTTPS certificate on its own) or, before DNS points here,
+# unset: plain HTTP on port 80 for any host or IP.
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+
+	handle /health {
+		reverse_proxy server:3402
+	}
+
+	handle {
+		reverse_proxy web:3401
+	}
+}

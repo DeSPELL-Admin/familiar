@@ -244,10 +244,14 @@ Refused: 409 while the vault's last turn runs (`turn` names it), 404 for a vault
 a chain the council is off on, 429 when four turns run at once, 415 for a body not sent as `application/json`. Turns live in memory (the latest 200) and keep no
 owner text; the server log has the turn's id and kind, not the line.
 
-Known limit (as on the signature routes): who is asking is not checked. Anyone who can reach the server can chat for
-any watched vault, so lower its tier or open a meeting (model calls, and a move within the vault's own limits). A
-turn id is only in the answer to its `POST`. A `POST` must say `content-type: application/json` (415 otherwise), so a
-page on another site cannot send one from the owner's browser: that needs a CORS preflight the server never allows.
+Only the vault's owner chats. A line can lower the vault's tier or open a meeting (model calls, and a move within the
+vault's own limits), so `POST /chat` takes the owner's session (below, under the executor) for the body's chain and
+vault: 401 without a readable `X-Familiar-Session`, 403 when it is expired, not signed by the vault's on-chain owner,
+or for another vault or chain. The session is read after the body's own checks and before the council sees anything;
+the owner is read through the executor's `vaultOwner` (the factory's `isVault`, then `owner()`). A turn id is only in
+the answer to its `POST` (and in a 409 to the owner), so `GET /chat/:id` takes the id as its proof. A `POST` must say
+`content-type: application/json` (415 otherwise), so a page on another site cannot send one from the owner's browser:
+that needs a CORS preflight the server never allows.
 
 The line reaches a model only as quoted data. `routeMessage` (no model) picks the kind; a question is one structured
 answer with no tools; a lower uses the tier parsed from the line; in a meeting the agents choose among candidates the

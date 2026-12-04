@@ -28,6 +28,8 @@ export type ChatAnswer =
 
 /** The longest line the server takes. */
 export const MAX_CHAT_TEXT = 500;
+/** The request header with the vault owner's session (`OWNER_SESSION_HEADER` in `owner-session.ts`, DES-826). */
+export const CHAT_SESSION_HEADER = "x-familiar-session";
 export const CHAT_TURN_ID = /^chat_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 type Obj = Record<string, unknown>;
@@ -43,6 +45,11 @@ function readMove(x: unknown): { from: Tier; to: Tier } | null {
 /** True for a JSON media type (`application/json`, with or without parameters), as the server's chat route takes. */
 export function isJsonType(contentType: string | null): boolean {
   return (contentType ?? "").split(";")[0]?.trim().toLowerCase() === "application/json";
+}
+
+/** The owner's session header as the web app passes it on: one base64url value the server can read, or null. */
+export function chatSessionHeader(value: string | null): string | null {
+  return value !== null && value.length <= 2048 && /^[A-Za-z0-9_-]+$/.test(value) ? value : null;
 }
 
 /**
@@ -128,11 +135,22 @@ export function readChatAnswer(status: number, body: unknown): ChatAnswer | { ki
   if (status === 400 || status === 413) {
     return { kind: "said", text: `I couldn’t take that line: ${reasonOf(body, status)}.`, raise: null };
   }
+  // The server's owner check: no readable session (401), or one that does not hold for this vault (403). Nothing ran,
+  // and the screen must not act on the line by itself either.
+  if (status === 401 || status === 403) {
+    return {
+      kind: "said",
+      text: `Only this vault’s owner can talk to the council. Nothing was sent: ${reasonOf(body, status)}.`,
+      raise: null,
+    };
+  }
   // 503 council off, 404 a vault the server does not watch, 409 a chain the council is off on, 502 no server.
   return { kind: "off", reason: reasonOf(body, status) };
 }
 
 export interface SendOptions {
+  /** The vault owner's session header value (`encodeOwnerSession`); the server refuses a line without one (401). */
+  session?: string;
   /** Called once when the server says the turn is still running (a meeting takes minutes). */
   onRunning?: () => void;
   fetchImpl?: typeof fetch;
@@ -167,7 +185,7 @@ export async function sendChat(input: ChatInput, o: SendOptions = {}): Promise<C
   const stopped: ChatAnswer = { kind: "off", reason: "the screen stopped asking" };
   const [status, body] = await call(f, o.signal, "/api/chat", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(o.session ? { [CHAT_SESSION_HEADER]: o.session } : {}) },
     body: JSON.stringify(input),
   });
   if (o.signal?.aborted) return stopped;

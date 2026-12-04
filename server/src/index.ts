@@ -1,3 +1,4 @@
+import type { ChatView } from "./agents/chat-routes.ts";
 import { ChatTurns } from "./agents/chat-turns.ts";
 import { councilModel, liveCouncil, loadCouncilSettings } from "./agents/live.ts";
 import { CollectorService, loadCollectorSettings, replayerReference } from "./collector/index.ts";
@@ -103,8 +104,10 @@ if (scorerSettings.state === "on") {
 // Agent council (DES-819) on the chains the executor sends on: woken vaults meet, Kit acts through the executor and
 // logs to HCS, and the scorer takes each decision.
 const councilSettings = loadCouncilSettings();
-// The owner's chat over HTTP (POST /chat), on when the council is.
+// The owner's chat over HTTP (POST /chat), on when the council is. Only the vault's owner may send a line: the route
+// checks the owner's session against the vault's on-chain owner, read through the executor.
 let chat: ChatTurns | null = null;
+let chatView: ChatView | null = null;
 const chatOff = councilSettings.state === "off" ? councilSettings.reason : "the executor is off";
 if (councilSettings.state === "off") console.log(`[council] off: ${councilSettings.reason}`);
 else if (!executor || executorSettings.state === "off") console.log("[council] off: the executor is off");
@@ -120,7 +123,7 @@ else {
     scorer,
   });
   meet = live.run;
-  chat = new ChatTurns({
+  const turns = new ChatTurns({
     chat: live.chat,
     exclusive: live.exclusive,
     vault: live.vault,
@@ -128,6 +131,12 @@ else {
     watches: (c, v) => collector.watches(c, v),
     snapshot: (c, poolId) => collector.snapshot(c, poolId),
   });
+  chat = turns;
+  chatView = {
+    send: (input) => turns.send(input),
+    turn: (id) => turns.turn(id),
+    vaultOwner: (c, v) => executor.vaultOwner(c, v),
+  };
   console.log(`[council] on (${councilSettings.model}) for ${live.chains.join(", ")}${hcsLog ? "" : ", HCS log off"}`);
 }
 const server = createHttpServer({
@@ -138,7 +147,7 @@ const server = createHttpServer({
   ...(hcs ? { hcs: { status: () => hcs.status(), vault: (chain, vault) => hcs.reader.vault(chain, vault) } } : {}),
   scorer,
   scorerOff: scorerSettings.state === "off" ? scorerSettings.reason : "",
-  chat,
+  chat: chatView,
   chatOff,
 });
 

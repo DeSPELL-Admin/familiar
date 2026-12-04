@@ -34,7 +34,17 @@ import { tmpdir } from "node:os";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { Hex, MeetingRecord, ReferencePrice, TickRange, TierChange } from "@familiar/shared";
+import {
+  encodeOwnerSession,
+  type Hex,
+  type MeetingRecord,
+  newOwnerSession,
+  OWNER_SESSION_HEADER,
+  ownerSessionTypedData,
+  type ReferencePrice,
+  type TickRange,
+  type TierChange,
+} from "@familiar/shared";
 import {
   createPublicClient,
   createWalletClient,
@@ -847,13 +857,27 @@ test("a woken vault meets on the live council: Kit moves through the executor, l
     now: () => clock,
     log: (line) => lines.push(line),
   });
-  const chatServer = createHttpServer({ chat: turns, scorer });
+  const chatServer = createHttpServer({
+    chat: {
+      send: (input) => turns.send(input),
+      turn: (id) => turns.turn(id),
+      vaultOwner: (c, v) => executor.vaultOwner(c, v),
+    },
+    scorer,
+  });
   await new Promise<void>((resolve) => chatServer.listen(0, "127.0.0.1", resolve));
   const chatApi = `http://127.0.0.1:${(chatServer.address() as AddressInfo).port}`;
-  const postChat = async (body: Record<string, unknown>) => {
+  // The owner's session, signed once for the vault as the council screen does (DES-826); the route reads the vault's
+  // owner from this chain's factory and vault.
+  const signedSession = async (by = owner) => {
+    const s = newOwnerSession(by.address, CHAIN, vault);
+    return encodeOwnerSession({ ...s, signature: await by.signTypedData(ownerSessionTypedData(s)) });
+  };
+  const ownerSession = await signedSession();
+  const postChat = async (body: Record<string, unknown>, session: string | null = ownerSession) => {
     const res = await fetch(`${chatApi}/chat`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(session ? { [OWNER_SESSION_HEADER]: session } : {}) },
       body: JSON.stringify({ chain: CHAIN, vault, ...body }),
     });
     return { status: res.status, turn: (await res.json()) as ChatTurn };
@@ -878,6 +902,12 @@ test("a woken vault meets on the live council: Kit moves through the executor, l
     return { via: "202, GET", turn: await turnDone(posted.turn.id) };
   };
   try {
+    // Only the vault's owner chats: no session is 401, a session signed by another account 403 (its signer is not the
+    // vault's on-chain owner), and neither reaches the council.
+    assert.equal((await postChat({ text: "Why did you move?" }, null)).status, 401);
+    const stranger = await signedSession(privateKeyToAccount(generatePrivateKey()));
+    assert.equal((await postChat({ text: "Why did you move?" }, stranger)).status, 403);
+
     // A question: Kit answers from the last meeting.
     const asked = await answered({ text: "Why did you move?" });
     assert.equal(asked.turn.status, "done", asked.turn.error ?? "");
