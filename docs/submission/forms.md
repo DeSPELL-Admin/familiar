@@ -59,10 +59,10 @@ used").
 https://github.com/DeSPELL-Admin/familiar
 
 **Demo video**
-TBD after recording
+TBD after recording. Upload the file on ETHGlobal.com: 2–4 minutes, 720p or higher, voice only (no music).
 
 **Live demo**
-TBD after deploy
+TBD after deploy. A link anyone can open with no login (finalists need a live deployment).
 
 **Tech used**
 Uniswap v4, Hedera (EVM, Consensus Service, Mirror Node), Unichain, Pyth, ERC-8004, Claude (Anthropic API), Foundry,

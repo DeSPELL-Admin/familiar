@@ -333,6 +333,12 @@ before that. The mockups are not in this repository; the screens were rebuilt fr
 | Video narration | A person, in their own voice | — |
 | At run time: the agent council | Claude (Anthropic API): Haiku for Lumen and Nyx, Opus for Kit. Numbers come from deterministic tools | [`server/src/agents/`](server/src/agents/) |
 
+### How it was built
+
+Pull requests up to #14 were squash-merged, so `main` shows one commit per pull request; each pull request's
+step-by-step commits and its review stay on its page ([merged pull requests](https://github.com/DeSPELL-Admin/familiar/pulls?q=is%3Apr+is%3Amerged+sort%3Acreated-asc)).
+Later pull requests are merged with merge commits, so their commits also appear on `main`.
+
 ### Code by path
 
 Every file below was written by an AI coding agent from the issue's brief ([docs/prompts/briefs.md](docs/prompts/briefs.md)),
