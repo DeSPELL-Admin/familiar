@@ -72,12 +72,17 @@ API), Foundry, Solidity, TypeScript, Node.js, viem, Next.js, MetaMask, Docker
 
 *Hedera — Smartest DeFi Agent*
 The agent wallet moves the range of a vault in our Uniswap v4 pool on Hedera Testnet, decided by the agent council
-(example transaction: https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded ; its volume came from a demo flow the team ran, disclosed in the README). The README explains setup, architecture and how the agents decide, with the
-full formula. Bonus points we cover: real-time data (the Hedera pool follows the live Chainlink HBAR/USD feed, and Nyx
-refuses to act alone on a price older than 90 000 s, the feed's 24-hour heartbeat plus an hour); spending limits and
-human approval (Tier ladder, presets, on-chain hook, owner signature for over-limit moves); an HCS audit log of every
-decision and Tier change (topic 0.0.11718992); multiple agents that propose and push back (Lumen, Nyx, Kit); ERC-8004
-identity and reputation for the agent wallet on Hedera.
+(example transactions:
+https://hashscan.io/testnet/transaction/0x212aee1eaa9b1bdbce115c9a3c6dd408d985fe4956c9fedbb9de34186b59f1b8 , scored
++0.68% against holding, and
+https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded ; their
+volume, and most of the fees behind that score, came from demo swaps the team ran, disclosed in the README). The
+README explains setup, architecture and how the agents decide, with the full formula. Bonus points we cover: real-time
+data (the Hedera pool follows the live Chainlink HBAR/USD feed, and Nyx refuses to act alone on a price older than 90
+000 s, the feed's 24-hour heartbeat plus an hour); spending limits and human approval (Tier ladder, presets, on-chain
+hook, owner signature for over-limit moves); an HCS audit log of every decision and Tier change (topic 0.0.11718992);
+multiple agents that propose and push back (Lumen, Nyx, Kit); ERC-8004 identity and reputation for the agent wallet on
+Hedera.
 
 *Uniswap — Build with Uniswap*
 A Uniswap v4 hook enforces each vault's Tier limit inside the pool (`beforeAddLiquidity` / `beforeRemoveLiquidity`),
