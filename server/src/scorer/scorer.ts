@@ -15,7 +15,8 @@
  *   checks that transaction and logs it. A change it did not hear about is found by comparing the vault's tier at every
  *   score.
  *
- * State lives in memory, like the executor's; a restart forgets decisions waiting to be scored.
+ * State lives in memory, like the executor's. After a restart, `restore` puts a vault's ledger back from what is public:
+ * the HCS topic, the scorer's ERC-8004 entries and the vault's moves (restore.ts).
  */
 import {
   type AgentName,
@@ -32,6 +33,7 @@ import {
 import { humanLiquidity, type QuoteToken, tickToPrice, usdPerToken1 } from "../agents/math.ts";
 import type { ScoredResult, TierChangeLog, TrackRecord } from "../agents/ports.ts";
 import type { FeedbackReceipt, ReputationWriter } from "../erc8004/reputation.ts";
+import type { LoggedEntry, VaultLog } from "../hcs/mirror.ts";
 import { poolToReferencePrice, sqrtPriceX96ToPrice } from "../replayer/pool-math.ts";
 import { type LadderResult, ladderStep, PROMOTION_WINDOW, PROMOTION_WINS, percent, signedPercent } from "./ladder.ts";
 import {
@@ -43,6 +45,20 @@ import {
   positionFromValue,
   valueToken1,
 } from "./model.ts";
+import {
+  DECISION_SKEW_MS,
+  entryRef,
+  firstSequence,
+  matchMove,
+  nextSameMove,
+  RESTORE_WINDOW_MS,
+  type RecordedFeedback,
+  type RecordedMove,
+  restoredBasis,
+  type SameMove,
+  type ScoreEvidence,
+  tierChangeKind,
+} from "./restore.ts";
 
 // ------------------------------------------------------------------------------------------------------------- ports
 
@@ -187,6 +203,8 @@ export interface ScorerOptions {
   notify?: Notify;
   /** How long a move decision may wait for its transaction before it counts as not executed (default 45 min). */
   executionWaitMs?: number;
+  /** Where `restore` reads the scorer's past results and the vaults' moves back from (restore.ts). */
+  evidence?: ScoreEvidence | null;
   now?: () => number;
   logLine?: (line: string) => void;
 }
@@ -271,6 +289,32 @@ interface Pending {
   /** Hold that Nyx opposed: the vault as it was when the decision was observed. */
   held: VaultPosition | null;
   attempts: number;
+  /**
+   * Put back by `restore`: the executor that sent its move may have restarted with the scorer, so its move is also
+   * looked for among the vault's moves on chain (`#movedOnChain`). `found` is the move found there, checked again
+   * against the other records each time it is used. `chainLookAt` is the last read, `lateReads` the reads after its
+   * wait was over, and `settled` says those have decided it (a move or none), so a decision still without a move is
+   * not executed.
+   */
+  restored?: boolean;
+  found?: RecordedMove | undefined;
+  chainLookAt?: number;
+  lateReads?: number;
+  settled?: boolean;
+}
+
+/** What `restore` put back for a vault. */
+export interface RestoreSummary {
+  chain: ChainKey;
+  vault: Hex;
+  /** Decisions and holds put back, and how many of them came back scored. */
+  decisions: number;
+  scored: number;
+  /** Moves not due yet, or still within the wait for their transaction: they wait again and are scored when due. */
+  waiting: number;
+  changes: number;
+  /** Entries that could not be put back as a record (an odd shape), left out and logged. */
+  skipped: number;
 }
 
 interface Ladder {
@@ -326,10 +370,13 @@ export class Scorer implements TrackRecord {
   readonly #identity: IdentityLookup;
   readonly #notify: Notify;
   readonly #executionWaitMs: number;
+  readonly #evidence: ScoreEvidence | null;
   readonly #now: () => number;
   readonly #line: (line: string) => void;
   readonly #pending = new Map<string, Pending>();
   readonly #records = new Map<string, DecisionRecord>();
+  /** Each move decision's ranges, by record key: which decisions are for the same move. */
+  readonly #moveRanges = new Map<string, { from: TickRange; to: TickRange }>();
   readonly #ladders = new Map<string, Ladder>();
   /** Per vault: scores whose tier step is not settled yet (its write failed), oldest first. Kept apart from the ladder
    * so a vault whose tier could not even be read keeps them. */
@@ -348,6 +395,7 @@ export class Scorer implements TrackRecord {
     this.#identity = options.identity ?? (async () => null);
     this.#notify = options.notify ?? (async () => {});
     this.#executionWaitMs = options.executionWaitMs ?? 45 * 60_000;
+    this.#evidence = options.evidence ?? null;
     this.#now = options.now ?? Date.now;
     this.#line = options.logLine ?? ((line) => console.log(`[scorer] ${line}`));
   }
@@ -402,6 +450,7 @@ export class Scorer implements TrackRecord {
       tierChange: null,
     };
     this.#records.set(key, record);
+    if (d.action !== "hold" && d.to) this.#moveRanges.set(key, { from: d.from, to: d.to });
     const horizon = this.#horizon[d.chain];
     if (horizon === undefined) {
       record.detail = `${d.chain} is not scored (no scoring time set)`;
@@ -428,6 +477,260 @@ export class Scorer implements TrackRecord {
     }
     this.#line(`observed ${d.chain} ${d.vault} ${d.meetingId}: ${record.status}`);
     return record;
+  }
+
+  /**
+   * After a restart: puts a vault's ledger back from its HCS entries (`log`, the topic read back), the scorer's own
+   * ERC-8004 results and the vault's moves on chain (restore.ts). A decision with results on record comes back scored,
+   * a hold as a hold, and each tier change as logged, with the last one's tier as the tier the scorer knew. A move not
+   * due yet (so not scored before the restart) waits again and is scored when due; a move without a transaction yet
+   * waits for one as long as a live one would. A move already due with no result on record is not scored again: it may
+   * have been scored without one (reputation off, a failed write), and scoring it twice could step the tier twice.
+   * What is not public (a score's breakdown in USD) stays null. Records the scorer already has stay as they are, so
+   * restoring twice changes nothing. Entries older than `RESTORE_WINDOW_MS` are left out. The chain is read before the
+   * vault's turn, so a slow read holds up none of its scoring.
+   */
+  async restore(chain: ChainKey, vault: Hex, log: VaultLog): Promise<RestoreSummary> {
+    const summary: RestoreSummary = { chain, vault, decisions: 0, scored: 0, waiting: 0, changes: 0, skipped: 0 };
+    const horizon = this.#horizon[chain];
+    if (horizon === undefined) return summary;
+    const since = this.#now() - RESTORE_WINDOW_MS;
+    const decisions = log.decisions.filter((e) => Date.parse(e.entry.record.decision.decidedAt) >= since);
+    const holds = log.holds.filter((e) => Date.parse(e.entry.hold.decidedAt) >= since);
+    const unknown = <T extends { entry: { id: string } }>(list: T[]) =>
+      list.filter((e) => !this.#records.has(recordKey(chain, e.entry.id)));
+
+    // Read first, outside the vault's turn.
+    let feedback: RecordedFeedback[] = [];
+    let moves: RecordedMove[] = [];
+    let poolId: Hex | null = null;
+    const times = [
+      ...unknown(decisions).map((e) => e.entry.record.decision.decidedAt),
+      ...unknown(holds).map((e) => e.entry.hold.decidedAt),
+    ].map((t) => Date.parse(t));
+    if (times.length > 0) {
+      if (!this.#evidence) throw new Error("the scorer has no chain evidence to restore from");
+      const from = Math.min(...times) - DECISION_SKEW_MS;
+      [feedback, moves] = await Promise.all([
+        this.#evidence.feedback(chain, from),
+        unknown(decisions).length > 0 ? this.#evidence.moves(chain, vault, from) : Promise.resolve<RecordedMove[]>([]),
+      ]);
+      if (unknown(holds).length > 0) {
+        poolId = decisions[0]?.entry.record.decision.poolId ?? (await this.#chain.pool(chain, vault)).poolId;
+      }
+    }
+
+    return this.#serial(vaultKey(chain, vault), async () => {
+      const now = this.#now();
+      const newDecisions = unknown(decisions);
+      const newHolds = unknown(holds);
+      const results = new Map<string, RecordedFeedback[]>();
+      for (const f of feedback) {
+        if (!sameAddress(f.vault, vault)) continue;
+        const key = `${f.topicId}@${f.sequenceNumber}`;
+        // A result written twice (a retried send) counts once: the first.
+        const list = results.get(key) ?? [];
+        if (!list.some((r) => r.agent === f.agent)) list.push(f);
+        results.set(key, list);
+      }
+      const resultsOf = (e: LoggedEntry) => results.get(`${e.topicId}@${firstSequence(e)}`) ?? [];
+
+      // Which move is whose. A decision that never ran and a later one for the same move share their ranges, and a
+      // move after the later one is the later one's: so each decision looks only up to the next decision for the same
+      // move (`nextSameMove`). Decisions with results on record pick first, as their move certainly happened (an
+      // owner may sign an older request after a newer one), bounded only by later ones with results; then the rest.
+      // Each pass goes newest first, and moves the scorer already holds are taken.
+      const known = this.#vaultRecords(chain, vault);
+      const taken = new Set(known.flatMap((r) => (r.txHash ? [r.txHash] : [])));
+      const others: (SameMove & { scored: boolean })[] = [
+        ...decisions.flatMap((e) => {
+          const d = e.entry.record.decision;
+          if (d.action === "hold" || !d.to) return [];
+          return [{ from: d.from, to: d.to, at: Date.parse(d.decidedAt), scored: resultsOf(e).length > 0 }];
+        }),
+        ...known.flatMap((r) => {
+          const m = this.#moveRanges.get(recordKey(chain, r.meetingId));
+          return m ? [{ ...m, at: Date.parse(r.decidedAt), scored: r.status === "scored" }] : [];
+        }),
+      ];
+      const matched = new Map<string, RecordedMove>();
+      const newestFirst = newDecisions
+        .filter((e) => e.entry.record.decision.action !== "hold")
+        .sort((a, b) => Date.parse(b.entry.record.decision.decidedAt) - Date.parse(a.entry.record.decision.decidedAt));
+      for (const withResults of [true, false]) {
+        const later = withResults ? others.filter((o) => o.scored) : others;
+        for (const e of newestFirst) {
+          if (resultsOf(e).length > 0 !== withResults) continue;
+          const d = e.entry.record.decision;
+          const move = matchMove(moves, d, taken, nextSameMove(d, later));
+          if (!move) continue;
+          taken.add(move.txHash);
+          matched.set(d.meetingId, move);
+        }
+      }
+
+      for (const e of newDecisions) {
+        try {
+          const meeting = e.entry.record;
+          const d = meeting.decision;
+          const record = restoredRecord({
+            meetingId: d.meetingId,
+            chain,
+            vault: d.vault,
+            poolId: d.poolId,
+            snapshotHash: d.snapshotHash,
+            hcsRef: entryRef(e),
+            action: d.action,
+            candidate: d.candidate,
+            decidedAt: d.decidedAt,
+          });
+          const scored = resultsOf(e);
+          let pending: Pending | null = null;
+          if (d.action === "hold") {
+            // A hold logged as a full meeting record (as before hold summaries).
+            this.#restoreHold(record, scored);
+          } else {
+            const move = matched.get(d.meetingId) ?? null;
+            if (move) {
+              record.txHash = move.txHash;
+              record.movedAt = iso(move.at);
+              record.dueAt = iso(move.at + horizon);
+            }
+            const again = (): Pending => ({
+              record,
+              meeting,
+              observedAt: Date.parse(d.decidedAt),
+              move: null,
+              held: null,
+              attempts: 0,
+              restored: true,
+              ...(move ? { found: move } : {}),
+            });
+            if (scored.length > 0) {
+              this.#putScore(record, scored, meeting);
+              summary.scored++;
+            } else if (move && now < move.at + horizon) {
+              // Moved and not due yet, so not scored before the restart: it is scored when due.
+              record.status = "waiting";
+              pending = again();
+            } else if (!move && now - Date.parse(d.decidedAt) <= this.#executionWaitMs) {
+              // No move yet, still within the wait for one (an owner's signature, say): it waits again.
+              record.status = "waiting";
+              pending = again();
+            } else if (move) {
+              record.status = "unscorable";
+              record.detail =
+                "its scoring time came before the restart and no score of it is on record, so it is not scored again (it could count twice)";
+            } else {
+              record.status = "not-executed";
+              record.detail = "no move on chain matches this decision";
+            }
+          }
+          const key = recordKey(chain, d.meetingId);
+          this.#records.set(key, record);
+          if (d.action !== "hold" && d.to) this.#moveRanges.set(key, { from: d.from, to: d.to });
+          if (pending) {
+            this.#pending.set(key, pending);
+            summary.waiting++;
+          }
+          summary.decisions++;
+        } catch (error) {
+          summary.skipped++;
+          this.#line(`restore skipped ${entryRef(e)}: ${errorText(error)}`);
+        }
+      }
+
+      for (const e of newHolds) {
+        try {
+          const h = e.entry.hold;
+          const record = restoredRecord({
+            meetingId: e.entry.id,
+            chain,
+            vault: e.entry.vault,
+            poolId: poolId as Hex,
+            snapshotHash: h.snapshotHash,
+            hcsRef: entryRef(e),
+            action: "hold",
+            candidate: "hold",
+            decidedAt: h.decidedAt,
+          });
+          this.#restoreHold(record, resultsOf(e));
+          this.#records.set(recordKey(chain, e.entry.id), record);
+          summary.decisions++;
+        } catch (error) {
+          summary.skipped++;
+          this.#line(`restore skipped ${entryRef(e)}: ${errorText(error)}`);
+        }
+      }
+
+      const key = vaultKey(chain, vault);
+      const ladder = this.#ladders.get(key) ?? emptyLadder();
+      this.#ladders.set(key, ladder);
+      const loggedRefs = new Set(ladder.changes.map((c) => c.hcsRef).filter((r): r is string => r !== null));
+      const restored: TierChangeRecord[] = log.tierChanges
+        .filter((e) => !loggedRefs.has(entryRef(e)))
+        .map((e) => ({
+          ...e.entry.change,
+          meetings: Array.isArray(e.entry.change.meetings) ? e.entry.change.meetings : [],
+          kind: tierChangeKind(e.entry.change),
+          hcsRef: entryRef(e),
+          hcsError: null,
+        }));
+      if (restored.length > 0) {
+        ladder.changes = [...restored, ...ladder.changes].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+        ladder.lastChangeAt = Math.max(ladder.lastChangeAt, Date.parse(ladder.changes.at(-1)?.at ?? ""));
+        summary.changes = restored.length;
+        for (const change of restored) {
+          // A scorer step names the moves it rests on, the one that made it last.
+          if (change.by !== "scorer") continue;
+          const last = change.meetings.at(-1);
+          const record = last ? this.#records.get(recordKey(chain, last)) : undefined;
+          if (record) record.tierChange = change;
+        }
+      }
+      // The tier the scorer knew is the last one logged, so a change made while it was down (the owner's, or a step
+      // of its own that landed before it was logged) is found by the read below and logged as a change.
+      const seeded = ladder.knownTier === null && ladder.changes.length > 0;
+      if (seeded) ladder.knownTier = ladder.changes.at(-1)?.to ?? null;
+      try {
+        await this.#ladderFor(chain, vault, true);
+      } catch (error) {
+        // Not read after all: the scorer does not know the tier yet, so an owner's transaction is refused until it does.
+        if (seeded && ladder.tierBlock === 0n) ladder.knownTier = null;
+        throw error;
+      }
+      this.#line(
+        `restored ${chain} ${vault}: ${summary.decisions} decisions (${summary.scored} scored, ${summary.waiting} waiting again), ${summary.changes} tier changes${summary.skipped > 0 ? `, ${summary.skipped} entries skipped` : ""}`,
+      );
+      return summary;
+    });
+  }
+
+  /** A restored hold: not scored, with Nyx's objection to it if that was scored before the restart. */
+  #restoreHold(record: DecisionRecord, results: RecordedFeedback[]): void {
+    const nyx = results.filter((r) => r.agent === "nyx");
+    if (nyx.length > 0) this.#putScore(record, nyx, null);
+    record.status = "hold";
+    record.detail = nyx.length > 0 ? "hold: not scored; Nyx's objection is scored" : "hold: not scored";
+  }
+
+  /** A restored decision's results, as the chain keeps them: Kit's value is the vault's result against holding. */
+  #putScore(record: DecisionRecord, results: RecordedFeedback[], meeting: MeetingRecord | null): void {
+    const order: AgentName[] = ["kit", "lumen", "nyx"];
+    const original = meeting ? originalProposal(meeting) : null;
+    record.agents = [...results]
+      .sort((a, b) => order.indexOf(a.agent) - order.indexOf(b.agent))
+      .map((r) => ({
+        agent: r.agent,
+        value: r.value,
+        basis: restoredBasis(r.agent, meeting, original),
+        feedback: r.receipt,
+        feedbackError: null,
+      }));
+    record.status = "scored";
+    record.vsHold = results.find((r) => r.agent === "kit")?.value ?? null;
+    record.scoredAt = iso(Math.max(...results.map((r) => r.at)));
+    record.detail = "restored after a restart from the HCS record and the scorer's ERC-8004 entries";
   }
 
   /** Moves waiting decisions along: finds their transactions and scores those that are due. */
@@ -464,10 +767,13 @@ export class Scorer implements TrackRecord {
     const { record } = p;
     const key = recordKey(record.chain, record.meetingId);
     try {
+      // A move found on chain may turn out to be another decision's (one made after the restart for the same move).
+      if (p.found && !this.#ownMove(p, p.found)) this.#dropFound(p);
       if (record.status === "waiting") {
-        const execution = await this.#executions.move(record.chain, record.vault, record.meetingId);
+        let execution = await this.#executions.move(record.chain, record.vault, record.meetingId);
+        if (execution.status === "pending" && p.restored) execution = (await this.#movedOnChain(p)) ?? execution;
         if (execution.status === "pending") {
-          if (this.#now() - p.observedAt > this.#executionWaitMs) {
+          if (this.#now() - p.observedAt > this.#executionWaitMs && (!p.restored || p.settled)) {
             this.#finish(key, "not-executed", "no confirmed transaction for this move");
           }
           return;
@@ -496,6 +802,70 @@ export class Scorer implements TrackRecord {
       record.detail = `retrying: ${errorText(error)}`;
       this.#line(`${record.meetingId}: ${record.detail}`);
     }
+  }
+
+  /**
+   * A restored decision's move from the chain: the one found for it before while it is still its own, or one read
+   * from the vault's moves, at most once a minute. Once the wait is over, one more read settles it (a move, or none);
+   * a read that fails is logged and tried again a minute later, and after three such reads the decision is settled
+   * without a move.
+   */
+  async #movedOnChain(p: Pending): Promise<MoveExecution | null> {
+    if (p.found) {
+      if (this.#ownMove(p, p.found)) return { status: "confirmed", txHash: p.found.txHash };
+      this.#dropFound(p);
+    }
+    const now = this.#now();
+    const over = now - p.observedAt > this.#executionWaitMs;
+    if (!this.#evidence) {
+      if (over) p.settled = true;
+      return null;
+    }
+    const firstLate = over && p.lateReads === undefined;
+    if (!firstLate && p.chainLookAt !== undefined && now - p.chainLookAt < 60_000) return null;
+    p.chainLookAt = now;
+    if (over) p.lateReads = (p.lateReads ?? 0) + 1;
+    const d = p.meeting.decision;
+    let moves: RecordedMove[];
+    try {
+      moves = await this.#evidence.moves(d.chain, d.vault, Date.parse(d.decidedAt) - DECISION_SKEW_MS);
+    } catch (error) {
+      this.#line(`${p.record.meetingId}: the vault's moves could not be read (${errorText(error)})`);
+      if (over && (p.lateReads ?? 0) >= 3) p.settled = true;
+      return null;
+    }
+    if (over) p.settled = true;
+    const move = moves.find((m) => this.#ownMove(p, m));
+    if (!move) return null;
+    p.found = move;
+    return { status: "confirmed", txHash: move.txHash };
+  }
+
+  /** Lets go of a move found on chain that is another decision's: this decision waits for its own again. */
+  #dropFound(p: Pending): void {
+    const { record } = p;
+    this.#line(`${record.meetingId}: ${p.found?.txHash} is another decision's move; waiting for its own`);
+    p.found = undefined;
+    p.move = null;
+    record.status = "waiting";
+    record.txHash = null;
+    record.movedAt = null;
+    record.dueAt = null;
+  }
+
+  /**
+   * Whether a move on chain is this decision's as the records stand now: its ranges, from its decision on, held by no
+   * other record, and before the next decision for the same move.
+   */
+  #ownMove(p: Pending, move: RecordedMove): boolean {
+    const d = p.meeting.decision;
+    const others = this.#vaultRecords(d.chain, d.vault).filter((r) => r.meetingId !== d.meetingId);
+    const taken = new Set(others.flatMap((r) => (r.txHash ? [r.txHash] : [])));
+    const later = others.flatMap((r) => {
+      const m = this.#moveRanges.get(recordKey(r.chain, r.meetingId));
+      return m ? [{ ...m, at: Date.parse(r.decidedAt) }] : [];
+    });
+    return matchMove([move], d, taken, nextSameMove(d, later)) !== null;
   }
 
   #finish(key: string, status: DecisionStatus, detail: string | null): void {
@@ -1035,6 +1405,28 @@ export class Scorer implements TrackRecord {
 }
 
 // ---------------------------------------------------------------------------------------------------------- pure bits
+
+/** A decision record as `restore` starts it, before its results. */
+function restoredRecord(
+  base: Pick<
+    DecisionRecord,
+    "meetingId" | "chain" | "vault" | "poolId" | "snapshotHash" | "hcsRef" | "action" | "candidate" | "decidedAt"
+  >,
+): DecisionRecord {
+  return {
+    ...base,
+    status: "waiting",
+    detail: null,
+    txHash: null,
+    movedAt: null,
+    dueAt: null,
+    scoredAt: null,
+    vsHold: null,
+    numbers: null,
+    agents: [],
+    tierChange: null,
+  };
+}
 
 function emptyLadder(): Ladder {
   return {

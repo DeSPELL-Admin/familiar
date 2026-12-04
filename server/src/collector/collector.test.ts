@@ -7,7 +7,7 @@ import { poolIdOf, poolLiquiditySlot } from "../replayer/v4.ts";
 import type { ReadClient, VaultView } from "./chain.ts";
 import { ChainCollector, type WatchedPool } from "./collector.ts";
 import { HOUR_MS, MAX_RATIO, MINUTE_MS, PoolHistory } from "./history.ts";
-import { loadCollectorSettings } from "./index.ts";
+import { CollectorService, loadCollectorSettings } from "./index.ts";
 import {
   type ChainLog,
   decodeCollectorLog,
@@ -1438,4 +1438,54 @@ test("wake loop: vaults woken in one pass start in priority order, not check ord
   await loop.tick();
   await queue.idle();
   assert.deepEqual(started, [`${VAULT_B}:out-of-range`, `${VAULT_A}:near-edge`]);
+});
+
+test("settings: the scorer's restore reads each chain's own log feed, and none for a chain the collector does not read", () => {
+  const record = {
+    chainId: 1301,
+    poolManager: PM,
+    modifyLiquidityRouter: "0x0000000000000000000000000000000000000003",
+    swapRouter: "0x0000000000000000000000000000000000000004",
+    baseToken: "0x0000000000000000000000000000000000000001",
+    quoteToken: "0x0000000000000000000000000000000000000002",
+    hook: "0x0000000000000000000000000000000000000000",
+    fee: 3000,
+    tickSpacing: 60,
+    poolId: POOL_ID,
+  };
+  const s = loadCollectorSettings({ UNICHAIN_REPLAY_POOL: JSON.stringify(record) });
+  const unichain = s.chains[0];
+  assert.ok(unichain);
+  const service = new CollectorService({
+    settings: {
+      ...s,
+      chains: [
+        unichain,
+        {
+          ...unichain,
+          chain: "hedera-testnet",
+          rpcUrl: "https://testnet.hashio.io/api",
+          mirrorUrl: "https://mirror.test",
+        },
+      ],
+    },
+    reference: { read: () => null },
+    runMeeting: async () => {},
+    log: () => {},
+  });
+  const filters = [vaultCreatedFilter(FACTORY)];
+  const hedera = service.logSource("hedera-testnet", filters, 3_600_000);
+  assert.ok(hedera instanceof MirrorLogSource);
+  assert.equal(hedera.label, "mirror mirror.test");
+  const rpc = service.logSource("unichain-sepolia", filters, 3_600_000);
+  assert.ok(rpc instanceof RpcLogSource);
+  assert.match(rpc.label, /^eth_getLogs /);
+  assert.equal(
+    new CollectorService({ settings: s, reference: { read: () => null }, runMeeting: async () => {} }).logSource(
+      "hedera-testnet",
+      filters,
+      1,
+    ),
+    null,
+  );
 });

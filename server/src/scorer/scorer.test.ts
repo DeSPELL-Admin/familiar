@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ChainKey, Hex, MeetingRecord, TickRange, Tier } from "@familiar/shared";
+import {
+  type ChainKey,
+  decisionEntry,
+  type Hex,
+  type MeetingRecord,
+  type TickRange,
+  type Tier,
+} from "@familiar/shared";
 import { Council } from "../agents/council.ts";
 import { demoModel } from "../agents/fake.ts";
 import { type QuoteToken, tickToPrice } from "../agents/math.ts";
 import { cooldown, NOW, type Scenario, spike, trendMove, VAULT } from "../agents/scenarios.ts";
+import type { FeedbackReceipt } from "../erc8004/reputation.ts";
 import type { ExecutionRecord, SignatureRequestRecord } from "../executor/executor.ts";
 import { HcsLog } from "../hcs/log.ts";
 import { MemoryTopic } from "../hcs/memory.ts";
@@ -15,7 +23,9 @@ import { executorExecutions } from "./index.ts";
 import { ladderStep } from "./ladder.ts";
 import { MemoryReputation } from "./memory-reputation.ts";
 import { compare, type Position, type PricePath, positionFromValue, runPosition } from "./model.ts";
+import { RESTORED, type ScoreEvidence } from "./restore.ts";
 import {
+  type ExecutionLookup,
   type MoveExecution,
   type MoveFacts,
   type OwnerTransaction,
@@ -30,6 +40,7 @@ import {
   type TierState,
   type TierTx,
   type VaultPosition,
+  type VaultView,
 } from "./scorer.ts";
 
 const TOPIC = "0.0.11718992";
@@ -71,6 +82,8 @@ interface FakeVault {
 class FakeChain implements ScorerChain {
   readonly vaults = new Map<string, FakeVault>();
   readonly moves = new Map<string, MoveFacts>();
+  /** Which vault made each move. */
+  readonly movedBy = new Map<string, string>();
   readonly ownerTxs = new Map<string, TierTx>();
   readonly writes: { fn: string; from: Tier; to: Tier }[] = [];
   /** The pool's USD-like token: token0 when the base is currency1 (the Hedera demo pool's order). */
@@ -115,6 +128,7 @@ class FakeChain implements ScorerChain {
     const before = { ...vaultPosition(from, VALUE, P0, at - 1000, BigInt(this.#n - 1)) };
     const after = vaultPosition(to, VALUE * (1 - costShare), P0, at, BigInt(this.#n));
     this.moves.set(txHash, { txHash, at, from, to, valueBefore: BigInt(VALUE * 1e6), before, after });
+    this.movedBy.set(txHash, vault.toLowerCase());
     this.v(vault).position = after;
     return txHash;
   }
@@ -262,9 +276,39 @@ async function harness(tier: Tier, ceiling: Tier) {
     payer: PAYER,
     fetch: topic.fetch,
   });
-  const reputation = new MemoryReputation();
   const notices: string[] = [];
   const clock = { now: NOW };
+  const reputation = new MemoryReputation(() => clock.now);
+  /** Every scorer's results, the first process's and each restarted one's: what the registry holds. */
+  const reputations = [reputation];
+  /** Every result written, by every process: a score written twice shows here. */
+  const given = () =>
+    reputations.flatMap((r) =>
+      r.given.map((g, i) => ({ ...g, receipt: r.receipts[i] as FeedbackReceipt, at: r.givenAt[i] as number })),
+    );
+  /** What the chain keeps: the scorer's ERC-8004 results (with their HCS message) and the vault's moves. */
+  const evidence: ScoreEvidence = {
+    async feedback(_chain, since) {
+      return given()
+        .map((g) => ({
+          chain: g.chain,
+          agent: g.agent,
+          vault: g.vault,
+          value: Number(g.value) / 10 ** g.decimals,
+          topicId: g.record.topicId,
+          sequenceNumber: g.record.sequenceNumber,
+          receipt: g.receipt,
+          at: g.at,
+        }))
+        .filter((f) => f.at >= since);
+    },
+    async moves(_chain, vault, since) {
+      return [...chain.moves.values()]
+        .filter((m) => chain.movedBy.get(m.txHash) === vault.toLowerCase() && m.at >= since)
+        .sort((a, b) => a.at - b.at)
+        .map((m) => ({ txHash: m.txHash, at: m.at, from: m.from, to: m.to }));
+    },
+  };
   const scorer = new Scorer({
     chain,
     history,
@@ -279,6 +323,36 @@ async function harness(tier: Tier, ceiling: Tier) {
     now: () => clock.now,
     logLine: () => {},
   });
+  /**
+   * A new scorer as after a restart: nothing in memory (its ERC-8004 writer included), and the executor that restarted
+   * with it knows no earlier move. `noResults`: the chain holds none of the scorer's results (reputation was off).
+   * `moves`: reads the vault's moves instead of the chain (a feed that fails, say).
+   */
+  const restart = (
+    lookup: ExecutionLookup = { move: async () => ({ status: "pending" }) },
+    over: { noResults?: boolean; moves?: ScoreEvidence["moves"] } = {},
+  ) => {
+    const fresh = new MemoryReputation(() => clock.now);
+    reputations.push(fresh);
+    return new Scorer({
+      chain,
+      history,
+      executions: lookup,
+      horizonMs: { "unichain-sepolia": HORIZON },
+      log,
+      reputation: fresh,
+      identity: async () => "7",
+      notify: async (_c, _v, text) => {
+        notices.push(text);
+      },
+      now: () => clock.now,
+      logLine: () => {},
+      evidence: {
+        feedback: over.noResults ? async () => [] : evidence.feedback,
+        moves: over.moves ?? evidence.moves,
+      },
+    });
+  };
   let n = 0;
   /** One executed move of the trend scenario (changed by `edit`, if given), scored on `prices`. */
   const scoredMove = async (prices: number[], over: { costShare?: number; edit?: (m: MeetingRecord) => void } = {}) => {
@@ -308,6 +382,8 @@ async function harness(tier: Tier, ceiling: Tier) {
     clock,
     scorer,
     scoredMove,
+    restart,
+    given,
     vault: d.vault,
   };
 }
@@ -871,4 +947,472 @@ test("the executor's records say what became of a move: the agent's own, or the 
     "failed",
   );
   assert.equal((await lookup([])).status, "pending");
+});
+
+// ------------------------------------------------------------------------------------------------------------ restart
+
+/** A vault view as a restart must keep it: everything but the words and USD breakdown that are not on record. */
+function ledger(view: VaultView) {
+  const six = (x: number | null) => (x === null ? null : Math.round(x * 1e6) / 1e6);
+  return {
+    tier: view.tier,
+    ceiling: view.ceiling,
+    progress: view.progress,
+    decisions: view.decisions.map((d) => ({
+      meetingId: d.meetingId,
+      hcsRef: d.hcsRef,
+      action: d.action,
+      decidedAt: d.decidedAt,
+      status: d.status,
+      txHash: d.txHash,
+      movedAt: d.movedAt,
+      scoredAt: d.status === "scored" || d.agents.length > 0 ? d.scoredAt : null,
+      vsHold: six(d.vsHold),
+      agents: d.agents.map((a) => ({ agent: a.agent, value: six(a.value), entry: a.feedback?.txHash ?? null })),
+      tierChange: d.tierChange && { from: d.tierChange.from, to: d.tierChange.to, hcsRef: d.tierChange.hcsRef },
+    })),
+    changes: view.changes.map(({ hcsError: _, ...c }) => c),
+  };
+}
+
+/** One of the trend scenario's moves with its own decision time and snapshot, as separate meetings have. */
+const ownMeeting = (h: { clock: { now: number } }) => (m: MeetingRecord) => {
+  m.decision.decidedAt = new Date(h.clock.now).toISOString();
+  m.decision.snapshotHash = hash(0x5000 + h.clock.now);
+  m.snapshotHash = m.decision.snapshotHash;
+};
+
+test("after a restart the ledger comes back from the topic and the chain: scores, holds, tier changes, the count", async () => {
+  const h = await harness(1, 2);
+  const edit = ownMeeting(h);
+  // Five scored moves raise the tier to 2; a loss over 1% drops it back; one more win starts the count again.
+  for (const prices of [UP, UP, FLAT, UP, UP, DOWN, UP]) await h.scoredMove(prices, { edit });
+  assert.deepEqual(
+    h.scorer.vault("unichain-sepolia", h.vault).changes.map((c) => [c.from, c.to]),
+    [
+      [2, 1],
+      [1, 2],
+    ],
+  );
+  // A hold Nyx opposed (its objection scored), a plain hold, and a move that never executed.
+  const opposed = await meeting(cooldown);
+  h.chain.v(h.vault).position = vaultPosition(opposed.decision.from, VALUE, P0, h.clock.now);
+  h.history.paths.set(h.clock.now, DOWN);
+  await h.scorer.observe(opposed, (await h.log.logDecision(opposed)).ref);
+  h.clock.now += HORIZON;
+  await h.scorer.tick();
+  // A plain hold as the log wrote holds before hold summaries: the full meeting record.
+  const plain = await meeting(spike);
+  plain.id = "plain-hold";
+  plain.decision.meetingId = "plain-hold";
+  edit(plain);
+  await h.scorer.observe(plain, (await h.log.write(decisionEntry(plain))).ref);
+  const never = copy(h.base, "never");
+  edit(never);
+  await h.scorer.observe(never, (await h.log.logDecision(never)).ref);
+  h.clock.now += 46 * 60_000;
+  await h.scorer.tick();
+  h.clock.now += HORIZON;
+
+  const before = h.scorer.vault("unichain-sepolia", h.vault);
+  assert.deepEqual(
+    before.decisions.map((d) => d.status).sort(),
+    ["hold", "hold", "not-executed", ...Array(7).fill("scored")].sort(),
+  );
+  assert.equal(before.progress.scored, 1);
+
+  await h.reader.poll();
+  const sent = new Map<string, MoveExecution>();
+  const after = h.restart({ move: async (_c, _v, id) => sent.get(id) ?? { status: "pending" } });
+  assert.equal(after.vault("unichain-sepolia", h.vault).decisions.length, 0, "a new process starts empty");
+  const summary = await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  assert.deepEqual(
+    { decisions: summary.decisions, scored: summary.scored, waiting: summary.waiting, changes: summary.changes },
+    { decisions: 10, scored: 7, waiting: 0, changes: 2 },
+  );
+  const restored = after.vault("unichain-sepolia", h.vault);
+  assert.deepEqual(ledger(restored), ledger(before));
+  // Not on record, so not made up: the USD breakdown, and the words are marked as rebuilt.
+  for (const d of restored.decisions) {
+    assert.equal(d.numbers, null);
+    for (const a of d.agents) assert.ok(a.basis.includes(RESTORED), a.basis);
+  }
+  const track = async (s: Scorer) =>
+    (await s.recent("unichain-sepolia", h.vault, 5)).map((r) => [r.meetingId, Math.round(r.vsHold * 1e6)]);
+  assert.deepEqual(
+    await track(after),
+    await track(h.scorer),
+    "Nyx's track record reads the same (to the 6 decimals on chain)",
+  );
+
+  // Restoring again changes nothing, and nothing was written: no score, no tier step, no HCS entry.
+  const given = h.given().length;
+  const writes = h.chain.writes.length;
+  assert.equal(
+    (await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault))).decisions,
+    0,
+  );
+  await after.tick();
+  assert.deepEqual(ledger(after.vault("unichain-sepolia", h.vault)), ledger(before));
+  assert.equal(h.given().length, given);
+  assert.equal(h.chain.writes.length, writes);
+  await h.reader.poll();
+  assert.equal(h.reader.vault("unichain-sepolia", h.vault).tierChanges.length, 2);
+
+  // The count goes on where it was: the win after the drop and four more make five of five, and the tier rises then,
+  // not before (counted from zero it would rise at the fourth; counted from the first move, at the first).
+  for (let i = 0; i < 4; i++) {
+    assert.equal(h.chain.v(h.vault).tier, 1, `not yet at the new move ${i}`);
+    const m = copy(h.base, `after-${i}`);
+    edit(m);
+    const at = h.clock.now;
+    const txHash = h.chain.move(h.vault, m.decision.from, m.decision.to as TickRange, at);
+    h.history.paths.set(at, UP);
+    sent.set(m.decision.meetingId, { status: "confirmed", txHash });
+    await after.observe(m, (await h.log.logDecision(m)).ref);
+    await after.tick();
+    h.clock.now += HORIZON;
+    await after.tick();
+    h.clock.now += 60_000;
+  }
+  assert.equal(h.chain.v(h.vault).tier, 2);
+  assert.deepEqual(after.vault("unichain-sepolia", h.vault).changes[0]?.meetings, [
+    "move-7",
+    "after-0",
+    "after-1",
+    "after-2",
+    "after-3",
+  ]);
+});
+
+test("a move inside its scoring time when the server restarts is found on chain and scored when due, once", async () => {
+  const h = await harness(1, 3);
+  const edit = ownMeeting(h);
+  await h.scoredMove(UP, { edit });
+  const m = copy(h.base, "in-flight");
+  edit(m);
+  const at = h.clock.now;
+  const txHash = h.chain.move(h.vault, m.decision.from, m.decision.to as TickRange, at);
+  h.history.paths.set(at, UP);
+  h.executions.set("in-flight", { status: "confirmed", txHash });
+  await h.scorer.observe(m, (await h.log.logDecision(m)).ref);
+  await h.scorer.tick();
+  // And one whose move never came: the executor that refused it restarted too.
+  const lost = copy(h.base, "lost");
+  edit(lost);
+  const to = lost.decision.to as TickRange;
+  lost.decision.to = { tickLower: to.tickLower + 60, tickUpper: to.tickUpper + 60 };
+  await h.scorer.observe(lost, (await h.log.logDecision(lost)).ref);
+  h.clock.now = at + HORIZON / 2;
+
+  await h.reader.poll();
+  const after = h.restart();
+  const summary = await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  assert.deepEqual([summary.scored, summary.waiting], [1, 2]);
+  await after.tick();
+  const find = (id: string) => after.vault("unichain-sepolia", h.vault).decisions.find((d) => d.meetingId === id);
+  assert.equal(find("in-flight")?.status, "pending", "its transaction was found among the vault's moves");
+  assert.equal(find("in-flight")?.txHash, txHash);
+  assert.equal(find("in-flight")?.dueAt, new Date(at + HORIZON).toISOString());
+  assert.equal(find("lost")?.status, "waiting");
+
+  h.clock.now = at + HORIZON;
+  await after.tick();
+  assert.equal(find("in-flight")?.status, "scored");
+  assert.ok((find("in-flight")?.vsHold ?? 0) > 0);
+  const evidence = parseHcsRef(find("in-flight")?.hcsRef ?? null)?.sequenceNumber;
+  assert.equal(
+    h.given().filter((g) => g.record.sequenceNumber === evidence).length,
+    3,
+    "Kit, Lumen and Nyx, written once by either process",
+  );
+  h.clock.now = Date.parse(lost.decision.decidedAt) + 46 * 60_000;
+  await after.tick();
+  assert.equal(find("lost")?.status, "not-executed");
+});
+
+test("a move belongs to the latest decision with its ranges: an earlier one that never ran does not take it", async () => {
+  const h = await harness(2, 3);
+  const edit = ownMeeting(h);
+  // X never ran (the owner never signed, say); Y decided the same move 5 minutes later, ran, and lost over 1%.
+  const x = copy(h.base, "x");
+  edit(x);
+  await h.scorer.observe(x, (await h.log.logDecision(x)).ref);
+  h.clock.now += 5 * 60_000;
+  const y = copy(h.base, "y");
+  edit(y);
+  const at = h.clock.now;
+  const txHash = h.chain.move(h.vault, y.decision.from, y.decision.to as TickRange, at);
+  h.history.paths.set(at, DOWN);
+  h.executions.set("y", { status: "confirmed", txHash });
+  await h.scorer.observe(y, (await h.log.logDecision(y)).ref);
+  await h.scorer.tick();
+  h.clock.now += HORIZON;
+  await h.scorer.tick();
+  h.clock.now += 60_000;
+  assert.equal(h.chain.v(h.vault).tier, 1);
+  const before = h.scorer.vault("unichain-sepolia", h.vault);
+  const writes = h.chain.writes.length;
+  const given = h.given().length;
+
+  await h.reader.poll();
+  const after = h.restart();
+  await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  await after.tick();
+  assert.deepEqual(ledger(after.vault("unichain-sepolia", h.vault)), ledger(before));
+  const find = (id: string) => after.vault("unichain-sepolia", h.vault).decisions.find((d) => d.meetingId === id);
+  assert.equal(find("y")?.status, "scored");
+  assert.equal(find("y")?.txHash, txHash);
+  assert.equal(find("x")?.status, "waiting", "still within the wait for its own transaction");
+  assert.equal(find("x")?.txHash, null);
+  h.clock.now = Date.parse(x.decision.decidedAt) + 46 * 60_000;
+  await after.tick();
+  assert.equal(find("x")?.status, "not-executed");
+  assert.equal(h.chain.v(h.vault).tier, 1, "the loss dropped the tier once");
+  assert.equal(h.chain.writes.length, writes);
+  assert.equal(h.given().length, given);
+});
+
+test("a move already due with no score on record is not scored again, so its tier step is not taken twice", async () => {
+  const h = await harness(2, 3);
+  await h.scoredMove(DOWN, { edit: ownMeeting(h) });
+  assert.equal(h.chain.v(h.vault).tier, 1);
+  const writes = h.chain.writes.length;
+  const given = h.given().length;
+
+  // As with reputation off: the score and its step happened, but no result of it is on the chain.
+  await h.reader.poll();
+  const after = h.restart(undefined, { noResults: true });
+  const summary = await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  assert.deepEqual([summary.scored, summary.waiting], [0, 0]);
+  await after.tick();
+  h.clock.now += HORIZON;
+  await after.tick();
+  const d = after.vault("unichain-sepolia", h.vault).decisions.find((r) => r.meetingId === "move-1");
+  assert.equal(d?.status, "unscorable");
+  assert.match(d?.detail ?? "", /not scored again/);
+  assert.ok(d?.txHash);
+  assert.deepEqual([d?.tierChange?.from, d?.tierChange?.to], [2, 1], "the step it made is still shown with it");
+  assert.equal(h.chain.v(h.vault).tier, 1);
+  assert.equal(h.chain.writes.length, writes);
+  assert.equal(h.given().length, given);
+});
+
+test("a decision put back as waiting does not take the move of a decision made after the restart", async () => {
+  const h = await harness(2, 3);
+  const edit = ownMeeting(h);
+  const x = copy(h.base, "x");
+  edit(x);
+  await h.scorer.observe(x, (await h.log.logDecision(x)).ref);
+  h.clock.now += 60_000;
+  await h.reader.poll();
+  const sent = new Map<string, MoveExecution>();
+  const after = h.restart({ move: async (_c, _v, id) => sent.get(id) ?? { status: "pending" } });
+  await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+
+  // After the restart, Y decides the same move and runs it.
+  h.clock.now += 5 * 60_000;
+  const y = copy(h.base, "y");
+  edit(y);
+  const at = h.clock.now;
+  const txHash = h.chain.move(h.vault, y.decision.from, y.decision.to as TickRange, at);
+  h.history.paths.set(at, DOWN);
+  sent.set("y", { status: "confirmed", txHash });
+  const yRef = (await h.log.logDecision(y)).ref;
+  await after.observe(y, yRef);
+  await after.tick();
+  h.clock.now += HORIZON;
+  await after.tick();
+  const find = (id: string) => after.vault("unichain-sepolia", h.vault).decisions.find((d) => d.meetingId === id);
+  assert.equal(find("y")?.status, "scored");
+  assert.equal(find("y")?.txHash, txHash);
+  assert.equal(find("x")?.txHash, null);
+  h.clock.now = Date.parse(x.decision.decidedAt) + 46 * 60_000;
+  await after.tick();
+  assert.equal(find("x")?.status, "not-executed");
+  assert.equal(h.chain.v(h.vault).tier, 1);
+  assert.equal(h.chain.writes.length, 1, "one step, for Y's loss");
+  const seq = parseHcsRef(find("y")?.hcsRef ?? null)?.sequenceNumber;
+  assert.equal(h.given().filter((g) => g.record.sequenceNumber === seq).length, 3);
+});
+
+test("a tier the owner changed while the server was down is found at restore and logged as the owner's", async () => {
+  const h = await harness(1, 2);
+  for (const prices of [UP, UP, UP, UP, UP]) await h.scoredMove(prices, { edit: ownMeeting(h) });
+  assert.equal(h.chain.v(h.vault).tier, 2);
+  await h.reader.poll();
+  h.chain.ownerSetTier(h.vault, 0);
+
+  const after = h.restart();
+  await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  const view = after.vault("unichain-sepolia", h.vault);
+  assert.equal(view.tier, 0);
+  const steps = [
+    ["scorer", 1, 2],
+    ["owner", 2, 0],
+  ];
+  assert.deepEqual(
+    view.changes.map((c) => [c.by, c.from, c.to]),
+    [...steps].reverse(),
+    "newest first",
+  );
+  assert.deepEqual(
+    (await tierEntries(h.reader)).map((c) => [c.by, c.from, c.to]),
+    steps,
+  );
+  assert.equal(view.progress.scored, 0, "the count starts again from the owner's change");
+});
+
+for (const ticked of [false, true]) {
+  test(`a move found at restore that a decision made after the restart turns out to own is let go, and scored once${
+    ticked ? " (already pending)" : ""
+  }`, async () => {
+    const h = await harness(2, 3);
+    const edit = ownMeeting(h);
+    // X never ran and is still within its wait when the server restarts.
+    const x = copy(h.base, "x");
+    edit(x);
+    await h.scorer.observe(x, (await h.log.logDecision(x)).ref);
+    h.clock.now += 30 * 60_000;
+    await h.reader.poll();
+    const topic = h.reader.vault("unichain-sepolia", h.vault);
+    const sent = new Map<string, MoveExecution>();
+    const after = h.restart({ move: async (_c, _v, id) => sent.get(id) ?? { status: "pending" } });
+    // Y decides the same move right after the restart; its move lands while the vault is being restored, and Y is
+    // observed seconds later (its HCS write), so the restore gives Y's move to X.
+    const y = copy(h.base, "y");
+    edit(y);
+    const at = h.clock.now;
+    const txHash = h.chain.move(h.vault, y.decision.from, y.decision.to as TickRange, at);
+    h.history.paths.set(at, DOWN);
+    sent.set("y", { status: "confirmed", txHash });
+    assert.equal((await after.restore("unichain-sepolia", h.vault, topic)).waiting, 1);
+    const find = (id: string) => after.vault("unichain-sepolia", h.vault).decisions.find((d) => d.meetingId === id);
+    assert.equal(find("x")?.txHash, txHash, "taken at restore: Y was not known yet");
+    if (ticked) {
+      await after.tick();
+      assert.equal(find("x")?.status, "pending");
+    }
+    await after.observe(y, (await h.log.logDecision(y)).ref);
+    await after.tick();
+    assert.equal(find("x")?.txHash, null, "let go once Y is known");
+    h.clock.now += HORIZON;
+    await after.tick();
+    assert.equal(find("y")?.status, "scored");
+    assert.equal(find("y")?.txHash, txHash);
+    assert.equal(find("x")?.status, "waiting");
+    assert.deepEqual(h.chain.writes, [{ fn: "setTierByScore", from: 2, to: 1 }], "one step");
+    const seq = parseHcsRef(find("y")?.hcsRef ?? null)?.sequenceNumber;
+    assert.equal(h.given().length, 3);
+    assert.equal(h.given().filter((g) => g.record.sequenceNumber === seq).length, 3);
+  });
+}
+
+test("a tier not read at restore is not known: an old owner transaction is refused until it is", async () => {
+  const h = await harness(2, 3);
+  await h.scoredMove(UP, { edit: ownMeeting(h) });
+  const old = h.chain.ownerSetTier(h.vault, 0);
+  // The first process finds the owner's change at a read (with no hash) and logs it.
+  await h.scorer.raiseTransaction("unichain-sepolia", h.vault, 1);
+  await h.reader.poll();
+  assert.equal(h.reader.vault("unichain-sepolia", h.vault).tierChanges.length, 1);
+  const after = h.restart();
+  h.chain.failRead = new Error("rpc down");
+  await assert.rejects(
+    after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault)),
+    /rpc down/,
+  );
+  await assert.rejects(after.ownerTierChange("unichain-sepolia", h.vault, old), /had not read this vault's tier/);
+  // Read at the retry: the tier is known, and the change it already logged is not logged again.
+  await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  assert.equal(after.vault("unichain-sepolia", h.vault).tier, 0);
+  await h.reader.poll();
+  assert.equal(h.reader.vault("unichain-sepolia", h.vault).tierChanges.length, 1);
+});
+
+test("a decision's own move is kept: a decision for another move does not end its window, and results pick first", async () => {
+  // X moved 90 s after its decision; Z, for another move, was decided 10 s later (within the clock slack).
+  const h = await harness(2, 3);
+  const edit = ownMeeting(h);
+  const x = copy(h.base, "x");
+  edit(x);
+  await h.scorer.observe(x, (await h.log.logDecision(x)).ref);
+  h.clock.now += 90_000;
+  const xTx = h.chain.move(h.vault, x.decision.from, x.decision.to as TickRange, h.clock.now);
+  h.history.paths.set(h.clock.now, UP);
+  h.executions.set("x", { status: "confirmed", txHash: xTx });
+  h.clock.now += 10_000;
+  const z = copy(h.base, "z");
+  edit(z);
+  const to = z.decision.to as TickRange;
+  z.decision.to = { tickLower: to.tickLower + 60, tickUpper: to.tickUpper + 60 };
+  await h.scorer.observe(z, (await h.log.logDecision(z)).ref);
+  await h.scorer.tick();
+  h.clock.now += HORIZON;
+  await h.scorer.tick();
+  h.clock.now += 60_000;
+  const before = h.scorer.vault("unichain-sepolia", h.vault);
+  assert.equal(before.decisions.find((d) => d.meetingId === "x")?.status, "scored");
+  await h.reader.poll();
+  const after = h.restart();
+  await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  assert.deepEqual(ledger(after.vault("unichain-sepolia", h.vault)), ledger(before));
+
+  // The owner signs an older request after a newer one for the same move: the move is the older decision's.
+  const o = await harness(2, 3);
+  const own = ownMeeting(o);
+  const older = copy(o.base, "older");
+  own(older);
+  await o.scorer.observe(older, (await o.log.logDecision(older)).ref);
+  o.clock.now += 5 * 60_000;
+  const newer = copy(o.base, "newer");
+  own(newer);
+  await o.scorer.observe(newer, (await o.log.logDecision(newer)).ref);
+  o.clock.now += 60_000;
+  const signed = o.chain.move(o.vault, older.decision.from, older.decision.to as TickRange, o.clock.now);
+  o.history.paths.set(o.clock.now, UP);
+  o.executions.set("older", { status: "confirmed", txHash: signed });
+  await o.scorer.tick();
+  o.clock.now += HORIZON;
+  await o.scorer.tick();
+  o.clock.now += 60_000;
+  const was = o.scorer.vault("unichain-sepolia", o.vault);
+  assert.equal(was.decisions.find((d) => d.meetingId === "older")?.status, "scored");
+  await o.reader.poll();
+  const again = o.restart();
+  await again.restore("unichain-sepolia", o.vault, o.reader.vault("unichain-sepolia", o.vault));
+  assert.deepEqual(ledger(again.vault("unichain-sepolia", o.vault)), ledger(was));
+});
+
+test("a restored decision whose vault's moves cannot be read is settled after three reads past its wait", async () => {
+  const h = await harness(2, 3);
+  const edit = ownMeeting(h);
+  const x = copy(h.base, "x");
+  edit(x);
+  await h.scorer.observe(x, (await h.log.logDecision(x)).ref);
+  h.clock.now += 60_000;
+  await h.reader.poll();
+  let down = false;
+  const reads: number[] = [];
+  const after = h.restart(undefined, {
+    moves: async () => {
+      reads.push(h.clock.now);
+      if (down) throw new Error("mirror down");
+      return [];
+    },
+  });
+  await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  down = true;
+  const status = () => after.vault("unichain-sepolia", h.vault).decisions.find((d) => d.meetingId === "x")?.status;
+  const decided = Date.parse(x.decision.decidedAt);
+  await after.tick();
+  h.clock.now = decided + 46 * 60_000;
+  for (let i = 0; i < 3; i++) {
+    await after.tick();
+    await after.tick();
+    assert.equal(status(), i < 2 ? "waiting" : "not-executed", `late read ${i + 1}`);
+    h.clock.now += 61_000;
+  }
+  // The restore's read, one before the wait was over, then three late ones a minute apart: none on the ticks between.
+  assert.equal(reads.length, 5);
 });

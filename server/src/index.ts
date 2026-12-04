@@ -18,9 +18,11 @@ import {
 import { createHttpServer } from "./http.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
 import {
+  ChainScoreEvidence,
   executorExecutions,
   executorIdentity,
   loadScorerSettings,
+  restoreWhenRead,
   Scorer,
   shortReason,
   ViemScorerChain,
@@ -94,6 +96,7 @@ const scorerSettings = loadScorerSettings(
   Object.fromEntries(collectorSettings.chains.map((c) => [c.chain, c.spec.base])),
 );
 let scorer: Scorer | null = null;
+let scorerRestore: { stop(): void } | null = null;
 if (scorerSettings.state === "on") {
   const chain = new ViemScorerChain({ account: scorerSettings.account, chains: scorerSettings.chains });
   scorer = new Scorer({
@@ -108,9 +111,18 @@ if (scorerSettings.state === "on") {
     // The chat route answers what the owner sends; it pushes nothing. The screen shows each tier change from the HCS
     // log, so the notice is only logged.
     notify: async (c, v, text) => console.log(`[scorer:chat] ${c} ${v}: ${text}`),
+    // After a restart: the scorer's own ERC-8004 results and the vaults' moves, read with the collector's log feeds.
+    evidence: new ChainScoreEvidence({
+      sources: (c, filters, lookbackMs) => collector.logSource(c, filters, lookbackMs),
+      scorer: reputation.state === "on" ? reputation.writer.scorer : chain.address,
+      registries: reputation.state === "on" ? reputation.writer.registries() : {},
+    }),
   });
   scorer.start();
   console.log(`[scorer] on as ${chain.address} for ${scorer.chains().join(", ")}`);
+  // Its ledger lives in memory: once the topic is read, each vault's comes back from the topic and the chain.
+  if (hcs) scorerRestore = restoreWhenRead(scorer, hcs.reader);
+  else console.log("[scorer] HCS reading is off, so a restart starts the ledger empty");
   for (const off of scorerSettings.off) console.log(`[scorer:${off.chain}] off: ${off.reason}`);
 } else {
   console.log(`[scorer] off: ${scorerSettings.reason}`);
@@ -188,6 +200,7 @@ async function shutdown(signal: string): Promise<void> {
     replayer.stop(),
     Promise.all([collector.stop(), scorer?.stop(), chat?.close()]).then(() => hcsLog?.close()),
     hcs?.stop(),
+    scorerRestore?.stop(),
     new Promise<void>((resolve) => server.close(() => resolve())),
   ]);
   process.exit(0);

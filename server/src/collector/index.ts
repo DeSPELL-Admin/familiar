@@ -215,6 +215,33 @@ export function replayerReference(replayer: {
 /** Largest eth_getLogs block range: the public Unichain Sepolia RPC refuses more than 1,000. */
 const RPC_LOG_RANGE = 1000;
 
+/** The chain's log feed: the Mirror Node on Hedera, `eth_getLogs` in block ranges on Unichain. */
+function chainLogSource(
+  c: CollectorChainSettings,
+  client: ReturnType<typeof createPublicClient>,
+  filters: LogFilter[],
+  lookbackMs: number,
+  perCall: number,
+): LogSource {
+  return c.mirrorUrl
+    ? new MirrorLogSource({
+        baseUrl: c.mirrorUrl,
+        filters,
+        lookbackMs,
+        maxPages: perCall,
+        label: `mirror ${new URL(c.mirrorUrl).host}`,
+      })
+    : new RpcLogSource({
+        client: logClient(client),
+        filters,
+        // Unichain blocks are 1 s.
+        lookbackBlocks: Math.ceil(lookbackMs / 1000),
+        maxRange: RPC_LOG_RANGE,
+        maxRangesPerCall: perCall,
+        label: `eth_getLogs ${new URL(c.rpcUrl).host}`,
+      });
+}
+
 /** eth_getLogs with raw topic filters (viem's getLogs only takes event ABIs). */
 /** A viem client as the log feed's client (`eth_getLogs` with the topics as given). */
 export function logClient(client: ReturnType<typeof createPublicClient>): LogClient {
@@ -294,6 +321,16 @@ export class CollectorService implements CollectorView {
     this.#wake = wake;
   }
 
+  /**
+   * A log feed of the chain's own kind over `filters`, starting `lookbackMs` back: what the scorer reads its past
+   * results and the vaults' moves back with after a restart. Null for a chain this collector does not read.
+   */
+  logSource(chain: ChainKey, filters: LogFilter[], lookbackMs: number): LogSource | null {
+    const c = this.#settings.chains.find((x) => x.chain === chain);
+    const client = this.#clients.get(chain);
+    return c && client ? chainLogSource(c, client, filters, lookbackMs, 50) : null;
+  }
+
   /** The owner's chat meeting for the vault starts now: the wake loop's meeting gap counts it. */
   meetingStarted(chain: ChainKey, vault: Hex): void {
     this.#wake.meetingStarted({ chain, vault });
@@ -312,23 +349,7 @@ export class CollectorService implements CollectorView {
         ...(c.factory ? [vaultCreatedFilter(c.factory)] : []),
       ];
       const sourceFor = (filters: LogFilter[], lookback: number, perCall: number): LogSource =>
-        c.mirrorUrl
-          ? new MirrorLogSource({
-              baseUrl: c.mirrorUrl,
-              filters,
-              lookbackMs: lookback,
-              maxPages: perCall,
-              label: `mirror ${new URL(c.mirrorUrl).host}`,
-            })
-          : new RpcLogSource({
-              client: logClient(client),
-              filters,
-              // Unichain blocks are 1 s.
-              lookbackBlocks: Math.ceil(lookback / 1000),
-              maxRange: RPC_LOG_RANGE,
-              maxRangesPerCall: perCall,
-              label: `eth_getLogs ${new URL(c.rpcUrl).host}`,
-            });
+        chainLogSource(c, client, filters, lookback, perCall);
       const source = sourceFor(filters, lookbackMs, 50);
       // Older vaults, a few ranges or pages per poll so the scan does not crowd the live feed.
       const discovery =
