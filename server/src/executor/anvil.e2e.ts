@@ -12,13 +12,22 @@
  */
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { Server } from "node:http";
 import { type AddressInfo, createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { CouncilDecision, Hex, ReferencePrice } from "@familiar/shared";
+import {
+  type CouncilDecision,
+  encodeOwnerSession,
+  type Hex,
+  newOwnerSession,
+  OWNER_SESSION_HEADER,
+  ownerSessionTypedData,
+  type ReferencePrice,
+} from "@familiar/shared";
 import {
   createPublicClient,
   createWalletClient,
@@ -88,6 +97,11 @@ const say = (line: string) => {
   console.log(`  ${line}`);
 };
 
+/**
+ * anvil's on-disk past states, in a folder of this run's own that `after` removes. Left to anvil they go under
+ * ~/.foundry/anvil/tmp, where a killed anvil leaves them (about 1 GB a run).
+ */
+const ANVIL_CACHE = mkdtempSync(`${tmpdir()}/familiar-anvil-`);
 let anvil: ChildProcess;
 let client: PublicClient;
 let vault: Hex;
@@ -144,7 +158,13 @@ const OWNER_ABI = parseAbi([
 ]);
 
 before(async () => {
-  anvil = spawn("anvil", ["--port", String(PORT), "--chain-id", String(CHAIN_ID), "--silent"], { stdio: "ignore" });
+  anvil = spawn(
+    "anvil",
+    ["--port", String(PORT), "--chain-id", String(CHAIN_ID), "--silent", "--cache-path", ANVIL_CACHE],
+    {
+      stdio: "ignore",
+    },
+  );
   client = createPublicClient({ chain: anvilChain, transport: http(RPC), pollingInterval: 50 }) as PublicClient;
   let id: number | null = null;
   for (let i = 0; id === null; i++) {
@@ -185,9 +205,15 @@ before(async () => {
   say(`vault ${vault} (factory ${factory}) owner ${owner.address} agent wallet ${agent}`);
 });
 
-after(() => {
+after(async () => {
   http_?.close();
-  anvil?.kill();
+  // Wait for anvil to exit before removing its states, so it writes nothing after.
+  if (anvil && anvil.exitCode === null && anvil.signalCode === null) {
+    const exited = new Promise((resolve) => anvil.once("exit", resolve));
+    anvil.kill();
+    await exited;
+  }
+  rmSync(ANVIL_CACHE, { recursive: true, force: true });
   rmSync(RECORD, { force: true });
   for (const script of SCRIPTS) {
     for (const dir of ["broadcast", "cache"]) {
@@ -1114,8 +1140,30 @@ test("a deadline that passes while the agent wallet signs stops the send: the la
   say("expired while signing: the move's reference ran out during signing, and the signed move was not sent");
 });
 
-test("the agent wallet registers itself as the agent's ERC-8004 identity, once", async () => {
-  const identity = await executor.registerIdentity(CHAIN, owner.address);
+test("the agent wallet registers itself as the agent's ERC-8004 identity, once, when its owner asks", async () => {
+  // The web asks with the owner's session for the vault: signed once, checked against the vault's owner on chain.
+  const signed = async (vaultAddress: Hex, by = owner) => {
+    const session = newOwnerSession(by.address, CHAIN, vaultAddress);
+    const signature = await by.signTypedData(ownerSessionTypedData(session));
+    return encodeOwnerSession({ ...session, signature });
+  };
+  const register = (session?: string) =>
+    fetch(`${api}/agents/${owner.address}/identity`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(session ? { [OWNER_SESSION_HEADER]: session } : {}) },
+      body: JSON.stringify({ chain: CHAIN }),
+    });
+  const before = await agentNonce();
+  const someone = privateKeyToAccount(generatePrivateKey());
+  assert.equal((await register()).status, 401);
+  assert.equal((await register(await signed(vault, someone))).status, 403, "someone else's session for the vault");
+  assert.equal((await register(await signed(owner.address))).status, 403, "an address the factory did not make");
+  assert.equal(await agentNonce(), before, "nothing sent without the owner's session");
+  const res = await register(await signed(vault));
+  assert.equal(res.status, 200);
+  const { identities } = (await res.json()) as { identities: AgentIdentity[] };
+  const identity = identities[0];
+  assert.ok(identity);
   assert.equal(identity.address, agent);
   assert.equal(identity.agentId, "0");
   assert.ok(identity.txHash);
@@ -1141,6 +1189,9 @@ test("the agent wallet registers itself as the agent's ERC-8004 identity, once",
   assert.equal(here.agentId, "0");
   assert.ok(BigInt(here.balance) > 0n);
   say(`GET /agents/${owner.address}: agent ${shown.agent}, ${here.balanceText}, ERC-8004 agent ${here.agentId}`);
+  // A server that did not register it (another process, a restart) finds the id in the registry's log.
+  const fresh = await new Executor({ wallets, chains: link(), log: () => {} }).agentStatus(owner.address);
+  assert.equal(fresh.chains[0] && "agentId" in fresh.chains[0] && fresh.chains[0].agentId, "0");
   // Registration comes with a vault: an address without one gets nothing.
   const stranger = privateKeyToAccount(generatePrivateKey()).address;
   await assert.rejects(executor.registerIdentity(CHAIN, stranger), /has no Familiar vault yet/);
@@ -1236,6 +1287,9 @@ interface Fault {
   /** eth_getLogs refuses a range of more blocks than this (the Hedera relay caps it). */
   logRange: bigint | null;
   logQueries: number;
+  /** eth_call at a past block: answered (an archive node, as both testnets' public RPCs) or refused (a pruned node). */
+  pastReads: "answered" | "refused";
+  pastReadCount: number;
 }
 
 const calm = (): Fault => ({
@@ -1245,6 +1299,8 @@ const calm = (): Fault => ({
   receiptErrors: 0,
   logRange: null,
   logQueries: 0,
+  pastReads: "answered",
+  pastReadCount: 0,
 });
 
 /** The anvil RPC with `fault`'s failures, and without viem's retries (they would hide them). */
@@ -1276,6 +1332,13 @@ function shaky(fault: Fault): Transport {
             : await client.getBlockNumber({ cacheTime: 0 });
           if (to - from + 1n > fault.logRange) {
             throw new InvalidInputRpcError(answer(-32000, `exceeded max block range of ${fault.logRange}`));
+          }
+        }
+        if (args.method === "eth_call") {
+          const [, block] = args.params as [unknown, string | undefined];
+          if (block?.startsWith("0x")) {
+            fault.pastReadCount++;
+            if (fault.pastReads === "refused") throw new InternalRpcError(answer(-32603, "missing trie node"));
           }
         }
         if (args.method === "eth_sendRawTransaction" && fault.send !== "none") {
@@ -1449,18 +1512,34 @@ test("a registration whose receipt was not seen is waited on, not sent again; it
   assert.equal(held, 1n);
   say(`registration with its receipt unseen: the second call waited on ${identity.txHash}; one identity`);
 
-  // An RPC that caps a log query at 1,000 blocks (as the Hedera relay does), the registration 2,500 blocks back, and a
-  // new executor with nothing cached: the whole history is refused, and the newest windows are searched.
+  // The registration 2,500 blocks back, an RPC that caps a log query at 1,000 blocks (as the Hedera relay and
+  // Unichain's public RPC do) and a new server with nothing cached showing the vault page: the id is found. The block
+  // where the wallet's identity count turned positive is found by reading past blocks and only its window searched;
+  // anvil does not always keep a past block's state, and then the newest windows are searched (the executor unit test
+  // pins the past-read path on an RPC that keeps them, as both testnets' public RPCs do).
   await rpc("anvil_mine", ["0x9c4"]);
-  const capped = calm();
-  capped.logRange = 1_000n;
-  const later = shakyExecutor(capped, { registry: fresh, receiptTimeoutMs: 5_000 });
-  const found = await later.registerIdentity(CHAIN, owner.address);
+  const capped = { ...calm(), logRange: 1_000n };
+  const status = await shakyExecutor(capped, { registry: fresh, receiptTimeoutMs: 5_000 }).agentStatus(owner.address);
+  const here = status.chains[0];
+  assert.ok(here && "agentId" in here);
+  assert.equal(here.registered, true);
+  assert.equal(here.agentId, "0");
+  assert.ok(capped.pastReadCount > 0, "past blocks read first");
+  const path = capped.logQueries === 2 ? "one window" : `${capped.logQueries - 1} windows (past state missing)`;
+  assert.ok(capped.logQueries === 2 || capped.logQueries === 4, `${capped.logQueries} log queries`);
+  say(`log range capped: agent id ${here.agentId} found with ${capped.pastReadCount} past reads and ${path}`);
+
+  // A pruned node that cannot read past blocks: the newest windows are searched one by one.
+  const pruned = { ...calm(), logRange: 1_000n, pastReads: "refused" as const };
+  const found = await shakyExecutor(pruned, { registry: fresh, receiptTimeoutMs: 5_000 }).registerIdentity(
+    CHAIN,
+    owner.address,
+  );
   assert.equal(found.agentId, "0");
   assert.equal(found.txHash, null);
-  assert.equal(capped.logQueries, 4, "the whole history (refused), then three 1,000-block windows back");
+  assert.equal(pruned.logQueries, 4, "the whole history (refused), then three 1,000-block windows back");
   assert.equal(await agentNonce(), nonce + 1);
-  say(`log range capped at 1,000 blocks: agent id ${found.agentId} found in the third window back`);
+  say(`log range capped, past blocks unread: agent id ${found.agentId} found in the third window back`);
 });
 
 test("the owner's setup brings a vault to its agent wallet once: tier, agent and gas, then sends nothing", async () => {
