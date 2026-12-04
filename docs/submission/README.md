@@ -27,10 +27,9 @@ Every `TBD` left in these files:
 
 ## Human steps before 2026-12-07 02:00 KST
 
-1. **Live deployment.** Web app and server on the VM behind Caddy (README "Deploy to the VM"), reachable over
-   HTTPS by anyone with the link. Point the DNS name at the VM and set `SITE_ADDRESS` there. Open
-   the live app link in a private window: the demo vaults load with no login. Put the link in the README top table
-   and the form.
+1. **Check the live deployment** (https://familiar.despell.io, already in the README top table and the form). Open it
+   in a private window with no wallet: the start screen lists both live vaults, and each opens read only at
+   `/vault/<chain>/<address>`. Keep it up through judging.
 2. **Take the four screenshots** from the live app for the README "Screens" row, and check the README and
    FEEDBACK.md on GitHub after the last pull request merges.
 3. **Record the video** from [video-script.md](video-script.md): English, the person's own voice, no music, 720p or
@@ -45,7 +44,7 @@ Every `TBD` left in these files:
 
 ### Last check before pressing submit
 
-- [ ] Live app link opens in a private window, no login, both chains' demo vaults load
+- [ ] Live app link opens in a private window with no wallet; both chains' live vaults open read only
 - [ ] Video on ETHGlobal.com: 2–4 min, 720p or higher, voice only, no music, 30× caption shown
 - [ ] Repository public; README, FEEDBACK.md, `docs/` and pull requests open without signing in
 - [ ] No `TBD` left in README.md, FEEDBACK.md or [forms.md](forms.md) (`grep -rn TBD README.md FEEDBACK.md docs/submission/forms.md`)
