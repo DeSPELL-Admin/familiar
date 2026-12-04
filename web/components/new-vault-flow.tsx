@@ -1,12 +1,13 @@
 "use client";
 
-import { CHAINS } from "@familiar/shared";
+import { CHAINS, type ChainKey } from "@familiar/shared";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { createChainVaultClient } from "../lib/chain-vault-client.ts";
 import { type Amounts, depositValue, splitValue } from "../lib/deposit.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { isRealPool, type LiveSetup, NO_LIVE_SETUP, readLiveSetup, withLivePrice } from "../lib/live-pools.ts";
+import { DEPLOYMENTS } from "../lib/onchain.ts";
 import { DEFAULT_PRESET_ID, POOLS, type PoolOption, type PresetId, presetById } from "../lib/pools.ts";
 import { sampleHistorySource } from "../lib/price-history.ts";
 import {
@@ -24,6 +25,8 @@ import {
 } from "../lib/range.ts";
 import { parseRangeIntent } from "../lib/range-intent.ts";
 import { runSigning, stepsDone } from "../lib/sign-run.ts";
+import { readTokenBalances } from "../lib/token-balances.ts";
+import { useFollowBottom } from "../lib/use-follow-bottom.ts";
 import {
   type CreatedVault,
   createSimulatedVaultClient,
@@ -35,7 +38,7 @@ import {
   VaultExistsError,
 } from "../lib/vault-client.ts";
 import { browserAgentDirectory, type StoredVault, saveVault } from "../lib/vault-store.ts";
-import { useWallet } from "../lib/wallet.tsx";
+import { type SwitchResult, useWallet } from "../lib/wallet.tsx";
 import {
   DepositCard,
   LadderCard,
@@ -65,8 +68,16 @@ const SAMPLE_BALANCES: Record<PoolOption["id"], Amounts> = {
 const START_VALUE_USD = 1000;
 const SLIPPAGE = 0.005;
 
+/** Which tool worked a number out, shown as a small chip after it (a space keeps it off the number). */
 function Tool({ name }: { name: string }) {
-  return <code className="tool">{name}</code>;
+  return (
+    <>
+      {" "}
+      <code className="tool" title={`Worked out by the ${name} tool`}>
+        {name}
+      </code>
+    </>
+  );
 }
 
 const STEP_WORDS: Record<SignStep["kind"], (pool: PoolOption, s: SignStep) => string> = {
@@ -108,6 +119,14 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const [created, setCreated] = useState<CreatedVault | null>(null);
   const [text, setText] = useState("");
   const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
+  /** The wallet's balances of the pool's two tokens, for a real vault (a simulated one shows sample balances). */
+  const [held, setHeld] = useState<
+    { state: "idle" | "loading" | "failed" | "no-wallet" } | { state: "ready"; amounts: Amounts }
+  >({ state: "idle" });
+  /** MetaMask is on another network for signing: add: it doesn't know the chain · switch: it stayed on another one. */
+  const [network, setNetwork] = useState<{ chain: ChainKey; need: "add" | "switch" } | null>(null);
+  /** Kit's last line about the network, so pressing again doesn't repeat it. */
+  const networkLine = useRef<string | null>(null);
   /** Receipts by step index for the draft being signed; kept across tries so a signed step is never asked again. */
   const signing = useRef<{ draft: VaultDraft; steps: SignStep[]; results: (StepResult | undefined)[] } | null>(null);
   /** Held from the first click until the run ends, so a double click can't open two confirmations. */
@@ -141,6 +160,48 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   );
   const client: VaultClient = real ? chainClient : simulatedClient;
   const pools = useMemo(() => POOLS.map((p) => withLivePrice(p, live)), [live]);
+
+  // The thread follows new lines (and the typing dots) while the reader is at the bottom.
+  const { follow } = useFollowBottom(items.length * 2 + (typing ? 1 : 0));
+
+  // A real vault's deposit card shows what the connected wallet holds of both tokens on the pool's chain.
+  // Read again when the owner comes back to the tab (they may have got tokens elsewhere).
+  const account = wallet.status === "connected" ? wallet.account : null;
+  const walletLoading = wallet.status === "loading";
+  const atDeposit = step >= STEP.deposit;
+  useEffect(() => {
+    if (!real || !poolId || !atDeposit || walletLoading) return;
+    if (!account) {
+      setHeld({ state: "no-wallet" });
+      return;
+    }
+    let on = true;
+    // Only the latest read lands: a slow first read can't overwrite a newer one from a focus.
+    let seq = 0;
+    let shown = false;
+    const read = () => {
+      const mine = ++seq;
+      if (!shown) setHeld({ state: "loading" });
+      readTokenBalances(DEPLOYMENTS[poolId], account)
+        .then((amounts) => {
+          if (!on || mine !== seq) return;
+          shown = true;
+          setHeld({ state: "ready", amounts });
+        })
+        .catch((e: unknown) => {
+          console.error(e);
+          // A failed re-read keeps the balances already shown.
+          if (on && mine === seq && !shown) setHeld({ state: "failed" });
+        });
+    };
+    read();
+    const onFocus = () => read();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      on = false;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [real, poolId, account, atDeposit, walletLoading]);
 
   /** The live setup request; a pool picked before it answers waits for it, so the choice of client isn't a race. */
   const liveSetup = useRef<Promise<LiveSetup> | null>(null);
@@ -308,6 +369,92 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     ]);
   };
 
+  /** Kit says a network line once; pressing the button again after the same refusal doesn't repeat it. */
+  const needNetwork = async (chain: ChainKey, need: "add" | "switch", line: string) => {
+    setNetwork({ chain, need });
+    if (networkLine.current === line) return;
+    networkLine.current = line;
+    await run([{ kind: "agent", agent: "kit", text: line }]);
+  };
+
+  /**
+   * Asks MetaMask to switch to the pool's chain. True once it is there; otherwise the sign card's button becomes "Add
+   * <chain> to MetaMask" (MetaMask doesn't have it, 4902) or "Switch to <chain>" (it stayed on another network).
+   */
+  const reachChain = async (key: ChainKey): Promise<boolean> => {
+    const name = CHAINS[key].name;
+    let result: SwitchResult | "failed";
+    setBusy("Switch network…");
+    try {
+      result = await wallet.switchChain(key);
+    } catch (e) {
+      console.error(e);
+      result = "failed";
+    } finally {
+      setBusy(null);
+    }
+    if (result === "switched") {
+      const now = await wallet.readSession().catch(() => null);
+      if (now?.chainId === CHAINS[key].chainId) {
+        setNetwork(null);
+        networkLine.current = null;
+        return true;
+      }
+    }
+    if (result === "failed") {
+      await needNetwork(
+        key,
+        "switch",
+        `MetaMask didn’t switch to ${name}. Open MetaMask (a request may be waiting there), then press “Switch to ${name}”.`,
+      );
+      return false;
+    }
+    if (result === "missing") {
+      await needNetwork(
+        key,
+        "add",
+        `MetaMask doesn’t have ${name} yet. Press “Add ${name} to MetaMask” below and I’ll carry on from there.`,
+      );
+    } else {
+      await needNetwork(
+        key,
+        "switch",
+        `MetaMask stayed on another network. Press “Switch to ${name}” below when you’re ready.`,
+      );
+    }
+    return false;
+  };
+
+  /** The sign card's network button: add the chain to MetaMask when it lacks it, then sign (which switches to it). */
+  const fixNetwork = async () => {
+    if (!pool || !network || signLock.current) return;
+    if (network.need === "add") {
+      const name = CHAINS[network.chain].name;
+      // Held until sign() takes over (or Kit has answered), so a second press can't start another request.
+      signLock.current = true;
+      let added: boolean;
+      try {
+        setBusy(`Add ${name}…`);
+        try {
+          added = await wallet.addChain(network.chain);
+        } catch (e) {
+          console.error(e);
+          added = false;
+        }
+        setBusy(null);
+        if (!added) {
+          await needNetwork(network.chain, "add", `MetaMask didn’t add ${name}. Press the button to try again.`);
+          return;
+        }
+        setNetwork({ chain: network.chain, need: "switch" });
+      } finally {
+        signLock.current = false;
+        setBusy(null);
+      }
+    }
+    await sign();
+  };
+
   const sign = async () => {
     if (!pool || !range || step !== STEP.sign || signLock.current) return;
     signLock.current = true;
@@ -335,16 +482,14 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         setBusy(null);
         if (!owner) return say("I need your wallet to open the vault. Press sign again when you’re ready.");
       }
-      const stayed = () => say(`MetaMask stayed on another network. Switch to ${chain.name} and press sign again.`);
       let session = await wallet.readSession().catch(() => null);
       if (session?.chainId !== chain.chainId) {
-        setBusy("Switch network…");
-        const ok = await wallet.switchChain(pool.chain).catch(() => false);
-        setBusy(null);
-        if (!ok) return stayed();
-        // Read MetaMask again: the switch may not have landed, or the owner picked another account in it.
+        if (!(await reachChain(pool.chain))) return;
+        // Read MetaMask again: the owner may have picked another account in it.
         session = await wallet.readSession().catch(() => null);
-        if (session?.chainId !== chain.chainId) return stayed();
+      } else {
+        setNetwork(null);
+        networkLine.current = null;
       }
       // The account MetaMask has now, not the one this closure saw before the click.
       owner = session?.account ?? owner;
@@ -593,7 +738,19 @@ export function NewVaultFlow({ speed }: { speed: number }) {
             pool={pool}
             range={range}
             amounts={amounts}
-            balances={real ? null : SAMPLE_BALANCES[pool.id]}
+            balances={real ? (held.state === "ready" ? held.amounts : null) : SAMPLE_BALANCES[pool.id]}
+            balanceNote={
+              !real
+                ? null
+                : held.state === "loading"
+                  ? "Reading your balances…"
+                  : held.state === "failed"
+                    ? "Couldn’t read your balances"
+                    : held.state === "no-wallet"
+                      ? "Connect MetaMask to see your balances"
+                      : null
+            }
+            mintable={real}
             sampleBalances={!real}
             locked={step !== STEP.deposit}
             onChange={(a) => step === STEP.deposit && setAmounts(a)}
@@ -635,6 +792,17 @@ export function NewVaultFlow({ speed }: { speed: number }) {
             done={signDone}
             busy={busy}
             simulated={client.simulated}
+            network={
+              network && network.chain === pool.chain && wallet.chainId !== CHAINS[pool.chain].chainId
+                ? {
+                    label:
+                      network.need === "add"
+                        ? `Add ${CHAINS[pool.chain].name} to MetaMask`
+                        : `Switch to ${CHAINS[pool.chain].name}`,
+                    onPress: () => void fixNetwork(),
+                  }
+                : null
+            }
             onSign={() => void sign()}
           />
         ) : null;
@@ -667,7 +835,8 @@ export function NewVaultFlow({ speed }: { speed: number }) {
           </span>
         </header>
         <Thread items={items} typing={typing} renderCard={renderCard} />
-        <div className="composer">
+        {/* The owner's own line from here always brings the thread to the bottom. */}
+        <div className="composer" onClickCapture={follow} onSubmitCapture={follow}>
           {quick.length > 0 && (
             <div className="qr">
               {quick.map((q) => (

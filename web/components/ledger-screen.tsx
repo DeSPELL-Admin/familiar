@@ -7,6 +7,7 @@ import {
   currentTier,
   filterRows,
   type LedgerFilter,
+  ledgerCounts,
   ledgerRows,
   type TierEvent,
   tierEvents,
@@ -14,7 +15,7 @@ import {
   vaultValue,
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
-import { type AgentCard, agentCards, beatHolding, pct, resultCell } from "../lib/scorecard.ts";
+import { type AgentCard, agentCards, beatHolding, pct, resultCell, toneOf } from "../lib/scorecard.ts";
 import { useLocalTierChanges } from "../lib/tier-port.ts";
 import { useScorer } from "../lib/use-scorer.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
@@ -32,6 +33,8 @@ export function LedgerScreen({ id }: { id: string }) {
   if (state.status !== "ready") return <VaultGate id={id} state={state} />;
   return <Ledger key={state.ref.id} vref={state.ref} />;
 }
+
+const TILE_TONE = { mint: "up", coral: "down", dim: "" } as const;
 
 const FILTERS: [LedgerFilter, string][] = [
   ["all", "All"],
@@ -61,8 +64,7 @@ function Ledger({ vref }: { vref: VaultRef }) {
   const events = tierEvents(log, local);
   const all = ledgerRows(vref.chain, log, local, rangeText);
   const rows = filterRows(all, filter);
-  const alone = all.filter((r) => r.kind === "alone").length;
-  const signed = all.filter((r) => r.kind === "signed").length;
+  const counts = ledgerCounts(all);
   const topicUrl = logState.state === "ready" ? logState.topicUrl : null;
   const topicId = logState.state === "ready" ? logState.topicId : null;
   const scorer = useScorer(vref.chain, vref.vault);
@@ -80,13 +82,16 @@ function Ledger({ vref }: { vref: VaultRef }) {
           <div className="tiles">
             <div className="card tile">
               <div className="l">Council decisions</div>
-              <div className="n num">{decisions.length + (log?.holds.length ?? 0)}</div>
+              <div className="n num">
+                {counts.meetings}
+                {counts.held > 0 && <span className="sm"> · {counts.held} held</span>}
+              </div>
             </div>
             <div className="card tile">
-              <div className="l">Alone · via signature</div>
+              <div className="l">Moves alone · via signature</div>
               <div className="n num">
-                {alone}
-                <span className="sm"> · {signed}</span>
+                {counts.alone}
+                <span className="sm"> · {counts.signed}</span>
               </div>
             </div>
             <div className="card tile" data-tile="beat-holding">
@@ -97,7 +102,7 @@ function Ledger({ vref }: { vref: VaultRef }) {
                     {beat.beat}
                     <span className="sm"> / {beat.scored}</span>
                   </div>
-                  <div className={`s num ${(beat.total ?? 0) > 0 ? "up" : (beat.total ?? 0) < 0 ? "down" : ""}`}>
+                  <div className={`s num ${TILE_TONE[toneOf(beat.total ?? 0)]}`}>
                     {pct(beat.total ?? 0)} vs. holding, added up
                   </div>
                 </>

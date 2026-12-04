@@ -2,6 +2,7 @@
 
 import { CHAINS, type ChainKey, chainByChainId, type Hex } from "@familiar/shared";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { addChainParams, isChainMissing, isUserRejection, toHexChainId } from "./chain-params.ts";
 
 /** Minimal EIP-1193 provider (MetaMask injects one as window.ethereum). */
 interface Eip1193Provider {
@@ -16,22 +17,10 @@ declare global {
   }
 }
 
-/** Public RPCs MetaMask can add if the user does not have the chain yet. */
-const ADD_CHAIN: Record<
-  ChainKey,
-  { rpcUrls: string[]; nativeCurrency: { name: string; symbol: string; decimals: number } }
-> = {
-  "unichain-sepolia": {
-    rpcUrls: ["https://sepolia.unichain.org"],
-    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-  },
-  "hedera-testnet": {
-    rpcUrls: ["https://testnet.hashio.io/api"],
-    nativeCurrency: { name: "HBAR", symbol: "HBAR", decimals: 18 },
-  },
-};
-
 export type WalletStatus = "loading" | "no-wallet" | "disconnected" | "connected";
+
+/** switched: MetaMask accepted · rejected: the user said no · missing: MetaMask doesn't have the chain (add it first). */
+export type SwitchResult = "switched" | "rejected" | "missing";
 
 export interface WalletState {
   status: WalletStatus;
@@ -39,19 +28,15 @@ export interface WalletState {
   chainId: number | null;
   /** Asks the wallet for an account. Resolves the account, or null if the user says no. */
   connect(): Promise<Hex | null>;
-  /** Asks the wallet to switch (adding the chain if needed). Resolves false if the user says no. */
-  switchChain(chain: ChainKey): Promise<boolean>;
+  /** Asks the wallet to switch. A chain MetaMask doesn't know comes back as "missing": offer addChain then. */
+  switchChain(chain: ChainKey): Promise<SwitchResult>;
+  /** Asks the wallet to add the chain (MetaMask then offers to switch to it). Resolves false if the user says no. */
+  addChain(chain: ChainKey): Promise<boolean>;
   /** Asks the wallet which account and network it is on right now (React state can lag behind MetaMask). */
   readSession(): Promise<{ account: Hex | null; chainId: number | null }>;
 }
 
 const WalletContext = createContext<WalletState | null>(null);
-
-const toHexChainId = (id: number) => `0x${id.toString(16)}`;
-
-function isUserRejection(e: unknown): boolean {
-  return typeof e === "object" && e !== null && "code" in e && (e as { code: unknown }).code === 4001;
-}
 
 export function WalletProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<WalletStatus>("loading");
@@ -105,39 +90,33 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const switchChain = useCallback(async (chain: ChainKey) => {
+  const switchChain = useCallback(async (chain: ChainKey): Promise<SwitchResult> => {
     const eth = window.ethereum;
-    if (!eth) return false;
+    if (!eth) return "rejected";
     const target = CHAINS[chain];
-    const hexId = toHexChainId(target.chainId);
     try {
-      await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId: hexId }] });
+      await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId: toHexChainId(target.chainId) }] });
     } catch (e) {
-      if (isUserRejection(e)) return false;
-      // 4902: the wallet does not know this chain yet.
-      if (typeof e === "object" && e !== null && (e as { code?: unknown }).code === 4902) {
-        try {
-          await eth.request({
-            method: "wallet_addEthereumChain",
-            params: [
-              {
-                chainId: hexId,
-                chainName: target.name,
-                rpcUrls: ADD_CHAIN[chain].rpcUrls,
-                nativeCurrency: ADD_CHAIN[chain].nativeCurrency,
-                blockExplorerUrls: [target.explorerUrl],
-              },
-            ],
-          });
-        } catch (addError) {
-          if (isUserRejection(addError)) return false;
-          throw addError;
-        }
-      } else {
-        throw e;
-      }
+      if (isUserRejection(e)) return "rejected";
+      if (isChainMissing(e)) return "missing";
+      throw e;
     }
     setChainId(target.chainId);
+    return "switched";
+  }, []);
+
+  const addChain = useCallback(async (chain: ChainKey) => {
+    const eth = window.ethereum;
+    if (!eth) return false;
+    try {
+      await eth.request({ method: "wallet_addEthereumChain", params: [addChainParams(chain)] });
+    } catch (e) {
+      if (isUserRejection(e)) return false;
+      throw e;
+    }
+    // MetaMask offers to switch to the chain it just added; read where it is now.
+    const id = await eth.request({ method: "eth_chainId" }).catch(() => null);
+    if (id !== null) setChainId(Number.parseInt(String(id), 16));
     return true;
   }, []);
 
@@ -152,8 +131,8 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<WalletState>(
-    () => ({ status, account, chainId, connect, switchChain, readSession }),
-    [status, account, chainId, connect, switchChain, readSession],
+    () => ({ status, account, chainId, connect, switchChain, addChain, readSession }),
+    [status, account, chainId, connect, switchChain, addChain, readSession],
   );
   return <WalletContext value={value}>{children}</WalletContext>;
 }

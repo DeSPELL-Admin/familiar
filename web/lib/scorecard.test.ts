@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentCards, beatHolding, readScorerVault, resultCell } from "./scorecard.ts";
+import { agentCards, beatHolding, pct, readScorerVault, resultCell, toneOf } from "./scorecard.ts";
 
 const feedback = (agentId: string) => ({
   agentId,
@@ -117,9 +117,42 @@ test("resultCell shows the score or why there is none", () => {
   });
   assert.deepEqual(
     resultCell(even?.decisions[0], time),
-    ["+0.00%", "dim"],
+    ["0.00%", "dim"],
     "even with holding is neither gain nor loss",
   );
+});
+
+test("a score that rounds to zero is shown as 0.00%, neither gain nor loss", () => {
+  assert.equal(pct(0.0042), "+0.42%");
+  assert.equal(pct(-0.0021), "−0.21%");
+  assert.equal(pct(-0.0001), "−0.01%", "the smallest loss shown keeps its sign");
+  assert.equal(pct(0), "0.00%");
+  assert.equal(pct(-0.000012), "0.00%", "the live Hedera move: −0.0012% is not a red −0.00%");
+  assert.equal(pct(0.000012), "0.00%");
+  assert.equal(pct(-0.000012, 4), "−0.0012%", "with more places the sign comes back");
+  assert.equal(toneOf(-0.000012), "dim");
+  assert.equal(toneOf(-0.0001), "coral");
+  assert.equal(toneOf(0.0001), "mint");
+  const tiny = readScorerVault({
+    decisions: [
+      {
+        meetingId: "t",
+        status: "scored",
+        decidedAt: "2026-12-04T00:00:00Z",
+        vsHold: -0.000012,
+        agents: [
+          { agent: "kit", value: -0.000012, basis: "the vault's result against holding", feedback: null },
+          { agent: "nyx", value: 0.000012, basis: "opposed the move the council made anyway", feedback: null },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(resultCell(tiny?.decisions[0], time), ["0.00%", "dim"]);
+  const [, nyx, kit] = agentCards(tiny);
+  assert.deepEqual([kit?.headline, kit?.tone], ["0 / 1", "dim"], "it did not beat holding, nor lose to it as shown");
+  assert.match(kit?.line ?? "", / 0\.00% added up/);
+  assert.deepEqual([nyx?.headline, nyx?.tone], ["1 / 1", "dim"]);
+  assert.match(nyx?.line ?? "", / 0\.00% added up/);
 });
 
 test("agentCards: wins for Kit and Nyx, average accuracy for Lumen, newest entry linked", () => {

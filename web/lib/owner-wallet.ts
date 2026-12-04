@@ -49,7 +49,11 @@ export async function ownerOn(wallet: WalletState, owner: Hex, chain: ChainKey, 
       throw new WalletStep(`Switch MetaMask to the vault owner's account ${shortAddress(owner)}.`);
     }
     if (session.chainId !== chainId) {
-      if (!(await wallet.switchChain(chain))) throw new WalletStep("MetaMask stayed on another network.", true);
+      const switched = await wallet.switchChain(chain);
+      // A chain MetaMask doesn't know yet is added (MetaMask then offers to switch to it).
+      if (switched === "rejected" || (switched === "missing" && !(await wallet.addChain(chain)))) {
+        throw new WalletStep("MetaMask stayed on another network.", true);
+      }
       session = await wallet.readSession();
     }
     if (session.chainId !== chainId) {

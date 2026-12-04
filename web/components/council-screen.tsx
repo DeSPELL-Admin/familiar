@@ -23,6 +23,7 @@ import { WalletStep } from "../lib/owner-wallet.ts";
 import { explorerTxUrl, finishRaise, type RaiseOutcome, raiseWithWallet } from "../lib/raise-signer.ts";
 import { requestForMeeting, type SignatureRequest, unplaced, whySign } from "../lib/signatures.ts";
 import { localTierPort, useLocalTierChanges } from "../lib/tier-port.ts";
+import { useFollowBottom } from "../lib/use-follow-bottom.ts";
 import { useSignatureRequests } from "../lib/use-signature-requests.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
 import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
@@ -129,19 +130,15 @@ function Council({ vref }: { vref: VaultRef }) {
   );
   const stamp = (offset = 0) => stampAfter(floor, Date.now(), offset);
 
-  // New chat from this visit (a reply, a raise card, a tier change) lands at the end of the thread: bring it into
-  // view. Log polls that add nothing from the owner do not move the page.
-  const added = session.length + local.length;
-  const seen = useRef(added);
-  useEffect(() => {
-    const grew = added > seen.current;
-    seen.current = added;
-    if (!grew) return;
-    const id = requestAnimationFrame(() =>
-      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "smooth" }),
-    );
-    return () => cancelAnimationFrame(id);
-  }, [added]);
+  // A new line at the end of the thread (a reply, a raise card, a tier change, a new meeting or signature request) is
+  // brought into view while the owner is at the bottom; one reading further up is left there. The first read of the
+  // log is the starting point, not new lines.
+  // A signed request leaves `requests` as its decision joins the log, so requests count once each, ever seen.
+  const requestIds = useRef(new Set<string>());
+  for (const r of requests) requestIds.current.add(r.id);
+  // `meetings` counts held meetings (a hold summary) as well as full ones: both are new blocks in the thread.
+  const lines = session.length + local.length + meetings.length + requestIds.current.size;
+  const { follow } = useFollowBottom(lines, logState.state !== "loading" && signatures.state !== "loading");
 
   const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
   const setRaise = (key: string, status: RaiseStatus, more: Pick<RaiseItem, "note" | "txUrl" | "hash"> = {}) =>
@@ -515,7 +512,8 @@ function Council({ vref }: { vref: VaultRef }) {
             </AgentMessage>
           )}
         </div>
-        <div className="composer">
+        {/* The owner's own line from here always brings the thread to the bottom. */}
+        <div className="composer" onClickCapture={follow} onSubmitCapture={follow}>
           <div className="qr">
             {tier > 0 && (
               <button type="button" onClick={() => void changeTier((tier - 1) as Tier, `Drop to Tier ${tier - 1}`)}>

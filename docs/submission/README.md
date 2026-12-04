@@ -5,18 +5,15 @@
 | [video-script.md](video-script.md) | The demo video script, read by a person |
 | [forms.md](forms.md) | Drafts for the ETHGlobal project form and the Uniswap Developer Feedback Form |
 
-## To fill after deploy
+## Still to fill
 
-Every `TBD after deploy` / `TBD after recording` in these files:
+Every `TBD` left in these files:
 
 | Where | What |
 |---|---|
-| README, top table | Demo video link, live app link |
+| README, top table | Demo video link |
 | README, "Screens" | Four screenshots: create a vault, agent meeting, signature card, ledger |
-| README, "Where Hedera is used" | An agent move transaction on Hedera Testnet (HashScan link) |
-| README, "Deployments" | Per chain: PoolManager (Hedera), factory, hook, pool id, demo vault, ERC-8004 on Unichain Sepolia, an agent move, an owner-signed move, a hook revert |
-| FEEDBACK.md, point 6 | The result of deploying v4 on Hedera Testnet |
-| forms.md | Demo video, live demo, the Hedera example transaction |
+| forms.md | Demo video |
 
 ## ETHGlobal rules to meet
 
@@ -34,8 +31,8 @@ Every `TBD after deploy` / `TBD after recording` in these files:
    HTTPS by anyone with the link. Point the DNS name at the VM and set `SITE_ADDRESS` there. Open
    the live app link in a private window: the demo vaults load with no login. Put the link in the README top table
    and the form.
-2. **Fill the deploy items** above (addresses, transactions, screenshots) and check the README and FEEDBACK.md on
-   GitHub after the last pull request merges.
+2. **Take the four screenshots** from the live app for the README "Screens" row, and check the README and
+   FEEDBACK.md on GitHub after the last pull request merges.
 3. **Record the video** from [video-script.md](video-script.md): English, the person's own voice, no music, 720p or
    higher, 2–4 minutes, no speed-up (cuts are fine). Upload it on ETHGlobal.com with the project; put the link in the
    README.
