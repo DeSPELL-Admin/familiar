@@ -139,8 +139,10 @@ async function settle(check: () => Promise<boolean>, signal: AbortSignal): Promi
 }
 
 /**
- * A card's sending state. `send` runs the steps (or, with no steps, checks the pending transaction again) and says
- * whether all went through; leaving the page stops it before anything else is asked of MetaMask.
+ * A card's sending state. `send` builds the steps (reads included, so the button is off from the first click) and
+ * runs them, or with no plan checks the pending transaction again; it says whether all went through. A second click
+ * while one runs does nothing, and leaving the page stops it before anything else is asked of MetaMask. A plan that
+ * throws puts its message on the card.
  */
 function useSender(wallet: WalletState, t: LiquidityTarget) {
   const [phase, setPhase] = useState<Phase>("edit");
@@ -149,13 +151,36 @@ function useSender(wallet: WalletState, t: LiquidityTarget) {
   const [links, setLinks] = useState<string[]>([]);
   const [pending, setPending] = useState<Pending | null>(null);
   const stop = useRef<AbortController | null>(null);
+  const busy = useRef(false);
   useEffect(() => () => stop.current?.abort(), []);
 
-  async function send(steps: OwnerStep[] | null): Promise<boolean> {
+  async function send(plan: (() => Promise<OwnerStep[]>) | null): Promise<boolean> {
+    if (busy.current) return false;
+    busy.current = true;
+    try {
+      return await run(plan);
+    } finally {
+      busy.current = false;
+    }
+  }
+
+  async function run(plan: (() => Promise<OwnerStep[]>) | null): Promise<boolean> {
     const ctl = new AbortController();
     stop.current = ctl;
     setPhase("sending");
     setNote(null);
+    let steps: OwnerStep[] | null = null;
+    if (plan) {
+      try {
+        steps = await plan();
+      } catch (e) {
+        if (ctl.signal.aborted) return false;
+        setPhase("edit");
+        setNote(message(e));
+        return false;
+      }
+      if (ctl.signal.aborted) return false;
+    }
     const out = await sendSteps(
       wallet,
       t,
@@ -179,12 +204,7 @@ function useSender(wallet: WalletState, t: LiquidityTarget) {
     setPhase("edit");
     return false;
   }
-  /** Back to editing, e.g. when reading before the steps failed. */
-  function fail(text: string) {
-    setPhase("edit");
-    setNote(text);
-  }
-  return { phase, setPhase, note, step, links, pending, send, fail };
+  return { phase, setPhase, note, step, links, pending, send };
 }
 
 /** The card's note: the step in flight, else what went wrong. */
@@ -329,10 +349,12 @@ export function RemoveCard({
 
   async function remove() {
     if (!preview || !shown) return;
-    const steps = s.pending
-      ? null
-      : [{ label: all ? "Remove all liquidity" : `Remove ${percent}% of liquidity`, call: withdrawCall(t.vault, bps) }];
-    if (await s.send(steps)) onDone({ op: "remove", amounts: shown, fees, shareBps: bps, value: out ?? 0 });
+    const step = {
+      label: all ? "Remove all liquidity" : `Remove ${percent}% of liquidity`,
+      call: withdrawCall(t.vault, bps),
+    };
+    if (await s.send(s.pending ? null : async () => [step]))
+      onDone({ op: "remove", amounts: shown, fees, shareBps: bps, value: out ?? 0 });
   }
 
   const open = s.phase === "edit" || s.phase === "sending";
@@ -471,18 +493,14 @@ export function AddCard({
   const unused = (i: 0 | 1) => split !== null && !(split[i] > 0);
 
   async function addLiquidity() {
-    if (s.pending) {
-      if (await s.send(null)) onDone({ op: "add", amounts, fees: null, value });
-      return;
-    }
-    let steps: OwnerStep[];
-    try {
-      steps = await depositSteps(t.deployment, t.vault, t.owner, amounts, publicRead(t.deployment));
-    } catch (e) {
-      s.fail(`The allowance could not be read: ${message(e)}`);
-      return;
-    }
-    if (await s.send(steps)) onDone({ op: "add", amounts, fees: null, value });
+    const plan = async () => {
+      try {
+        return await depositSteps(t.deployment, t.vault, t.owner, amounts, publicRead(t.deployment));
+      } catch (e) {
+        throw new Error(`The allowance could not be read: ${message(e)}`);
+      }
+    };
+    if (await s.send(s.pending ? null : plan)) onDone({ op: "add", amounts, fees: null, value });
   }
 
   const open = s.phase === "edit" || s.phase === "sending";
@@ -582,23 +600,21 @@ export function CloseCard({
   async function close() {
     if (!holdings || !shown) return;
     const done = () => onDone({ op: "close", amounts: shown, fees, value: depositValue(shown, price) });
-    if (s.pending) {
-      if (await s.send(null)) done();
-      return;
-    }
     // Read again: a retry after a half-done close sends only what is left.
-    let now: VaultHoldings;
-    try {
-      now = await readHoldings(t.deployment, t.vault, publicRead(t.deployment));
-    } catch (e) {
-      s.fail(`The vault could not be read: ${message(e)}`);
-      return;
-    }
-    const steps: OwnerStep[] = [];
-    if (now.amounts[0] > 0 || now.amounts[1] > 0)
-      steps.push({ label: "Remove all liquidity", call: withdrawCall(t.vault, BPS) });
-    if (BigInt(now.agent) !== 0n) steps.push({ label: "Revoke the agent", call: revokeAgentCall(t.vault) });
-    if (await s.send(steps)) done();
+    const plan = async () => {
+      let now: VaultHoldings;
+      try {
+        now = await readHoldings(t.deployment, t.vault, publicRead(t.deployment));
+      } catch (e) {
+        throw new Error(`The vault could not be read: ${message(e)}`);
+      }
+      const steps: OwnerStep[] = [];
+      if (now.amounts[0] > 0 || now.amounts[1] > 0)
+        steps.push({ label: "Remove all liquidity", call: withdrawCall(t.vault, BPS) });
+      if (BigInt(now.agent) !== 0n) steps.push({ label: "Revoke the agent", call: revokeAgentCall(t.vault) });
+      return steps;
+    };
+    if (await s.send(s.pending ? null : plan)) done();
   }
 
   const open = s.phase === "edit" || s.phase === "sending";
