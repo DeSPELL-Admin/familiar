@@ -305,7 +305,7 @@ test("chat turns: close refuses new turns with 503 and settles once the running 
 });
 
 test('chat turns: while the owner has paused the council (agent 0), a question and "move now" get the paused reply', async () => {
-  const { turns, requests, world } = setup({ paused: true });
+  const { turns, requests, world, lowered } = setup({ paused: true });
   const before = world.vault(CHAIN, VAULT).range;
   for (const text of ["Why this range?", "Move now."]) {
     const turn = await turns.send({ chain: CHAIN, vault: VAULT, text });
@@ -316,4 +316,8 @@ test('chat turns: while the owner has paused the council (agent 0), a question a
   }
   assert.equal(requests.length, 0, "no answer from the last meeting, no meeting");
   assert.deepEqual(world.vault(CHAIN, VAULT).range, before);
+  // Lowering the tier needs no agent: it still goes to the scorer while paused.
+  const lower = await turns.send({ chain: CHAIN, vault: VAULT, lowerTo: 1 });
+  assert.equal(lower.kind, "lower-tier");
+  assert.deepEqual(lowered, [{ vault: VAULT, toTier: 1, message: "Lower my tier to 1." }]);
 });

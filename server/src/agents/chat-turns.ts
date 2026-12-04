@@ -219,9 +219,9 @@ export class ChatTurns {
       return;
     }
     if (route.kind !== "action") {
-      // A question is answered from the last meeting; while paused the owner hears that first. A vault that cannot be
-      // read is answered as before.
-      const paused = await this.#o.vault(chain, vault).then(councilPaused, () => false);
+      // A question is answered from the last meeting; while paused the owner hears that first. Lowering the tier needs no
+      // agent, so it goes on. A vault that cannot be read is answered as before.
+      const paused = route.kind === "question" && (await this.#o.vault(chain, vault).then(councilPaused, () => false));
       if (paused) {
         turn.reply = kit(PAUSED_REPLY);
         return;
