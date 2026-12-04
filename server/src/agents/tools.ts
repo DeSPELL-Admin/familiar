@@ -30,7 +30,7 @@ import {
   type ToolCallRecord,
   type ToolName,
 } from "@familiar/shared";
-import { poolToReferencePrice, referenceToPoolPrice } from "../replayer/pool-math.ts";
+import { type BaseCurrency, poolToReferencePrice } from "../replayer/pool-math.ts";
 import { FactBook, formatValue } from "./facts.ts";
 import {
   backtestInRange,
@@ -162,12 +162,11 @@ export interface PoolState {
   tick: number;
   /** Active liquidity at the current tick, human units (see math.ts). */
   activeLiquidity: number;
-  /** Pool price, token1 per token0. */
+  /** Pool price in the unit the math works in: token1 per token0. Not a fact; facts give prices as quote per base. */
+  poolPrice: number;
+  /** Pool price, quote per base (USD per ETH, USD per HBAR), whichever currency the base is. */
   price: Fact;
-  /**
-   * The reference price recorded in the snapshot (Chainlink on Hedera, mainnet replay on Unichain), turned into the pool's
-   * unit (token1 per token0) so it can center a range.
-   */
+  /** The reference price recorded in the snapshot (Chainlink on Hedera, mainnet replay on Unichain), quote per base. */
   snapshotReference: Fact;
   feeRate: Fact;
   volume1hRatio: Fact;
@@ -186,12 +185,9 @@ export function poolState(hand: Hand<"lumen">, ports: CouncilPorts, snapshot: Po
         info,
         tick: snapshot.tick,
         activeLiquidity: humanLiquidity(snapshot.liquidity, info),
-        price: fact("pool price", snapshot.price, "price"),
-        snapshotReference: fact(
-          "reference price in the snapshot (token1 per token0)",
-          referenceToPoolPrice(snapshot.reference.price, info.base),
-          "price",
-        ),
+        poolPrice: snapshot.price,
+        price: fact("pool price", poolToReferencePrice(snapshot.price, info.base), "price"),
+        snapshotReference: fact("reference price in the snapshot", snapshot.reference.price, "price"),
         feeRate: fact("pool fee rate", info.feePips / 1_000_000, "ratio"),
         volume1hRatio: fact("last-hour volume vs usual", snapshot.volume1hRatio, "multiple"),
       };
@@ -201,7 +197,10 @@ export function poolState(hand: Hand<"lumen">, ports: CouncilPorts, snapshot: Po
 
 export interface PriceHistory {
   bars: HourlyBar[];
+  /** Closing prices in the pool's unit (token1 per token0), for the math. The facts below are quote per base. */
   prices: number[];
+  /** The pool's base currency: which way a pool price turns into quote per base. */
+  base: BaseCurrency;
   hours: Fact;
   /** 24-hour geometric TWAP. null without history. */
   twap24h: Fact | null;
@@ -214,6 +213,7 @@ export function priceHistory(
   hand: Hand<"lumen">,
   ports: CouncilPorts,
   snapshot: PoolSnapshot,
+  base: BaseCurrency,
   hours: number,
 ): Promise<PriceHistory> {
   const { chain, poolId } = snapshot;
@@ -226,16 +226,18 @@ export function priceHistory(
         .filter((b) => b.block <= snapshot.blockNumber)
         .slice(-hours);
       const prices = bars.map((b) => b.price).filter((p) => p > 0);
-      const last = prices.at(-1);
-      const dayAgo = prices.at(-25);
+      const quoted = prices.map((p) => poolToReferencePrice(p, base));
+      const last = quoted.at(-1);
+      const dayAgo = quoted.at(-25);
       return {
         bars,
         prices,
+        base,
         hours: fact("hours of price history", prices.length, "hours"),
-        twap24h: prices.length > 0 ? fact("24h TWAP", geometricTwap(prices.slice(-24)), "price") : null,
+        twap24h: quoted.length > 0 ? fact("24h TWAP", geometricTwap(quoted.slice(-24)), "price") : null,
         change24h: last && dayAgo ? fact("24h price change", last / dayAgo - 1, "ratio") : null,
-        high: prices.length > 0 ? fact("history high", Math.max(...prices), "price") : null,
-        low: prices.length > 0 ? fact("history low", Math.min(...prices), "price") : null,
+        high: quoted.length > 0 ? fact("history high", Math.max(...quoted), "price") : null,
+        low: quoted.length > 0 ? fact("history low", Math.min(...quoted), "price") : null,
       };
     },
     (out) => ({
@@ -264,8 +266,8 @@ export function marketStats(hand: Hand<"lumen">, snapshot: PoolSnapshot, history
     const hourly = fromHistory ? realizedVolatility(history.prices) : snapshot.volatility24h / Math.sqrt(24);
     const day = history.bars.slice(-24);
     const volume = day.length > 0 ? day.reduce((s, b) => s + b.volumeUsd, 0) / day.length : 0;
-    const last = history.prices.at(-1);
-    const prev = history.prices.at(-2);
+    // Log-return volatility is the same either way up; the last hour's move is the base token's, so quote per base.
+    const [prev, last] = history.prices.slice(-2).map((p) => poolToReferencePrice(p, history.base));
     return {
       hourlyVol: fact("hourly volatility", hourly, "ratio"),
       dailyVol: fact("daily volatility", hourly * Math.sqrt(24), "ratio"),
@@ -284,6 +286,10 @@ export interface CandidateRange {
 
 export interface RangeBacktest {
   id: CandidateId;
+  /** Range edges in the pool's unit (token1 per token0), for the math: the prices at tickLower and tickUpper. */
+  Pa: number;
+  Pb: number;
+  /** Range edges, quote per base, low to high. When the base is currency1 the lower one is the price at tickUpper. */
   priceLower: Fact;
   priceUpper: Fact;
   inRange: Fact;
@@ -303,16 +309,19 @@ export function backtestRange(
 ): Promise<RangeBacktest> {
   const { id, range } = candidate;
   return hand.use("backtest_range", { candidate: id, ...range, horizonHours }, (fact) => {
-    const P = pool.price.value;
+    const P = pool.poolPrice;
     const Pa = tickToPrice(range.tickLower, pool.info);
     const Pb = tickToPrice(range.tickUpper, pool.info);
     const vol = market.hourlyVol.value;
     const result = backtestInRange(history.prices, Pa / P, Pb / P, horizonHours, vol);
     const wide = backtestInRange(history.prices, 0.9, 1.1, horizonHours, vol);
+    const [lower, upper] = [Pa, Pb].map((p) => poolToReferencePrice(p, pool.info.base)).sort((a, b) => a - b);
     return {
       id,
-      priceLower: fact(`${id}: lower price`, Pa, "price"),
-      priceUpper: fact(`${id}: upper price`, Pb, "price"),
+      Pa,
+      Pb,
+      priceLower: fact(`${id}: lower price`, lower as number, "price"),
+      priceUpper: fact(`${id}: upper price`, upper as number, "price"),
       inRange: fact(`${id}: in-range ratio`, result.ratio, "ratio"),
       feeMultiple: fact(
         `${id}: fees vs a ±10% range`,
@@ -449,7 +458,7 @@ export function moveEconomics(
     async (fact) => {
       const input: EconomicsInput = {
         quote: quoteToken(pool.info),
-        price: pool.price.value,
+        price: pool.poolPrice,
         liquidity: humanLiquidity(vault.liquidity, pool.info),
         idle: {
           amount0: Number(BigInt(vault.idle.amount0)) / 10 ** pool.info.decimals0,
@@ -459,7 +468,7 @@ export function moveEconomics(
           Pa: tickToPrice(vault.range.tickLower, pool.info),
           Pb: tickToPrice(vault.range.tickUpper, pool.info),
         },
-        candidate: { Pa: backtest.priceLower.value, Pb: backtest.priceUpper.value },
+        candidate: { Pa: backtest.Pa, Pb: backtest.Pb },
         hold: isHold,
         inRangeRatio: backtest.inRange.value,
         activeLiquidity: pool.activeLiquidity,
@@ -566,13 +575,8 @@ export function referencePrice(
         ],
       };
     }
-    // The reference is quote per base; the pool price is token1 per token0. Compare in the reference's unit.
-    const poolInReference = fact(
-      "pool price in the reference's unit",
-      poolToReferencePrice(pool.price.value, pool.info.base),
-      "price",
-    );
-    const deviation = fact("pool price vs reference", Math.abs(poolInReference.value / quote.price - 1), "ratio");
+    // Both quote per base.
+    const deviation = fact("pool price vs reference", Math.abs(pool.price.value / quote.price - 1), "ratio");
     const maxDeviation = fact("largest gap allowed", limits.maxDeviation, "ratio");
     const deviates = deviation.value > limits.maxDeviation;
     return {
@@ -597,9 +601,9 @@ export function referencePrice(
           passed: !deviates,
           effect: "hold",
           reason: deviates
-            ? `Pool price (${formatFact(poolInReference)}) deviates ${formatFact(deviation)} from the reference (${formatFact(price)}), more than ${formatFact(maxDeviation)}; possible manipulation, so the agents hold`
+            ? `Pool price (${formatFact(pool.price)}) deviates ${formatFact(deviation)} from the reference (${formatFact(price)}), more than ${formatFact(maxDeviation)}; possible manipulation, so the agents hold`
             : `Pool price is within ${formatFact(deviation)} of the reference`,
-          facts: [deviation.id, maxDeviation.id, price.id, poolInReference.id],
+          facts: [deviation.id, maxDeviation.id, price.id, pool.price.id],
         },
       ],
     };
@@ -932,7 +936,7 @@ export function quoteSlippage(
   const { id, raw, plan } = economics;
   return hand.use("quote_slippage", { candidate: id, ...plan }, async (fact) => {
     if (!ports.quoter) throw new Error("no quoter configured");
-    const quoted = await ports.quoter.slippageUsd(pool.chain, pool.poolId, plan, pool.price.value);
+    const quoted = await ports.quoter.slippageUsd(pool.chain, pool.poolId, plan, pool.poolPrice);
     const moveCost = raw.gasUsd + raw.swapFeeUsd + quoted;
     return {
       id,

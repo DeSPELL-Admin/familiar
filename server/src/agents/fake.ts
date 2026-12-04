@@ -547,7 +547,7 @@ export function demoAnswer(request: ModelRequest): unknown {
         return {
           read: "spike",
           proposed: ["twap", "reference"],
-          statement: `The price jumped ${ref(lastHour)} in the last hour against hourly volatility of ${ref(hourly)}. I would not chase it: scoring ranges centered on the TWAP ${ref(f("24h TWAP"))} and the reference ${ref(f("reference price in the snapshot (token1 per token0)"))}.`,
+          statement: `The price jumped ${ref(lastHour)} in the last hour against hourly volatility of ${ref(hourly)}. I would not chase it: scoring ranges centered on the TWAP ${ref(f("24h TWAP"))} and the reference ${ref(f("reference price in the snapshot"))}.`,
         };
       }
       const daily = f("daily volatility");

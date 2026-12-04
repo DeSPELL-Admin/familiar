@@ -784,7 +784,7 @@ test("our share estimate yields to the vault's own check: a simulation that pass
   assert.equal(s.world.executed.length, 1);
 });
 
-test("a pool with the dollar token as currency0 reads the reference and values the vault the same way", async () => {
+test("a pool with the dollar token as currency0 meets like its mirror: every price is quote per base", async () => {
   const flipped = {
     decimals0: 6,
     decimals1: 18,
@@ -796,31 +796,53 @@ test("a pool with the dollar token as currency0 reads the reference and values t
   };
   const plain = buildWorld({ dayChange: 0.045 }, { tier: 3, center: 2870 });
   const mirror = buildWorld(
-    { info: flipped, price: 1 / 3000, dayChange: 1 / 1.045 - 1, reference: { price: 3000, ageSec: 4 } },
+    { info: flipped, price: 1 / 3000, reference: { price: 3000, ageSec: 4 } },
     { tier: 3, center: 1 / 2870 },
   );
-  const a = await council(plain).council.meet(request(plain.world, plain.poolId));
-  const b = await council(mirror).council.meet(request(mirror.world, mirror.poolId));
-  assert.ok(
-    !b.nyx.gates.some((g) => g.id === "reference-deviation" && !g.passed),
-    "3000 USDC/WETH is 1/3000 WETH/USDC",
+  // The same market the other way up: every hourly close of the mirror is the plain pool's turned around.
+  const plainPool = plain.world.pool("unichain-sepolia", plain.poolId);
+  mirror.world.pool("unichain-sepolia", mirror.poolId).bars = plainPool.bars.map((b) => ({ ...b, price: 1 / b.price }));
+  const pa = council(plain);
+  const pb = council(mirror);
+  const a = await pa.council.meet(request(plain.world, plain.poolId));
+  const b = await pb.council.meet(request(mirror.world, mirror.poolId));
+
+  // Every fact the same, in the same order: prices (pool price, TWAP, history high and low, the candidates' edges, the
+  // references) are tWETH's price in tUSDC either way, and changes are tWETH's moves.
+  const same = (x: number, y: number) => Math.abs(x - y) <= 1e-9 * Math.max(1, Math.abs(x));
+  assert.deepEqual(
+    b.facts.map((f) => `${f.id} ${f.label}`),
+    a.facts.map((f) => `${f.id} ${f.label}`),
   );
-  assert.ok((b.reference?.deviation?.value ?? 1) < 1e-9);
-  const value = (r: MeetingRecord) => r.facts.find((f) => f.label === "vault value")?.value ?? 0;
-  assert.ok(Math.abs(value(b) - 10_000) < 1, `vault value ${value(b)}`);
+  const off = a.facts.filter((f, i) => !same(f.value, b.facts[i]?.value ?? Number.NaN));
+  assert.deepEqual(
+    off.map((f) => `${f.label}: ${f.value} vs ${b.facts.find((g) => g.id === f.id)?.value}`),
+    [],
+  );
+  const fact = (r: MeetingRecord, label: string) => r.facts.find((f) => f.label === label)?.value;
+  assert.equal(fact(b, "pool price"), 3000);
+  assert.ok((fact(b, "24h price change") ?? 0) > 0, "tWETH rose over the day");
+  // What the owner reads: the same statements, and the card's ranges low to high in tUSDC per tWETH.
+  assert.deepEqual(
+    b.statements.map((x) => x.text),
+    a.statements.map((x) => x.text),
+  );
+  const edges = (r: MeetingRecord) => r.candidates.map((c) => [c.id, c.priceLower.value, c.priceUpper.value]);
+  assert.deepEqual(
+    edges(b).map(([id, lo, hi]) => [id, Number(lo).toPrecision(9), Number(hi).toPrecision(9)]),
+    edges(a).map(([id, lo, hi]) => [id, Number(lo).toPrecision(9), Number(hi).toPrecision(9)]),
+  );
+  const hold = b.candidates.find((c) => c.id === "hold");
+  assert.ok(hold && hold.priceLower.value < 2870 && 2870 < hold.priceUpper.value, "the vault's range around 2,870");
+  // Lumen is told the unit: the base is tWETH whichever currency it is.
+  const lumenPrompt = (m: typeof pa.model) => m.calls.find((c) => c.agent === "lumen")?.prompt ?? "";
+  assert.match(lumenPrompt(pb.model), /^Pool tWETH\/tUSDC on .*\. Prices are tUSDC per tWETH\./);
+  assert.equal(lumenPrompt(pb.model), lumenPrompt(pa.model));
+  // The same trade in dollars, the other direction.
   assert.equal(b.decision.action, a.decision.action);
   assert.equal(b.decision.route, a.decision.route);
-  // The candidate centered on the current price is the same range in both pools (the histories differ, so the
-  // others may not be): the same swap in dollars.
-  const spot = (r: MeetingRecord) => r.candidates.find((c) => c.id === "spot");
-  const [sa, sb] = [spot(a), spot(b)];
-  assert.ok(sa && sb);
-  assert.ok(Math.abs(1 / sb.priceUpper.value - sa.priceLower.value) < 1e-6 * sa.priceLower.value);
-  assert.ok(sb.swapAmount.value > 0);
-  assert.ok(
-    Math.abs(sb.swapAmount.value / sa.swapAmount.value - 1) < 1e-6,
-    `${sa.swapAmount.value} vs ${sb.swapAmount.value}`,
-  );
+  assert.equal(b.decision.candidate, a.decision.candidate);
+  assert.ok(!b.nyx.gates.some((g) => !g.passed && g.id === "reference-deviation"));
   const sent = mirror.world.executed[0]?.intent.swap;
   assert.equal(
     sent?.zeroForOne,

@@ -195,8 +195,10 @@ the range.
 A failed `simulate_move` or `quote_slippage` call (RPC error, not a revert) sends the move to the owner's signature;
 a failed `preview_move` leaves the swap as planned and the simulation decides.
 
-Prices: the pool price is token1 per token0; the replayer's reference is quote per base (`ReferencePrice`), so a pool
-with the dollar token as currency0 compares 1 / pool price with the reference. USD values use the quote token.
+Prices: the math works in the pool price, token1 per token0. Every price the agents read and cite, and every price in
+the record (the candidates' edges on the decision card, the HCS copy) is quote per base like the replayer's reference
+(`ReferencePrice`): USD per HBAR on Hedera, where the dollar token is currency0 and the pool price is 1 / that. Changes
+(24h, last hour) are the base token's. USD values use the quote token.
 
 ### On the server (`live.ts`)
 
