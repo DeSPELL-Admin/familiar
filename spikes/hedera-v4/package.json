@@ -1,0 +1,14 @@
+{
+  "name": "@familiar/spike-hedera-v4",
+  "private": true,
+  "description": "Time-boxed spike: does Uniswap v4 deploy and run on Hedera testnet?",
+  "scripts": {
+    "build": "forge build",
+    "test": "forge test"
+  },
+  "devDependencies": {
+    "@uniswap/v4-core": "1.0.2",
+    "@uniswap/v4-periphery": "1.0.3",
+    "forge-std": "github:foundry-rs/forge-std#v1.17.0"
+  }
+}
