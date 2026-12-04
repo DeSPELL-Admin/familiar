@@ -61,6 +61,7 @@ merge() {
       name = substr(line, 1, RLENGTH - 1); raw = substr(line, RLENGTH + 1)
       if (bare(raw) == "") next
       if (name in to) {
+        seen[name] = 1
         v = bare(raw); if (v ~ /^[0-9a-fA-F]+$/ && length(v) == 64) v = "0x" v
         m = split(to[name], t, ","); for (j = 1; j <= m; j++) put(t[j], v)
       } else if (name in ok) put(name, raw)
@@ -72,16 +73,22 @@ merge() {
         exit
       }
       for (s in skipped) print "skipped " s
+      for (s in to) if (!(s in seen)) print "unused " s
       for (i = 1; i <= count; i++) if (order[i] in set) print "repo " order[i]
       n = split(needed, nd, " "); for (i = 1; i <= n; i++) if (!(nd[i] in val) && !(nd[i] in set)) print "missing " nd[i]
     }' "${files[@]}"
 }
 
+report="$(merge report)"
+unused="$(echo "$report" | sed -n 's/^unused //p' | tr '\n' ' ')"
+[ -z "$unused" ] || { echo "--as names not set in any file (typo?): $unused; nothing sent" >&2; exit 1; }
+# Never replace the VM's file with an empty one (wrong files, all values empty).
+[ "$(merge keep | wc -l)" -gt 0 ] || { echo "no server names with a value in the files; nothing sent" >&2; exit 1; }
+
 merge keep | ssh "$host" "set -e; umask 077; mkdir -p ~/$dir
   cat > ~/$dir/server.env.new
   chmod 600 ~/$dir/server.env.new
   mv ~/$dir/server.env.new ~/$dir/server.env"
-report="$(merge report)"
 echo "sent $(merge keep | wc -l | tr -d ' ') names to $host:~/$dir/server.env"
 skipped="$(echo "$report" | sed -n 's/^skipped //p' | sort | tr '\n' ' ')"
 missing="$(echo "$report" | sed -n 's/^missing //p' | tr '\n' ' ')"

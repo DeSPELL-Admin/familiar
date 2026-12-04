@@ -4,7 +4,7 @@
 #   ~/familiar/src/       this repository at the deployed commit (synced on every deploy)
 #   ~/familiar/server.env the server's secrets, names as in .env.example (chmod 600, never committed); non-secret
 #                         settings are in deploy/server-settings.env
-#   ~/familiar/site.env   SITE_ADDRESS=<domain> once DNS points at the VM (optional; unset = HTTP on :80)
+#   ~/familiar/site.env   SITE_ADDRESS=<domain> once DNS points at the VM (optional; unset = HTTP on :80 for any host)
 name: familiar
 
 services:
@@ -42,8 +42,11 @@ services:
   caddy:
     image: caddy:2.10.2-alpine
     restart: unless-stopped
-    environment:
-      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    # SITE_ADDRESS comes from this file, so any `docker compose up` keeps the domain (no flag to forget).
+    # Without it the Caddyfile falls back to plain HTTP on :80.
+    env_file:
+      - path: ../../site.env
+        required: false
     ports:
       - "80:80"
       - "443:443"

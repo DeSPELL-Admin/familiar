@@ -44,7 +44,6 @@ dir="$1"
 cd ~/"$dir"/src
 compose=(docker compose -f deploy/compose.yaml)
 [ -f ~/"$dir"/server.env ] || echo "note: ~/$dir/server.env is missing; the server starts with every optional part off" >&2
-[ -f ~/"$dir"/site.env ] && compose+=(--env-file ~/"$dir"/site.env)
 running_caddy="$("${compose[@]}" ps -q caddy)"
 "${compose[@]}" up -d --build --remove-orphans
 # A changed Caddyfile does not recreate the container (same image and mount), so reload it in place.
@@ -72,8 +71,7 @@ if [ -z "$healthy" ]; then
 fi
 
 echo "==> GET /health and / through Caddy"
-# Port 80 first: it answers whenever SITE_ADDRESS includes :80 (the default). With a domain only, HTTPS is checked,
-# retried while the first certificate is being issued.
+# With SITE_ADDRESS set, the domain over HTTPS (retried while the first certificate is issued); otherwise port 80.
 checked=""
 for _ in $(seq 1 30); do
   if ssh "$host" bash -s -- "$dir" <<'REMOTE'
@@ -88,13 +86,11 @@ ok() { # <label> <curl args...>: prints the status, succeeds only on 200 (a redi
   echo "    $1 $code"
   [ "$code" = 200 ]
 }
-if ok "http /health" http://127.0.0.1/health 2>/dev/null; then
-  ok "http /" http://127.0.0.1/
-elif [ -n "$site" ]; then
+if [ -n "$site" ]; then
   ok "https://$site/health" --resolve "$site:443:127.0.0.1" "https://$site/health" &&
     ok "https://$site/" --resolve "$site:443:127.0.0.1" "https://$site/"
 else
-  exit 1
+  ok "http /health" http://127.0.0.1/health && ok "http /" http://127.0.0.1/
 fi
 REMOTE
   then

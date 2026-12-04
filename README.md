@@ -448,7 +448,7 @@ On the VM, in the `ubuntu` user's home:
 |---|---|
 | `~/familiar/src/` | The repository at the deployed commit (`REVISION`), synced on every deploy |
 | `~/familiar/server.env` | The server's secrets (mode 600). Only on the VM: not in the repository, the images or the web bundle |
-| `~/familiar/site.env` | `SITE_ADDRESS=<domain>` once DNS points at the VM; Caddy then gets the HTTPS certificate by itself. Without it, plain HTTP on port 80 |
+| `~/familiar/site.env` | `SITE_ADDRESS=<domain>` once DNS points at the VM; Caddy then gets the HTTPS certificate by itself and redirects HTTP to HTTPS. Without it, plain HTTP on port 80 for any host |
 
 Every service restarts `unless-stopped` and Docker starts on boot, so a VM reboot brings the app back. Logs:
 `ssh familiar-dev 'cd ~/familiar/src && docker compose -f deploy/compose.yaml logs -f'`. The server keeps chats and
