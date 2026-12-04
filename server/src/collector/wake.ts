@@ -6,6 +6,9 @@
  *   near-edge      the price is within the preset's wake distance of a range edge
  *   market-shift   last-hour volume or volatility at 2x its usual hourly level
  *
+ * A vault with no meeting on the decision log (a new vault) meets once at its first check, woken as `new-vault`
+ * (DES-889): the owner's chat answers from the last meeting, so a vault created in range would otherwise never have one.
+ *
  * Nothing else wakes the agents on its own (DES-828, to keep the model and the HCS topic's cost down): with the price
  * in range and no signal, the vault holds by these rules alone, with no meeting, no model and nothing on HCS. The
  * wake log notes that hold once per preset interval (`ruleCheckMin`). A gap from the reference price is not a signal
@@ -46,6 +49,7 @@ export const WAKE_PRIORITY: readonly WakeReason[] = [
   "signature-result",
   "near-edge",
   "market-shift",
+  "new-vault",
   "routine",
 ];
 
@@ -77,10 +81,19 @@ export interface VaultMemory {
    * (a meeting this process saw start) or the one it woke for (read back from the topic after a restart).
    */
   handledAtFirstCheck?: readonly MarketSignal[] | "all";
+  /** The decision log was read and has no meeting of this vault: it meets once (`new-vault`) unless a signal wakes it. */
+  firstMeeting?: boolean;
 }
 
-export function newVaultMemory(now: number): VaultMemory {
-  return { signalSince: {}, lastMeeting: null, quietFrom: now, ignoredLogged: new Set(), deferredLogged: new Set() };
+export function newVaultMemory(now: number, firstMeeting = false): VaultMemory {
+  return {
+    signalSince: {},
+    lastMeeting: null,
+    quietFrom: now,
+    ignoredLogged: new Set(),
+    deferredLogged: new Set(),
+    ...(firstMeeting ? { firstMeeting } : {}),
+  };
 }
 
 const MARKET_SIGNALS: readonly MarketSignal[] = ["out-of-range", "near-edge", "market-shift"];
@@ -235,6 +248,17 @@ export function checkWake(input: WakeInput): WakeResult {
     return { reasons, entries };
   }
   memory.deferredLogged.clear();
+
+  // A vault's first meeting: once, until a meeting starts (`WakeLoop.meetingStarted` sets `lastMeeting`).
+  if (memory.firstMeeting && memory.lastMeeting === null) {
+    const reasons: WakeReason[] = ["new-vault"];
+    entries.push({
+      kind: "wake",
+      reasons,
+      detail: "no meeting of this vault on the decision log yet: its first meeting",
+    });
+    return { reasons, entries };
+  }
 
   if (now - memory.quietFrom < preset.ruleCheckMin * 60_000) return { reasons: [], entries };
   memory.quietFrom = now;

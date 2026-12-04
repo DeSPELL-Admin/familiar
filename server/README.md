@@ -88,6 +88,8 @@ Meetings cost a Claude call and an HCS entry each, so only a signal or the owner
 
 - **No timer.** A vault in range with no signal holds by rule: no model, nothing on HCS. The wake log notes it once per
   preset interval (`ruleCheckMin`: 60, 60, 30 or 15 minutes).
+- **A new vault meets once** (wake `new-vault`, DES-889): when the HCS topic is read and has no meeting of the vault,
+  its first check opens a meeting, so the owner's chat has one to answer from. A vault whose log was not read does not.
 - **30 minutes between automatic meetings** per vault (`MEETING_GAP_MS`), counted from the last meeting of any kind,
   the owner's chat included. A signal inside the gap is written once to the wake log as `deferred` and meets when the
   gap ends if it is still on. The owner's chat meets at once, gap or not; a chat meeting ("move now", not a question)

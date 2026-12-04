@@ -746,7 +746,9 @@ export class Council {
       if (!latest) {
         return {
           kind: "question",
-          reply: await say("No meeting has run for this vault yet."),
+          reply: await say(
+            `No meeting has run for this vault yet. The council holds a new vault's first meeting within a few minutes; ask again after it, or say "Move now" to have it meet now.`,
+          ),
           toolCalls: session.calls,
         };
       }

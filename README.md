@@ -53,8 +53,9 @@ is enforced by the chain, and every reason is public.
    "Big moves"). One MetaMask account signs; the same address works on both chains. A per-user agent
    wallet is created and becomes the vault's agent. The vault starts at **Tier 0**: every move needs your signature.
 2. **The agents wake** only when a numeric check says so: price near the range edge, out of range, volume or
-   volatility at 2× normal, or a chat message asking them to act ("move now"). A vault in range with no signal holds by
-   rule, with no LLM call and nothing on HCS. Automatic meetings are at least 30 minutes apart per vault, counting the
+   volatility at 2× normal, or a chat message asking them to act ("move now"). A new vault also meets once at its first
+   check, so the chat has a meeting to answer from. Otherwise a vault in range with no signal holds by rule, with no LLM
+   call and nothing on HCS. Automatic meetings are at least 30 minutes apart per vault, counting the
    meetings your chat opens; a chat message asking them to act meets at once, and a question gets Kit's answer without
    a meeting. After a restart the server reads each vault's last meeting back from HCS, so the gap holds across
    deploys.
