@@ -287,9 +287,9 @@ them to a KMS or a TEE-based wallet provider.
   a real market it would compete with the deep existing pool for the same pair and get almost no trades. The product
   direction is depositing into existing pools with the vault enforcing limits ([next steps](#next-steps)).
 - **One scorer key** writes Tier values and ERC-8004 results on both chains.
-- **Who is asking is not checked** on the chat and signature routes: anyone who can reach the server can chat for a
-  watched vault (lower its Tier, open a meeting that can make a move within the vault's own limits) or list a
-  vault's pending signature requests (`GET /signatures?chain&vault`) and act on them. Signing an over-limit move still needs the owner's key.
+- **Who is asking is not checked** on the signature routes: anyone who can reach the server can list a vault's
+  pending signature requests (`GET /signatures?chain&vault`) and act on them. Signing an over-limit move still needs
+  the owner's key. The chat takes the owner's session (one signature per vault, 24 hours).
 - **Memory only.** The scorer's progress, chat turns, signature requests and execution records live in memory; a restart
   counts from zero (the vault keeps its Tier, nonce and cooldown on-chain).
 - **In-limit moves have no human signature,** by design. Testnets and test funds only.
@@ -311,7 +311,7 @@ them to a KMS or a TEE-based wallet provider.
   much weight its proposals get.
 - **Advanced settings.** Let owners set preferences (width, wake distance, risk) that the agents consult and apply only
   when they judge it safe (dec-2026-12-03-021); owners without them keep the preset defaults.
-- The owner's session on every route that acts for an owner (agent registration has it), persistent storage, separate
+- The owner's session on every route that acts for an owner (agent registration and the chat have it), persistent storage, separate
   scorer keys per chain, and KMS or TEE-based signing.
 
 ## How AI was used
