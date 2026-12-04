@@ -232,7 +232,8 @@ What we ran into building on v4: [FEEDBACK.md](FEEDBACK.md).
 
 - **The AI acts on Hedera.** The agent wallet moves the range of a vault in our v4 pool on Hedera Testnet (EVM). Example
   transactions: [`0x212a…f1b8`](https://hashscan.io/testnet/transaction/0x212aee1eaa9b1bdbce115c9a3c6dd408d985fe4956c9fedbb9de34186b59f1b8),
-  scored +0.68% against holding, and [`0x6ba5…dded`](https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded)
+  scored +0.68% against holding, mostly on fees from the team's demo swaps, and
+  [`0x6ba5…dded`](https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded)
   (both with a [demo flow](#part-of-the-hedera-testnet-pools-trading-is-a-demo-flow)).
 - **HCS decision log.** Every meeting and every Tier change (from, to, by scorer or owner, the meetings it rests on)
   goes to one topic for both chains. A move's full record (snapshot hash, statements, tool calls, decision, outcome) is
@@ -307,7 +308,8 @@ The Tier stayed at 3. The vault's agent wallet has one ERC-8004 identity (#227),
 for Kit, Lumen and Nyx under it (see [Deployments](#deployments)).
 
 **A second run, with the flow inside the range.** The first run showed a move but no fees: once the flow stopped,
-nothing traded. So the team ran it again the same day between 14:25 and 14:36 UTC, from the same wallet:
+nothing traded. So the team ran it again the same day between 14:25 and 14:36 UTC. The team's steps came from the same
+wallet; the move itself was sent by the vault's agent wallet:
 
 1. **As the owner:** moved the range back to just outside the price, still 1,000 ticks wide
    ([`0x33e8…205a`](https://hashscan.io/testnet/transaction/0x33e880543bdf165563d0917b56b384902b849df51dc8b0c38e1ed3580aee205a)).
@@ -317,16 +319,18 @@ nothing traded. So the team ran it again the same day between 14:25 and 14:36 UT
    the new range 72% of the time, Nyx opposed, and Kit moved
    ([`0x212a…f1b8`](https://hashscan.io/testnet/transaction/0x212aee1eaa9b1bdbce115c9a3c6dd408d985fe4956c9fedbb9de34186b59f1b8);
    council record [HCS #238–244](https://testnet.mirrornode.hedera.com/api/v1/topics/0.0.11718992/messages/238)).
-3. **A scripted flow inside the new range:** ten rounds between 14:31 and 14:36 UTC. Each round sold tHBAR to push HBAR
-   0.2% below Chainlink, which kept the price inside the vault's new range, then swapped back to the Chainlink price.
-   That made 20 swaps and about $9,350 of volume, for about 4.2 HBAR of gas. This time the vault's liquidity was in
-   range, so it earned its share of these swaps' fees: about $18 by the end of the flow.
+3. **A scripted flow inside the new range:** ten rounds between 14:31 and 14:36 UTC. The pool started about 1.3% above
+   Chainlink (inside the replayer's 2% band). Each round sold tHBAR to push HBAR 0.2% below Chainlink, a move of about
+   1.5% that kept the price inside the vault's new range, then swapped back to where it started. That made 20 swaps
+   and about $9,350 of volume, for about 4.2 HBAR of gas. This time the vault's liquidity was in range, so it earned
+   its share of these swaps' fees: about $18 by the end of the flow.
 
 The scorer scored the move at 15:01 UTC: +0.68% against holding ($1,970.32 moved vs $1,956.88 held). The moved range
-earned $19.52 of fees, most of them from the demo swaps; without those fees the move would have been $6.07 behind
-holding. So this score shows the scoring at work on a flow the team made, not a market result. The price stayed in the
-new range the whole time (Lumen had forecast 72%), and the Tier stayed at 3, the owner's ceiling. The scorer wrote one
-ERC-8004 result each for Kit, Lumen and Nyx under #227 (see [Deployments](#deployments)).
+earned $19.52 of fees, most of them from the demo swaps. Without any of its fees the move would have been $6.07 behind
+holding; without the demo swaps' fees alone, about $4.5 behind (the rest came from one replayer swap at 14:47 UTC). So
+this score shows the scoring at work on a flow the team made, not a market result. The price stayed in the new range
+the whole time (Lumen had forecast 72%), and the Tier stayed at 3, the owner's ceiling. The scorer wrote one ERC-8004
+result each for Kit, Lumen and Nyx under #227 (see [Deployments](#deployments)).
 
 ## Keys: where they live
 
@@ -362,8 +366,8 @@ them to a KMS or a TEE-based wallet provider.
 - **Early Hedera council records show prices upside down.** Records written before the fix was deployed on 2026-12-04
   (the last one at 08:32 UTC) give Hedera prices as tHBAR per tUSD (about 20) instead of USD per HBAR (about 0.049).
   HCS messages cannot be edited, so the topic and the council screen still show them as written.
-- **One Hedera council record contradicts itself on Nyx.** In the record of the 2026-12-04 agent move
-  ([HCS #232–237](https://testnet.mirrornode.hedera.com/api/v1/topics/0.0.11718992/messages/232)), Nyx's verdict is
+- **One Hedera council record contradicts itself on Nyx.** In the record of the 2026-12-04 08:49 UTC agent
+  move ([HCS #232–237](https://testnet.mirrornode.hedera.com/api/v1/topics/0.0.11718992/messages/232)), Nyx's verdict is
   "oppose" but its statement reads "All checks passed; I have no objection." Nyx had read the owner's message, so the
   public copy replaced its words with a statement written in code, and that statement looked only at the checks.
   Nyx's code-written public statement now says only its verdict; the record itself cannot be edited.
