@@ -15,7 +15,7 @@ rather than reaching into each other.
 
 | Folder (planned) | Part | Issue |
 |---|---|---|
-| `src/replayer/` | Price replayer (Unichain mainnet replay, Hedera Pyth). See below | T5 |
+| `src/replayer/` | Price replayer (Unichain mainnet replay, Hedera Chainlink). See below | T5 |
 | `src/collector/` | Swap log subscription per chain, pool snapshots, wake checks, queue. See below | T6 |
 | `src/agents/` | Agent council: analysis, risk, decision (Claude) | T7 |
 | `src/executor/` | Permission check, executor, per-user agent wallets. See below | T8 |
@@ -34,8 +34,8 @@ the replayer wallet; each swap uses the target price as its `sqrtPriceLimitX96`,
 | `record-unichain.ts` | Records the Unichain mainnet ETH/USDC v4 pool into `data/unichain-eth-usdc-1m.csv` (`node src/replayer/record-unichain.ts --days 14`) |
 | `clock.ts` | Maps wall time onto the record: 7-day look-back, then 1 recorded minute per 2 s, looping. Realized volatility |
 | `driver.ts` | Reads a pool (PoolManager `extsload`, no StateView needed), plans and sends the swap, adds background liquidity |
-| `pyth.ts` | Hermes client (`PYTH_API_KEY` as a Bearer token) and the Pyth contract calls |
-| `followers.ts` | One step per chain: Unichain follows the record, Hedera posts the Pyth update then swaps, pausing on stale prices |
+| `feeds.ts` | The live reference source: Chainlink HBAR/USD `latestRoundData` on Hedera |
+| `followers.ts` | One step per chain: Unichain follows the record, Hedera follows the Chainlink price, pausing when it stops counting (shared `referenceFreshness`) |
 | `index.ts` | Settings from env, the running `Replayer`, status and 7-day history for agents |
 | `seed-liquidity.ts` | Adds the wide background position: `node --env-file=<env> src/replayer/seed-liquidity.ts --chain unichain-sepolia --liquidity 5e17 [--dry-run]` |
 
@@ -77,8 +77,8 @@ ranges read before it. Vaults come from that line's `demoVault`, `*_VAULTS`, and
 most `COLLECTOR_MAX_VAULTS` of those). After a start the factory's older `VaultCreated` logs, back
 `COLLECTOR_VAULT_LOOKBACK_HOURS`, are scanned a few ranges per poll, so vaults created before a restart are watched again.
 
-A snapshot needs a reference price. Unichain's is the replay record's; Hedera's comes from the running replayer's Pyth
-feed for now (which source to use is still open), so with the replayer off Hedera pools wait and say why.
+A snapshot needs a reference price. Unichain's is the replay record's; Hedera's comes from the running replayer's Chainlink
+read, so with the replayer off Hedera pools wait and say why.
 
 The cooldown is the vault's own: `lastMoveAt + limit().cooldown`, read from the contract on every check; the server
 keeps none. Market signals and routine checks inside it are not acted on, and each is written once to the wake log with
@@ -143,7 +143,7 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    | Gate | Fails when | Effect |
    |---|---|---|
    | `reference-deviation` | pool price is more than 2% from the reference (possible manipulation) | hold |
-   | `reference-missing` | no reference, unreadable, from the wrong source for the chain, or a Pyth price older than 60 s | signature |
+   | `reference-missing` | no reference, unreadable, from the wrong source for the chain, or a Chainlink price older than 90 000 s (shared `referenceFreshness`) | signature |
    | `cooldown` | the vault moved within its tier's cooldown | hold |
    | `economics` | gain over hold ≤ threshold, threshold = max(2 × move cost, 0.1% of vault value) | hold (that candidate) |
    | `limits` | the move breaks the tier's width or shift limit (FamiliarLimits order) | signature |
@@ -172,12 +172,12 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    is under twice the threshold). The model's output schema only offers those options; a choice outside them holds.
    If the model is unavailable, the formula decides (the first option).
 6. **Last checks.** Right before a move could go out alone, Nyx reads the reference again (the models take time; a
-   Pyth price fresh at the start can be stale by now), and a move without a passing simulation never goes out alone.
+   Chainlink price fresh at the start can be stale by now), and a move without a passing simulation never goes out alone.
 7. **Kit acts, then logs.** Kit hands the move to the executor or files a signature request with the reasons, and
    only then logs the meeting to HCS through `log_decision`, so the public log says what happened (`outcome`: held,
    handed-over, handoff-unknown, not-sent, signature-requested, signature-failed). The move transaction is prepared
    once per candidate: the vault previews those bytes, Nyx simulates them and the executor gets the same bytes, with
-   a deadline (`notAfter`) at the re-checked Pyth price's expiry. Before each of the three, the calldata is decoded
+   a deadline (`notAfter`) at the re-checked reference price's expiry. Before each of the three, the calldata is decoded
    with the vault's ABI and must be `rebalance` with the decision's range, swap direction and amount, and no value.
    If the deadline has passed when Kit hands the move over, or the executor refuses it because it passed before
    sending, nothing is sent and the move goes to the owner's signature instead. When the executor's answer is lost,
@@ -341,6 +341,14 @@ rejection only passes the chance up. Ids are random (`sig_` and a UUID), and a m
 still needs the owner's own signature or `setTier` transaction.
 Records live in memory: a restart forgets them, and the vault's nonce, cooldown and deadlines keep a forgotten
 hand-off or approval from turning into a second move.
+
+**Testnet scenes** (DES-826 feature test). `src/executor/demo-owner.ts` plays the owner: run through
+`scripts/with-key.mjs` with the seed file, it signs with the injected deployer key and brings a vault the deployer owns
+to where the executor can move it (the tier, the owner's agent wallet as `agent`, gas in that wallet), each step only
+while still needed, with gas limits from the RPC's estimate (on Hedera that includes creating the agent wallet's
+account). `src/executor/demo.ts` then runs one executor step per call from the agent wallet: `status`, `move` (an
+in-limit move routed to execute), `sign` (a signature request) and `register` (ERC-8004). Both take the server's
+settings and read the seed only through `--env-file`.
 
 ## HCS decision log (`src/hcs/`)
 

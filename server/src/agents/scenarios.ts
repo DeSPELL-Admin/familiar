@@ -72,7 +72,7 @@ export function buildWorld(pool: PoolSetup = {}, vault: VaultSetup = {}): { worl
     price,
     bars,
     reference: reference && {
-      source: chain === "hedera-testnet" ? "pyth" : "mainnet-replay",
+      source: chain === "hedera-testnet" ? "chainlink" : "mainnet-replay",
       price: reference.price,
       at: new Date(NOW - reference.ageSec * 1000).toISOString(),
     },
@@ -146,12 +146,12 @@ export const spike = () =>
     "market-shift",
   );
 
-/** Hedera with a Pyth price 95 seconds old: no fresh reference, so the move goes to the owner. */
-export const stalePyth = () =>
+/** Hedera with a Chainlink price 26 hours old (past its 24 h heartbeat + 1 h): no fresh reference, so the owner signs. */
+export const staleReference = () =>
   scenario(
-    "stale-pyth",
-    "Hedera: a stale Pyth price sends the move to the owner",
-    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 95 } },
+    "stale-reference",
+    "Hedera: a stale Chainlink price sends the move to the owner",
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 93_600 } },
     { tier: 3, center: 2870 },
     "near-edge",
   );
@@ -176,4 +176,4 @@ export const cooldown = () =>
     "near-edge",
   );
 
-export const SCENARIOS = [trendMove, overLimit, spike, stalePyth, smallGain, cooldown];
+export const SCENARIOS = [trendMove, overLimit, spike, staleReference, smallGain, cooldown];

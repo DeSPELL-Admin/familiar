@@ -14,7 +14,7 @@ import { isDeepStrictEqual } from "node:util";
 import { decisionEntry, type HcsEntry, hashscanTopicUrl, type MeetingRecord, tierChangeEntry } from "@familiar/shared";
 import { Council } from "../agents/council.ts";
 import { demoModel } from "../agents/fake.ts";
-import { NOW, stalePyth, trendMove } from "../agents/scenarios.ts";
+import { NOW, staleReference, trendMove } from "../agents/scenarios.ts";
 import { describeEntry } from "./describe.ts";
 import { hcsLogFromEnv, loadHcsSettings, topicReader } from "./index.ts";
 import { HcsLog } from "./log.ts";
@@ -62,7 +62,7 @@ async function meeting(make: typeof trendMove): Promise<MeetingRecord> {
 
 try {
   const unichain = await meeting(trendMove);
-  const hedera = await meeting(stalePyth);
+  const hedera = await meeting(staleReference);
   const at = new Date().toISOString();
   const sent: HcsEntry[] = [
     decisionEntry(unichain),

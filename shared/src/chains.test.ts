@@ -15,7 +15,7 @@ test("each chain key matches its record", () => {
 });
 
 test("reference price source follows dec-2026-12-03-020", () => {
-  assert.equal(CHAINS["hedera-testnet"].referencePrice, "pyth");
+  assert.equal(CHAINS["hedera-testnet"].referencePrice, "chainlink");
   assert.equal(CHAINS["unichain-sepolia"].referencePrice, "mainnet-replay");
 });
 
