@@ -5,7 +5,7 @@
  */
 import { type ChainKey, type Hex, isTier, type PoolSnapshot, presetById, type WakeReason } from "@familiar/shared";
 import type { Address } from "viem";
-import { type ReadClient, readVault, type VaultView } from "./chain.ts";
+import { councilPaused, type ReadClient, readVault, type VaultView } from "./chain.ts";
 import type { ChainCollector } from "./collector.ts";
 import type { MeetingJob, MeetingQueue } from "./queue.ts";
 import {
@@ -69,6 +69,8 @@ export class WakeLoop {
   readonly #since: number;
   /** Vaults already logged as waiting for the decision log. */
   readonly #waiting = new Set<string>();
+  /** Vaults whose council the owner paused (agent 0), logged once each time it pauses. */
+  readonly #paused = new Set<string>();
 
   constructor(options: WakeLoopOptions) {
     this.#o = options;
@@ -116,10 +118,19 @@ export class WakeLoop {
     snapshots: Map<string, PoolSnapshot | null>,
   ): Promise<void> {
     const view = await this.#read(client, vault);
+    const key = `${collector.chain}:${vault.toLowerCase()}`;
+    // Paused by the owner: no check until an agent is set again; the memory waits, so a signal on then is new.
+    if (councilPaused(view)) {
+      if (!this.#paused.has(key)) {
+        this.#paused.add(key);
+        this.#log(`${collector.chain} ${short(vault)}: council paused (no agent on the vault), no wake until resumed`);
+      }
+      return;
+    }
+    if (this.#paused.delete(key)) this.#log(`${collector.chain} ${short(vault)}: council resumed`);
     const snapshot = snapshots.get(view.poolId);
     if (snapshot === undefined) return; // vault on a pool outside the allow-list
     if (snapshot === null) return; // no snapshot yet (the collector status says why)
-    const key = `${collector.chain}:${vault.toLowerCase()}`;
     const now = this.#now();
     let memory = this.#memory.get(key);
     if (!memory) {

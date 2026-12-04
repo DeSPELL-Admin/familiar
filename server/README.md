@@ -91,6 +91,9 @@ Meetings cost a Claude call and an HCS entry each, so only a signal or the owner
 - **A new vault meets once** (wake `new-vault`, DES-889): when the HCS topic is read and has no meeting of the vault,
   its first check opens a meeting, so the owner's chat has one to answer from. A vault whose log was not read does not;
   with no HCS topic configured there is no log, so each start counts as every vault's first meeting.
+- **A paused council rests**: while the vault has no agent (the owner paused the council or closed the vault, `setAgent(0)`),
+  the wake loop skips it, a queued meeting does not meet, and the chat answers "The council is paused. Resume it to let it
+  meet." It is read on each check, so the next check after Resume (a new agent) goes on, a signal still on included.
 - **30 minutes between automatic meetings** per vault (`MEETING_GAP_MS`), counted from the last meeting of any kind,
   the owner's chat included. A signal inside the gap is written once to the wake log as `deferred` and meets when the
   gap ends if it is still on. The owner's chat meets at once, gap or not; a chat meeting ("move now", not a question)

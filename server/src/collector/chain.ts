@@ -16,6 +16,7 @@ export const vaultViewAbi = parseAbi([
   "function tierCeiling() view returns (uint8)",
   "function lastMoveAt() view returns (uint64)",
   "function limit() view returns ((uint16 shareBps, uint8 moveMultiple, uint32 cooldown))",
+  "function agent() view returns (address)",
 ]);
 
 /** The part of a viem public client the readers use. */
@@ -72,11 +73,24 @@ export interface VaultView {
   lastMoveAt: number;
   /** The current tier's cooldown in seconds, from the contract. 0 at tier 0. */
   cooldownSec: number;
+  /** The vault's agent wallet; the zero address while the owner has paused the council (or closed the vault). */
+  agent: Address;
+}
+
+/** What the chat answers while a vault's council is paused. */
+export const PAUSED_REPLY = "The council is paused. Resume it to let it meet.";
+
+/**
+ * The owner paused the council (`setAgent(0)`, also part of closing the vault): no wake, meeting or move until an
+ * agent is set again (Resume).
+ */
+export function councilPaused(view: Pick<VaultView, "agent">): boolean {
+  return BigInt(view.agent) === 0n;
 }
 
 export async function readVault(client: ReadClient, vault: Address): Promise<VaultView> {
   const read = (functionName: string) => client.readContract({ address: vault, abi: vaultViewAbi, functionName });
-  const [poolId, tickLower, tickUpper, hasRange, tier, tierCeiling, lastMoveAt, limit] = await Promise.all([
+  const [poolId, tickLower, tickUpper, hasRange, tier, tierCeiling, lastMoveAt, limit, agent] = await Promise.all([
     read("poolId"),
     read("tickLower"),
     read("tickUpper"),
@@ -85,6 +99,7 @@ export async function readVault(client: ReadClient, vault: Address): Promise<Vau
     read("tierCeiling"),
     read("lastMoveAt"),
     read("limit"),
+    read("agent"),
   ]);
   return {
     vault,
@@ -96,5 +111,6 @@ export async function readVault(client: ReadClient, vault: Address): Promise<Vau
     tierCeiling: Number(tierCeiling),
     lastMoveAt: Number(lastMoveAt),
     cooldownSec: Number((limit as { cooldown: number }).cooldown),
+    agent: agent as Address,
   };
 }
