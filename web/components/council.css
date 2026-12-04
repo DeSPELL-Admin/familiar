@@ -120,6 +120,36 @@ span.tierchip,
   width: 13px;
   height: 13px;
 }
+.mtoggle:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* One agent's turn in a meeting: laid out as if the wrapper were not there; hidden while a replay has not reached it. */
+.meeting > .step {
+  display: contents;
+}
+.meeting > .step[hidden] {
+  display: none;
+}
+/* Replay a meeting (DES-615): a quiet text button beside the fold toggle. */
+.replay {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.replay:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.replay:hover:not(:disabled) {
+  color: var(--text);
+}
 .tools {
   display: inline;
   margin-left: 4px;

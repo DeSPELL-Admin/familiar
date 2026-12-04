@@ -34,6 +34,11 @@ export const Icon = {
       <path d="M3.5 5.5 7 9l3.5-3.5" {...stroke} strokeWidth="1.6" />
     </svg>
   ),
+  replay: () => (
+    <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden>
+      <path d="M2.5 7a4.5 4.5 0 1 0 1.4-3.3M2.5 2.5v2.8h2.8" {...stroke} strokeWidth="1.5" />
+    </svg>
+  ),
   check: () => (
     <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
       <path d="M3 7.5 5.8 10 11 4" {...stroke} strokeWidth="1.8" />
