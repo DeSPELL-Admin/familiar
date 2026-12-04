@@ -1,30 +1,11 @@
 import { chatBody, isJsonType } from "../../../lib/council-chat.ts";
+import { readSmall } from "../../../lib/read-body.ts";
 import { serverUrl } from "../../../lib/server-proxy.ts";
 
 /** A chat body is a line of up to 500 characters and the vault: anything larger is not one. */
 const MAX_BODY = 4 * 1024;
 
 const tooLarge = () => Response.json({ error: "the body is larger than 4 KiB" }, { status: 413 });
-
-/** Reads the body, stopping as soon as it passes `MAX_BODY` bytes. Null when it is larger. */
-async function readSmall(req: Request): Promise<string | null> {
-  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return null;
-  if (!req.body) return "";
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > MAX_BODY) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
-}
 
 /**
  * The owner's chat line to the council on the server (`POST /chat`, DES-828). Only the checked fields are passed on.
@@ -39,7 +20,7 @@ export async function POST(req: Request): Promise<Response> {
   if (!isJsonType(req.headers.get("content-type"))) {
     return Response.json({ error: "send the body as application/json" }, { status: 415 });
   }
-  const text = await readSmall(req);
+  const text = await readSmall(req, MAX_BODY);
   if (text === null) return tooLarge();
   let raw: unknown;
   try {

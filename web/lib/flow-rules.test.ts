@@ -92,18 +92,21 @@ test("token amounts never show a non-zero amount as 0", () => {
   assert.equal(amount(511.87, 2), "511.87");
 });
 
-test("an all-ETH deposit (range above the price) has no USDC approve step", () => {
+test("a one-sided deposit (range above the price) approves only the token it takes", () => {
   const pool = POOLS.find((p) => p.id === "eth-usdc");
   assert.ok(pool);
   const base = { pool, range: { lo: 2100, hi: 2200 }, preset: 2 as const, slippage: 0.005, owner: "0x1" as const };
   assert.deepEqual(
-    signSteps({ ...base, amounts: [0.5, 0] }).map((s) => s.kind),
-    ["deposit"],
+    signSteps({ ...base, amounts: [0.5, 0] }).map((s) => [s.kind, s.token ?? null]),
+    [
+      ["approve", 0],
+      ["deposit", null],
+    ],
   );
   const steps = signSteps({ ...base, amounts: [0.25, 0.001] });
   assert.deepEqual(
     steps.map((s) => s.kind),
-    ["approve", "deposit"],
+    ["approve", "approve", "deposit"],
   );
   assert.ok(JSON.stringify(steps).includes("0.001 USDC"), JSON.stringify(steps));
 });

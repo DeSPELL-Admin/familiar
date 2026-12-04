@@ -1,6 +1,7 @@
 import type { ChainKey, Hex } from "@familiar/shared";
 import type { Amounts } from "./deposit.ts";
 import { amount } from "./format.ts";
+import type { Call } from "./onchain.ts";
 import { type PoolOption, type PresetId, presetById } from "./pools.ts";
 import type { PriceRange } from "./range.ts";
 
@@ -15,7 +16,8 @@ export interface VaultDraft {
   owner: Hex;
 }
 
-export type SignStepKind = "associate" | "approve" | "deposit";
+/** mint: test tokens the wallet lacks · gas: native coin for the agent wallet (both added at signing time). */
+export type SignStepKind = "mint" | "approve" | "gas" | "deposit";
 
 /** One MetaMask confirmation in the sign card. */
 export interface SignStep {
@@ -24,17 +26,25 @@ export interface SignStep {
   label: string;
   /** Rows shown before the user confirms. */
   rows: [string, string][];
+  /** Which side of the pool a mint or approve is for (0: the base token, 1: the quote token). */
+  token?: 0 | 1;
+  /** The transaction the wallet is asked to send (real client only). */
+  call?: Call;
 }
 
 export interface StepResult {
   txHash: Hex;
 }
 
-/** The user's agent wallet, registered as an ERC-8004 identity on both chains (DES-826 · DES-831). */
+/** The user's agent wallet and its ERC-8004 identity (DES-826 · DES-831). */
 export interface AgentIdentity {
   address: Hex;
-  agentId: number;
+  /** ERC-8004 agent id, or null while the wallet is not registered (yet). */
+  agentId: number | null;
+  /** Registration transactions this flow saw, per chain. */
   registrations: { chain: ChainKey; txHash: Hex }[];
+  /** Why the registration did not happen, when it did not (the vault is open either way). */
+  registrationError?: string;
 }
 
 export interface CreatedVault {
@@ -51,7 +61,14 @@ export interface CreatedVault {
  */
 export interface VaultClient {
   readonly simulated: boolean;
+  /** The steps as Kit announces them, before the wallet is connected. */
   steps(draft: VaultDraft): SignStep[];
+  /**
+   * The steps to sign for this owner right now, read from the chain (test tokens to mint, gas the agent wallet lacks).
+   * Called once per draft when signing starts; the result is kept so a retry resumes the same list. Without it the
+   * announced steps are signed.
+   */
+  plan?(draft: VaultDraft): Promise<SignStep[]>;
   /**
    * Sends one step from `draft.owner` on the pool's chain. Rejects with WalletRejectedError when the user says no,
    * and with SessionChangedError when the wallet is no longer on that account or chain (MetaMask refuses a
@@ -89,9 +106,19 @@ export function memoryAgentDirectory(firstId = 12): AgentDirectory {
     nextId: () => next,
     remember(owner, a) {
       byOwner.set(owner.toLowerCase(), a);
-      next = Math.max(next, a.agentId + 1);
+      if (a.agentId !== null) next = Math.max(next, a.agentId + 1);
     },
   };
+}
+
+/** The owner already has a vault on this pool (one per owner and pool); nothing was sent. */
+export class VaultExistsError extends Error {
+  readonly vault: Hex;
+  constructor(vault: Hex) {
+    super(`You already have vault ${vault} on this pool`);
+    this.name = "VaultExistsError";
+    this.vault = vault;
+  }
 }
 
 export class WalletRejectedError extends Error {
@@ -101,29 +128,26 @@ export class WalletRejectedError extends Error {
   }
 }
 
-/** Sign steps for a draft. Hedera accounts must associate the vault share token before they can receive it. */
+/**
+ * The sign steps Kit announces for a draft: both sides are ERC20 test tokens on both chains, so each token the range
+ * takes is approved to the vault factory, then one deposit creates the vault and adds the liquidity. (The vault issues
+ * no share token, so Hedera needs no association step.) The real client adds the transactions, and at signing time
+ * drops approvals already given and adds test tokens or agent gas that are missing.
+ */
 export function signSteps(draft: VaultDraft): SignStep[] {
   const { pool, amounts } = draft;
   const steps: SignStep[] = [];
-  if (pool.chain === "hedera-testnet") {
-    steps.push({
-      kind: "associate",
-      label: "Link token",
-      rows: [
-        ["Token", `f${pool.token0}-${pool.token1} (vault share)`],
-        ["Why", "Hedera needs it before you can receive it"],
-      ],
-    });
-  }
-  // token0 (ETH, HBAR) is the chain's own coin and goes in with the deposit; only the token1 side needs an
-  // allowance, and only when the range takes some of it.
-  if (amounts[1] > 0) {
+  const decimals = [pool.amountDecimals, 2] as const;
+  const symbols = [pool.token0, pool.token1] as const;
+  for (const i of [0, 1] as const) {
+    if (!(amounts[i] > 0)) continue;
     steps.push({
       kind: "approve",
-      label: `Approve ${pool.token1}`,
+      token: i,
+      label: `Approve ${symbols[i]}`,
       rows: [
-        ["Spender", "Familiar vault"],
-        ["Cap", `${amount(amounts[1], 2)} ${pool.token1}`],
+        ["Spender", "Familiar vault factory"],
+        ["Cap", `${amount(amounts[i], decimals[i])} ${symbols[i]}`],
       ],
     });
   }
@@ -133,7 +157,6 @@ export function signSteps(draft: VaultDraft): SignStep[] {
     rows: [
       [pool.token0, amount(amounts[0], pool.amountDecimals)],
       [pool.token1, amount(amounts[1], 2)],
-      ["Max slippage", `${draft.slippage * 100}%`],
       ["Autonomy", `${presetById(draft.preset).name} · starts at Tier 0`],
     ],
   });

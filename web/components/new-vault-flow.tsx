@@ -3,8 +3,10 @@
 import { CHAINS } from "@familiar/shared";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { createChainVaultClient } from "../lib/chain-vault-client.ts";
 import { type Amounts, depositValue, splitValue } from "../lib/deposit.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
+import { isRealPool, type LiveSetup, NO_LIVE_SETUP, readLiveSetup, withLivePrice } from "../lib/live-pools.ts";
 import { DEFAULT_PRESET_ID, POOLS, type PoolOption, type PresetId, presetById } from "../lib/pools.ts";
 import { sampleHistorySource } from "../lib/price-history.ts";
 import {
@@ -27,7 +29,9 @@ import {
   createSimulatedVaultClient,
   type SignStep,
   type StepResult,
+  type VaultClient,
   type VaultDraft,
+  VaultExistsError,
 } from "../lib/vault-client.ts";
 import { browserAgentDirectory, type StoredVault, saveVault } from "../lib/vault-store.ts";
 import { useWallet } from "../lib/wallet.tsx";
@@ -52,7 +56,7 @@ import { ChainChip } from "./tokens.tsx";
 /** Steps of the new-vault chat. */
 const STEP = { pool: 1, range: 2, deposit: 3, preset: 4, sign: 5, live: 6 } as const;
 
-/** Sample wallet balances until the test tokens are deployed (DES-817). */
+/** Sample wallet balances for a simulated vault (a real one mints the test tokens the wallet lacks). */
 const SAMPLE_BALANCES: Record<PoolOption["id"], Amounts> = {
   "eth-usdc": [0.84, 2480],
   "hbar-usdc": [3200, 2480],
@@ -64,17 +68,18 @@ function Tool({ name }: { name: string }) {
   return <code className="tool">{name}</code>;
 }
 
-const STEP_WORDS: Record<SignStep["kind"], (pool: PoolOption) => string> = {
-  associate: () => "link the vault token to your account",
-  approve: (p) => `let the vault use your ${p.token1}`,
+const STEP_WORDS: Record<SignStep["kind"], (pool: PoolOption, s: SignStep) => string> = {
+  mint: (p, s) => `get test ${s.token === 1 ? p.token1 : p.token0}`,
+  approve: (p, s) => `let the vault use your ${s.token === 1 ? p.token1 : p.token0}`,
+  gas: () => "send your agent a little gas",
   deposit: () => "deposit and open the vault",
 };
 
-/** Kit's line before the sign card; follows the real steps (an all-ETH range skips the approve). */
-function signIntro(steps: SignStep[], pool: PoolOption): string {
-  const parts = steps.map((s) => STEP_WORDS[s.kind](pool));
+/** Kit's line before the sign card; follows the steps (a one-sided range skips an approve). */
+export function signIntro(steps: SignStep[], pool: PoolOption): string {
+  const parts = steps.map((s) => STEP_WORDS[s.kind](pool, s));
   if (parts.length === 1) return `All set. One signature to ${parts[0]}.`;
-  const count = ["", "One", "Two", "Three"][parts.length] ?? String(parts.length);
+  const count = ["", "One", "Two", "Three", "Four", "Five", "Six"][parts.length] ?? String(parts.length);
   return `All set. ${count} quick signatures: ${parts.slice(0, -1).join(", ")}, then ${parts.at(-1)}.`;
 }
 
@@ -84,8 +89,14 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const { items, typing, say } = useThread(speed);
 
   const [step, setStep] = useState(0);
-  const [poolId, setPoolId] = useState<PoolOption["id"] | null>(null);
-  const pool = POOLS.find((p) => p.id === poolId) ?? null;
+  /** The pool as picked, with the price it had then: the range and amounts are worked out from that price. */
+  const [pool, setPool] = useState<PoolOption | null>(null);
+  const poolId = pool?.id ?? null;
+  /** Live prices and whether the executor runs; a pool picked while both are there gets a real vault. */
+  const [live, setLive] = useState<LiveSetup>(NO_LIVE_SETUP);
+  const [real, setReal] = useState(false);
+  /** The steps fixed for the draft being signed (the real client reads them from the chain when signing starts). */
+  const [planned, setPlanned] = useState<SignStep[] | null>(null);
   const [prices, setPrices] = useState<number[] | null>(null);
   const [range, setRange] = useState<PriceRange | null>(null);
   const [mode, setMode] = useState<RangeMode>(DEFAULT_RANGE_MODE);
@@ -97,14 +108,14 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const [text, setText] = useState("");
   const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
   /** Receipts by step index for the draft being signed; kept across tries so a signed step is never asked again. */
-  const signing = useRef<{ draft: VaultDraft; results: (StepResult | undefined)[] } | null>(null);
+  const signing = useRef<{ draft: VaultDraft; steps: SignStep[]; results: (StepResult | undefined)[] } | null>(null);
   /** Held from the first click until the run ends, so a double click can't open two confirmations. */
   const signLock = useRef(false);
   const unsaved = useRef<StoredVault | null>(null);
   const started = useRef(false);
   const talking = useRef(false);
 
-  const client = useMemo(
+  const simulatedClient = useMemo(
     () =>
       createSimulatedVaultClient({
         confirm: (s) => new Promise<boolean>((resolve) => setConfirming({ step: s, answer: resolve })),
@@ -115,6 +126,28 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     // readSession is stable (useCallback with no deps).
     [wallet.readSession],
   );
+  const chainClient = useMemo(
+    () =>
+      createChainVaultClient({
+        request: (args) => {
+          const eth = window.ethereum;
+          if (!eth) return Promise.reject(new Error("MetaMask is not available"));
+          return eth.request(args);
+        },
+        session: () => wallet.readSession(),
+      }),
+    [wallet.readSession],
+  );
+  const client: VaultClient = real ? chainClient : simulatedClient;
+  const pools = useMemo(() => POOLS.map((p) => withLivePrice(p, live)), [live]);
+
+  useEffect(() => {
+    let on = true;
+    void readLiveSetup().then((l) => on && setLive(l));
+    return () => {
+      on = false;
+    };
+  }, []);
 
   const run = async (list: ChatItem[]) => {
     talking.current = true;
@@ -157,10 +190,11 @@ export function NewVaultFlow({ speed }: { speed: number }) {
 
   const pickPool = async (id: PoolOption["id"]) => {
     if (step !== STEP.pool || talking.current) return;
-    const p = POOLS.find((x) => x.id === id);
+    const p = pools.find((x) => x.id === id);
     if (!p) return;
     talking.current = true; // hold chat input until the range card is in the thread
-    setPoolId(id);
+    setPool(p);
+    setReal(isRealPool(p, live));
     const r = rangeAround(p.price, RANGE_PRESETS.balanced.halfWidth, p.priceDecimals);
     setRange(r);
     setMode("balanced");
@@ -259,7 +293,9 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         kind: "agent",
         agent: "kit",
         mood: "happy",
-        text: signIntro(client.steps({ pool, range, amounts, preset, slippage: SLIPPAGE, owner: "0x" }), pool),
+        text:
+          signIntro(client.steps({ pool, range, amounts, preset, slippage: SLIPPAGE, owner: "0x" }), pool) +
+          (client.simulated ? "" : " After that, one free signature so the council knows it’s you."),
         card: "sign",
       },
     ]);
@@ -282,9 +318,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     const chain = CHAINS[pool.chain];
     let current = signing.current;
     // Once the deposit has a receipt the vault is the depositor's: finish it for them whatever the wallet shows now.
-    const deposited =
-      current !== null &&
-      stepsDone(current.results, client.steps(current.draft).length) === client.steps(current.draft).length;
+    const deposited = current !== null && stepsDone(current.results, current.steps.length) === current.steps.length;
     if (!deposited) {
       // Read the account from connect() itself: the wallet state in this closure is from before the click.
       let owner = wallet.status === "connected" ? wallet.account : null;
@@ -303,9 +337,32 @@ export function NewVaultFlow({ speed }: { speed: number }) {
       }
       // Signatures given earlier only count for the same account (the draft is fixed by now).
       if (!current || current.draft.owner.toLowerCase() !== owner.toLowerCase()) {
-        current = { draft: { pool, range, amounts, preset, slippage: SLIPPAGE, owner }, results: [] };
+        const draft: VaultDraft = { pool, range, amounts, preset, slippage: SLIPPAGE, owner };
+        let steps: SignStep[];
+        try {
+          setBusy("Checking your wallet…");
+          steps = client.plan ? await client.plan(draft) : client.steps(draft);
+        } catch (e) {
+          if (e instanceof VaultExistsError) {
+            return say(
+              `You already have a vault on this pool (${e.vault.slice(0, 6)}…${e.vault.slice(-4)}). Familiar keeps one per pool, so this one can’t be opened.`,
+            );
+          }
+          console.error(e);
+          return say(
+            `I couldn’t read your wallet and agent before signing: ${e instanceof Error ? e.message : String(e)}. Nothing was sent. Press sign to try again.`,
+          );
+        } finally {
+          setBusy(null);
+        }
+        current = { draft, steps, results: [] };
         signing.current = current;
+        setPlanned(steps);
         setSignDone(0);
+        const before = client.steps(draft);
+        if (steps.length !== before.length || steps.some((s, i) => s.kind !== before[i]?.kind)) {
+          await say(`Checked your wallet. ${signIntro(steps, pool).replace(/^All set\. /, "")}`);
+        }
       }
     }
     if (!current) return;
@@ -313,6 +370,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     const outcome = await runSigning({
       client,
       draft,
+      steps: current.steps,
       results: current.results,
       check: async () => {
         const now = await wallet.readSession();
@@ -324,9 +382,18 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         setBusy(label);
       },
     });
+    if (outcome.kind === "changed" && outcome.done === current.steps.length) {
+      // The deposit is in: the vault is the owner's, and only signing in for it is left.
+      return say(
+        outcome.what === "account"
+          ? `Your vault is open. Switch MetaMask back to ${draft.owner.slice(0, 6)}…${draft.owner.slice(-4)} and press continue to finish.`
+          : `Your vault is open. Switch MetaMask back to ${chain.name} and press continue to finish.`,
+      );
+    }
     if (outcome.kind === "changed") {
       // Nothing after the last receipt was signed; earlier receipts only help the same account, so start over.
       signing.current = null;
+      setPlanned(null);
       setSignDone(0);
       return say(
         outcome.what === "account"
@@ -336,21 +403,24 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     }
     if (outcome.kind === "rejected") {
       return say(
-        outcome.done
-          ? "Rejected in MetaMask. The earlier steps are kept. Press continue when you’re ready."
-          : "Rejected in MetaMask. Nothing was sent.",
+        outcome.done === current.steps.length
+          ? "Your vault is open. Sign the message (no gas) so the council knows it’s you, then it can register your agent. Press continue when you’re ready."
+          : outcome.done
+            ? "Rejected in MetaMask. The earlier steps are kept. Press continue when you’re ready."
+            : "Rejected in MetaMask. Nothing was sent.",
       );
     }
     if (outcome.kind === "failed") {
       console.error(outcome.error);
       return say(
-        outcome.done === client.steps(draft).length
+        outcome.done === current.steps.length
           ? "Your deposit went through, but opening the vault failed. Press continue to try again; nothing is signed twice."
           : "Something went wrong talking to MetaMask. Signed steps are kept. Press continue to try again.",
       );
     }
     const v = outcome.vault;
     signing.current = null;
+    setPlanned(null);
     const record: StoredVault = {
       ...v,
       poolId: pool.id,
@@ -482,7 +552,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const renderCard = (key: string) => {
     switch (key) {
       case "pool":
-        return <PoolCard pools={POOLS} selected={poolId} locked={step !== STEP.pool} onPick={pickPool} />;
+        return <PoolCard pools={pools} selected={poolId} locked={step !== STEP.pool} onPick={pickPool} />;
       case "range":
         return pool && range ? (
           <RangeCard
@@ -502,8 +572,8 @@ export function NewVaultFlow({ speed }: { speed: number }) {
             pool={pool}
             range={range}
             amounts={amounts}
-            balances={SAMPLE_BALANCES[pool.id]}
-            sampleBalances
+            balances={real ? null : SAMPLE_BALANCES[pool.id]}
+            sampleBalances={!real}
             locked={step !== STEP.deposit}
             onChange={(a) => step === STEP.deposit && setAmounts(a)}
             onContinue={continueDeposit}
@@ -537,7 +607,10 @@ export function NewVaultFlow({ speed }: { speed: number }) {
             range={range}
             amounts={amounts}
             preset={preset}
-            steps={client.steps({ pool, range, amounts, preset, slippage: SLIPPAGE, owner: wallet.account ?? "0x" })}
+            steps={
+              planned ??
+              client.steps({ pool, range, amounts, preset, slippage: SLIPPAGE, owner: wallet.account ?? "0x" })
+            }
             done={signDone}
             busy={busy}
             simulated={client.simulated}

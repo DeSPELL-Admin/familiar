@@ -50,7 +50,7 @@ export function isStoredVault(x: unknown): x is StoredVault {
     isNumber(range.hi) &&
     isObject(agent) &&
     isHex(agent.address) &&
-    isNumber(agent.agentId) &&
+    (agent.agentId === null || isNumber(agent.agentId)) &&
     Array.isArray(agent.registrations) &&
     agent.registrations.every((r) => isObject(r) && typeof r.chain === "string" && isHex(r.txHash))
   );
@@ -138,7 +138,7 @@ export function browserAgentDirectory(firstId = 12): AgentDirectory {
   const mem = memoryAgentDirectory(firstId);
   return {
     find: (owner) => read().find((v) => v.owner.toLowerCase() === owner.toLowerCase())?.agent ?? mem.find(owner),
-    nextId: () => Math.max(mem.nextId(), ...read().map((v) => v.agent.agentId + 1)),
+    nextId: () => Math.max(mem.nextId(), ...read().map((v) => (v.agent.agentId ?? -1) + 1)),
     remember: (owner, agent) => mem.remember(owner, agent),
   };
 }

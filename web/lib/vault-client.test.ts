@@ -23,15 +23,18 @@ function draft(id: "eth-usdc" | "hbar-usdc"): VaultDraft {
   };
 }
 
-test("Unichain needs approve then deposit; Hedera links the share token first", () => {
-  assert.deepEqual(
-    signSteps(draft("eth-usdc")).map((s) => s.kind),
-    ["approve", "deposit"],
-  );
-  assert.deepEqual(
-    signSteps(draft("hbar-usdc")).map((s) => s.kind),
-    ["associate", "approve", "deposit"],
-  );
+test("both chains approve each token the range takes, then deposit (no share token to link on Hedera)", () => {
+  for (const id of ["eth-usdc", "hbar-usdc"] as const) {
+    const steps = signSteps(draft(id));
+    assert.deepEqual(
+      steps.map((s) => [s.kind, s.token ?? null]),
+      [
+        ["approve", 0],
+        ["approve", 1],
+        ["deposit", null],
+      ],
+    );
+  }
 });
 
 test("simulated client: a rejected step throws WalletRejectedError, a confirmed one returns a hash", async () => {

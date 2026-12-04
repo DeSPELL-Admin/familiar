@@ -11,7 +11,8 @@ const owner = "0x7a1c00000000000000000000000000000003e90" as const;
 const draft: VaultDraft = {
   pool,
   range: rangeAround(pool.price, 0.05, pool.priceDecimals),
-  amounts: [0.25, 500],
+  // One-sided, so the steps are one approve and the deposit.
+  amounts: [0.25, 0],
   preset: 2,
   slippage: 0.005,
   owner,
@@ -47,10 +48,17 @@ test("a wallet read that fails right after the deposit doesn't ask for the depos
     if (reads === 2) throw new Error("wallet read failed"); // before step 2
     return "ok";
   };
-  const first = await runSigning({ client, draft, results, check, onProgress() {} });
+  const first = await runSigning({ client, draft, steps: client.steps(draft), results, check, onProgress() {} });
   assert.equal(first.kind, "failed");
   assert.deepEqual(asked, ["approve"]);
-  const second = await runSigning({ client, draft, results, check: async () => "ok", onProgress() {} });
+  const second = await runSigning({
+    client,
+    draft,
+    steps: client.steps(draft),
+    results,
+    check: async () => "ok",
+    onProgress() {},
+  });
   assert.equal(second.kind, "created");
   assert.deepEqual(asked, ["approve", "deposit"]);
 });
@@ -59,9 +67,9 @@ test("if opening the vault fails after the deposit, the retry goes straight to f
   const { client, asked } = harness({ finishFails: 1 });
   const results: (StepResult | undefined)[] = [];
   const ok = async (): Promise<SessionCheck> => "ok";
-  const first = await runSigning({ client, draft, results, check: ok, onProgress() {} });
+  const first = await runSigning({ client, draft, steps: client.steps(draft), results, check: ok, onProgress() {} });
   assert.deepEqual(first.kind === "failed" && first.done, 2);
-  const second = await runSigning({ client, draft, results, check: ok, onProgress() {} });
+  const second = await runSigning({ client, draft, steps: client.steps(draft), results, check: ok, onProgress() {} });
   assert.equal(second.kind, "created");
   assert.deepEqual(asked, ["approve", "deposit"]);
   assert.equal(second.kind === "created" && second.vault.depositTx, results[1]?.txHash);
@@ -77,15 +85,29 @@ test("switching account while a confirmation is open stops before that step coun
     },
   });
   const results: (StepResult | undefined)[] = [];
-  const out = await runSigning({ client, draft, results, check: async () => "ok", onProgress() {} });
-  assert.deepEqual(out, { kind: "changed", what: "account" });
+  const out = await runSigning({
+    client,
+    draft,
+    steps: client.steps(draft),
+    results,
+    check: async () => "ok",
+    onProgress() {},
+  });
+  assert.deepEqual(out, { kind: "changed", what: "account", done: 1 });
   assert.equal(results.filter(Boolean).length, 1);
 });
 
 test("a rejection keeps the receipts so far and reports how many", async () => {
   const { client, asked } = harness({ confirm: (k) => k !== "deposit" });
   const results: (StepResult | undefined)[] = [];
-  const out = await runSigning({ client, draft, results, check: async () => "ok", onProgress() {} });
+  const out = await runSigning({
+    client,
+    draft,
+    steps: client.steps(draft),
+    results,
+    check: async () => "ok",
+    onProgress() {},
+  });
   assert.deepEqual(out, { kind: "rejected", done: 1 });
   assert.deepEqual(asked, ["approve", "deposit"]);
 });

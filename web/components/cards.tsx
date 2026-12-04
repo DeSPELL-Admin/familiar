@@ -92,7 +92,8 @@ export function DepositCard({
   pool: PoolOption;
   range: PriceRange;
   amounts: Amounts;
-  balances: Amounts;
+  /** Wallet balances to cap the amounts at; null for a real vault, whose test tokens are minted when short. */
+  balances: Amounts | null;
   sampleBalances: boolean;
   locked: boolean;
   onChange(a: Amounts): void;
@@ -101,7 +102,7 @@ export function DepositCard({
   const value = depositValue(amounts, pool.price);
   const [invalid, setInvalid] = useState<[boolean, boolean]>([false, false]);
   const share0 = token0Share(amounts, pool.price);
-  const over = exceedsBalance(amounts, balances);
+  const over = balances !== null && exceedsBalance(amounts, balances);
   const decimals: [number, number] = [pool.amountDecimals, 2];
   const symbols = [pool.token0, pool.token1] as const;
   // A range entirely above or below the price takes only one token; the other box can't hold an amount.
@@ -126,7 +127,7 @@ export function DepositCard({
           amount={amounts[i]}
           decimals={decimals[i]}
           usdValue={i === 0 ? amounts[0] * pool.price : amounts[1]}
-          balance={balances[i]}
+          balance={balances?.[i] ?? null}
           locked={locked || unused[i]}
           onValid={(ok) => setInvalid((v) => (i === 0 ? [!ok, v[1]] : [v[0], !ok]))}
           {...(unused[i] ? { note: `Not needed: the range is ${i === 0 ? "below" : "above"} the price` } : {})}
@@ -161,7 +162,8 @@ export function DepositCard({
         className="hide-when-locked"
         style={{ display: "flex", justifyContent: "flex-end", gap: 10, alignItems: "center" }}
       >
-        {sampleBalances && <span className="note">Sample balances until the test tokens are deployed</span>}
+        {sampleBalances && <span className="note">Sample balances: the Familiar server isn’t connected</span>}
+        {balances === null && <span className="note">Test tokens: any amount you lack is minted when you sign</span>}
         {over && <span className="pill coral">Not enough balance</span>}
         {(invalid[0] || invalid[1]) && <span className="pill coral">Enter an amount like 0.25</span>}
         <button
@@ -192,7 +194,7 @@ function AmountInput({
   amount: number;
   decimals: number;
   usdValue: number;
-  balance: number;
+  balance: number | null;
   locked: boolean;
   note?: string;
   onAmount(n: number): void;
@@ -229,21 +231,23 @@ function AmountInput({
       </div>
       <div className="r2">
         <span className="num">{note ?? usd(usdValue)}</span>
-        <span className="num">
-          Balance {fmt(balance, symbol === "USDC" ? 0 : Math.min(decimals, 4))}
-          <button
-            type="button"
-            className="max dim-when-locked"
-            disabled={locked}
-            onClick={() => {
-              setDraft(null);
-              onValid(true);
-              onAmount(balance);
-            }}
-          >
-            MAX
-          </button>
-        </span>
+        {balance !== null && (
+          <span className="num">
+            Balance {fmt(balance, symbol === "USDC" ? 0 : Math.min(decimals, 4))}
+            <button
+              type="button"
+              className="max dim-when-locked"
+              disabled={locked}
+              onClick={() => {
+                setDraft(null);
+                onValid(true);
+                onAmount(balance);
+              }}
+            >
+              MAX
+            </button>
+          </span>
+        )}
       </div>
     </div>
   );
@@ -422,12 +426,12 @@ export function SignCard({
       <FeeRows />
       <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, paddingTop: 12 }}>
         {simulated && (
-          <span className="pill amber" title="Vault contracts are not deployed yet. No transaction is sent.">
+          <span className="pill amber" title="The Familiar server isn’t connected, so no transaction is sent.">
             Simulated
           </span>
         )}
         {steps.map((s, i) => (
-          <span key={s.kind} className={`stepc${i < done ? " done" : i === done ? " now" : ""}`}>
+          <span key={`${s.kind}-${s.token ?? ""}`} className={`stepc${i < done ? " done" : i === done ? " now" : ""}`}>
             {i < done ? <Icon.check /> : <b>{i + 1}</b>}
             {s.label}
           </span>
@@ -520,7 +524,14 @@ export function LiveCard({
           <b className="mono" style={{ color: "var(--text)" }}>
             {shortAddress(created.agent.address)}
           </b>{" "}
-          is registered as ERC-8004 #{created.agent.agentId}
+          {created.agent.agentId !== null ? (
+            <>is registered as ERC-8004 #{created.agent.agentId}</>
+          ) : (
+            <span title={created.agent.registrationError}>
+              isn’t registered in ERC-8004 yet
+              {created.agent.registrationError ? `: ${created.agent.registrationError}` : ""}
+            </span>
+          )}
         </span>
         <span style={{ marginLeft: "auto", display: "flex", gap: 12 }}>
           {created.agent.registrations.map((r) => (

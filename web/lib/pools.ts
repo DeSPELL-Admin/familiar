@@ -58,36 +58,14 @@ export function poolById(id: string): PoolOption | undefined {
   return POOLS.find((p) => p.id === id);
 }
 
-export type PresetId = 0 | 1 | 2 | 3;
-
 /**
- * Autonomy presets. Temporary copy of the shape DES-819 adds as shared/src/policy.ts (TierPolicy, PRESETS,
- * DEFAULT_PRESET_ID, presetById); switch to that import once it is merged. A preset only sets the highest tier the council can reach by results; every vault starts at Tier 0.
- * Numbers are the plan's first defaults (small on purpose so tier changes show in the demo).
+ * Autonomy presets come from shared/src/policy.ts (DES-819), the table the server and the contracts' defaults use. A
+ * preset only sets the highest tier the council can reach by results; every vault starts at Tier 0.
  */
-export interface AutonomyPreset {
-  id: PresetId;
-  name: string;
-  /** Share of the vault the council may move alone per move at this tier. */
-  share: number;
-  /** Max range shift per move, in multiples of the range width. */
-  maxShift: number | null;
-  /** Minutes between moves made alone. */
-  cooldownMin: number | null;
-}
-
-export const PRESETS: readonly AutonomyPreset[] = [
-  { id: 0, name: "Ask me every time", share: 0, maxShift: null, cooldownMin: null },
-  { id: 1, name: "Small moves", share: 0.1, maxShift: 1, cooldownMin: 30 },
-  { id: 2, name: "Medium moves", share: 0.25, maxShift: 2, cooldownMin: 15 },
-  { id: 3, name: "Big moves", share: 0.5, maxShift: 4, cooldownMin: 5 },
-];
-
-/** Issue DES-827: the preset defaults to the middle one. */
-export const DEFAULT_PRESET_ID: PresetId = 2;
-
-export function presetById(id: PresetId): AutonomyPreset {
-  const p = PRESETS[id];
-  if (!p) throw new Error(`unknown preset ${id}`);
-  return p;
-}
+export {
+  DEFAULT_PRESET_ID,
+  PRESETS,
+  type Preset as AutonomyPreset,
+  type PresetId,
+  presetById,
+} from "@familiar/shared";

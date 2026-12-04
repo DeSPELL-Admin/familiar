@@ -468,7 +468,12 @@ function Council({ vref }: { vref: VaultRef }) {
             {vref.stored ? (
               <span>
                 <div className="mono">{shortAddress(vref.stored.agent.address)}</div>
-                <div className="sub">ERC-8004 #{vref.stored.agent.agentId} · only yours</div>
+                <div className="sub">
+                  {vref.stored.agent.agentId === null
+                    ? "ERC-8004 not registered yet"
+                    : `ERC-8004 #${vref.stored.agent.agentId}`}{" "}
+                  · only yours
+                </div>
               </span>
             ) : (
               <span>
