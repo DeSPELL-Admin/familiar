@@ -50,8 +50,8 @@ sends it. A scorer compares each move with holding over the prices that actually
 (about 32 KB per meeting) are chunked with the Hedera SDK and read back from the Mirror Node.
 
 Testnet pools have no traders, so a price replayer swaps our pools toward a reference price: a recorded week of the
-Unichain mainnet ETH/USDC v4 pool at 30× on Unichain, and live Pyth HBAR/USD on Hedera (posted on-chain before each
-swap). Web: Next.js with MetaMask. Planning and design mockups were made before the event; all code was written during
+Unichain mainnet ETH/USDC v4 pool at 30× on Unichain, and the live Chainlink HBAR/USD feed on Hedera (read each
+step). Web: Next.js with MetaMask. Planning and design mockups were made before the event; all code was written during
 it by AI coding agents from our issue briefs, with people making every product decision (see the README's "How AI was
 used").
 
@@ -65,18 +65,19 @@ TBD after recording. Upload the file on ETHGlobal.com: 2–4 minutes, 720p or hi
 TBD after deploy. A link anyone can open with no login (finalists need a live deployment).
 
 **Tech used**
-Uniswap v4, Hedera (EVM, Consensus Service, Mirror Node), Unichain, Pyth, ERC-8004, Claude (Anthropic API), Foundry,
-Solidity, TypeScript, Node.js, viem, Next.js, MetaMask, Docker
+Uniswap v4, Hedera (EVM, Consensus Service, Mirror Node), Unichain, Chainlink Data Feeds, ERC-8004, Claude (Anthropic
+API), Foundry, Solidity, TypeScript, Node.js, viem, Next.js, MetaMask, Docker
 
 **Prizes**
 
 *Hedera — Smartest DeFi Agent*
 The agent wallet moves the range of a vault in our Uniswap v4 pool on Hedera Testnet, decided by the agent council
 (example transaction: TBD after deploy). The README explains setup, architecture and how the agents decide, with the
-full formula. Bonus points we cover: real-time data (the Hedera pool follows live Pyth HBAR/USD, and Nyx refuses to act
-alone on a price older than 60 s); spending limits and human approval (Tier ladder, presets, on-chain hook, owner
-signature for over-limit moves); an HCS audit log of every decision and Tier change (topic 0.0.11718992); multiple
-agents that propose and push back (Lumen, Nyx, Kit); ERC-8004 identity and reputation for the agent wallet on Hedera.
+full formula. Bonus points we cover: real-time data (the Hedera pool follows the live Chainlink HBAR/USD feed, and Nyx
+refuses to act alone on a price older than 90 000 s, the feed's 24-hour heartbeat plus an hour); spending limits and
+human approval (Tier ladder, presets, on-chain hook, owner signature for over-limit moves); an HCS audit log of every
+decision and Tier change (topic 0.0.11718992); multiple agents that propose and push back (Lumen, Nyx, Kit); ERC-8004
+identity and reputation for the agent wallet on Hedera.
 
 *Uniswap — Build with Uniswap*
 A Uniswap v4 hook enforces each vault's Tier limit inside the pool (`beforeAddLiquidity` / `beforeRemoveLiquidity`),
