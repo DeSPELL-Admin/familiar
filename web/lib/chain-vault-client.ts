@@ -17,12 +17,10 @@ import {
 } from "./onchain.ts";
 import {
   encodeOwnerSession,
-  newOwnerSession,
   OWNER_SESSION_HEADER,
+  ownerSession,
   ownerSessionSignRequest,
   type SignedOwnerSession,
-  storedOwnerSession,
-  storeOwnerSession,
 } from "./owner-session.ts";
 import {
   type AgentIdentity,
@@ -173,23 +171,24 @@ export function createChainVaultClient(opts: {
     });
   }
 
-  async function signSession(draft: VaultDraft, vault: Hex): Promise<SignedOwnerSession> {
-    const kept = storedOwnerSession(draft.pool.chain, vault, draft.owner, now());
-    if (kept) return kept;
-    const s = newOwnerSession(draft.owner, draft.pool.chain, vault, now());
-    let signature: Hex;
-    try {
-      signature = (await request({
-        method: "eth_signTypedData_v4",
-        params: [draft.owner, ownerSessionSignRequest(s)],
-      })) as Hex;
-    } catch (e) {
-      if (isUserRejection(e)) throw new WalletRejectedError();
-      throw e;
-    }
-    const signed = { ...s, signature };
-    storeOwnerSession(signed, now());
-    return signed;
+  function signSession(draft: VaultDraft, vault: Hex): Promise<SignedOwnerSession> {
+    return ownerSession(
+      draft.pool.chain,
+      vault,
+      draft.owner,
+      async (s) => {
+        try {
+          return (await request({
+            method: "eth_signTypedData_v4",
+            params: [draft.owner, ownerSessionSignRequest(s)],
+          })) as Hex;
+        } catch (e) {
+          if (isUserRejection(e)) throw new WalletRejectedError();
+          throw e;
+        }
+      },
+      now,
+    );
   }
 
   async function register(draft: VaultDraft, session: SignedOwnerSession): Promise<IdentityView | string> {
