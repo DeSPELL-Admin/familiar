@@ -19,9 +19,12 @@ Familiar parent issue). Summaries are translated from Korean.
 | dec-2026-12-03-025 | 12-03 | Confirmed | The agent LLM is Claude (Anthropic API) | One model provider for the agents' judgments |
 | dec-2026-12-03-026 | 12-03 | Superseded by -027 | Deploy key lives in the macOS Keychain and is injected only at run time | Keep the key out of files and command lines |
 | dec-2026-12-03-027 | 12-03 | Confirmed | Testnet deploys and tests use the team's injected key file, passed with `--env-file` to [`scripts/with-key.mjs`](../scripts/with-key.mjs), which hands it to the command as `DEPLOYER_PRIVATE_KEY` and masks it in output | The same key file is already used by the team's other projects; nothing extra for a human to register. Rejected: Keychain registration (-026), putting the deploy key in `.env.local` |
+| dec-2026-12-03-030 | 12-03 | Confirmed | Testnet transfers up to 0.05 Unichain Sepolia ETH and 100 Hedera testnet HBAR in total need no per-transaction approval; each transaction is reported with chain, hash and amount | Testnet assets carry no money risk; deploys, seeding and test trades should not stall before the deadline |
 
 ## Rules that follow from these
 
 - Never pass `--private-key` on a command line. Solidity scripts read `vm.envUint("DEPLOYER_PRIVATE_KEY")`.
 - Mainnet transactions are out of scope.
 - Numbers are computed by tools; the LLM only interprets and chooses.
+- "Decision memory" (feeding past results back into the agents' decisions) is out of hackathon scope and listed as a
+  next step (set on the parent issue on 12-02 together with -010 and -011).
