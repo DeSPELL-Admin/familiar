@@ -11,8 +11,9 @@
  */
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { type AddressInfo, createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -65,6 +66,11 @@ const owner = privateKeyToAccount(generatePrivateKey()).address;
 const wallets = new AgentWallets(generateMnemonic(english));
 const agent = wallets.of(owner);
 
+/**
+ * anvil's on-disk past states, in a folder of this run's own that `after` removes. Left to anvil they go under
+ * ~/.foundry/anvil/tmp, where a killed anvil leaves them (about 1 GB a run).
+ */
+const ANVIL_CACHE = mkdtempSync(`${tmpdir()}/familiar-anvil-`);
 let anvil: ChildProcess;
 let client: PublicClient;
 let registries: Registries;
@@ -80,7 +86,13 @@ const writerFor = (account: LocalAccount = scorer) =>
   });
 
 before(async () => {
-  anvil = spawn("anvil", ["--port", String(PORT), "--chain-id", String(CHAIN_ID), "--silent"], { stdio: "ignore" });
+  anvil = spawn(
+    "anvil",
+    ["--port", String(PORT), "--chain-id", String(CHAIN_ID), "--silent", "--cache-path", ANVIL_CACHE],
+    {
+      stdio: "ignore",
+    },
+  );
   client = createPublicClient({ chain: anvilChain, transport: http(RPC), pollingInterval: 50 }) as PublicClient;
   let id: number | null = null;
   for (let i = 0; id === null; i++) {
@@ -110,8 +122,14 @@ before(async () => {
   registries = { identity: record.identity, reputation: record.reputation };
 });
 
-after(() => {
-  anvil?.kill();
+after(async () => {
+  // Wait for anvil to exit before removing its states, so it writes nothing after.
+  if (anvil && anvil.exitCode === null && anvil.signalCode === null) {
+    const exited = new Promise((resolve) => anvil.once("exit", resolve));
+    anvil.kill();
+    await exited;
+  }
+  rmSync(ANVIL_CACHE, { recursive: true, force: true });
   rmSync(RECORD, { force: true });
   for (const dir of ["broadcast", "cache"]) {
     rmSync(`${CONTRACTS}${dir}/DeployERC8004.s.sol/${CHAIN_ID}`, { recursive: true, force: true });
