@@ -84,6 +84,8 @@ export function DepositCard({
   range,
   amounts,
   balances,
+  balanceNote,
+  mintable,
   sampleBalances,
   locked,
   onChange,
@@ -92,8 +94,12 @@ export function DepositCard({
   pool: PoolOption;
   range: PriceRange;
   amounts: Amounts;
-  /** Wallet balances to cap the amounts at; null for a real vault, whose test tokens are minted when short. */
+  /** The wallet's balances of the two tokens on the pool's chain; null while they are unknown (see balanceNote). */
   balances: Amounts | null;
+  /** Why there are no balances yet: reading, no wallet connected, or the chain couldn't be read. */
+  balanceNote: string | null;
+  /** Test tokens anyone can mint: a deposit above the balance mints the rest when signing instead of being blocked. */
+  mintable: boolean;
   sampleBalances: boolean;
   locked: boolean;
   onChange(a: Amounts): void;
@@ -103,8 +109,11 @@ export function DepositCard({
   const [invalid, setInvalid] = useState<[boolean, boolean]>([false, false]);
   const share0 = token0Share(amounts, pool.price);
   const over = balances !== null && exceedsBalance(amounts, balances);
-  const decimals: [number, number] = [pool.amountDecimals, 2];
+  const blocked = over && !mintable;
   const symbols = [pool.token0, pool.token1] as const;
+  const short =
+    balances === null ? [] : ([0, 1] as const).filter((i) => amounts[i] > balances[i] + 1e-12).map((i) => symbols[i]);
+  const decimals: [number, number] = [pool.amountDecimals, 2];
   // A range entirely above or below the price takes only one token; the other box can't hold an amount.
   const per = amountsPerLiquidity(pool.price, range);
   const unused: [boolean, boolean] = [per.x === 0, per.y === 0];
@@ -160,16 +169,32 @@ export function DepositCard({
       <FeeRows />
       <div
         className="hide-when-locked"
-        style={{ display: "flex", justifyContent: "flex-end", gap: 10, alignItems: "center" }}
+        style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 10, alignItems: "center" }}
       >
         {sampleBalances && <span className="note">Sample balances: the Familiar server isn’t connected</span>}
-        {balances === null && <span className="note">Test tokens: any amount you lack is minted when you sign</span>}
-        {over && <span className="pill coral">Not enough balance</span>}
+        {balances === null && balanceNote && (
+          <span className="note" data-testid="balance-note">
+            {balanceNote}
+          </span>
+        )}
+        {over && mintable && (
+          <span className="note" data-testid="balance-short">
+            More {short.join(" and ")} than you hold: the test tokens you lack are minted when you sign
+          </span>
+        )}
+        {balances === null && mintable && !balanceNote && (
+          <span className="note">Test tokens: any amount you lack is minted when you sign</span>
+        )}
+        {blocked && (
+          <span className="pill coral" data-testid="balance-blocked">
+            Not enough {short.join(" or ")}
+          </span>
+        )}
         {(invalid[0] || invalid[1]) && <span className="pill coral">Enter an amount like 0.25</span>}
         <button
           type="button"
           className="btn primary sm"
-          disabled={over || value <= 0 || invalid[0] || invalid[1]}
+          disabled={blocked || value <= 0 || invalid[0] || invalid[1]}
           onClick={onContinue}
         >
           Continue
@@ -232,7 +257,7 @@ function AmountInput({
       <div className="r2">
         <span className="num">{note ?? usd(usdValue)}</span>
         {balance !== null && (
-          <span className="num">
+          <span className="num bal">
             Balance {fmt(balance, symbol === "USDC" ? 0 : Math.min(decimals, 4))}
             <button
               type="button"
@@ -385,6 +410,7 @@ export function SignCard({
   done,
   busy,
   simulated,
+  network,
   onSign,
 }: {
   pool: PoolOption;
@@ -395,6 +421,8 @@ export function SignCard({
   done: number;
   busy: string | null;
   simulated: boolean;
+  /** MetaMask is on another network: this button (add the chain, or switch to it) stands in for the sign button. */
+  network?: { label: string; onPress(): void } | null;
   onSign(): void;
 }) {
   return (
@@ -445,11 +473,22 @@ export function SignCard({
             {s.label}
           </span>
         ))}
-        <button type="button" className={`btn primary${busy ? " pending" : ""}`} onClick={onSign} disabled={!!busy}>
+        <button
+          type="button"
+          className={`btn primary${busy ? " pending" : ""}`}
+          onClick={network && !busy ? network.onPress : onSign}
+          disabled={!!busy}
+          data-testid={network && !busy ? "network-button" : undefined}
+        >
           {busy ? (
             <>
               <span className="spin" />
               {busy}
+            </>
+          ) : network ? (
+            <>
+              <ChainLogo chain={pool.chain} size={16} />
+              {network.label}
             </>
           ) : (
             <>
