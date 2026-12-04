@@ -24,7 +24,8 @@ export type RaiseOutcome =
 /**
  * The owner raises the tier from the card (DES-829 over DES-828's scorer): the scorer builds the vault's `setTier`
  * (GET /scorer/raise), the owner's MetaMask sends it on the vault's chain, and once it lands the scorer checks it and
- * logs it as the owner's (POST /scorer/owner-tier). `onSent` fires when the transaction left MetaMask.
+ * logs it as the owner's (POST /scorer/owner-tier). `onSent` fires when the transaction left MetaMask; `signal` stops
+ * the wait for it (the screen went).
  */
 export async function raiseWithWallet(
   wallet: WalletState,
@@ -32,6 +33,7 @@ export async function raiseWithWallet(
   vault: string,
   to: Tier,
   onSent: (hash: Hex) => void,
+  signal?: AbortSignal,
 ): Promise<RaiseOutcome> {
   const tx = await raiseTransaction(chain, vault, to);
   if (!tx.ok) return { status: "waiting", note: `The tier raise could not be prepared: ${tx.error}`, closed: false };
@@ -44,18 +46,23 @@ export async function raiseWithWallet(
     return { status: "waiting", note: step.message, closed: step.closed };
   }
   onSent(hash);
-  return finishRaise(chain, vault, hash);
+  return finishRaise(chain, vault, hash, signal);
 }
 
 /**
  * After the owner's `setTier` left MetaMask: wait for it on the chain, then have the scorer check and log it. Also the
- * card's "Check again" when the chain was slow the first time.
+ * card's "Check again" when the chain was slow the first time (or MetaMask was on another network).
  */
-export async function finishRaise(chain: ChainKey, vault: string, hash: Hex): Promise<RaiseOutcome> {
+export async function finishRaise(
+  chain: ChainKey,
+  vault: string,
+  hash: Hex,
+  signal?: AbortSignal,
+): Promise<RaiseOutcome> {
   const txUrl = explorerTxUrl(chain, hash);
   let ok: boolean;
   try {
-    ok = await receiptOk(hash);
+    ok = await receiptOk(hash, chain, { signal });
   } catch (e) {
     return { status: "sending", txUrl, note: e instanceof Error ? e.message : String(e) };
   }

@@ -97,10 +97,29 @@ export async function sendCall(account: Hex, call: { to: Hex; data: Hex }): Prom
   }
 }
 
-/** Waits for the transaction's receipt through MetaMask's own RPC: true when it succeeded, false when it reverted. */
-export async function receiptOk(hash: Hex, timeoutMs = 180_000, everyMs = 1500): Promise<boolean> {
+/**
+ * Waits for the transaction's receipt through MetaMask's own RPC: true when it succeeded, false when it reverted. Stops
+ * when MetaMask is on another network than `chain` (its RPC would never show the transaction) or `signal` aborts.
+ */
+export async function receiptOk(
+  hash: Hex,
+  chain: ChainKey,
+  {
+    signal,
+    timeoutMs = 180_000,
+    everyMs = 1500,
+  }: { signal?: AbortSignal | undefined; timeoutMs?: number; everyMs?: number } = {},
+): Promise<boolean> {
   const end = Date.now() + timeoutMs;
   for (;;) {
+    if (signal?.aborted) throw new WalletStep("Stopped looking for the transaction.");
+    const on = await provider()
+      .request({ method: "eth_chainId" })
+      .then((id) => Number.parseInt(String(id), 16))
+      .catch(() => null);
+    if (on !== null && on !== CHAINS[chain].chainId) {
+      throw new WalletStep(`MetaMask is on another network. Switch it to ${CHAINS[chain].name} and check again.`);
+    }
     const receipt = (await provider()
       .request({ method: "eth_getTransactionReceipt", params: [hash] })
       .catch(() => null)) as { status?: unknown } | null;

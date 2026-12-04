@@ -221,9 +221,17 @@ function Council({ vref }: { vref: VaultRef }) {
     const item = session.find((x) => x.key === key);
     if (item?.kind !== "raise" || retire(item)) return;
     setRaise(key, "signing", { note: null, txUrl: null, hash: null });
-    const out = await raiseWithWallet(wallet, vref.chain, vref.vault, item.to, (hash) =>
-      setRaise(key, "sending", { txUrl: explorerTxUrl(vref.chain, hash), hash }),
+    // Waiting for the chain stops with the screen, as the chat turns do.
+    const signal = chatStop.current?.signal;
+    const out = await raiseWithWallet(
+      wallet,
+      vref.chain,
+      vref.vault,
+      item.to,
+      (hash) => setRaise(key, "sending", { txUrl: explorerTxUrl(vref.chain, hash), hash }),
+      signal,
     );
+    if (signal?.aborted) return;
     showRaise(key, out);
   }
 
@@ -232,7 +240,10 @@ function Council({ vref }: { vref: VaultRef }) {
     const item = session.find((x) => x.key === key);
     if (item?.kind !== "raise" || !item.hash) return;
     setRaise(key, "sending", { note: null });
-    showRaise(key, await finishRaise(vref.chain, vref.vault, item.hash));
+    const signal = chatStop.current?.signal;
+    const out = await finishRaise(vref.chain, vref.vault, item.hash, signal);
+    if (signal?.aborted) return;
+    showRaise(key, out);
   }
 
   function showRaise(key: string, out: RaiseOutcome) {
