@@ -43,6 +43,7 @@ import type { MoveIntent } from "../agents/ports.ts";
 import { FAMILIAR_ERRORS } from "../agents/revert.ts";
 import { chainSimulator } from "../agents/simulate.ts";
 import { createHttpServer } from "../http.ts";
+import { prepareVaultForAgent } from "./demo-owner.ts";
 import { AGENT_WINDOW, buildMoveRequest, judgeMove } from "./encode.ts";
 import { type AgentStatus, Executor, type SignatureRequestRecord } from "./executor.ts";
 import { type AgentIdentity, IDENTITY_ABI } from "./identity.ts";
@@ -884,4 +885,36 @@ test("a registration whose receipt was not seen is waited on, not sent again; it
   assert.equal(capped.logQueries, 4, "the whole history (refused), then three 1,000-block windows back");
   assert.equal(await agentNonce(), nonce + 1);
   say(`log range capped at 1,000 blocks: agent id ${found.agentId} found in the third window back`);
+});
+
+test("the owner's setup brings a vault to its agent wallet once: tier, agent and gas, then sends nothing", async () => {
+  // A vault as the testnet deploy leaves it: Tier 0, its owner as its agent.
+  await ownerSends("setAgent", [owner.address]);
+  await ownerSends("setTier", [0]);
+  const gas = (await client.getBalance({ address: agent })) + parseEther("0.5");
+  const setup = { client, wallet: ownerWallet(), factory, vault, agent, tier: 1, gas };
+  const steps = await prepareVaultForAgent(setup);
+  assert.deepEqual(
+    steps.map((s) => [s.step, s.value]),
+    [
+      ["setTier", 0n],
+      ["setAgent", 0n],
+      ["gas", parseEther("0.5")],
+    ],
+  );
+  const v = await read();
+  assert.equal(v.tier, 1);
+  assert.equal(v.agent.toLowerCase(), agent.toLowerCase());
+  assert.equal(await client.getBalance({ address: agent }), gas);
+  const sent = await client.getTransactionCount({ address: owner.address });
+  assert.deepEqual(await prepareVaultForAgent(setup), []);
+  assert.equal(await client.getTransactionCount({ address: owner.address }), sent);
+  // Someone else's key changes nothing.
+  const stranger = createWalletClient({
+    account: privateKeyToAccount(generatePrivateKey()),
+    chain: anvilChain,
+    transport: http(RPC),
+  });
+  await assert.rejects(prepareVaultForAgent({ ...setup, wallet: stranger, tier: 2 }), /the vault's owner is/);
+  assert.equal((await read()).tier, 1);
 });
