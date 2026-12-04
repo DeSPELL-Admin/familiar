@@ -12,6 +12,9 @@ test("a cell a spreadsheet would run as a formula is kept as text", () => {
   assert.equal(csvCell("+1"), `"'+1"`);
   assert.equal(csvCell("@sum"), `"'@sum"`);
   assert.equal(csvCell("-cmd"), `"'-cmd"`);
+  assert.equal(csvCell("-1+cmd|' /C calc'!A0"), `"'-1+cmd|' /C calc'!A0"`);
+  assert.equal(csvCell(" =1+1"), `"' =1+1"`);
+  assert.equal(csvCell("\nline"), `"'\nline"`);
   // A negative result stays a number.
   assert.equal(csvCell("-0.21%"), '"-0.21%"');
 });

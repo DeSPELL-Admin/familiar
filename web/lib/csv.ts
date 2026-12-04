@@ -1,9 +1,11 @@
 /**
- * One CSV cell: quoted, with quotes doubled. Text that a spreadsheet would run as a formula (=, +, @, a tab or a return
- * first, or a minus not starting a number) gets a leading apostrophe; meeting summaries are written by the agents.
+ * One CSV cell: quoted, with quotes doubled. Text that a spreadsheet would run as a formula (-, =, +, @ first, also
+ * after leading spaces, or a tab, return or line feed first) gets a leading apostrophe, unless the whole cell is a plain
+ * number such as "-0.21%"; meeting summaries are written by the agents.
  */
 export function csvCell(value: string): string {
-  const risky = /^[=+@\t\r]/.test(value) || (/^-/.test(value) && !/^-[\d.]/.test(value));
+  const plainNumber = /^-?\d+(\.\d+)?%?$/.test(value);
+  const risky = !plainNumber && (/^\s*[-=+@]/.test(value) || /^[\t\r\n]/.test(value));
   return `"${(risky ? `'${value}` : value).replace(/"/g, '""')}"`;
 }
 
