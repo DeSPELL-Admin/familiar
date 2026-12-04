@@ -410,7 +410,7 @@ its variables are set, and says why in its status route.
 | `pnpm format` | Apply Biome and `forge fmt` |
 | `pnpm docker:server` | Build the server image |
 
-CI runs `pnpm verify` and a server image `/health` check on every pull request.
+CI runs `pnpm verify`, a server image `/health` check and a web image render check on every pull request.
 
 ### Server image
 
@@ -421,6 +421,31 @@ docker build -f server/Dockerfile -t familiar-server .
 docker run --rm -p 3402:3402 --env-file .env.local familiar-server
 curl http://127.0.0.1:3402/health
 ```
+
+### Deploy to the VM
+
+The live app runs on one GCP VM (e2-medium, Ubuntu 24.04, Docker compose): [`deploy/compose.yaml`](deploy/compose.yaml)
+starts the server, the web app ([`web/Dockerfile`](web/Dockerfile), Next.js standalone) and Caddy in front. Caddy serves
+the web app at `/` and passes only `/health` to the server. The browser talks to the web app alone; its `/api` routes
+reach the server over the compose network (`SERVER_URL=http://server:3402`), so the server is not exposed and there is
+no CORS to configure.
+
+```sh
+scripts/put-server-env.sh <env file>   # once, or when a secret changes: the server names from .env.example
+scripts/deploy-vm.sh                   # ships the committed HEAD (git archive over ssh), builds on the VM, checks /health
+```
+
+On the VM, in the `ubuntu` user's home:
+
+| Path | What |
+|---|---|
+| `~/familiar/src/` | The repository at the deployed commit (`REVISION`), replaced on every deploy |
+| `~/familiar/server.env` | The server's secrets and settings (mode 600). Only on the VM: not in the repository, the images or the web bundle |
+| `~/familiar/site.env` | `SITE_ADDRESS=<domain>` once DNS points at the VM; Caddy then gets the HTTPS certificate by itself. Without it, plain HTTP on port 80 |
+
+Every service restarts `unless-stopped` and Docker starts on boot, so a VM reboot brings the app back. Logs:
+`ssh familiar-dev 'cd ~/familiar/src && docker compose -f deploy/compose.yaml logs -f'`. The server keeps chats and
+signature requests in memory, so a redeploy clears them.
 
 ### Testnet deploys
 
