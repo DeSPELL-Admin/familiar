@@ -610,6 +610,10 @@ test("the public HCS copy's Nyx words say the same as Nyx's verdict, and only th
     );
     return { world, request: request(world, poolId) };
   };
+  const centred = () => {
+    const { world, poolId } = buildWorld({}, { tier: 3, center: 3000 });
+    return { world, request: request(world, poolId) };
+  };
   const cases = [
     { name: "every check passed, Nyx opposes", scene: allPass, model: "oppose", verdict: "oppose", says: "I oppose." },
     {
@@ -649,12 +653,24 @@ test("the public HCS copy's Nyx words say the same as Nyx's verdict, and only th
       verdict: "oppose",
       says: "I oppose: there is no move the checks allow.",
     },
+    // The vault is centred on the price and Lumen proposes only spot: there is no other range, so nothing is checked.
+    {
+      name: "no other range to move to, the model passes",
+      scene: centred,
+      model: "pass",
+      verdict: "oppose",
+      says: "I oppose: there is no other range to move to.",
+    },
   ] as const;
   for (const c of cases) {
     await t.test(c.name, async () => {
       const s = c.scene();
       const model = new ScriptedModel((req: ModelRequest) =>
-        req.agent === "nyx" ? { verdict: c.model, statement: own } : demoAnswer(req),
+        req.agent === "nyx"
+          ? { verdict: c.model, statement: own }
+          : req.agent === "lumen" && c.scene === centred
+            ? { read: "range-bound", proposed: ["spot"], statement: "The price is flat." }
+            : demoAnswer(req),
       );
       const council = new Council({ ports: s.world.ports(), model, now: () => NOW });
       const record = await council.meet({ ...s.request, wake: "user-request", userMessage: "Move now." });

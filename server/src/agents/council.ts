@@ -700,8 +700,11 @@ export class Council {
     await logDecision(
       kit,
       ports,
-      this.#publicCopy(meeting, request.userMessage ?? null, nyxForced, () =>
-        kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics)),
+      this.#publicCopy(
+        meeting,
+        request.userMessage ?? null,
+        nyxForced ? (moves.length === 0 ? "no-move" : "blocked") : null,
+        () => kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics)),
       ),
     ).catch(() => null);
     if (wake === "user-request") {
@@ -827,12 +830,12 @@ export class Council {
   #publicCopy(
     meeting: MeetingRecord,
     userMessage: string | null,
-    nyxForced: boolean,
+    nyxForced: NyxForced,
     kit: () => { statement: string },
   ): MeetingRecord {
     if (!userMessage) return { ...meeting, userMessage: null };
     const lookup = (id: string) => meeting.facts.find((f) => f.id === id);
-    const note = "public copy: written from tool facts, because this agent read the owner's chat message";
+    const note = "public copy: written in code, because this agent read the owner's chat message";
     // The verdict stays as recorded (it shaped Kit's options and is scored); the words say the same thing.
     const said = nyxPublicStatement(meeting.nyx.verdict, nyxForced);
     const nyx = { ...renderStatement("nyx", "code", said, lookup), fallback: note };
@@ -1012,16 +1015,25 @@ function nyxFallback(gates: Gate[], facts: readonly Fact[]): { verdict: "pass" |
 }
 
 /**
+ * Why code set Nyx's verdict to oppose, whatever the model said: no candidate range differs from the current one, or
+ * none that does was allowed (a vault-wide hold, or none passing its economics). Null when the verdict is the model's.
+ */
+type NyxForced = "no-move" | "blocked" | null;
+
+/**
  * Nyx's words in the public copy when Nyx read the owner's message. Its own words stay private, so these say only its
  * verdict, which the copy keeps: an objection never reads as a pass, or a pass as an objection. The checks are in the
- * record beside them. `forced` is a verdict code set because no move was allowed, whatever the model said.
+ * record beside them.
  */
-function nyxPublicStatement(verdict: "pass" | "oppose", forced: boolean): string {
-  const stance = forced
-    ? "I oppose: there is no move the checks allow."
-    : verdict === "oppose"
-      ? "I oppose."
-      : "I have no objection.";
+function nyxPublicStatement(verdict: "pass" | "oppose", forced: NyxForced): string {
+  const stance =
+    forced === "no-move"
+      ? "I oppose: there is no other range to move to."
+      : forced === "blocked"
+        ? "I oppose: there is no move the checks allow."
+        : verdict === "oppose"
+          ? "I oppose."
+          : "I have no objection.";
   return `${stance} My own words stay private because I read the owner's message.`;
 }
 
