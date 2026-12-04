@@ -17,6 +17,7 @@ import {
 } from "@familiar/shared";
 
 type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
+type HoldEntry = Extract<HcsEntry, { kind: "hold" }>;
 type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
 
 /** One entry as the server's Mirror Node reader returns it (chunks already joined). */
@@ -30,8 +31,41 @@ export interface Logged<E extends HcsEntry = HcsEntry> {
 }
 
 export interface VaultLog {
+  /** Meetings in full: every move, and holds the server still has the full record of. */
   decisions: Logged<DecisionEntry>[];
+  /** Holds known only by their one-message summary on the topic (the server has restarted since the meeting). */
+  holds: Logged<HoldEntry>[];
   tierChanges: Logged<TierChangeEntry>[];
+}
+
+/** One council meeting for the screens: in full, or a hold's summary. */
+export type MeetingItem =
+  | { kind: "full"; id: string; startedAt: string; decidedAt: string; tier: Tier; logged: Logged<DecisionEntry> }
+  | { kind: "held"; id: string; startedAt: string; decidedAt: string; tier: Tier; logged: Logged<HoldEntry> };
+
+/** Every meeting on the log, full and summarized, oldest first. */
+export function meetingItems(log: VaultLog | null): MeetingItem[] {
+  const full = (log?.decisions ?? []).map(
+    (logged): MeetingItem => ({
+      kind: "full",
+      id: logged.entry.record.id,
+      startedAt: logged.entry.record.startedAt,
+      decidedAt: logged.entry.record.decision.decidedAt,
+      tier: logged.entry.record.decision.tier,
+      logged,
+    }),
+  );
+  const held = (log?.holds ?? []).map(
+    (logged): MeetingItem => ({
+      kind: "held",
+      id: logged.entry.id,
+      startedAt: logged.entry.hold.startedAt,
+      decidedAt: logged.entry.hold.decidedAt,
+      tier: logged.entry.hold.tier,
+      logged,
+    }),
+  );
+  return [...full, ...held].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
 }
 
 /** A tier change the owner made here. Until the tier API (DES-828 · DES-829) exists it lives only in this browser. */
@@ -146,8 +180,7 @@ export function currentTier(log: VaultLog | null, local: readonly LocalTierChang
   const events = tierEvents(log, local);
   const last = events.at(-1);
   if (last) return last.to;
-  const lastDecision = log?.decisions.at(-1);
-  return lastDecision ? lastDecision.entry.record.decision.tier : fallback;
+  return meetingItems(log).at(-1)?.tier ?? fallback;
 }
 
 /** A tier change from either source, oldest first. */
@@ -239,6 +272,22 @@ export function ledgerRows(
       chain,
       hcs: { label: hcsLabel(l.sequenceNumbers), url: hashscanTxUrl(l.transactionId) },
       meetingId: record.id,
+    });
+  }
+  for (const l of log?.holds ?? []) {
+    rows.push({
+      key: `h:${l.entry.id}`,
+      at: l.entry.hold.decidedAt,
+      kind: "alone",
+      what: "Held the range",
+      by: "agents",
+      pill: ["Alone", "mint"],
+      who: "Agents alone",
+      result: null,
+      unscored: "Held · not scored",
+      chain,
+      hcs: { label: hcsLabel(l.sequenceNumbers), url: hashscanTxUrl(l.transactionId) },
+      meetingId: l.entry.id,
     });
   }
   tierEvents(log, local).forEach((e, i) => {
@@ -404,11 +453,43 @@ function isTierChangeLogged(x: unknown): x is Logged<TierChangeEntry> {
   );
 }
 
+const isTicks = (x: unknown): boolean => isObj(x) && Number.isInteger(x.tickLower) && Number.isInteger(x.tickUpper);
+
+function isHoldLogged(x: unknown): x is Logged<HoldEntry> {
+  if (!isLoggedShell(x) || x.entry.kind !== "hold" || typeof x.entry.id !== "string") return false;
+  const h = x.entry.hold;
+  return (
+    isObj(h) &&
+    typeof h.wake === "string" &&
+    h.wake in WAKE_LABELS &&
+    isTime(h.startedAt) &&
+    isTime(h.decidedAt) &&
+    isTier(h.tier) &&
+    isTier(h.preset) &&
+    isTicks(h.range) &&
+    (h.nyx === "pass" || h.nyx === "oppose") &&
+    Array.isArray(h.blocks) &&
+    h.blocks.every((b) => typeof b === "string") &&
+    typeof h.why === "string"
+  );
+}
+
 /** The server's `/hcs/vault` answer as a log, keeping only entries the screens can read. Null when it is not a log. */
 export function readVaultLog(body: unknown): { log: VaultLog; skipped: number } | null {
   if (!isObj(body) || !Array.isArray(body.decisions) || !Array.isArray(body.tierChanges)) return null;
   const decisions = body.decisions.filter(isDecisionLogged);
   const tierChanges = body.tierChanges.filter(isTierChangeLogged);
-  const skipped = body.decisions.length + body.tierChanges.length - decisions.length - tierChanges.length;
-  return { log: { decisions, tierChanges }, skipped };
+  // A server from before hold summaries sends no `holds`. One served in full is already among the decisions.
+  const rawHolds: unknown[] = Array.isArray(body.holds) ? body.holds : [];
+  const full = new Set(decisions.map((d) => d.entry.record.id));
+  const readable = rawHolds.filter(isHoldLogged);
+  const holds = readable.filter((h) => !full.has(h.entry.id));
+  const skipped =
+    body.decisions.length +
+    body.tierChanges.length +
+    rawHolds.length -
+    decisions.length -
+    tierChanges.length -
+    readable.length;
+  return { log: { decisions, holds, tierChanges }, skipped };
 }

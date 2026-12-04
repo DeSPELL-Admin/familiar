@@ -39,15 +39,18 @@ export type PresetId = Tier;
 export interface Preset extends TierPolicy {
   /** Wake the agents when the price is within this fraction of a range edge (0.01 = 1%). */
   wakeDistance: number;
-  /** Routine check interval in minutes, even if nothing happened. */
-  routineMin: number;
+  /**
+   * Minutes between the wake log's notes that a quiet vault held by rule (no meeting, no model, no HCS). Nothing wakes
+   * the agents on a timer (DES-828).
+   */
+  ruleCheckMin: number;
 }
 
 export const PRESETS: readonly Preset[] = [
-  { ...tierPolicy(0), wakeDistance: 0.02, routineMin: 60 },
-  { ...tierPolicy(1), wakeDistance: 0.015, routineMin: 60 },
-  { ...tierPolicy(2), wakeDistance: 0.01, routineMin: 30 },
-  { ...tierPolicy(3), wakeDistance: 0.005, routineMin: 15 },
+  { ...tierPolicy(0), wakeDistance: 0.02, ruleCheckMin: 60 },
+  { ...tierPolicy(1), wakeDistance: 0.015, ruleCheckMin: 60 },
+  { ...tierPolicy(2), wakeDistance: 0.01, ruleCheckMin: 30 },
+  { ...tierPolicy(3), wakeDistance: 0.005, ruleCheckMin: 15 },
 ];
 
 export const DEFAULT_PRESET_ID: PresetId = 2;

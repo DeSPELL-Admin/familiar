@@ -8,6 +8,7 @@ import {
   hcsLabel,
   type LocalTierChange,
   ledgerRows,
+  meetingItems,
   parseTierCommand,
   readVaultLog,
   stampAfter,
@@ -17,6 +18,7 @@ import {
 } from "./council-log.ts";
 
 type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
+type HoldEntry = Extract<HcsEntry, { kind: "hold" }>;
 type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
 
 const fmt = (r: [number, number]) => `${r[0]}–${r[1]}`;
@@ -89,8 +91,32 @@ const LOG: VaultLog = {
     logged(meeting("m2", "2026-12-04T03:00:00Z", "signature", 2), [10]),
     logged(meeting("m3", "2026-12-04T05:00:00Z", "none", 2), [20]),
   ],
+  holds: [],
   tierChanges: [logged(tierChange("2026-12-04T02:00:00Z", 3, 2, "scorer"), [5])],
 };
+
+/** A hold's one-message summary, as the topic has it once the server no longer keeps the full record. */
+function holdSummary(id: string, at: string, tier: Tier): HoldEntry {
+  return {
+    p: "familiar/1",
+    kind: "hold",
+    id,
+    chain: "unichain-sepolia",
+    vault: VAULT,
+    hold: {
+      wake: "out-of-range",
+      startedAt: at,
+      decidedAt: at,
+      tier,
+      preset: 3,
+      range: { tickLower: -600, tickUpper: 600 },
+      snapshotHash: "0xabc",
+      nyx: "pass",
+      blocks: ["economics"],
+      why: "Moving would cost more than it earns.",
+    },
+  } as unknown as HoldEntry;
+}
 
 const LOCAL: LocalTierChange[] = [
   { chain: "unichain-sepolia", vault: VAULT, from: 2, to: 1, signed: false, at: "2026-12-04T04:00:00Z" },
@@ -134,8 +160,40 @@ test("hcsLabel shows a single sequence or the chunk range", () => {
 test("currentTier takes the newest change from the topic or this browser", () => {
   assert.equal(currentTier(LOG, LOCAL, 3), 1);
   assert.equal(currentTier(LOG, [], 3), 2);
-  assert.equal(currentTier({ decisions: LOG.decisions, tierChanges: [] }, [], 3), 2, "last decision's tier");
+  assert.equal(currentTier({ decisions: LOG.decisions, holds: [], tierChanges: [] }, [], 3), 2, "last decision's tier");
   assert.equal(currentTier(null, [], 3), 3, "fallback");
+});
+
+test("hold summaries count as meetings: numbered with the full ones, last calls, tier and the ledger", () => {
+  const log: VaultLog = {
+    ...LOG,
+    holds: [
+      logged(holdSummary("h1", "2026-12-04T02:30:00Z", 2), [8]),
+      logged(holdSummary("h2", "2026-12-04T06:00:00Z", 1), [30]),
+    ],
+    tierChanges: [],
+  };
+  assert.deepEqual(
+    meetingItems(log).map((m) => [m.kind, m.id]),
+    [
+      ["full", "m1"],
+      ["held", "h1"],
+      ["full", "m2"],
+      ["full", "m3"],
+      ["held", "h2"],
+    ],
+  );
+  assert.equal(currentTier(log, [], 3), 1, "the newest meeting is a summary: its tier");
+  const rows = ledgerRows("unichain-sepolia", log, [], fmt);
+  assert.equal(rows.length, 5);
+  const newest = rows[0];
+  assert.equal(newest?.meetingId, "h2");
+  assert.deepEqual(
+    [newest?.kind, newest?.by, newest?.what, newest?.unscored],
+    ["alone", "agents", "Held the range", "Held · not scored"],
+  );
+  assert.equal(newest?.hcs?.label, "HCS #30");
+  assert.equal(newest?.hcs?.url, "https://hashscan.io/testnet/transaction/0.0.11716147@30.0");
 });
 
 test("ledgerRows puts newest first and tells alone, signed and tier changes apart", () => {
@@ -272,4 +330,27 @@ test("readVaultLog keeps a hold candidate without a gain over hold", () => {
   }
   const read = readVaultLog({ decisions: [l], tierChanges: [] });
   assert.equal(read?.log.decisions.length, 1);
+});
+
+test("readVaultLog reads the hold summaries in `holds`: one served in full stays a decision, a broken one is skipped", () => {
+  const summary = logged(holdSummary("h1", "2026-12-04T06:00:00Z", 2), [30]);
+  const alsoFull = logged(holdSummary("m3", "2026-12-04T05:00:00Z", 2), [20]);
+  const broken = logged(holdSummary("h2", "2026-12-04T07:00:00Z", 2), [31]);
+  (broken.entry.hold as { tier: unknown }).tier = 9;
+  const noReason = logged(holdSummary("h3", "2026-12-04T08:00:00Z", 2), [32]);
+  (noReason.entry.hold as { why?: unknown }).why = undefined;
+  const read = readVaultLog({
+    decisions: LOG.decisions,
+    holds: [summary, alsoFull, broken, noReason],
+    tierChanges: LOG.tierChanges,
+  });
+  assert.ok(read);
+  assert.deepEqual(
+    read.log.holds.map((h) => h.entry.id),
+    ["h1"],
+  );
+  assert.equal(read.log.decisions.length, 3);
+  assert.equal(read.skipped, 2, "the two broken summaries; the one served in full is not skipped");
+  // A server from before hold summaries sends no `holds`.
+  assert.deepEqual(readVaultLog({ decisions: [], tierChanges: [] })?.log.holds, []);
 });

@@ -2,17 +2,22 @@
  * Writes council decisions and tier changes to the HCS topic (DES-820). One entry is one JSON document
  * (`@familiar/shared` `HcsEntry`); over 1024 bytes it goes out as several HCS chunks that share the first chunk's
  * transaction id, and the Mirror Node reader (`mirror.ts`) joins them again.
+ *
+ * A move's full record goes compressed behind a readable header line (`codec.ts`); a hold goes as a one-message
+ * summary, and this log keeps the hold's full public copy in memory so `GET /hcs/vault` can still show it (DES-828).
  */
 import {
   chunkCount,
+  type DecisionEntry,
   decisionEntry,
-  encodeEntry,
   HCS_MAX_CHUNKS,
   type HcsEntry,
+  holdEntry,
   type MeetingRecord,
   type TierChange,
   tierChangeEntry,
 } from "@familiar/shared";
+import { encodeForTopic } from "./codec.ts";
 
 /** What a submitted entry came to: the transaction id of its first chunk and each chunk's sequence number. */
 export interface Submitted {
@@ -34,6 +39,8 @@ export interface HcsLogOptions {
   log?: (line: string) => void;
   /** Releases what the submitter holds (the SDK client). */
   close?: () => void;
+  /** Full public copies of holds kept in memory for `GET /hcs/vault`. Default 500. */
+  keepHolds?: number;
 }
 
 /**
@@ -47,6 +54,9 @@ export class HcsLog {
   readonly #log: (line: string) => void;
   readonly #close: () => void;
   #queue: Promise<unknown> = Promise.resolve();
+  readonly #keepHolds: number;
+  /** Meeting id -> the full public copy of a hold whose summary went to the topic. Oldest first. */
+  readonly #holds = new Map<string, DecisionEntry>();
 
   constructor(options: HcsLogOptions) {
     this.topicId = options.topicId;
@@ -54,15 +64,33 @@ export class HcsLog {
     this.#maxChunks = options.maxChunks ?? HCS_MAX_CHUNKS;
     this.#log = options.log ?? ((line) => console.log(line));
     this.#close = options.close ?? (() => {});
+    this.#keepHolds = options.keepHolds ?? 500;
   }
 
   close(): void {
     this.#close();
   }
 
-  /** The council's public copy of a meeting. The owner's chat text is dropped here too. */
-  logDecision(record: MeetingRecord): Promise<{ ref: string }> {
-    return this.write(decisionEntry(record));
+  /**
+   * The council's public copy of a meeting. The owner's chat text is dropped here too. A hold goes to the topic as its
+   * one-message summary; its full copy stays here (`heldRecord`).
+   */
+  async logDecision(record: MeetingRecord): Promise<{ ref: string }> {
+    const full = decisionEntry(record);
+    if (record.decision.action !== "hold") return this.write(full);
+    const written = await this.write(holdEntry(record));
+    this.#holds.delete(full.id);
+    this.#holds.set(full.id, full);
+    for (const id of this.#holds.keys()) {
+      if (this.#holds.size <= this.#keepHolds) break;
+      this.#holds.delete(id);
+    }
+    return written;
+  }
+
+  /** The full public copy of a hold this log wrote as a summary, while it still keeps it. */
+  heldRecord(meetingId: string): DecisionEntry | null {
+    return this.#holds.get(meetingId) ?? null;
   }
 
   logTierChange(change: TierChange): Promise<{ ref: string }> {
@@ -75,7 +103,12 @@ export class HcsLog {
    * where to look; the first transaction id in `submitted` names the entry exactly.
    */
   write(entry: HcsEntry): Promise<{ ref: string; submitted: Submitted }> {
-    const bytes = encodeEntry(entry);
+    let bytes: Uint8Array;
+    try {
+      bytes = encodeForTopic(entry);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     const chunks = chunkCount(bytes);
     if (chunks > this.#maxChunks) {
       return Promise.reject(

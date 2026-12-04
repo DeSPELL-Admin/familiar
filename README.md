@@ -52,14 +52,19 @@ is enforced by the chain, and every reason is public.
    "Big moves"). One MetaMask account signs; the same address works on both chains. A per-user agent
    wallet is created and becomes the vault's agent. The vault starts at **Tier 0**: every move needs your signature.
 2. **The agents wake** only when a numeric check says so: price near the range edge, out of range, volume or
-   volatility at 2× normal, a routine interval, or your chat message. Nothing calls the LLM in between.
+   volatility at 2× normal, or your chat message. A vault in range with no signal holds by rule, with no LLM call and
+   nothing on HCS. Automatic meetings are at least 30 minutes apart per vault, counting your chat's meetings; your
+   chat message meets at once. After a restart the server reads each vault's last meeting back from HCS, so the gap
+   holds across deploys.
 3. **They meet.** Lumen proposes ranges from tool numbers, Nyx checks them against limits, the reference price and an
    `eth_call` of the exact transaction, Kit picks one. Every number comes from a tool.
 4. **Inside the Tier limit,** Kit hands the move to the executor, the agent wallet sends it, and FamiliarHook re-checks
    the limit inside the pool. **Outside it,** a signature card appears; the move runs only after you sign it (EIP-712)
    in MetaMask.
-5. **Everything is logged** to one HCS topic: the snapshot hash, the three agents' statements, every tool call, the
-   decision and what happened.
+5. **Every meeting is logged** to one HCS topic. A move goes in full: the snapshot hash, the three agents'
+   statements, every tool call, the decision and what happened. A hold goes as a one-message summary: the snapshot
+   hash, wake, Tier, range, Nyx's verdict, the checks that blocked a move and Kit's reason. The meeting screen shows
+   such a hold as a short "Range held" row when the server no longer keeps its full record.
 6. **The scorer** compares each executed move with "had we held" over the prices that actually passed. 4 of the last
    5 scored moves since the last Tier change better than holding → one Tier up (never above the preset's ceiling). Any move more than 1% worse → one Tier
    down at once. Each score also goes to the agent wallet's ERC-8004 reputation.
@@ -226,10 +231,10 @@ What we ran into building on v4: [FEEDBACK.md](FEEDBACK.md).
 
 - **The AI acts on Hedera.** The agent wallet moves the range of a vault in our v4 pool on Hedera Testnet (EVM). Example
   transaction: TBD after deploy.
-- **HCS decision log.** Every meeting (snapshot hash, statements, tool calls, decision, outcome) and every Tier change
-  (from, to, by scorer or owner, the meetings it rests on) goes to one topic for both chains. A meeting record is about
-  32 KB, so it is chunked (one transaction per 1 KB chunk, up to 64) with the Hedera SDK, and read back from the Mirror
-  Node. Anyone can recompute the scores that moved a Tier. Topic:
+- **HCS decision log.** Every meeting and every Tier change (from, to, by scorer or owner, the meetings it rests on)
+  goes to one topic for both chains. A move's full record (snapshot hash, statements, tool calls, decision, outcome) is
+  about 32 KB of JSON; it goes out behind a readable header line, brotli-compressed, in 5 to 7 chunks (one transaction
+  per 1 KB chunk) with the Hedera SDK. A hold is a one-message summary. Both are read back from the Mirror Node. Anyone can recompute the scores that moved a Tier. Topic:
   [0.0.11718992](https://hashscan.io/testnet/topic/0.0.11718992). Code: [`server/src/hcs/`](server/src/hcs/).
 - **Real-time data.** The Hedera pool follows the live Chainlink HBAR/USD feed on Hedera; Nyx refuses to act alone on
   a price older than the feed's 24-hour heartbeat plus an hour.
@@ -250,7 +255,7 @@ our own pools with a demo-only wallet (it never touches vaults) to steer each po
 | Pool | Reference price | How |
 |---|---|---|
 | Unichain Sepolia | **Replay of Unichain mainnet history**: the Uniswap v4 ETH/USDC 0.05% pool, one close per minute over 14 days, recorded from its `Swap` events ([`server/data/unichain-eth-usdc-1m.csv`](server/data/unichain-eth-usdc-1m.csv)) | The first 7 days are look-back for the agents; the last 7 days replay at demo speed, 1 minute every 2 seconds (30×; the week takes 5.6 hours), then loop |
-| Hedera Testnet | **Live Chainlink HBAR/USD** on Hedera ([`0x59bC…b4a`](https://hashscan.io/testnet/contract/0x59bC155EB6c6C415fE43255aF66EcF0523c92B4a)) | Each step the replayer reads `latestRoundData` and swaps towards that price. The feed updates itself on a 0.5% move or every 24 hours, so the pool moves in steps of about 0.5%. A price older than 90 000 s (the heartbeat plus an hour), or a feed that cannot be read, pauses swapping with the reason in the log until a usable price arrives |
+| Hedera Testnet | **Live Chainlink HBAR/USD** on Hedera ([`0x59bC…b4a`](https://hashscan.io/testnet/contract/0x59bC155EB6c6C415fE43255aF66EcF0523c92B4a)) | Each step the replayer reads `latestRoundData`; when the pool is more than 2% off that price it swaps back to it (`HEDERA_REPLAY_DEADBAND`), so smaller feed moves cost no testnet swap. The feed updates itself on a 0.5% move or every 24 hours. A price older than 90 000 s (the heartbeat plus an hour), or a feed that cannot be read, pauses swapping with the reason in the log until a usable price arrives |
 
 The replayer wallet also supplies wide background liquidity to both pools so its swaps have depth to trade against. The
 position is held by the v4-core test router (test tokens; vault positions are separate) and the replayer refills it if
@@ -291,7 +296,8 @@ them to a KMS or a TEE-based wallet provider.
   pending signature requests (`GET /signatures?chain&vault`) and act on them. Signing an over-limit move still needs
   the owner's key. The chat takes the owner's session (one signature per vault, 24 hours).
 - **Memory only.** The scorer's progress, chat turns, signature requests and execution records live in memory; a restart
-  counts from zero (the vault keeps its Tier, nonce and cooldown on-chain).
+  counts from zero (the vault keeps its Tier, nonce and cooldown on-chain). The wake check's 30-minute gap is rebuilt
+  from each vault's last meeting on the HCS topic.
 - **In-limit moves have no human signature,** by design. Testnets and test funds only.
 - **The scorer's fee model is an approximation** (volume in range × fee rate × our share of active liquidity).
 - **Rounding at the exact Tier share.** The vault rounds against the swap, so a swap sized exactly at the Tier share can
