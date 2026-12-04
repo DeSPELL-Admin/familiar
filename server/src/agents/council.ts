@@ -700,8 +700,11 @@ export class Council {
     await logDecision(
       kit,
       ports,
-      this.#publicCopy(meeting, request.userMessage ?? null, gates, factsNow, () =>
-        kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics)),
+      this.#publicCopy(
+        meeting,
+        request.userMessage ?? null,
+        nyxForced ? (moves.length === 0 ? "no-move" : "blocked") : null,
+        () => kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics)),
       ),
     ).catch(() => null);
     if (wake === "user-request") {
@@ -827,14 +830,15 @@ export class Council {
   #publicCopy(
     meeting: MeetingRecord,
     userMessage: string | null,
-    gates: Gate[],
-    facts: readonly Fact[],
+    nyxForced: NyxForced,
     kit: () => { statement: string },
   ): MeetingRecord {
     if (!userMessage) return { ...meeting, userMessage: null };
     const lookup = (id: string) => meeting.facts.find((f) => f.id === id);
-    const note = "public copy: written from tool facts, because this agent read the owner's chat message";
-    const nyx = { ...renderStatement("nyx", "code", nyxFallback(gates, facts).statement, lookup), fallback: note };
+    const note = "public copy: written in code, because this agent read the owner's chat message";
+    // The verdict stays as recorded (it shaped Kit's options and is scored); the words say the same thing.
+    const said = nyxPublicStatement(meeting.nyx.verdict, nyxForced);
+    const nyx = { ...renderStatement("nyx", "code", said, lookup), fallback: note };
     const kitSays = { ...renderStatement("kit", "code", kit().statement, lookup), fallback: note };
     const [lumen] = meeting.statements;
     return {
@@ -1008,6 +1012,29 @@ function nyxFallback(gates: Gate[], facts: readonly Fact[]): { verdict: "pass" |
     return first ? `${name} ({${first}})` : name;
   };
   return { verdict: "oppose", statement: `I object: these checks failed: ${failed.map(cite).join(", ")}.` };
+}
+
+/**
+ * Why code set Nyx's verdict to oppose, whatever the model said: no candidate range differs from the current one, or
+ * none that does was allowed (a vault-wide hold, or none passing its economics). Null when the verdict is the model's.
+ */
+type NyxForced = "no-move" | "blocked" | null;
+
+/**
+ * Nyx's words in the public copy when Nyx read the owner's message. Its own words stay private, so these say only its
+ * verdict, which the copy keeps: an objection never reads as a pass, or a pass as an objection. The checks are in the
+ * record beside them.
+ */
+function nyxPublicStatement(verdict: "pass" | "oppose", forced: NyxForced): string {
+  const stance =
+    forced === "no-move"
+      ? "I oppose: there is no other range to move to."
+      : forced === "blocked"
+        ? "I oppose: there is no move the checks allow."
+        : verdict === "oppose"
+          ? "I oppose."
+          : "I have no objection.";
+  return `${stance} My own words stay private because I read the owner's message.`;
 }
 
 /** Kit's output schema with the choice limited to this meeting's options. */

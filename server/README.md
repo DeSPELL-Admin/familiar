@@ -212,7 +212,8 @@ Tools per agent (`AGENT_TOOLS` in `@familiar/shared`):
    either way; with no answer the outcome is `handoff-unknown`. The
    record keeps the reference the decision rests on (the re-check, when there was one). The HCS copy is public, so it
    never carries the owner's chat text; when Nyx and Kit read a chat message, the public copy holds code-written
-   statements from the same facts and their own words stay in the private meeting store.
+   statements (Kit's from the same facts, Nyx's saying only its verdict) and their own words stay in the private meeting
+   store.
 
 Chat: only Kit answers questions, from the latest meeting's final facts (the decision's numbers first) and what
 actually happened after it (sent, waiting for a signature, failed). Only a whole message that is a plain instruction acts: "Move now" / "지금 옮겨" opens a
