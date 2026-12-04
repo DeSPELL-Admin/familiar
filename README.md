@@ -270,7 +270,7 @@ is the market's clock, not video speed-up.
 ### Part of the Hedera testnet pool's trading is a demo flow
 
 The Hedera pool is thin, and the replayer only trades the gap to Chainlink when it passes 2%, so the pool sees little
-volume. Just before the flow below, the council's 24-hour volume figure for the pool was about $54 an hour, and most of
+volume. Just before the flow below, the council's 24-hour volume figure for the pool was about $56 an hour, and most of
 it was one catch-up swap of $1,127 at 05:11 UTC. That is too little for any range move to pay for itself.
 
 To show an agent move on Hedera, the team ran these steps on 2026-12-04 between 08:40 and 08:49 UTC. All of them came
@@ -281,7 +281,8 @@ the HCS writer's account.
 
 1. **As the owner:** moved the demo vault's range to just outside the price and widened it from 210 to 1,000 ticks
    (only the owner can change the width; the agents keep it). Then deposited 1,000 tUSD and set Tier 3. The vault had
-   already been out of range since about 05:11 UTC.
+   already been out of range since its 02:54 UTC move (the price sat just below the range until a swap at 05:11
+   carried it above).
 2. **A scripted flow:** ten rounds. Each round sold tHBAR to push HBAR about 10.7% below Chainlink (12% in the pool's
    tHBAR-per-tUSD price), then at once swapped back to the Chainlink price. Twice, the replayer's own step got there
    first. That made 20 swaps and about $24,300 of volume in seven minutes, for about 4.3 HBAR of gas, plus 0.1 HBAR
@@ -289,11 +290,12 @@ the HCS writer's account.
    fees.
 3. **As the owner, in the chat:** "Move now."
 
-The council's fee estimate averages the last 24 hours of volume. The flow raised that average from about $54 to
+The council's fee estimate averages the last 24 hours of volume. The flow raised that average from about $56 to
 $1,072 an hour. The script swapped back at once so that no pushed price landed in the hourly closing prices the council
-reads: the fee estimate rose about 20 times, while the volatility and LVR inputs stayed as they were. At that volume,
-moving to a range around the price cleared the threshold: +$11.81 over holding, against a threshold of $1.98. Nyx
-flagged the 100× volume in the meeting; Kit moved anyway, as the owner had asked. The agent's move stayed within
+reads: the volume figure behind the fee estimate rose about 20 times, while the volatility figure (about 1.2% an hour)
+did not change. At that volume, with the owner's wider range and larger deposit, moving to a range around the price
+cleared the threshold: +$11.81 over holding, against a threshold of $1.98. Lumen noted the 100× volume as possibly
+noisy, and Nyx's verdict was to oppose; Kit moved anyway, as the owner had asked. The agent's move stayed within
 Tier 3's limits ([`0x6ba5…dded`](https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded);
 council record [HCS #232–237](https://testnet.mirrornode.hedera.com/api/v1/topics/0.0.11718992/messages/232)).
 
