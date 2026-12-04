@@ -834,7 +834,9 @@ export class Council {
     if (!userMessage) return { ...meeting, userMessage: null };
     const lookup = (id: string) => meeting.facts.find((f) => f.id === id);
     const note = "public copy: written from tool facts, because this agent read the owner's chat message";
-    const nyx = { ...renderStatement("nyx", "code", nyxFallback(gates, facts).statement, lookup), fallback: note };
+    // The model's verdict stays (it shaped Kit's options and is scored); the words say the same thing.
+    const said = nyxPublicStatement(meeting.nyx.verdict, gates, facts);
+    const nyx = { ...renderStatement("nyx", "code", said, lookup), fallback: note };
     const kitSays = { ...renderStatement("kit", "code", kit().statement, lookup), fallback: note };
     const [lumen] = meeting.statements;
     return {
@@ -1000,14 +1002,35 @@ function lumenFallback(
 }
 
 function nyxFallback(gates: Gate[], facts: readonly Fact[]): { verdict: "pass" | "oppose"; statement: string } {
+  const failed = failedChecks(gates, facts);
+  if (!failed) return { verdict: "pass", statement: "All checks passed; I have no objection." };
+  return { verdict: "oppose", statement: `I object: these checks failed: ${failed}.` };
+}
+
+/** The failed checks, each citing its first fact, or null when every check passed. */
+function failedChecks(gates: Gate[], facts: readonly Fact[]): string | null {
   const failed = gates.filter((g) => !g.passed);
-  if (failed.length === 0) return { verdict: "pass", statement: "All checks passed; I have no objection." };
+  if (failed.length === 0) return null;
   const cite = (g: Gate) => {
     const first = g.facts.find((id) => facts.some((f) => f.id === id));
     const name = `${g.id.replace("-", " ")}${g.candidate ? ` for ${g.candidate}` : ""}`;
     return first ? `${name} ({${first}})` : name;
   };
-  return { verdict: "oppose", statement: `I object: these checks failed: ${failed.map(cite).join(", ")}.` };
+  return failed.map(cite).join(", ");
+}
+
+/**
+ * Nyx's words in the public copy when Nyx read the owner's message. Its own words stay private and the copy keeps
+ * its verdict, so these say the same as the verdict, whatever the checks did: an objection reads as an objection even
+ * when every check passed, and a pass never reads as one.
+ */
+function nyxPublicStatement(verdict: "pass" | "oppose", gates: Gate[], facts: readonly Fact[]): string {
+  const failed = failedChecks(gates, facts);
+  if (verdict === "oppose") {
+    const checks = failed ? `; these checks failed: ${failed}` : ", although every check passed";
+    return `I oppose${checks}. My own words stay private because I read the owner's message.`;
+  }
+  return failed ? `I have no objection; these checks failed: ${failed}.` : "All checks passed; I have no objection.";
 }
 
 /** Kit's output schema with the choice limited to this meeting's options. */
