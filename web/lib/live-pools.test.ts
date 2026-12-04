@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isRealPool, LIVE_PRICE_MAX_AGE_MS, livePrices, withLivePrice } from "./live-pools.ts";
+import {
+  executorChains,
+  isRealPool,
+  LIVE_PRICE_MAX_AGE_MS,
+  type LiveSetup,
+  livePrices,
+  readLiveSetup,
+  withLivePrice,
+} from "./live-pools.ts";
 import { DEPLOYMENTS } from "./onchain.ts";
 import { POOLS } from "./pools.ts";
 
@@ -28,13 +36,51 @@ test("live prices: matched by chain and pool id, in quote per base, and only whi
   assert.deepEqual(livePrices({ pools: [{ ...body.pools[1], price: 0 }] }, now), {});
 });
 
-test("a vault is real only with a live price and a running executor", () => {
+test("a vault is real only with a live price and the executor running its chain", () => {
   const [eth, hbar] = POOLS;
   assert.ok(eth && hbar);
-  const live = { prices: { "eth-usdc": 2501.5 }, executor: true };
+  const live: LiveSetup = { prices: { "eth-usdc": 2501.5, "hbar-usdc": 0.05 }, executorChains: ["unichain-sepolia"] };
   assert.equal(isRealPool(eth, live), true);
-  assert.equal(isRealPool(hbar, live), false);
-  assert.equal(isRealPool(eth, { ...live, executor: false }), false);
+  assert.equal(isRealPool(hbar, live), false, "the executor does not run Hedera");
+  assert.equal(isRealPool(eth, { ...live, executorChains: [] }), false);
+  assert.equal(isRealPool(eth, { ...live, prices: {} }), false);
   assert.equal(withLivePrice(eth, live).price, 2501.5);
-  assert.equal(withLivePrice(hbar, live), hbar);
+  assert.equal(withLivePrice(hbar, { ...live, prices: {} }), hbar);
+});
+
+test("executor chains: only the chains answered with the agent's balance, not an RPC error", () => {
+  const body = {
+    owner: "0x0000000000000000000000000000000000000001",
+    agent: "0x0000000000000000000000000000000000000002",
+    chains: [
+      { chain: "unichain-sepolia", balance: "0", registered: false, agentId: null },
+      { chain: "hedera-testnet", error: "rpc down" },
+    ],
+  };
+  assert.deepEqual(executorChains(body), ["unichain-sepolia"]);
+  assert.deepEqual(executorChains({ error: "executor_off" }), []);
+  assert.deepEqual(executorChains(null), []);
+});
+
+test("readLiveSetup: a 200 with only one chain on makes only that chain live; a 503 none", async () => {
+  const fresh = new Date(now).toISOString();
+  const pools = {
+    pools: [
+      { chain: "unichain-sepolia", poolId: DEPLOYMENTS["eth-usdc"].poolId, price: 2500, observedAt: fresh },
+      { chain: "hedera-testnet", poolId: DEPLOYMENTS["hbar-usdc"].poolId, price: 20, observedAt: fresh },
+    ],
+  };
+  const agents = { chains: [{ chain: "hedera-testnet", balance: "1", registered: null, agentId: null }] };
+  const get = (agentsStatus: number) =>
+    (async (url: string) =>
+      Response.json(url === "/api/pools" ? pools : agents, {
+        status: url === "/api/pools" ? 200 : agentsStatus,
+      })) as unknown as typeof fetch;
+  const on = await readLiveSetup(get(200), now);
+  assert.deepEqual(on.executorChains, ["hedera-testnet"]);
+  const [eth, hbar] = POOLS;
+  assert.ok(eth && hbar);
+  assert.equal(isRealPool(eth, on), false);
+  assert.equal(isRealPool(hbar, on), true);
+  assert.deepEqual((await readLiveSetup(get(503), now)).executorChains, []);
 });

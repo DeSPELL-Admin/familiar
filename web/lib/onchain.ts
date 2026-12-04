@@ -131,6 +131,8 @@ export function rangeTicks(d: PoolDeployment, range: PriceRange): { tickLower: n
 /** A screen amount in token units; at most `decimals` places, never negative. */
 export function toUnits(amount: number, decimals: number): bigint {
   if (!(amount > 0) || !Number.isFinite(amount)) return 0n;
+  // From 1e21 up toFixed writes an exponent, which parseUnits refuses: such an amount has no fraction left anyway.
+  if (amount >= 1e21) return BigInt(amount) * 10n ** BigInt(decimals);
   return parseUnits(amount.toFixed(Math.min(decimals, 20)), decimals);
 }
 

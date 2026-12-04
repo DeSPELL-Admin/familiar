@@ -27,6 +27,7 @@ import { runSigning, stepsDone } from "../lib/sign-run.ts";
 import {
   type CreatedVault,
   createSimulatedVaultClient,
+  SessionChangedError,
   type SignStep,
   type StepResult,
   type VaultClient,
@@ -334,13 +335,19 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         setBusy(null);
         if (!owner) return say("I need your wallet to open the vault. Press sign again when you’re ready.");
       }
-      const session = await wallet.readSession().catch(() => null);
+      const stayed = () => say(`MetaMask stayed on another network. Switch to ${chain.name} and press sign again.`);
+      let session = await wallet.readSession().catch(() => null);
       if (session?.chainId !== chain.chainId) {
         setBusy("Switch network…");
         const ok = await wallet.switchChain(pool.chain).catch(() => false);
         setBusy(null);
-        if (!ok) return say(`MetaMask stayed on another network. Switch to ${chain.name} and press sign again.`);
+        if (!ok) return stayed();
+        // Read MetaMask again: the switch may not have landed, or the owner picked another account in it.
+        session = await wallet.readSession().catch(() => null);
+        if (session?.chainId !== chain.chainId) return stayed();
       }
+      // The account MetaMask has now, not the one this closure saw before the click.
+      owner = session?.account ?? owner;
       // Signatures given earlier only count for the same account (the draft is fixed by now).
       if (!current || current.draft.owner.toLowerCase() !== owner.toLowerCase()) {
         const draft: VaultDraft = { pool, range, amounts, preset, slippage: SLIPPAGE, owner };
@@ -349,6 +356,13 @@ export function NewVaultFlow({ speed }: { speed: number }) {
           setBusy("Checking your wallet…");
           steps = client.plan ? await client.plan(draft) : client.steps(draft);
         } catch (e) {
+          if (e instanceof SessionChangedError) {
+            return say(
+              e.what === "account"
+                ? "MetaMask changed account while I was checking. Nothing was sent. Press sign again."
+                : `MetaMask moved off ${chain.name} while I was checking. Nothing was sent. Switch back and press sign again.`,
+            );
+          }
           if (e instanceof VaultExistsError) {
             return say(
               `You already have a vault on this pool (${e.vault.slice(0, 6)}…${e.vault.slice(-4)}). Familiar keeps one per pool, so this one can’t be opened.`,

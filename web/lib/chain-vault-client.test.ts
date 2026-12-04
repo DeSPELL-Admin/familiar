@@ -42,6 +42,8 @@ interface Chain {
   chainId: number;
   identity: { status: number; body: unknown };
   posts: { url: string; headers: Record<string, string>; body: string }[];
+  /** GET /agents/:owner `chains`; by default Unichain with `agentBalance` and Hedera's RPC down. */
+  chains?: unknown[];
 }
 
 function fake(over: Partial<Chain> = {}) {
@@ -67,6 +69,8 @@ function fake(over: Partial<Chain> = {}) {
   };
   const request = async ({ method, params = [] }: { method: string; params?: unknown[] }): Promise<unknown> => {
     if (method === "eth_call") {
+      // On another chain nothing is deployed at these addresses: the call returns no data.
+      if (c.chainId !== 1301) return "0x";
       const { to, data } = params[0] as { to: string; data: Hex };
       if (to === d.factory) {
         decodeFunctionData({ abi: FACTORY_ABI, data });
@@ -98,7 +102,7 @@ function fake(over: Partial<Chain> = {}) {
     return Response.json({
       owner,
       agent,
-      chains: [
+      chains: c.chains ?? [
         { chain: "unichain-sepolia", balance: c.agentBalance.toString(), registered: false, agentId: null },
         { chain: "hedera-testnet", error: "rpc down" },
       ],
@@ -151,6 +155,41 @@ test("plan: an existing vault on the pool stops before anything is signed", asyn
   const { client, c } = fake({ vaultOf: vault });
   await assert.rejects(client.plan?.(draft) ?? Promise.resolve(), VaultExistsError);
   assert.equal(c.sent.length, 0);
+});
+
+test("plan: without the agent's balance on the vault's chain it stops before anything is signed", async () => {
+  for (const [chains, why] of [
+    [[{ chain: "hedera-testnet", balance: "0", registered: false, agentId: null }], /does not run Unichain Sepolia/],
+    [[{ chain: "unichain-sepolia", error: "rpc down" }], /could not be read \(rpc down\)/],
+  ] as const) {
+    const { client, c } = fake({ chains: [...chains] });
+    await assert.rejects(client.plan?.(draft) ?? Promise.resolve(), why);
+    assert.equal(c.sent.length, 0);
+  }
+});
+
+test("plan: reads only as the owner on the vault's chain", async () => {
+  const { client, c } = fake({ chainId: 296 });
+  await assert.rejects(
+    client.plan?.(draft) ?? Promise.resolve(),
+    (e) => e instanceof SessionChangedError && e.what === "chain",
+  );
+  c.chainId = 1301;
+  c.account = "0xbbbb000000000000000000000000000000000002";
+  await assert.rejects(
+    client.plan?.(draft) ?? Promise.resolve(),
+    (e) => e instanceof SessionChangedError && e.what === "account",
+  );
+});
+
+test("finish: MetaMask on another network after the deposit is a chain change, not a failed read", async () => {
+  const { client, c } = fake({ vaultOf: vault, chainId: 296 });
+  await assert.rejects(
+    client.finish(draft, [{ txHash: `0x${"cd".repeat(32)}` }]),
+    (e) => e instanceof SessionChangedError && e.what === "chain",
+  );
+  assert.equal(c.signed.length, 0);
+  assert.equal(c.posts.length, 0);
 });
 
 test("runStep: sends from the owner and waits for the receipt; rejection, a failed receipt and a changed account", async () => {

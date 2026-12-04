@@ -30,7 +30,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ owner: string 
   } catch {
     return Response.json({ error: "the body is not JSON" }, { status: 400 });
   }
-  const chain = typeof raw === "object" && raw !== null ? (raw as { chain?: unknown }).chain : undefined;
+  // As on the server: the body is an object (empty for every chain), not null, a list or a bare value.
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return Response.json({ error: "send the body as a JSON object" }, { status: 400 });
+  }
+  const chain = (raw as { chain?: unknown }).chain;
   if (chain !== undefined && !(typeof chain === "string" && (CHAIN_KEYS as readonly string[]).includes(chain))) {
     return Response.json({ error: `chain must be one of ${CHAIN_KEYS.join(", ")}` }, { status: 400 });
   }

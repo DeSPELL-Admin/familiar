@@ -217,6 +217,8 @@ export function createChainVaultClient(opts: {
     steps: (draft) => announce(draft, deploymentOf(draft)),
 
     async plan(draft) {
+      // Everything below is read through MetaMask: as the owner, on the vault's chain.
+      await checkSession(draft);
       const d = deploymentOf(draft);
       const { owner } = draft;
       const [status, existing] = await Promise.all([
@@ -257,7 +259,15 @@ export function createChainVaultClient(opts: {
       }
       const gas = AGENT_GAS[draft.pool.chain];
       const onChain = status.chains.find((c) => c.chain === draft.pool.chain);
-      if (onChain && "balance" in onChain && BigInt(onChain.balance) < gas.floor) {
+      // Without the agent's balance there is no knowing whether it needs gas: stop before anything is signed rather
+      // than open a vault whose agent cannot pay for its moves or its ERC-8004 registration.
+      if (!onChain) throw new Error(`the executor does not run ${CHAINS[draft.pool.chain].name}`);
+      if (!("balance" in onChain)) {
+        throw new Error(
+          `the agent wallet's balance on ${CHAINS[draft.pool.chain].name} could not be read (${onChain.error})`,
+        );
+      }
+      if (BigInt(onChain.balance) < gas.floor) {
         const call: Call = { to: status.agent, data: "0x", value: gas.send };
         steps.push({
           kind: "gas",
@@ -295,13 +305,14 @@ export function createChainVaultClient(opts: {
     },
 
     async finish(draft, results: StepResult[]): Promise<CreatedVault> {
+      // The vault is read through MetaMask, so first check it is still the owner on the vault's chain.
+      await checkSession(draft);
       const d = deploymentOf(draft);
       const vault = await read<Hex>(d.factory, FACTORY_ABI, "vaultOf", [draft.owner, d.poolId]);
       if (!vault || vault === zeroAddress)
         throw new Error("The deposit went through but the factory shows no vault yet");
       const depositTx = results.at(-1)?.txHash;
       if (!depositTx) throw new Error("No deposit receipt");
-      await checkSession(draft);
       const session = await signSession(draft, vault);
       const address = agents.get(draft.owner.toLowerCase()) ?? (await agentStatus(draft.owner)).agent;
       const got = await register(draft, session);

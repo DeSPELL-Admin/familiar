@@ -1,3 +1,4 @@
+import type { ChainKey } from "@familiar/shared";
 import { DEPLOYMENTS, quotePerBase } from "./onchain.ts";
 import { POOLS, type PoolOption } from "./pools.ts";
 
@@ -7,11 +8,14 @@ export const LIVE_PRICE_MAX_AGE_MS = 15 * 60_000;
 export interface LiveSetup {
   /** Pools with a fresh on-chain price, in screen units (quote per base). */
   prices: Partial<Record<PoolOption["id"], number>>;
-  /** Whether the executor answers, so a vault can get its agent wallet. */
-  executor: boolean;
+  /**
+   * The chains the executor runs and reads, so a vault there gets its agent wallet and the agent's gas: the executor
+   * answers 200 with only some chains on, and a chain whose RPC failed comes back as an error entry.
+   */
+  executorChains: ChainKey[];
 }
 
-export const NO_LIVE_SETUP: LiveSetup = { prices: {}, executor: false };
+export const NO_LIVE_SETUP: LiveSetup = { prices: {}, executorChains: [] };
 
 /** Screen prices from `/api/pools`: our pool on each chain, matched by pool id, when its snapshot is fresh. */
 export function livePrices(body: unknown, nowMs: number): LiveSetup["prices"] {
@@ -39,24 +43,35 @@ export function livePrices(body: unknown, nowMs: number): LiveSetup["prices"] {
   return out;
 }
 
+/** The chains in a `GET /api/agents/:owner` answer that came back with the agent's balance (not an error). */
+export function executorChains(body: unknown): ChainKey[] {
+  const list = typeof body === "object" && body !== null ? (body as { chains?: unknown }).chains : null;
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((c): ChainKey[] =>
+    typeof c === "object" && c !== null && typeof c.chain === "string" && typeof c.balance === "string"
+      ? [c.chain as ChainKey]
+      : [],
+  );
+}
+
 /** A pool picked while the setup is still loading waits at most this long, then the vault is simulated. */
 export const LIVE_SETUP_TIMEOUT_MS = 5_000;
 
 /** Any address works for asking whether the executor runs: it answers 503 `executor_off` when it does not. */
 const PROBE_OWNER = "0x0000000000000000000000000000000000000001";
 
-/** Reads the live prices and whether the executor runs; anything unreachable counts as not live. */
+/** Reads the live prices and the chains the executor runs; anything unreachable counts as not live. */
 export async function readLiveSetup(get: typeof fetch = fetch, nowMs = Date.now()): Promise<LiveSetup> {
   const init = { cache: "no-store", signal: AbortSignal.timeout(LIVE_SETUP_TIMEOUT_MS) } as const;
-  const [prices, executor] = await Promise.all([
+  const [prices, chains] = await Promise.all([
     get("/api/pools", init)
       .then(async (res) => (res.ok ? livePrices(await res.json(), nowMs) : {}))
       .catch(() => ({})),
     get(`/api/agents/${PROBE_OWNER}`, init)
-      .then((res) => res.ok)
-      .catch(() => false),
+      .then(async (res) => (res.ok ? executorChains(await res.json()) : []))
+      .catch(() => []),
   ]);
-  return { prices, executor };
+  return { prices, executorChains: chains };
 }
 
 /** The pool with its live price when there is one. */
@@ -65,7 +80,7 @@ export function withLivePrice(pool: PoolOption, live: LiveSetup): PoolOption {
   return price === undefined ? pool : { ...pool, price };
 }
 
-/** A vault on this pool is made for real: its price is live and the executor can give it an agent wallet. */
+/** A vault on this pool is made for real: its price is live and the executor runs its chain (agent wallet and gas). */
 export function isRealPool(pool: PoolOption, live: LiveSetup): boolean {
-  return live.executor && live.prices[pool.id] !== undefined;
+  return live.executorChains.includes(pool.chain) && live.prices[pool.id] !== undefined;
 }

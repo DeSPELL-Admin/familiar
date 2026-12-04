@@ -55,7 +55,8 @@ function Ledger({ vref }: { vref: VaultRef }) {
   const latest = decisions.at(-1)?.entry.record ?? null;
   const cap: Tier = vref.cap ?? latest?.decision.preset ?? 3;
   const value =
-    (latest ? vaultValue(latest) : null) ?? (vref.stored ? depositValue(vref.stored.amounts, vref.pool.price) : null);
+    (latest ? vaultValue(latest) : null) ??
+    (vref.stored ? depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price) : null);
   const tier = currentTier(log, local, vref.startTier);
   const events = tierEvents(log, local);
   const all = ledgerRows(vref.chain, log, local, rangeText);

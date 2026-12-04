@@ -87,4 +87,7 @@ test("screen amounts become token units without going negative", () => {
   assert.equal(toUnits(-1, 18), 0n);
   assert.equal(toUnits(Number.NaN, 18), 0n);
   assert.equal(toUnits(1987.4, 6), 1987400000n);
+  // toFixed writes 1e21 and up with an exponent: still units, not a throw from parseUnits.
+  assert.equal(toUnits(1e21, 18), 10n ** 39n);
+  assert.equal(toUnits(2 ** 80, 6), 2n ** 80n * 10n ** 6n);
 });
