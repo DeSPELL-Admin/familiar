@@ -15,6 +15,13 @@ export function nextFollow(following: boolean, scroll: { y: number; lastY: numbe
   return following;
 }
 
+/** Whether to follow from the first full read on: only when the page opens at (or near) its bottom. */
+export function followAtStart(gap: number): boolean {
+  return gap <= NEAR_BOTTOM;
+}
+
+const gapNow = () => document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+
 /**
  * Follows a chat on the page: when `size` (the number of lines) grows and the reader was at the bottom, the page
  * scrolls to the new bottom. A reader who scrolled up to read stays where they are. While `ready` is false (the first
@@ -29,8 +36,7 @@ export function useFollowBottom(size: number, ready = true): { follow(): void } 
     let lastY = window.scrollY;
     const onScroll = () => {
       const y = window.scrollY;
-      const gap = document.documentElement.scrollHeight - (y + window.innerHeight);
-      following.current = nextFollow(following.current, { y, lastY, gap });
+      following.current = nextFollow(following.current, { y, lastY, gap: gapNow() });
       lastY = y;
     };
     window.addEventListener("scroll", onScroll, { passive: true });
@@ -41,7 +47,12 @@ export function useFollowBottom(size: number, ready = true): { follow(): void } 
     if (!ready) return;
     const before = seen.current;
     seen.current = size;
-    if (before === null || size <= before || !following.current) return;
+    if (before === null) {
+      // A page that opens on a long log, scrolled to the top, is being read from the top: don't follow it.
+      following.current = followAtStart(gapNow());
+      return;
+    }
+    if (size <= before || !following.current) return;
     const id = requestAnimationFrame(() =>
       window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "smooth" }),
     );

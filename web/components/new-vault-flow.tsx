@@ -176,17 +176,26 @@ export function NewVaultFlow({ speed }: { speed: number }) {
       return;
     }
     let on = true;
-    const read = (first: boolean) => {
-      if (first) setHeld({ state: "loading" });
+    // Only the latest read lands: a slow first read can't overwrite a newer one from a focus.
+    let seq = 0;
+    let shown = false;
+    const read = () => {
+      const mine = ++seq;
+      if (!shown) setHeld({ state: "loading" });
       readTokenBalances(DEPLOYMENTS[poolId], account)
-        .then((amounts) => on && setHeld({ state: "ready", amounts }))
+        .then((amounts) => {
+          if (!on || mine !== seq) return;
+          shown = true;
+          setHeld({ state: "ready", amounts });
+        })
         .catch((e: unknown) => {
           console.error(e);
-          if (on && first) setHeld({ state: "failed" });
+          // A failed re-read keeps the balances already shown.
+          if (on && mine === seq && !shown) setHeld({ state: "failed" });
         });
     };
-    read(true);
-    const onFocus = () => read(false);
+    read();
+    const onFocus = () => read();
     window.addEventListener("focus", onFocus);
     return () => {
       on = false;
@@ -421,23 +430,27 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     if (!pool || !network || signLock.current) return;
     if (network.need === "add") {
       const name = CHAINS[network.chain].name;
+      // Held until sign() takes over (or Kit has answered), so a second press can't start another request.
       signLock.current = true;
       let added: boolean;
-      setBusy(`Add ${name}…`);
       try {
-        added = await wallet.addChain(network.chain);
-      } catch (e) {
-        console.error(e);
-        added = false;
+        setBusy(`Add ${name}…`);
+        try {
+          added = await wallet.addChain(network.chain);
+        } catch (e) {
+          console.error(e);
+          added = false;
+        }
+        setBusy(null);
+        if (!added) {
+          await needNetwork(network.chain, "add", `MetaMask didn’t add ${name}. Press the button to try again.`);
+          return;
+        }
+        setNetwork({ chain: network.chain, need: "switch" });
       } finally {
         signLock.current = false;
         setBusy(null);
       }
-      if (!added) {
-        await needNetwork(network.chain, "add", `MetaMask didn’t add ${name}. Press the button to try again.`);
-        return;
-      }
-      setNetwork({ chain: network.chain, need: "switch" });
     }
     await sign();
   };
