@@ -7,11 +7,14 @@
  *                    GET /chat/:id until its status is not "running". 409 while the vault's last turn runs (the body
  *                    names it in `turn`), 404 for a vault the server does not watch, 429 when too many run at once,
  *                    415 for a body not sent as application/json.
+ *                    Only with the vault owner's session for this chain and vault (`X-Familiar-Session`,
+ *                    `@familiar/shared` session.ts, DES-826): 401 without a readable one, 403 when it is expired, not
+ *                    signed by the vault's on-chain owner, or for another vault.
  *   GET  /chat/:id   one turn (`chat_<uuid>`)
  *
- * Who is asking is not checked, as on the signature routes: anyone who can reach the server can chat for any watched
- * vault, and so lower its tier or open a meeting (model calls, and a move within the vault's own limits). Turn ids
- * are not listed anywhere, so only the sender reads a turn back. A POST must say `content-type: application/json`
+ * A line can lower the vault's tier or open a meeting (model calls, and a move within the vault's own limits), so only
+ * the vault's owner may send one. Turn ids are not listed anywhere and a 409 names the running turn only to the owner,
+ * so only the sender reads a turn back; GET takes the id as its proof. A POST must say `content-type: application/json`
  * (415 otherwise), so a page on another site cannot send one from the owner's browser without a CORS preflight.
  *
  * The line reaches a model only as quoted data: `routeMessage` (no model) picks the kind, a question is one
@@ -19,14 +22,25 @@
  * candidates the tools computed, with failed checks binding.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { CHAIN_KEYS, type ChainKey, type Hex, isTier } from "@familiar/shared";
-import { getAddress, isAddress } from "viem";
+import {
+  CHAIN_KEYS,
+  type ChainKey,
+  type Hex,
+  isTier,
+  OWNER_SESSION_HEADER,
+  type OwnerSession,
+  OwnerSessionError,
+  verifyOwnerSession,
+} from "@familiar/shared";
+import { getAddress, isAddress, isAddressEqual } from "viem";
 import { errorText } from "../executor/executor.ts";
 import { CHAT_TURN_ID, type ChatInput, ChatRefused, type ChatTurn } from "./chat-turns.ts";
 
 export interface ChatView {
   send(input: ChatInput): Promise<ChatTurn>;
   turn(id: string): ChatTurn | null;
+  /** The owner of a vault the chain's factory made, or null (`Executor.vaultOwner`), for the owner's session. */
+  vaultOwner(chain: ChainKey, vault: Hex): Promise<Hex | null>;
 }
 
 /** The longest chat line taken. */
@@ -92,10 +106,32 @@ export function chatInput(body: Record<string, unknown>): ChatInput {
   return { ...where, text: line };
 }
 
+/**
+ * The owner's session on the request, for the chain and vault the line is about: 401 without a readable one, 403 when
+ * it does not hold (expired, not the vault's on-chain owner's) or is for another vault.
+ */
+async function ownerSessionFor(view: ChatView, req: IncomingMessage, input: ChatInput): Promise<OwnerSession> {
+  let session: OwnerSession;
+  try {
+    session = await verifyOwnerSession(req.headers[OWNER_SESSION_HEADER], {
+      readOwner: (chain, vault) => view.vaultOwner(chain, vault),
+    });
+  } catch (error) {
+    if (error instanceof OwnerSessionError) throw new HttpError(error.status, error.message);
+    throw error;
+  }
+  if (session.chain !== input.chain || !isAddressEqual(session.vault, input.vault)) {
+    throw new HttpError(403, `the session is for the vault ${session.vault} on ${session.chain}, not this one`);
+  }
+  return session;
+}
+
 async function route(view: ChatView, req: IncomingMessage, res: ServerResponse, id: string | undefined) {
   const method = req.method ?? "GET";
   if (id === undefined && method === "POST") {
     const input = chatInput(await readJson(req));
+    // After the body's checks, so a malformed line costs no chain read; before the council sees anything.
+    await ownerSessionFor(view, req, input);
     let turn: ChatTurn;
     try {
       turn = await view.send(input);

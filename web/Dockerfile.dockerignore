@@ -1,0 +1,22 @@
+# Build context for web/Dockerfile (built from the repository root). BuildKit reads this file instead of the root
+# .dockerignore, which leaves web/ out for the server image.
+
+# Secrets never enter the image
+**/.env*
+
+# Host installs and build output; the image installs and builds its own
+**/node_modules
+**/.next
+**/coverage
+**/*.log
+**/.DS_Store
+
+# Not needed by the web image
+.git
+.github
+contracts
+docs
+scripts
+server
+spikes
+deploy

@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
-import type { Hex } from "@familiar/shared";
+import {
+  type ChainKey,
+  encodeOwnerSession,
+  type Hex,
+  newOwnerSession,
+  OWNER_SESSION_HEADER,
+  type OwnerSession,
+  ownerSessionTypedData,
+} from "@familiar/shared";
+import { generatePrivateKey, type PrivateKeyAccount, privateKeyToAccount } from "viem/accounts";
 import { createHttpServer } from "../http.ts";
 import type { ChatView } from "./chat-routes.ts";
 import { type ChatInput, ChatRefused, type ChatTurn } from "./chat-turns.ts";
 
 const VAULT: Hex = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+const OTHER_VAULT: Hex = "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359";
+const owner = privateKeyToAccount(generatePrivateKey());
+const stranger = privateKeyToAccount(generatePrivateKey());
 const ID = "chat_00000000-0000-4000-8000-000000000001";
 
 const turn = (over: Partial<ChatTurn>): ChatTurn => ({
@@ -38,7 +50,24 @@ const view: ChatView = {
     return turn({});
   },
   turn: (id) => (id === ID ? turn({}) : null),
+  // The owner's vaults on chain: VAULT and OTHER_VAULT on both chains; any other address is not a Familiar vault.
+  async vaultOwner(chain, vault) {
+    ownerReads.push([chain, vault]);
+    return [VAULT, OTHER_VAULT].some((v) => v.toLowerCase() === vault.toLowerCase()) ? owner.address : null;
+  },
 };
+const ownerReads: [ChainKey, Hex][] = [];
+
+/** A signed session header: the owner's for the chain and vault unless `over` changes it. */
+async function session(
+  chain: ChainKey = "unichain-sepolia",
+  over: Partial<OwnerSession> = {},
+  by: PrivateKeyAccount = owner,
+): Promise<string> {
+  const s = { ...newOwnerSession(owner.address, chain, VAULT), ...over };
+  return encodeOwnerSession({ ...s, signature: await by.signTypedData(ownerSessionTypedData(s)) });
+}
+const sessions: Partial<Record<ChainKey, string>> = {};
 
 const on = createHttpServer({ chat: view });
 const off = createHttpServer({ chatOff: "COUNCIL_MODEL is not set (claude or scripted)" });
@@ -46,6 +75,8 @@ let onUrl = "";
 let offUrl = "";
 
 before(async () => {
+  sessions["unichain-sepolia"] = await session("unichain-sepolia");
+  sessions["hedera-testnet"] = await session("hedera-testnet");
   for (const server of [on, off]) await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   onUrl = `http://127.0.0.1:${(on.address() as AddressInfo).port}`;
   offUrl = `http://127.0.0.1:${(off.address() as AddressInfo).port}`;
@@ -55,12 +86,16 @@ after(async () => {
   for (const server of [on, off]) await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
-const post = (url: string, body: unknown) =>
-  fetch(`${url}/chat`, {
+/** POSTs a chat body with the owner's session for the body's chain (or `header`; null sends none). */
+const post = (url: string, body: unknown, header?: string | null) => {
+  const chain = (typeof body === "object" && body !== null && "chain" in body ? body.chain : "") as ChainKey;
+  const value = header === undefined ? (sessions[chain] ?? sessions["unichain-sepolia"]) : header;
+  return fetch(`${url}/chat`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(value ? { [OWNER_SESSION_HEADER]: value } : {}) },
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
+};
 
 test("POST /chat: a finished turn is 200, a running one 202; the line is trimmed and the vault checksummed", async () => {
   sent.length = 0;
@@ -122,11 +157,65 @@ test("POST /chat: a body that is not one chat line or one lower is 400 and reach
   }
   const typed = await fetch(`${onUrl}/chat`, {
     method: "POST",
-    headers: { "content-type": "Application/JSON; charset=utf-8" },
+    headers: {
+      "content-type": "Application/JSON; charset=utf-8",
+      [OWNER_SESSION_HEADER]: sessions["unichain-sepolia"] ?? "",
+    },
     body: JSON.stringify({ ...base, text: "Why?" }),
   });
   assert.equal(typed.status, 200, "the type's case and parameters do not matter");
   assert.deepEqual(sent, [{ ...base, text: "Why?" }]);
+});
+
+test("POST /chat: only the vault's owner, with a session for this chain and vault; a refusal reaches nothing", async () => {
+  sent.length = 0;
+  const body = { chain: "unichain-sepolia", vault: VAULT, text: "Lower my tier to 0." };
+  const hour = 3600;
+  const now = Math.floor(Date.now() / 1000);
+  const refusals: [string, string | null, 401 | 403, RegExp][] = [
+    ["no header", null, 401, /header is missing/],
+    ["not base64url", "not a session!", 401, /not one base64url session/],
+    ["not JSON", "bm90IGpzb24", 401, /not base64url JSON/],
+    [
+      "expired",
+      await session("unichain-sepolia", { issuedAt: now - 25 * hour, expiresAt: now - hour }),
+      403,
+      /expired/,
+    ],
+    [
+      "longer than 24 hours",
+      await session("unichain-sepolia", { expiresAt: now + 25 * hour }),
+      403,
+      /at most 24 hours/,
+    ],
+    ["signed by another account", await session("unichain-sepolia", {}, stranger), 403, /not signed by its owner/],
+    [
+      "another account's own session",
+      await session("unichain-sepolia", { owner: stranger.address }, stranger),
+      403,
+      /does not own the vault/,
+    ],
+    [
+      "not a Familiar vault",
+      await session("unichain-sepolia", { vault: "0x000000000000000000000000000000000000dEaD" }),
+      403,
+      /does not own the vault/,
+    ],
+    ["the owner's other vault", await session("unichain-sepolia", { vault: OTHER_VAULT }), 403, /not this one/],
+    ["the same vault on the other chain", await session("hedera-testnet"), 403, /not this one/],
+  ];
+  for (const [name, header, status, error] of refusals) {
+    const res = await post(onUrl, body, header);
+    assert.equal(res.status, status, name);
+    assert.match(((await res.json()) as { error: string }).error, error, name);
+  }
+  assert.deepEqual(sent, [], "no refused line reaches the council");
+  // A session read back from either case of the vault is the same vault.
+  ownerReads.length = 0;
+  const lowerCased = await post(onUrl, { ...body, vault: VAULT.toLowerCase() });
+  assert.equal(lowerCased.status, 200);
+  assert.deepEqual(ownerReads, [["unichain-sepolia", VAULT]], "the owner is read once, from the session's vault");
+  assert.equal(sent.length, 1);
 });
 
 test("POST /chat: a refusal keeps its status and names the running turn; another error is 502 with URLs cut", async () => {

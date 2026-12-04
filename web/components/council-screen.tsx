@@ -2,7 +2,8 @@
 
 import { type Hex, type Tier, tierPolicy } from "@familiar/shared";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { MAX_CHAT_TEXT, sendChat } from "../lib/council-chat.ts";
+import { ownerChatSession } from "../lib/chat-session.ts";
+import { type ChatAnswer, MAX_CHAT_TEXT, sendChat } from "../lib/council-chat.ts";
 import {
   aloneLimit,
   currentTier,
@@ -16,6 +17,7 @@ import {
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
+import { WalletStep } from "../lib/owner-wallet.ts";
 import { explorerTxUrl, finishRaise, type RaiseOutcome, raiseWithWallet } from "../lib/raise-signer.ts";
 import { requestForMeeting, type SignatureRequest, unplaced, whySign } from "../lib/signatures.ts";
 import { localTierPort, useLocalTierChanges } from "../lib/tier-port.ts";
@@ -291,8 +293,9 @@ function Council({ vref }: { vref: VaultRef }) {
   }, []);
 
   /**
-   * One line to the council on the server (DES-828): a question, "move now", or a lower read from the line. When the
-   * server has no council for this vault, the screen answers as before (and lowers on this screen only).
+   * One line to the council on the server (DES-828): a question, "move now", or a lower read from the line, sent with
+   * the owner's session for a vault on chain. When the server has no council for this vault (or the vault is not on
+   * chain), the screen answers as before (and lowers on this screen only); a refused session lowers nothing.
    */
   async function ask(said: string | null, lowerTo: Tier | null) {
     const signal = chatStop.current?.signal;
@@ -306,12 +309,36 @@ function Council({ vref }: { vref: VaultRef }) {
       agent: "kit",
       text: <span className="dim">Thinking…</span>,
     });
-    const answer = await sendChat(
+    const input =
       lowerTo === null
         ? { chain: vref.chain, vault: vref.vault, text: said ?? "" }
-        : { chain: vref.chain, vault: vref.vault, lowerTo },
-      { onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>), signal },
-    );
+        : { chain: vref.chain, vault: vref.vault, lowerTo };
+    let answer: ChatAnswer;
+    if (!real || !vref.stored) {
+      // The server's council knows vaults deployed on chain only: the demo vault and simulated ones answer here.
+      answer = { kind: "off", reason: "this vault is not on chain" };
+    } else {
+      // Only the vault's owner chats (DES-828): one session signature per vault, kept for 24 hours.
+      let session: string;
+      try {
+        session = await ownerChatSession(wallet, vref.chain, vref.vault as Hex, vref.stored.owner as Hex, () =>
+          kitSays(
+            <span className="dim">Sign in with MetaMask first: one signature for this vault, good for 24 hours…</span>,
+          ),
+        );
+      } catch (e) {
+        if (signal?.aborted) return;
+        kitSays(`Nothing was sent. ${e instanceof WalletStep ? e.message : "MetaMask did not sign the session."}`);
+        return;
+      }
+      if (signal?.aborted) return;
+      kitSays(<span className="dim">Thinking…</span>);
+      answer = await sendChat(input, {
+        session,
+        onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>),
+        signal,
+      });
+    }
     if (signal?.aborted) return;
     if (answer.kind === "said") {
       kitSays(answer.text);
