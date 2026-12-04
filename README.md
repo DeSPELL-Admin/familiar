@@ -356,6 +356,7 @@ review.
 | [`server/src/agents/`](server/src/agents/) (council, tools, prompts, revert decoder, simulation) | Agent council: Lumen, Nyx, Kit | DES-819 | [#6](https://github.com/DeSPELL-Admin/familiar/pull/6) |
 | [`server/src/collector/`](server/src/collector/) | Pool snapshots, wake check, meeting queue | DES-825 | [#7](https://github.com/DeSPELL-Admin/familiar/pull/7) |
 | [`server/src/executor/`](server/src/executor/) | Limit check before sending, per-owner agent wallets | DES-826 | [#8](https://github.com/DeSPELL-Admin/familiar/pull/8) |
+| [`shared/src/session.ts`](shared/src/session.ts), the owner check on `POST /agents/:owner/identity` | The owner's session (one EIP-712 signature per vault) for routes that act for an owner | DES-826 | [#24](https://github.com/DeSPELL-Admin/familiar/pull/24) |
 | [`server/src/hcs/`](server/src/hcs/) | HCS decision log, chunking, Mirror Node read-back | DES-820 | [#9](https://github.com/DeSPELL-Admin/familiar/pull/9) |
 | `contracts/src/erc8004/`, `contracts/script/erc8004/`, [`server/src/erc8004/`](server/src/erc8004/) | ERC-8004 identity and reputation | DES-831 | [#10](https://github.com/DeSPELL-Admin/familiar/pull/10) |
 | [`server/src/scorer/`](server/src/scorer/) | Scorer and Tier ladder | DES-828 | [#11](https://github.com/DeSPELL-Admin/familiar/pull/11) |
