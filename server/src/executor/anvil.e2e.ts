@@ -909,6 +909,12 @@ test("the owner's setup brings a vault to its agent wallet once: tier, agent and
   const sent = await client.getTransactionCount({ address: owner.address });
   assert.deepEqual(await prepareVaultForAgent(setup), []);
   assert.equal(await client.getTransactionCount({ address: owner.address }), sent);
+  // An address the factory did not make is refused before anything is read from it or sent.
+  await assert.rejects(
+    prepareVaultForAgent({ ...setup, vault: owner.address, tier: 2 }),
+    /is not a vault of the factory/,
+  );
+  assert.equal(await client.getTransactionCount({ address: owner.address }), sent);
   // Someone else's key changes nothing.
   const stranger = createWalletClient({
     account: privateKeyToAccount(generatePrivateKey()),

@@ -29,7 +29,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { loadExecutorSettings } from "./config.ts";
-import { txUrl } from "./executor.ts";
+import { errorText, txUrl } from "./executor.ts";
 import { FACTORY_ABI, VAULT_ABI } from "./vault.ts";
 
 const OWNER_ABI = parseAbi(["function setTier(uint8 newTier)", "function setAgent(address newAgent)"]);
@@ -107,6 +107,8 @@ async function main(): Promise<void> {
   const tier = Number(tierArg);
   if (!Number.isInteger(tier) || tier < 0 || tier > 3) fail("tier must be 0 to 3");
   const chain = chainArg as ChainKey;
+  if (gasArg !== undefined && !/^\d+(\.\d+)?$/.test(gasArg))
+    fail("gas must be a plain non-negative amount, like 0.002");
   const gas = parseEther(gasArg ?? (chain === "hedera-testnet" ? "5" : "0.002"));
 
   const raw = process.env.DEPLOYER_PRIVATE_KEY;
@@ -147,5 +149,5 @@ async function main(): Promise<void> {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch((error: unknown) => fail(`demo-owner failed: ${(error as Error).message.split("\n")[0]}`));
+  main().catch((error: unknown) => fail(`demo-owner failed: ${errorText(error)}`));
 }
