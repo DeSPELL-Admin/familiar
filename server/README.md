@@ -211,12 +211,47 @@ as the preset and its own range width, on these ports:
 | `reference` | The replayer's price (`replayerReference`) |
 | `costs` | 600,000 gas at the node's gas price, valued at the reference (the pools' base is the gas token) |
 | `record` | The scorer's recent scored decisions |
-| `act` | The executor (moves and signature requests), `HcsLog.logDecision`, `Scorer.lowerTier` for "lower my tier", replies logged until the chat exists |
+| `act` | The executor (moves and signature requests), `HcsLog.logDecision`, `Scorer.lowerTier` for "lower my tier", replies logged (the chat route answers from the turn's own record) |
 | `meetings` | The last meeting per vault, in memory |
 
 After each meeting the runner hands the record, with the HCS ref Kit's `log_decision` got, to `scorer.observe`. A
 vault on a chain the executor does not send on is passed over (logged, not met). The owner's chat goes through
-`chat` (not `council.handleMessage`), so a meeting the chat opens ("move now") is scored too.
+`chat` (not `council.handleMessage`), so a meeting the chat opens ("move now") is scored too. One meeting per vault
+runs at a time: a woken vault's meeting and one the chat opens wait for each other, and a woken meeting reads the
+pool's snapshot once its turn comes. On shutdown the chat refuses new turns (503) and the HCS writer closes after the
+running ones end.
+
+### The owner's chat (`POST /chat`)
+
+The council screen sends each chat line to the server and gets Kit's answer back as a turn (`chat-turns.ts`,
+`chat-routes.ts`). On when the council is (`COUNCIL_MODEL`); 503 with the reason otherwise.
+
+| Route | What |
+|---|---|
+| `POST /chat` | `{"chain","vault","text"}`: one chat line (1 to 500 characters), or `{"chain","vault","lowerTo"}`: the tier sheet's lower (0 to 3), sent as "Lower my tier to N.". Answers the turn: 200 when it is done or failed, 202 while it runs |
+| `GET /chat/:id` | One turn (`chat_<uuid>`), until its `status` is not `running` |
+
+A turn's `kind` is the server's reading of the line (`routeMessage`): `question` (Kit answers from the last meeting),
+`lower-tier` (the council's `lower_tier`, then the scorer's `lowerTierForOwner`; `tier` is `{from, to}` once sent),
+`raise-tier` (nothing is sent: `raise` is `{from, to}` and the owner raises it from the card with
+`GET /scorer/raise` and `POST /scorer/owner-tier`) or `action` ("move now": a meeting on the pool's latest snapshot,
+in the vault's turn; `meeting` names it with its HCS ref, to match the decision in `GET /hcs/vault`). `reply` is
+Kit's answer, `error` the first line of a failure. With Claude and the HCS log a meeting takes minutes, so `POST`
+waits up to 20 seconds and then answers 202. Lines the server does not read as an order ("Drop to Tier 1") are
+questions; the screen sends its own tier commands as `lowerTo`, or as "Lower my tier to N." / "Raise my tier to N.".
+
+Refused: 409 while the vault's last turn runs (`turn` names it), 404 for a vault the collector does not watch, 409 for
+a chain the council is off on, 429 when four turns run at once, 415 for a body not sent as `application/json`. Turns live in memory (the latest 200) and keep no
+owner text; the server log has the turn's id and kind, not the line.
+
+Known limit (as on the signature routes): who is asking is not checked. Anyone who can reach the server can chat for
+any watched vault, so lower its tier or open a meeting (model calls, and a move within the vault's own limits). A
+turn id is only in the answer to its `POST`. A `POST` must say `content-type: application/json` (415 otherwise), so a
+page on another site cannot send one from the owner's browser: that needs a CORS preflight the server never allows.
+
+The line reaches a model only as quoted data. `routeMessage` (no model) picks the kind; a question is one structured
+answer with no tools; a lower uses the tier parsed from the line; in a meeting the agents choose among candidates the
+tools computed, and a failed check binds.
 
 ## Executor and agent wallets (`src/executor/`)
 
