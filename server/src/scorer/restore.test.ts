@@ -5,7 +5,16 @@ import { encodeAbiParameters, encodeEventTopics, getAddress, pad, parseAbiItem, 
 import type { ChainLog, LogFilter, LogSource } from "../collector/logs.ts";
 import { NEW_FEEDBACK_EVENT } from "../erc8004/registries.ts";
 import { feedbackArgs } from "../erc8004/reputation.ts";
-import { ChainScoreEvidence, feedbackOf, matchMove, moveOf, type RecordedMove } from "./restore.ts";
+import type { LoggedEntry, VaultLog } from "../hcs/mirror.ts";
+import {
+  ChainScoreEvidence,
+  feedbackOf,
+  matchMove,
+  moveOf,
+  nextSameMove,
+  type RecordedMove,
+  restoreWhenRead,
+} from "./restore.ts";
 
 const REGISTRY: Hex = "0x8004b663056a597dffe9eccc1965a193b7388713";
 const SCORER: Hex = "0xaa1ad3e8d3529356ac58e28fed9080ff530f07ee";
@@ -197,4 +206,129 @@ test("the chain evidence reads the scorer's own results to the head, and one rea
   // A chain without a registry has no results; a chain without a log feed cannot be restored.
   assert.deepEqual(await evidence.feedback("unichain-sepolia", since), []);
   await assert.rejects(evidence.moves("unichain-sepolia", VAULT, since), /no log feed/);
+});
+
+test("one read of the results serves restores while it runs and for a minute after it ends", async () => {
+  let now = AT + 3_600_000;
+  let opened = 0;
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const evidence = new ChainScoreEvidence({
+    sources: () => {
+      opened++;
+      const source: LogSource = {
+        label: "test",
+        caughtUp: false,
+        next: async () => {
+          await gate;
+          (source as { caughtUp: boolean }).caughtUp = true;
+          return [feedbackLog({ tx: 1 })];
+        },
+      };
+      return source;
+    },
+    scorer: SCORER,
+    registries: { "hedera-testnet": REGISTRY },
+    now: () => now,
+  });
+  const first = evidence.feedback("hedera-testnet", AT);
+  // A slow Mirror Node: the next vault's restore asks while the first read is still under way.
+  now += 90_000;
+  const second = evidence.feedback("hedera-testnet", AT);
+  assert.equal(opened, 1, "served by the read under way");
+  release();
+  assert.equal((await first).length, 1);
+  assert.equal((await second).length, 1);
+  now += 59_000;
+  await evidence.feedback("hedera-testnet", AT);
+  assert.equal(opened, 1, "a minute from when the read ended");
+  now += 2_000;
+  await evidence.feedback("hedera-testnet", AT);
+  assert.equal(opened, 2);
+});
+
+test("a decision's move ends at the next decision for the same move, less the clock slack", () => {
+  const range = (lower: number) => ({ tickLower: lower, tickUpper: lower + 1000 });
+  const decision = { from: range(29_010), to: range(29_710), decidedAt: new Date(AT).toISOString() };
+  assert.equal(nextSameMove(decision, []), Infinity);
+  assert.equal(
+    nextSameMove(decision, [
+      { from: range(29_010), to: range(29_770), at: AT + 60_000 },
+      { from: range(28_950), to: range(29_710), at: AT + 70_000 },
+      { from: range(29_010), to: range(29_710), at: AT },
+      { from: range(29_010), to: range(29_710), at: AT + 600_000 },
+      { from: range(29_010), to: range(29_710), at: AT + 900_000 },
+    ]),
+    AT + 600_000 - 120_000,
+    "another move, an earlier or the same time, and a later one do not end it",
+  );
+  assert.equal(nextSameMove({ ...decision, to: null }, [{ ...decision, to: range(29_710), at: AT + 1 }]), Infinity);
+});
+
+/** Waits for `done` on real timers, up to a second. */
+async function until(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 200 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(done(), "timed out");
+}
+
+test("the restore waits for the topic, restores each scored vault once, and tries failed ones again until stopped", async () => {
+  const other: Hex = "0x0000000000000000000000000000000000000b0b";
+  const entry = (chain: string, vault: string) => ({ entry: { chain, vault } }) as unknown as LoggedEntry;
+  const reader = {
+    caughtUp: false,
+    entries: () => [
+      entry("hedera-testnet", VAULT),
+      entry("hedera-testnet", VAULT.toUpperCase().replace("0X", "0x")),
+      entry("hedera-testnet", other),
+      entry("unichain-sepolia", VAULT),
+    ],
+    vault: (chain: string, vault: string) => ({ chain, vault }) as unknown as VaultLog,
+  };
+  const calls: string[] = [];
+  const lines: string[] = [];
+  let otherFails = 1;
+  const scorer = {
+    chains: () => ["hedera-testnet" as const],
+    restore: async (chain: string, vault: Hex, log: VaultLog) => {
+      assert.deepEqual(log, { chain, vault });
+      calls.push(vault.toLowerCase() === VAULT ? "demo" : "other");
+      if (vault === other && otherFails-- > 0) throw new Error("mirror down\nat …");
+    },
+  };
+  const run = restoreWhenRead(scorer, reader, { pollMs: 5, retryMs: 10, attempts: 3, log: (l) => lines.push(l) });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(calls, [], "not before the topic is read");
+  reader.caughtUp = true;
+  await until(() => calls.length >= 3);
+  assert.deepEqual(
+    calls,
+    ["demo", "other", "other"],
+    "the other chain's vault is not scored; a failed one is tried again",
+  );
+  assert.deepEqual(lines, [`restore of hedera-testnet ${other} failed (try 1 of 3): mirror down`]);
+  run.stop();
+
+  // Tries at most `attempts` times, and stop() ends the tries.
+  calls.length = 0;
+  lines.length = 0;
+  otherFails = 99;
+  const capped = restoreWhenRead(
+    scorer,
+    { ...reader, caughtUp: true },
+    { retryMs: 5, attempts: 3, log: (l) => lines.push(l) },
+  );
+  await until(() => lines.length >= 3);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(calls, ["demo", "other", "other", "other"]);
+  assert.match(lines.at(-1) ?? "", /try 3 of 3/);
+  capped.stop();
+  otherFails = 99;
+  calls.length = 0;
+  const stopped = restoreWhenRead(scorer, { ...reader, caughtUp: true }, { retryMs: 20, attempts: 3, log: () => {} });
+  await until(() => calls.length >= 2);
+  stopped.stop();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(calls, ["demo", "other"]);
 });

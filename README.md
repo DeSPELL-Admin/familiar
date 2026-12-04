@@ -382,8 +382,8 @@ them to a KMS or a TEE-based wallet provider.
   keeps its Tier, nonce and cooldown on-chain). The scorer's ledger is rebuilt from what is public: decisions and tier
   changes from the HCS topic, agent results from its ERC-8004 entries, moves from the vault's events, 5 days back. A
   score's USD breakdown is not public, so it is empty after a restart, and a move that came due while the server was
-  down without its result on chain is shown as not scored rather than scored twice. The wake check's 30-minute gap is rebuilt from each vault's
-  last meeting on the HCS topic.
+  down without its result on chain is shown as not scored rather than scored twice. The wake check's 30-minute gap is
+  rebuilt from each vault's last meeting on the HCS topic.
 - **In-limit moves have no human signature,** by design. Testnets and test funds only.
 - **The scorer's fee model is an approximation** (volume in range × fee rate × our share of active liquidity).
 - **Rounding at the exact Tier share.** The vault rounds against the swap, so a swap sized exactly at the Tier share can

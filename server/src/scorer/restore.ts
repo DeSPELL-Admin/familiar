@@ -28,7 +28,7 @@ export const RESTORE_WINDOW_MS = 5 * 24 * 3_600_000;
 /** Clock slack between a meeting's decision time (the server's clock) and its move's block time. */
 export const DECISION_SKEW_MS = 2 * 60_000;
 
-/** How long one read of the scorer's results serves the next restore. */
+/** How long one read of the scorer's results serves the next restore, from when it ended. */
 const FEEDBACK_REUSE_MS = 60_000;
 
 /** Added to every basis rebuilt from the chain record: the words the scorer wrote at the time are not kept. */
@@ -94,7 +94,7 @@ export interface ChainScoreEvidenceOptions {
 export class ChainScoreEvidence implements ScoreEvidence {
   readonly #o: ChainScoreEvidenceOptions;
   readonly #now: () => number;
-  readonly #feedback = new Map<ChainKey, { since: number; at: number; list: Promise<RecordedFeedback[]> }>();
+  readonly #feedback = new Map<ChainKey, { since: number; doneAt: number | null; list: Promise<RecordedFeedback[]> }>();
 
   constructor(options: ChainScoreEvidenceOptions) {
     this.#o = options;
@@ -102,21 +102,29 @@ export class ChainScoreEvidence implements ScoreEvidence {
   }
 
   /**
-   * A restore reads the results once per vault, and they are the scorer's results on every vault: a read from the last
-   * minute that starts no later serves the next one.
+   * A restore reads the results once per vault, and they are the scorer's results on every vault: a read that starts
+   * no later serves the next one while it runs and for a minute after it ends. A failed read is not kept.
    */
   feedback(chain: ChainKey, sinceMs: number): Promise<RecordedFeedback[]> {
-    const now = this.#now();
     const cached = this.#feedback.get(chain);
-    if (cached && cached.since <= sinceMs && now - cached.at < FEEDBACK_REUSE_MS) {
+    if (
+      cached &&
+      cached.since <= sinceMs &&
+      (cached.doneAt === null || this.#now() - cached.doneAt < FEEDBACK_REUSE_MS)
+    ) {
       return cached.list.then((list) => list.filter((f) => f.at >= sinceMs));
     }
-    const list = this.#readFeedback(chain, sinceMs);
-    this.#feedback.set(chain, { since: sinceMs, at: now, list });
-    list.catch(() => {
-      if (this.#feedback.get(chain)?.list === list) this.#feedback.delete(chain);
-    });
-    return list;
+    const entry = { since: sinceMs, doneAt: null as number | null, list: this.#readFeedback(chain, sinceMs) };
+    this.#feedback.set(chain, entry);
+    entry.list.then(
+      () => {
+        entry.doneAt = this.#now();
+      },
+      () => {
+        if (this.#feedback.get(chain) === entry) this.#feedback.delete(chain);
+      },
+    );
+    return entry.list;
   }
 
   async #readFeedback(chain: ChainKey, sinceMs: number): Promise<RecordedFeedback[]> {
@@ -230,7 +238,7 @@ export function tierChangeKind(change: TierChange): "score" | "owner-chat" | "ow
 
 /**
  * The first move not taken yet that made this decision's move: same ranges, at or after the decision and before
- * `before` (the vault's next move decision, which a later move with the same ranges belongs to).
+ * `before` (from `nextSameMove`: a later move with the same ranges belongs to the later decision).
  */
 export function matchMove(
   moves: readonly RecordedMove[],
@@ -253,6 +261,33 @@ export function matchMove(
         m.to.tickUpper === to.tickUpper,
     ) ?? null
   );
+}
+
+/** Another move decision on the vault, as `nextSameMove` compares it. */
+export interface SameMove {
+  from: TickRange;
+  to: TickRange;
+  /** Decision time, Unix ms. */
+  at: number;
+}
+
+/**
+ * Where a decision's move can end: the next decision on the vault for the same move (same ranges), less the clock
+ * slack, or Infinity. A decision for another move cannot have made this one's, so it does not end it.
+ */
+export function nextSameMove(
+  decision: { from: TickRange; to: TickRange | null; decidedAt: string },
+  others: readonly SameMove[],
+): number {
+  const to = decision.to;
+  if (!to) return Infinity;
+  const t = Date.parse(decision.decidedAt);
+  const same = others.filter((o) => o.at > t && sameTicks(o.from, decision.from) && sameTicks(o.to, to));
+  return Math.min(Infinity, ...same.map((o) => o.at)) - DECISION_SKEW_MS;
+}
+
+function sameTicks(a: TickRange, b: TickRange): boolean {
+  return a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
 }
 
 /**

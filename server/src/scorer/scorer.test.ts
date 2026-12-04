@@ -326,10 +326,11 @@ async function harness(tier: Tier, ceiling: Tier) {
   /**
    * A new scorer as after a restart: nothing in memory (its ERC-8004 writer included), and the executor that restarted
    * with it knows no earlier move. `noResults`: the chain holds none of the scorer's results (reputation was off).
+   * `moves`: reads the vault's moves instead of the chain (a feed that fails, say).
    */
   const restart = (
     lookup: ExecutionLookup = { move: async () => ({ status: "pending" }) },
-    over: { noResults?: boolean } = {},
+    over: { noResults?: boolean; moves?: ScoreEvidence["moves"] } = {},
   ) => {
     const fresh = new MemoryReputation(() => clock.now);
     reputations.push(fresh);
@@ -346,7 +347,10 @@ async function harness(tier: Tier, ceiling: Tier) {
       },
       now: () => clock.now,
       logLine: () => {},
-      evidence: over.noResults ? { ...evidence, feedback: async () => [] } : evidence,
+      evidence: {
+        feedback: over.noResults ? async () => [] : evidence.feedback,
+        moves: over.moves ?? evidence.moves,
+      },
     });
   };
   let n = 0;
@@ -1257,4 +1261,158 @@ test("a tier the owner changed while the server was down is found at restore and
     steps,
   );
   assert.equal(view.progress.scored, 0, "the count starts again from the owner's change");
+});
+
+for (const ticked of [false, true]) {
+  test(`a move found at restore that a decision made after the restart turns out to own is let go, and scored once${
+    ticked ? " (already pending)" : ""
+  }`, async () => {
+    const h = await harness(2, 3);
+    const edit = ownMeeting(h);
+    // X never ran and is still within its wait when the server restarts.
+    const x = copy(h.base, "x");
+    edit(x);
+    await h.scorer.observe(x, (await h.log.logDecision(x)).ref);
+    h.clock.now += 30 * 60_000;
+    await h.reader.poll();
+    const topic = h.reader.vault("unichain-sepolia", h.vault);
+    const sent = new Map<string, MoveExecution>();
+    const after = h.restart({ move: async (_c, _v, id) => sent.get(id) ?? { status: "pending" } });
+    // Y decides the same move right after the restart; its move lands while the vault is being restored, and Y is
+    // observed seconds later (its HCS write), so the restore gives Y's move to X.
+    const y = copy(h.base, "y");
+    edit(y);
+    const at = h.clock.now;
+    const txHash = h.chain.move(h.vault, y.decision.from, y.decision.to as TickRange, at);
+    h.history.paths.set(at, DOWN);
+    sent.set("y", { status: "confirmed", txHash });
+    assert.equal((await after.restore("unichain-sepolia", h.vault, topic)).waiting, 1);
+    const find = (id: string) => after.vault("unichain-sepolia", h.vault).decisions.find((d) => d.meetingId === id);
+    assert.equal(find("x")?.txHash, txHash, "taken at restore: Y was not known yet");
+    if (ticked) {
+      await after.tick();
+      assert.equal(find("x")?.status, "pending");
+    }
+    await after.observe(y, (await h.log.logDecision(y)).ref);
+    await after.tick();
+    assert.equal(find("x")?.txHash, null, "let go once Y is known");
+    h.clock.now += HORIZON;
+    await after.tick();
+    assert.equal(find("y")?.status, "scored");
+    assert.equal(find("y")?.txHash, txHash);
+    assert.equal(find("x")?.status, "waiting");
+    assert.deepEqual(h.chain.writes, [{ fn: "setTierByScore", from: 2, to: 1 }], "one step");
+    const seq = parseHcsRef(find("y")?.hcsRef ?? null)?.sequenceNumber;
+    assert.equal(h.given().length, 3);
+    assert.equal(h.given().filter((g) => g.record.sequenceNumber === seq).length, 3);
+  });
+}
+
+test("a tier not read at restore is not known: an old owner transaction is refused until it is", async () => {
+  const h = await harness(2, 3);
+  await h.scoredMove(UP, { edit: ownMeeting(h) });
+  const old = h.chain.ownerSetTier(h.vault, 0);
+  // The first process finds the owner's change at a read (with no hash) and logs it.
+  await h.scorer.raiseTransaction("unichain-sepolia", h.vault, 1);
+  await h.reader.poll();
+  assert.equal(h.reader.vault("unichain-sepolia", h.vault).tierChanges.length, 1);
+  const after = h.restart();
+  h.chain.failRead = new Error("rpc down");
+  await assert.rejects(
+    after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault)),
+    /rpc down/,
+  );
+  await assert.rejects(after.ownerTierChange("unichain-sepolia", h.vault, old), /had not read this vault's tier/);
+  // Read at the retry: the tier is known, and the change it already logged is not logged again.
+  await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  assert.equal(after.vault("unichain-sepolia", h.vault).tier, 0);
+  await h.reader.poll();
+  assert.equal(h.reader.vault("unichain-sepolia", h.vault).tierChanges.length, 1);
+});
+
+test("a decision's own move is kept: a decision for another move does not end its window, and results pick first", async () => {
+  // X moved 90 s after its decision; Z, for another move, was decided 10 s later (within the clock slack).
+  const h = await harness(2, 3);
+  const edit = ownMeeting(h);
+  const x = copy(h.base, "x");
+  edit(x);
+  await h.scorer.observe(x, (await h.log.logDecision(x)).ref);
+  h.clock.now += 90_000;
+  const xTx = h.chain.move(h.vault, x.decision.from, x.decision.to as TickRange, h.clock.now);
+  h.history.paths.set(h.clock.now, UP);
+  h.executions.set("x", { status: "confirmed", txHash: xTx });
+  h.clock.now += 10_000;
+  const z = copy(h.base, "z");
+  edit(z);
+  const to = z.decision.to as TickRange;
+  z.decision.to = { tickLower: to.tickLower + 60, tickUpper: to.tickUpper + 60 };
+  await h.scorer.observe(z, (await h.log.logDecision(z)).ref);
+  await h.scorer.tick();
+  h.clock.now += HORIZON;
+  await h.scorer.tick();
+  h.clock.now += 60_000;
+  const before = h.scorer.vault("unichain-sepolia", h.vault);
+  assert.equal(before.decisions.find((d) => d.meetingId === "x")?.status, "scored");
+  await h.reader.poll();
+  const after = h.restart();
+  await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  assert.deepEqual(ledger(after.vault("unichain-sepolia", h.vault)), ledger(before));
+
+  // The owner signs an older request after a newer one for the same move: the move is the older decision's.
+  const o = await harness(2, 3);
+  const own = ownMeeting(o);
+  const older = copy(o.base, "older");
+  own(older);
+  await o.scorer.observe(older, (await o.log.logDecision(older)).ref);
+  o.clock.now += 5 * 60_000;
+  const newer = copy(o.base, "newer");
+  own(newer);
+  await o.scorer.observe(newer, (await o.log.logDecision(newer)).ref);
+  o.clock.now += 60_000;
+  const signed = o.chain.move(o.vault, older.decision.from, older.decision.to as TickRange, o.clock.now);
+  o.history.paths.set(o.clock.now, UP);
+  o.executions.set("older", { status: "confirmed", txHash: signed });
+  await o.scorer.tick();
+  o.clock.now += HORIZON;
+  await o.scorer.tick();
+  o.clock.now += 60_000;
+  const was = o.scorer.vault("unichain-sepolia", o.vault);
+  assert.equal(was.decisions.find((d) => d.meetingId === "older")?.status, "scored");
+  await o.reader.poll();
+  const again = o.restart();
+  await again.restore("unichain-sepolia", o.vault, o.reader.vault("unichain-sepolia", o.vault));
+  assert.deepEqual(ledger(again.vault("unichain-sepolia", o.vault)), ledger(was));
+});
+
+test("a restored decision whose vault's moves cannot be read is settled after three reads past its wait", async () => {
+  const h = await harness(2, 3);
+  const edit = ownMeeting(h);
+  const x = copy(h.base, "x");
+  edit(x);
+  await h.scorer.observe(x, (await h.log.logDecision(x)).ref);
+  h.clock.now += 60_000;
+  await h.reader.poll();
+  let down = false;
+  const reads: number[] = [];
+  const after = h.restart(undefined, {
+    moves: async () => {
+      reads.push(h.clock.now);
+      if (down) throw new Error("mirror down");
+      return [];
+    },
+  });
+  await after.restore("unichain-sepolia", h.vault, h.reader.vault("unichain-sepolia", h.vault));
+  down = true;
+  const status = () => after.vault("unichain-sepolia", h.vault).decisions.find((d) => d.meetingId === "x")?.status;
+  const decided = Date.parse(x.decision.decidedAt);
+  await after.tick();
+  h.clock.now = decided + 46 * 60_000;
+  for (let i = 0; i < 3; i++) {
+    await after.tick();
+    await after.tick();
+    assert.equal(status(), i < 2 ? "waiting" : "not-executed", `late read ${i + 1}`);
+    h.clock.now += 61_000;
+  }
+  // The restore's read, one before the wait was over, then three late ones a minute apart: none on the ticks between.
+  assert.equal(reads.length, 5);
 });

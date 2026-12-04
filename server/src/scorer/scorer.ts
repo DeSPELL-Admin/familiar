@@ -50,10 +50,12 @@ import {
   entryRef,
   firstSequence,
   matchMove,
+  nextSameMove,
   RESTORE_WINDOW_MS,
   type RecordedFeedback,
   type RecordedMove,
   restoredBasis,
+  type SameMove,
   type ScoreEvidence,
   tierChangeKind,
 } from "./restore.ts";
@@ -288,13 +290,17 @@ interface Pending {
   held: VaultPosition | null;
   attempts: number;
   /**
-   * Put back by `restore`: the executor that sent its move may have restarted with the scorer, so its transaction is
-   * also looked for in the vault's moves on chain (at most once a minute, from `chainLookAt`). `moveTx` is the move
-   * found for it, at restore or since.
+   * Put back by `restore`: the executor that sent its move may have restarted with the scorer, so its move is also
+   * looked for among the vault's moves on chain (`#movedOnChain`). `found` is the move found there, checked again
+   * against the other records each time it is used. `chainLookAt` is the last read, `lateReads` the reads after its
+   * wait was over, and `settled` says those have decided it (a move or none), so a decision still without a move is
+   * not executed.
    */
   restored?: boolean;
+  found?: RecordedMove | undefined;
   chainLookAt?: number;
-  moveTx?: Hex;
+  lateReads?: number;
+  settled?: boolean;
 }
 
 /** What `restore` put back for a vault. */
@@ -369,6 +375,8 @@ export class Scorer implements TrackRecord {
   readonly #line: (line: string) => void;
   readonly #pending = new Map<string, Pending>();
   readonly #records = new Map<string, DecisionRecord>();
+  /** Each move decision's ranges, by record key: which decisions are for the same move. */
+  readonly #moveRanges = new Map<string, { from: TickRange; to: TickRange }>();
   readonly #ladders = new Map<string, Ladder>();
   /** Per vault: scores whose tier step is not settled yet (its write failed), oldest first. Kept apart from the ladder
    * so a vault whose tier could not even be read keeps them. */
@@ -442,6 +450,7 @@ export class Scorer implements TrackRecord {
       tierChange: null,
     };
     this.#records.set(key, record);
+    if (d.action !== "hold" && d.to) this.#moveRanges.set(key, { from: d.from, to: d.to });
     const horizon = this.#horizon[d.chain];
     if (horizon === undefined) {
       record.detail = `${d.chain} is not scored (no scoring time set)`;
@@ -526,27 +535,38 @@ export class Scorer implements TrackRecord {
       }
       const resultsOf = (e: LoggedEntry) => results.get(`${e.topicId}@${firstSequence(e)}`) ?? [];
 
-      // Which move is whose. A decision that never ran and its repeat share their ranges, and the move is the repeat's:
-      // so each decision looks only up to the vault's next move decision, the newest picking first. Moves the scorer
-      // already holds are taken.
+      // Which move is whose. A decision that never ran and a later one for the same move share their ranges, and a
+      // move after the later one is the later one's: so each decision looks only up to the next decision for the same
+      // move (`nextSameMove`). Decisions with results on record pick first, as their move certainly happened (an
+      // owner may sign an older request after a newer one), bounded only by later ones with results; then the rest.
+      // Each pass goes newest first, and moves the scorer already holds are taken.
       const known = this.#vaultRecords(chain, vault);
       const taken = new Set(known.flatMap((r) => (r.txHash ? [r.txHash] : [])));
-      const moveTimes = [
-        ...decisions
-          .filter((e) => e.entry.record.decision.action !== "hold")
-          .map((e) => e.entry.record.decision.decidedAt),
-        ...known.filter((r) => r.action !== "hold").map((r) => r.decidedAt),
-      ].map((t) => Date.parse(t));
+      const others: (SameMove & { scored: boolean })[] = [
+        ...decisions.flatMap((e) => {
+          const d = e.entry.record.decision;
+          if (d.action === "hold" || !d.to) return [];
+          return [{ from: d.from, to: d.to, at: Date.parse(d.decidedAt), scored: resultsOf(e).length > 0 }];
+        }),
+        ...known.flatMap((r) => {
+          const m = this.#moveRanges.get(recordKey(chain, r.meetingId));
+          return m ? [{ ...m, at: Date.parse(r.decidedAt), scored: r.status === "scored" }] : [];
+        }),
+      ];
       const matched = new Map<string, RecordedMove>();
       const newestFirst = newDecisions
         .filter((e) => e.entry.record.decision.action !== "hold")
         .sort((a, b) => Date.parse(b.entry.record.decision.decidedAt) - Date.parse(a.entry.record.decision.decidedAt));
-      for (const e of newestFirst) {
-        const d = e.entry.record.decision;
-        const move = matchMove(moves, d, taken, nextAfter(moveTimes, Date.parse(d.decidedAt)) - DECISION_SKEW_MS);
-        if (!move) continue;
-        taken.add(move.txHash);
-        matched.set(d.meetingId, move);
+      for (const withResults of [true, false]) {
+        const later = withResults ? others.filter((o) => o.scored) : others;
+        for (const e of newestFirst) {
+          if (resultsOf(e).length > 0 !== withResults) continue;
+          const d = e.entry.record.decision;
+          const move = matchMove(moves, d, taken, nextSameMove(d, later));
+          if (!move) continue;
+          taken.add(move.txHash);
+          matched.set(d.meetingId, move);
+        }
       }
 
       for (const e of newDecisions) {
@@ -584,7 +604,7 @@ export class Scorer implements TrackRecord {
               held: null,
               attempts: 0,
               restored: true,
-              ...(move ? { moveTx: move.txHash } : {}),
+              ...(move ? { found: move } : {}),
             });
             if (scored.length > 0) {
               this.#putScore(record, scored, meeting);
@@ -608,6 +628,7 @@ export class Scorer implements TrackRecord {
           }
           const key = recordKey(chain, d.meetingId);
           this.#records.set(key, record);
+          if (d.action !== "hold" && d.to) this.#moveRanges.set(key, { from: d.from, to: d.to });
           if (pending) {
             this.#pending.set(key, pending);
             summary.waiting++;
@@ -669,8 +690,15 @@ export class Scorer implements TrackRecord {
       }
       // The tier the scorer knew is the last one logged, so a change made while it was down (the owner's, or a step
       // of its own that landed before it was logged) is found by the read below and logged as a change.
-      if (ladder.knownTier === null) ladder.knownTier = ladder.changes.at(-1)?.to ?? null;
-      await this.#ladderFor(chain, vault, true);
+      const seeded = ladder.knownTier === null && ladder.changes.length > 0;
+      if (seeded) ladder.knownTier = ladder.changes.at(-1)?.to ?? null;
+      try {
+        await this.#ladderFor(chain, vault, true);
+      } catch (error) {
+        // Not read after all: the scorer does not know the tier yet, so an owner's transaction is refused until it does.
+        if (seeded && ladder.tierBlock === 0n) ladder.knownTier = null;
+        throw error;
+      }
       this.#line(
         `restored ${chain} ${vault}: ${summary.decisions} decisions (${summary.scored} scored, ${summary.waiting} waiting again), ${summary.changes} tier changes${summary.skipped > 0 ? `, ${summary.skipped} entries skipped` : ""}`,
       );
@@ -739,11 +767,13 @@ export class Scorer implements TrackRecord {
     const { record } = p;
     const key = recordKey(record.chain, record.meetingId);
     try {
+      // A move found on chain may turn out to be another decision's (one made after the restart for the same move).
+      if (p.found && !this.#ownMove(p, p.found)) this.#dropFound(p);
       if (record.status === "waiting") {
         let execution = await this.#executions.move(record.chain, record.vault, record.meetingId);
         if (execution.status === "pending" && p.restored) execution = (await this.#movedOnChain(p)) ?? execution;
         if (execution.status === "pending") {
-          if (this.#now() - p.observedAt > this.#executionWaitMs) {
+          if (this.#now() - p.observedAt > this.#executionWaitMs && (!p.restored || p.settled)) {
             this.#finish(key, "not-executed", "no confirmed transaction for this move");
           }
           return;
@@ -775,28 +805,67 @@ export class Scorer implements TrackRecord {
   }
 
   /**
-   * A restored decision's move: the one found for it before, or one among the vault's moves on chain, read at most once
-   * a minute and once more when its wait is over. As at restore, a move after the vault's next move decision is not
-   * this one's, nor is one another record has.
+   * A restored decision's move from the chain: the one found for it before while it is still its own, or one read
+   * from the vault's moves, at most once a minute. Once the wait is over, one more read settles it (a move, or none);
+   * a read that fails is logged and tried again a minute later, and after three such reads the decision is settled
+   * without a move.
    */
   async #movedOnChain(p: Pending): Promise<MoveExecution | null> {
-    if (p.moveTx) return { status: "confirmed", txHash: p.moveTx };
+    if (p.found) {
+      if (this.#ownMove(p, p.found)) return { status: "confirmed", txHash: p.found.txHash };
+      this.#dropFound(p);
+    }
     const now = this.#now();
     const over = now - p.observedAt > this.#executionWaitMs;
-    if (!this.#evidence || (!over && p.chainLookAt !== undefined && now - p.chainLookAt < 60_000)) return null;
-    const d = p.meeting.decision;
-    const moves = await this.#evidence.moves(d.chain, d.vault, Date.parse(d.decidedAt) - DECISION_SKEW_MS);
+    if (!this.#evidence) {
+      if (over) p.settled = true;
+      return null;
+    }
+    const firstLate = over && p.lateReads === undefined;
+    if (!firstLate && p.chainLookAt !== undefined && now - p.chainLookAt < 60_000) return null;
     p.chainLookAt = now;
+    if (over) p.lateReads = (p.lateReads ?? 0) + 1;
+    const d = p.meeting.decision;
+    let moves: RecordedMove[];
+    try {
+      moves = await this.#evidence.moves(d.chain, d.vault, Date.parse(d.decidedAt) - DECISION_SKEW_MS);
+    } catch (error) {
+      this.#line(`${p.record.meetingId}: the vault's moves could not be read (${errorText(error)})`);
+      if (over && (p.lateReads ?? 0) >= 3) p.settled = true;
+      return null;
+    }
+    if (over) p.settled = true;
+    const move = moves.find((m) => this.#ownMove(p, m));
+    if (!move) return null;
+    p.found = move;
+    return { status: "confirmed", txHash: move.txHash };
+  }
+
+  /** Lets go of a move found on chain that is another decision's: this decision waits for its own again. */
+  #dropFound(p: Pending): void {
+    const { record } = p;
+    this.#line(`${record.meetingId}: ${p.found?.txHash} is another decision's move; waiting for its own`);
+    p.found = undefined;
+    p.move = null;
+    record.status = "waiting";
+    record.txHash = null;
+    record.movedAt = null;
+    record.dueAt = null;
+  }
+
+  /**
+   * Whether a move on chain is this decision's as the records stand now: its ranges, from its decision on, held by no
+   * other record, and before the next decision for the same move.
+   */
+  #ownMove(p: Pending, move: RecordedMove): boolean {
+    const d = p.meeting.decision;
     const others = this.#vaultRecords(d.chain, d.vault).filter((r) => r.meetingId !== d.meetingId);
     const taken = new Set(others.flatMap((r) => (r.txHash ? [r.txHash] : [])));
-    const next = nextAfter(
-      others.filter((r) => r.action !== "hold").map((r) => Date.parse(r.decidedAt)),
-      Date.parse(d.decidedAt),
-    );
-    const move = matchMove(moves, d, taken, next - DECISION_SKEW_MS);
-    if (!move) return null;
-    p.moveTx = move.txHash;
-    return { status: "confirmed", txHash: move.txHash };
+    const later = others.flatMap((r) => {
+      const m = this.#moveRanges.get(recordKey(r.chain, r.meetingId));
+      return m ? [{ ...m, at: Date.parse(r.decidedAt) }] : [];
+    });
+    return matchMove([move], d, taken, nextSameMove(d, later)) !== null;
   }
 
   #finish(key: string, status: DecisionStatus, detail: string | null): void {
@@ -1357,11 +1426,6 @@ function restoredRecord(
     agents: [],
     tierChange: null,
   };
-}
-
-/** The first of `times` after `t`, or Infinity. */
-function nextAfter(times: readonly number[], t: number): number {
-  return Math.min(Infinity, ...times.filter((x) => x > t));
 }
 
 function emptyLadder(): Ladder {
