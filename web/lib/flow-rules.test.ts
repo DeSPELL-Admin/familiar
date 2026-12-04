@@ -41,6 +41,7 @@ test("isStoredVault drops entries missing fields the screens read", () => {
     agent: { address: "0x1", agentId: 1, registrations: [{ chain: "hedera-testnet", txHash: "0xbeef" }] },
   };
   assert.ok(isStoredVault(good));
+  assert.ok(isStoredVault({ ...good, price: 1690.5 }), "the price at opening is kept");
   for (const [why, bad] of [
     ["no owner", { ...good, owner: undefined }],
     ["preset out of range", { ...good, preset: 9 }],
@@ -50,6 +51,8 @@ test("isStoredVault drops entries missing fields the screens read", () => {
     ["amount is null", { ...good, amounts: [1, null] }],
     ["amount is a string", { ...good, amounts: ["1", 2] }],
     ["registration without hash", { ...good, agent: { ...good.agent, registrations: [{ chain: "x" }] } }],
+    ["price is a string", { ...good, price: "1690" }],
+    ["price is zero", { ...good, price: 0 }],
     ["not an object", null],
   ] as const) {
     assert.ok(!isStoredVault(bad), why);
@@ -92,18 +95,21 @@ test("token amounts never show a non-zero amount as 0", () => {
   assert.equal(amount(511.87, 2), "511.87");
 });
 
-test("an all-ETH deposit (range above the price) has no USDC approve step", () => {
+test("a one-sided deposit (range above the price) approves only the token it takes", () => {
   const pool = POOLS.find((p) => p.id === "eth-usdc");
   assert.ok(pool);
   const base = { pool, range: { lo: 2100, hi: 2200 }, preset: 2 as const, slippage: 0.005, owner: "0x1" as const };
   assert.deepEqual(
-    signSteps({ ...base, amounts: [0.5, 0] }).map((s) => s.kind),
-    ["deposit"],
+    signSteps({ ...base, amounts: [0.5, 0] }).map((s) => [s.kind, s.token ?? null]),
+    [
+      ["approve", 0],
+      ["deposit", null],
+    ],
   );
   const steps = signSteps({ ...base, amounts: [0.25, 0.001] });
   assert.deepEqual(
     steps.map((s) => s.kind),
-    ["approve", "deposit"],
+    ["approve", "approve", "deposit"],
   );
   assert.ok(JSON.stringify(steps).includes("0.001 USDC"), JSON.stringify(steps));
 });

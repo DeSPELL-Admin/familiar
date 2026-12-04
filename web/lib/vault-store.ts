@@ -15,6 +15,8 @@ export interface StoredVault extends CreatedVault {
   owner: string;
   range: PriceRange;
   amounts: Amounts;
+  /** Quote per base when the vault opened (the live price may differ from the pool's sample one). */
+  price?: number;
   preset: PresetId;
   tier: number;
   simulated: boolean;
@@ -45,12 +47,13 @@ export function isStoredVault(x: unknown): x is StoredVault {
     Array.isArray(amounts) &&
     amounts.length === 2 &&
     amounts.every(isNumber) &&
+    (x.price === undefined || (isNumber(x.price) && x.price > 0)) &&
     isObject(range) &&
     isNumber(range.lo) &&
     isNumber(range.hi) &&
     isObject(agent) &&
     isHex(agent.address) &&
-    isNumber(agent.agentId) &&
+    (agent.agentId === null || isNumber(agent.agentId)) &&
     Array.isArray(agent.registrations) &&
     agent.registrations.every((r) => isObject(r) && typeof r.chain === "string" && isHex(r.txHash))
   );
@@ -138,7 +141,7 @@ export function browserAgentDirectory(firstId = 12): AgentDirectory {
   const mem = memoryAgentDirectory(firstId);
   return {
     find: (owner) => read().find((v) => v.owner.toLowerCase() === owner.toLowerCase())?.agent ?? mem.find(owner),
-    nextId: () => Math.max(mem.nextId(), ...read().map((v) => v.agent.agentId + 1)),
+    nextId: () => Math.max(mem.nextId(), ...read().map((v) => (v.agent.agentId ?? -1) + 1)),
     remember: (owner, agent) => mem.remember(owner, agent),
   };
 }

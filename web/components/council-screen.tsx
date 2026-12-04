@@ -95,7 +95,8 @@ function Council({ vref }: { vref: VaultRef }) {
   const latest = decisions.at(-1)?.entry.record ?? null;
   const cap: Tier = vref.cap ?? latest?.decision.preset ?? 3;
   const value =
-    (latest ? vaultValue(latest) : null) ?? (vref.stored ? depositValue(vref.stored.amounts, vref.pool.price) : null);
+    (latest ? vaultValue(latest) : null) ??
+    (vref.stored ? depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price) : null);
   const tier = currentTier(log, local, vref.startTier);
   /** The executor and the scorer know vaults deployed on chain, not the demo vault or ones made in simulation. */
   const real = !vref.demo && vref.stored !== null && !vref.stored.simulated;
@@ -541,7 +542,9 @@ function Council({ vref }: { vref: VaultRef }) {
             <div className="card" style={{ padding: "4px 16px" }} data-card="position">
               <div className="kv">
                 <span className="k">Deposited</span>
-                <span className="v num">{usd(depositValue(vref.stored.amounts, vref.pool.price))}</span>
+                <span className="v num">
+                  {usd(depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price))}
+                </span>
               </div>
               <div className="kv">
                 <span className="k">{vref.pool.token0}</span>
@@ -602,7 +605,12 @@ function Council({ vref }: { vref: VaultRef }) {
             {vref.stored ? (
               <span>
                 <div className="mono">{shortAddress(vref.stored.agent.address)}</div>
-                <div className="sub">ERC-8004 #{vref.stored.agent.agentId} · only yours</div>
+                <div className="sub">
+                  {vref.stored.agent.agentId === null
+                    ? "ERC-8004 not registered yet"
+                    : `ERC-8004 #${vref.stored.agent.agentId}`}{" "}
+                  · only yours
+                </div>
               </span>
             ) : (
               <span>
