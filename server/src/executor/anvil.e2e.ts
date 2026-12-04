@@ -1096,6 +1096,13 @@ test("a deadline that passes while the agent wallet signs stops the send: the la
   };
   const nonce = await agentNonce();
   const result = await ex.execute(decisionFor(intent), move, { notAfter });
+  if (result.status === "accepted") {
+    // A regression sent the move: wait (bounded) until the executor sees it land, so this test fails instead of
+    // leaving the executor waiting for a receipt from a chain the run has stopped.
+    for (let i = 0; i < 60 && ex.executions().some((e) => e.status === "sent"); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
   assert.equal(signed, 1, "the transaction was signed");
   assert.equal(result.status === "refused" && result.reason, "expired", JSON.stringify(result));
   assert.match(
