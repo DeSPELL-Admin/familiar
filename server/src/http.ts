@@ -1,5 +1,6 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { CHAIN_KEYS, type ChainKey, hashscanTopicUrl, type ReplayerChainStatus } from "@familiar/shared";
+import { type ChatView, handleChatRoute } from "./agents/chat-routes.ts";
 import type { CollectorView } from "./collector/index.ts";
 import { type ExecutorView, handleExecutorRoute } from "./executor/routes.ts";
 import type { TopicReaderStatus, VaultLog } from "./hcs/index.ts";
@@ -35,6 +36,9 @@ export interface HttpDeps {
   /** The scorer (DES-828); its routes answer 503 with `scorerOff` when it is not running. */
   scorer?: ScorerView | null;
   scorerOff?: string;
+  /** The owner's chat (DES-828); its routes answer 503 with `chatOff` when the council is off. */
+  chat?: ChatView | null;
+  chatOff?: string;
 }
 
 const MAX_HISTORY_MINUTES = 7 * 24 * 60;
@@ -123,6 +127,9 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
         query,
       )
     ) {
+      return;
+    }
+    if (handleChatRoute(deps.chat ?? null, deps.chatOff ?? "the council is not running", req, res, path ?? "/")) {
       return;
     }
     sendJson(res, 404, { error: "not_found" });

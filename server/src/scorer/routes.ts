@@ -10,8 +10,8 @@
  *                                         change newer than the scorer's last look at the tier is taken (409 for an
  *                                         older one), so replaying an old hash logs nothing
  *
- * Lowering in chat goes through the council (`Actuators.lowerTier`), never over HTTP: these routes cannot change a
- * tier, only report one the owner already changed on chain.
+ * Lowering in chat goes through the council (`POST /chat`, then `Actuators.lowerTier`), never through these routes:
+ * they cannot change a tier, only report one the owner already changed on chain.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { CHAIN_KEYS, type ChainKey, type Hex, type Tier } from "@familiar/shared";
