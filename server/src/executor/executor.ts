@@ -266,8 +266,12 @@ const AGENT_ID_WINDOW = 1_000n;
 const AGENT_ID_WINDOWS = 50;
 /** How long a registered wallet whose agent id was not found is not searched for again (GET /agents is polled). */
 const AGENT_ID_MISS_MS = 60_000;
-/** Gas limit headroom over the estimate. Hedera charges at least 80% of the limit, so it stays small. */
-const GAS_HEADROOM = (gas: bigint) => (gas * 12n) / 10n;
+/**
+ * Gas limit headroom over the estimate. Hedera charges at least 80% of the limit, so it stays small. It also covers a
+ * move estimated in the second of the vault's last move and mined in a later one: writing `lastMoveAt` again costs
+ * more then (DES-864).
+ */
+export const GAS_HEADROOM = (gas: bigint) => (gas * 12n) / 10n;
 const TOKEN_ABI = parseAbi(["function symbol() view returns (string)", "function decimals() view returns (uint8)"]);
 const ZERO_ADDRESS: Hex = "0x0000000000000000000000000000000000000000";
 

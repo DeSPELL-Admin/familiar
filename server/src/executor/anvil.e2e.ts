@@ -50,14 +50,14 @@ import {
 } from "viem";
 import { english, generateMnemonic, generatePrivateKey, type LocalAccount, privateKeyToAccount } from "viem/accounts";
 import type { MoveIntent } from "../agents/ports.ts";
-import { decodeRevert, FAMILIAR_ERRORS } from "../agents/revert.ts";
+import { decodeRevert, errorSummary, FAMILIAR_ERRORS, revertDataFromError } from "../agents/revert.ts";
 import { chainSimulator } from "../agents/simulate.ts";
 import { createHttpServer } from "../http.ts";
 import { PoolDriver } from "../replayer/driver.ts";
 import { ViemScorerChain } from "../scorer/chain.ts";
 import { prepareVaultForAgent } from "./demo-owner.ts";
 import { AGENT_WINDOW, buildMoveRequest, encodeRebalance, judgeMove, SIGNATURE_WINDOW } from "./encode.ts";
-import { type AgentStatus, Executor, type FitPlan, type SignatureRequestRecord } from "./executor.ts";
+import { type AgentStatus, Executor, type FitPlan, GAS_HEADROOM, type SignatureRequestRecord } from "./executor.ts";
 import { type AgentIdentity, IDENTITY_ABI } from "./identity.ts";
 import { type PoolTokens, quoteOf, swapInto } from "./plan.ts";
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
@@ -591,9 +591,55 @@ async function recentre(): Promise<void> {
   const lower = Math.round((v.pool.tick - width / 2) / spacing) * spacing;
   const to = { tickLower: lower, tickUpper: lower + width };
   const m = buildMoveRequest(v, to, swapInto(v, await poolTokens(v), to), SIGNATURE_WINDOW);
-  const hash = await ownerWallet().sendTransaction({ to: vault, data: encodeRebalance(m) } as never);
+  const data = encodeRebalance(m);
+  // With the executor's headroom, not the bare estimate: anvil mines blocks in the same second, and a move estimated in
+  // the second of the last move runs out of gas when it lands in the next (DES-864, the test below).
+  const gas = await client.estimateGas({ account: owner, to: vault, data }).catch((error: unknown) => {
+    const revert = revertDataFromError(error);
+    throw new Error(`the owner's re-centre reverts: ${revert ? decodeRevert(revert).reason : errorSummary(error)}`);
+  });
+  const hash = await ownerWallet().sendTransaction({ to: vault, data, gas: GAS_HEADROOM(gas) } as never);
   assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success", "the owner re-centres");
 }
+
+test("a move estimated in the second of the vault's last move falls short a second later; the executor's headroom covers it", async () => {
+  // Writing lastMoveAt (the vault's, and the hook's record) with the time it already holds costs less than a new time,
+  // and anvil mines blocks in the same second and estimates against the current one. This is how the owner's
+  // re-centre above reverted now and then (DES-864): sent with the bare estimate, mined a second later.
+  const lastMoveAt = async () =>
+    client.readContract({
+      address: vault,
+      abi: parseAbi(["function lastMoveAt() view returns (uint64)"]),
+      functionName: "lastMoveAt",
+    });
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await recentre();
+    const v = await read();
+    // The same range, no swap: still a move, so it writes lastMoveAt.
+    const data = encodeRebalance(buildMoveRequest(v, v.range, { zeroForOne: true, amountIn: 0n }, SIGNATURE_WINDOW));
+    const last = await lastMoveAt();
+    const sameSecond = await client.estimateGas({ account: owner, to: vault, data });
+    await rpc("evm_increaseTime", [1]);
+    const nextSecond = await client.estimateGas({ account: owner, to: vault, data });
+    // The second turned before the first estimate: both priced a new time. Try again from a fresh move.
+    if (sameSecond === nextSecond) continue;
+    assert.ok(nextSecond > sameSecond, `${nextSecond} > ${sameSecond}`);
+    const bare = await ownerWallet().sendTransaction({ to: vault, data, gas: sameSecond } as never);
+    const short = await client.waitForTransactionReceipt({ hash: bare });
+    assert.equal(short.status, "reverted", "the bare estimate runs out of gas a second later");
+    assert.equal(short.gasUsed, sameSecond);
+    assert.equal(await lastMoveAt(), last, "nothing moved");
+    const covered = await ownerWallet().sendTransaction({ to: vault, data, gas: GAS_HEADROOM(sameSecond) } as never);
+    const landed = await client.waitForTransactionReceipt({ hash: covered });
+    assert.equal(landed.status, "success", "the executor's headroom covers it");
+    assert.ok((await lastMoveAt()) > last);
+    say(
+      `move gas: estimated ${sameSecond} in the last move's second, ${nextSecond} a second later; the bare estimate ran out of gas, ×1.2 (${GAS_HEADROOM(sameSecond)}) landed using ${landed.gasUsed}`,
+    );
+    return;
+  }
+  assert.fail("each first estimate came after the second turned");
+});
 
 let driver: PoolDriver | null = null;
 /** The owner's swaps through the pool's test router (the replayer's driver): they move the pool price like any trader. */
