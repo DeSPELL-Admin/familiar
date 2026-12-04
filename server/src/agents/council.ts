@@ -105,8 +105,8 @@ export interface ChatRequest {
   chain: ChainKey;
   vault: Hex;
   text: string;
-  /** What a meeting needs if the message asks to act. */
-  context: Omit<MeetingRequest, "vault" | "wake" | "userMessage">;
+  /** What a meeting needs if the message asks to act; a message without it that asks to act is refused. */
+  context?: Omit<MeetingRequest, "vault" | "wake" | "userMessage">;
 }
 
 export type ChatResult =
@@ -716,12 +716,12 @@ export class Council {
     const { chain, vault, text } = request;
     const route = routeMessage(text);
     if (route.kind === "action") {
-      if (request.context.snapshot.chain !== chain) {
-        throw new Error(
-          `the chat is on ${chain} but the meeting context is a ${request.context.snapshot.chain} snapshot`,
-        );
+      const { context } = request;
+      if (!context) throw new Error("a request to act needs the meeting context (pool snapshot, preset, width)");
+      if (context.snapshot.chain !== chain) {
+        throw new Error(`the chat is on ${chain} but the meeting context is a ${context.snapshot.chain} snapshot`);
       }
-      const meeting = await this.meet({ ...request.context, vault, wake: "user-request", userMessage: text });
+      const meeting = await this.meet({ ...context, vault, wake: "user-request", userMessage: text });
       return { kind: "action", meeting };
     }
     const session = new ToolSession("Q", "q");
