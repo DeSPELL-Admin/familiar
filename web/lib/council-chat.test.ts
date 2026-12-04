@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readChatAnswer, readChatTurn, sendChat } from "./council-chat.ts";
+
+const ID = "chat_0b5e5a0e-4a8c-4b7e-9d0c-1f2e3d4c5b6a";
+const turn = (more: Record<string, unknown>) => ({
+  id: ID,
+  chain: "unichain-sepolia",
+  vault: "0x000000000000000000000000000000000000fA01",
+  kind: "question",
+  status: "done",
+  startedAt: "2026-12-04T00:00:00Z",
+  finishedAt: "2026-12-04T00:00:02Z",
+  reply: { agent: "kit", text: "We moved because the price left the range." },
+  tier: null,
+  raise: null,
+  meeting: null,
+  error: null,
+  ...more,
+});
+
+test("readChatTurn keeps the fields the screen reads and refuses other bodies", () => {
+  const t = readChatTurn(turn({ kind: "lower-tier", tier: { from: 3, to: 1 } }));
+  assert.deepEqual(t?.tier, { from: 3, to: 1 });
+  assert.equal(t?.reply, "We moved because the price left the range.");
+  assert.equal(readChatTurn(turn({ id: "chat_../../x" })), null);
+  assert.equal(readChatTurn(turn({ kind: "dance" })), null);
+  assert.equal(readChatTurn(turn({ tier: { from: 3, to: 9 } }))?.tier, null);
+  assert.equal(readChatTurn({ error: "council_off" }), null);
+});
+
+test("readChatAnswer: a turn, a running turn, a refusal Kit explains, or off", () => {
+  assert.deepEqual(readChatAnswer(200, turn({})), {
+    kind: "said",
+    text: "We moved because the price left the range.",
+    raise: null,
+  });
+  assert.deepEqual(readChatAnswer(202, turn({ kind: "action", status: "running", reply: null })), {
+    kind: "running",
+    id: ID,
+  });
+  const raise = readChatAnswer(200, turn({ kind: "raise-tier", raise: { from: 1, to: 2 } }));
+  assert.equal(raise.kind === "said" && raise.raise?.to, 2);
+  const failed = readChatAnswer(200, turn({ status: "failed", reply: null, error: "the scorer is off" }));
+  assert.equal(failed.kind === "said" && failed.text, "That didn’t go through: the scorer is off.");
+  const lowered = readChatAnswer(200, turn({ kind: "lower-tier", reply: null, tier: { from: 2, to: 0 } }));
+  assert.equal(lowered.kind === "said" && lowered.text, "Done. Tier 2 → 0.");
+  assert.match(String((readChatAnswer(409, { error: "busy", turn: ID }) as { text: string }).text), /still on/);
+  assert.match(String((readChatAnswer(429, { error: "too many" }) as { text: string }).text), /busy/);
+  assert.match(String((readChatAnswer(400, { error: "text must be…" }) as { text: string }).text), /couldn’t take/);
+  assert.deepEqual(readChatAnswer(503, { error: "council_off", reason: "COUNCIL_MODEL is not set" }), {
+    kind: "off",
+    reason: "COUNCIL_MODEL is not set",
+  });
+  assert.equal(readChatAnswer(404, { error: "not watched" }).kind, "off");
+  assert.equal(readChatAnswer(409, { error: "the council is off on hedera-testnet" }).kind, "off");
+  assert.equal(readChatAnswer(502, null).kind, "off");
+});
+
+test("sendChat asks again by id while the turn runs", async () => {
+  const calls: string[] = [];
+  const answers: [number, unknown][] = [
+    [202, turn({ kind: "action", status: "running", reply: null })],
+    [502, { error: "server_unreachable" }],
+    [200, turn({ kind: "action", status: "running", reply: null })],
+    [200, turn({ kind: "action", reply: { agent: "kit", text: "Moved." }, meeting: { id: "m1", hcsRef: null } })],
+  ];
+  const fetchImpl = (async (url: string) => {
+    calls.push(url);
+    const [status, body] = answers.shift() ?? [500, null];
+    return new Response(JSON.stringify(body), { status });
+  }) as unknown as typeof fetch;
+  let running = 0;
+  const out = await sendChat(
+    { chain: "unichain-sepolia", vault: "0x1", text: "move now" },
+    { fetchImpl, sleep: async () => {}, onRunning: () => running++ },
+  );
+  assert.deepEqual(out, { kind: "said", text: "Moved.", raise: null });
+  assert.equal(running, 1);
+  assert.deepEqual(calls, ["/api/chat", `/api/chat/${ID}`, `/api/chat/${ID}`, `/api/chat/${ID}`]);
+});
+
+test("sendChat is off when the server cannot be reached, and gives up on a turn it lost", async () => {
+  const down = (async () => {
+    throw new Error("ECONNREFUSED");
+  }) as unknown as typeof fetch;
+  assert.equal(
+    (await sendChat({ chain: "unichain-sepolia", vault: "0x1", lowerTo: 1 }, { fetchImpl: down })).kind,
+    "off",
+  );
+  const answers: [number, unknown][] = [
+    [202, turn({ status: "running", reply: null })],
+    [404, { error: "no chat turn" }],
+  ];
+  const lost = (async () => {
+    const [status, body] = answers.shift() ?? [500, null];
+    return new Response(JSON.stringify(body), { status });
+  }) as unknown as typeof fetch;
+  const out = await sendChat(
+    { chain: "unichain-sepolia", vault: "0x1", text: "hi" },
+    { fetchImpl: lost, sleep: async () => {} },
+  );
+  assert.equal(out.kind === "said" && /lost track/.test(out.text), true);
+});

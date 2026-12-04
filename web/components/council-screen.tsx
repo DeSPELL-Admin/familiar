@@ -2,6 +2,7 @@
 
 import { type Tier, tierPolicy } from "@familiar/shared";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { MAX_CHAT_TEXT, sendChat } from "../lib/council-chat.ts";
 import {
   aloneLimit,
   currentTier,
@@ -194,19 +195,44 @@ function Council({ vref }: { vref: VaultRef }) {
     if (!said) return;
     setText("");
     const to = parseTierCommand(said);
-    if (to !== null) {
+    // A raise (or the tier we are at) stays on this screen: the raise card is signed here, not sent as chat.
+    if (to !== null && tierMove(tier, to) !== "lower") {
       void changeTier(to, said);
       return;
     }
+    void ask(said, to);
+  }
+
+  /**
+   * One line to the council on the server (DES-828): a question, "move now", or a lower read from the line. When the
+   * server has no council for this vault, the screen answers as before (and lowers on this screen only).
+   */
+  async function ask(said: string, lowerTo: Tier | null) {
+    const waiting = nextKey();
+    const kitSays = (text: ReactNode) =>
+      setSession((xs) => xs.map((x) => (x.key === waiting && x.kind === "agent" ? { ...x, text } : x)));
     add(
       { key: nextKey(), at: stamp(), kind: "user", text: said },
-      {
-        key: nextKey(),
-        at: stamp(1),
-        kind: "agent",
-        agent: "kit",
-        text: "From here I can change your tier: try “Drop to Tier 1” or “Raise to Tier 3”. Questions to the whole council come next.",
-      },
+      { key: waiting, at: stamp(1), kind: "agent", agent: "kit", text: <span className="dim">Thinking…</span> },
+    );
+    const answer = await sendChat(
+      lowerTo === null
+        ? { chain: vref.chain, vault: vref.vault, text: said }
+        : { chain: vref.chain, vault: vref.vault, lowerTo },
+      { onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>) },
+    );
+    if (answer.kind === "said") {
+      kitSays(answer.text);
+      if (answer.raise) add({ key: nextKey(), at: stamp(2), kind: "raise", ...answer.raise, status: "waiting" });
+      return;
+    }
+    if (lowerTo !== null) {
+      setSession((xs) => xs.filter((x) => x.key !== waiting));
+      await changeTier(lowerTo, null);
+      return;
+    }
+    kitSays(
+      "From here I can change your tier: try “Drop to Tier 1” or “Raise to Tier 3”. Questions to the whole council need the council running on the server.",
     );
   }
 
@@ -347,6 +373,7 @@ function Council({ vref }: { vref: VaultRef }) {
             <input
               aria-label="Talk to the council"
               placeholder="Talk to the council · try “tier 0”"
+              maxLength={MAX_CHAT_TEXT}
               value={text}
               onChange={(e) => setText(e.target.value)}
             />
