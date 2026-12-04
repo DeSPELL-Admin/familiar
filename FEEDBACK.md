@@ -55,10 +55,13 @@ server. We did not use the v4 SDK: the server reads pools through `extsload` and
    own decoder that unwraps it ([`server/src/agents/revert.ts`](server/src/agents/revert.ts)). A small official decoder
    (or a docs page with an example) would help every hook author.
 6. **No official v4 on Hedera.** Uniswap's deployment list does not include Hedera, so we deploy the unmodified
-   v4-core 1.0.2 `PoolManager` build artifact ourselves
-   ([`DeployV4.s.sol`](contracts/script/DeployV4.s.sol)). Questions we had to answer alone: transient storage
-   (`evm_version = cancun`) on Hedera's EVM, the CREATE2 deployer, the 24 KB limit, and gas (about 5.8M gas for
-   PoolManager, roughly 10 HBAR at testnet gas prices). Result on Hedera Testnet: TBD after deploy.
+   v4-core 1.0.2 `PoolManager` build artifact ourselves ([`DeployV4.s.sol`](contracts/script/DeployV4.s.sol)).
+   Questions we had to answer alone: transient storage (`evm_version = cancun`) on Hedera's EVM, the CREATE2 deployer,
+   the 24 KB limit, and gas (about 5.8M gas for PoolManager, roughly 10 HBAR at testnet gas prices). Result on Hedera
+   Testnet: it works as is. Transient storage works, also across a hook's `beforeSwap` → `afterSwap`; the official
+   `PoolManager` (24,009 runtime bytes) fits under the 24 KB limit; the factory deploys our hook at a CREATE2-mined
+   address. One surprise: sending HBAR to a fresh EVM address creates a hollow account and charges the creation fee as
+   gas (about 610k), so the gas limit has to come from the relay's estimate.
 7. **License check for a testnet deploy.** `PoolManager.sol` is BUSL-1.1. Deploying it ourselves on a testnet for a
    hackathon is non-production use, but we spent time confirming that. A sentence in the README of v4-core on
    "deploying v4 on a chain Uniswap does not support (testnets, hackathons)" would save that.

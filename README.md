@@ -14,7 +14,7 @@ Built for ETHGlobal Agentic Markets, Building from Scratch track. Prizes entered
 | What | Where |
 |---|---|
 | Demo video | TBD after recording |
-| Live app | TBD after deploy |
+| Live app | [familiar.despell.io](https://familiar.despell.io) (testnets only; connect MetaMask) |
 | Decision log (HCS topic, Hedera Testnet) | [0.0.11718992 on HashScan](https://hashscan.io/testnet/topic/0.0.11718992) |
 | Contracts | [Deployments](#deployments) |
 | Uniswap feedback | [FEEDBACK.md](FEEDBACK.md) |
@@ -418,8 +418,9 @@ review.
 | [`server/src/scorer/`](server/src/scorer/) | Scorer and Tier ladder | DES-828 | [#11](https://github.com/DeSPELL-Admin/familiar/pull/11) |
 | `server/src/agents/live.ts`, `server/src/index.ts` wiring | Council connected to the scorer, HCS log and executor | DES-828 | [#12](https://github.com/DeSPELL-Admin/familiar/pull/12) |
 | `server/src/agents/chat-routes.ts`, `chat-turns.ts`, chat routes in `server/src/http.ts` | Owner's chat over HTTP (the chat itself, `chat.ts`, came with #6) | DES-828 | [#13](https://github.com/DeSPELL-Admin/familiar/pull/13) |
-| `web/` | Screens (create a vault, meeting and signature card, ledger) | DES-827, DES-830, DES-829 | TBD after merge |
-| README, FEEDBACK.md, `docs/prompts/`, `docs/submission/` | Submission documents | DES-832 | TBD after merge |
+| `web/` | Screens (create a vault, meeting and signature card, ledger) | DES-827, DES-830, DES-829 | [#3](https://github.com/DeSPELL-Admin/familiar/pull/3), [#22](https://github.com/DeSPELL-Admin/familiar/pull/22), [#23](https://github.com/DeSPELL-Admin/familiar/pull/23), [#26](https://github.com/DeSPELL-Admin/familiar/pull/26), [#29](https://github.com/DeSPELL-Admin/familiar/pull/29); fixes [#25](https://github.com/DeSPELL-Admin/familiar/pull/25), [#28](https://github.com/DeSPELL-Admin/familiar/pull/28), [#31](https://github.com/DeSPELL-Admin/familiar/pull/31), [#34](https://github.com/DeSPELL-Admin/familiar/pull/34) |
+| `deploy/` | Web and server on one VM with Docker Compose and Caddy (HTTPS) | DES-859 | [#27](https://github.com/DeSPELL-Admin/familiar/pull/27) |
+| README, FEEDBACK.md, `docs/prompts/`, `docs/submission/` | Submission documents | DES-832 | [#14](https://github.com/DeSPELL-Admin/familiar/pull/14), [#16](https://github.com/DeSPELL-Admin/familiar/pull/16), [#21](https://github.com/DeSPELL-Admin/familiar/pull/21), and the [later DES-832 pull requests](https://github.com/DeSPELL-Admin/familiar/pulls?q=is%3Apr+DES-832) |
 
 `git log --stat` shows the same mapping commit by commit.
 
@@ -428,16 +429,16 @@ review.
 | | Unichain Sepolia (1301) | Hedera Testnet (296) |
 |---|---|---|
 | PoolManager | `0x00B036B58a818B1BC34d502D3fE730Db729e62AC` (Uniswap's) | `0x4a48f3554Ea195A6D5C6917FF6156168330ecC21` (v4-core 1.0.2, unmodified) |
-| FamiliarVaultFactory | TBD after deploy | `0x9290dcdc60E31f0C731FD9Cc13bc44A7411B8623` |
-| FamiliarHook | TBD after deploy | `0x38Cb1825634A4ecd3CC74187BA93DB0D09812A00` |
-| Pool id | TBD after deploy | `0xbf3145f9993a79f0d5203b4cf96315610f6fe92997311712a58c853f1c0d16dd` (tUSD / tHBAR test tokens, 0.30%) |
-| Demo vault | TBD after deploy | `0x92c82EFEEbf7819b6dA5ab44b59b7D49aCC5B0BC` |
-| ERC-8004 Identity / Reputation | TBD after deploy (reference implementation) | `0x8004A818BFB912233c491871b3d84c89A494BD9e` / `0x8004B663056A597Dffe9eCcC1965A193B7388713` (official v2.0.0) |
-| Agent move transaction | TBD after deploy | [`0x6ba5…dded`](https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded) (after the [demo flow](#part-of-the-hedera-testnet-pools-trading-is-a-demo-flow)) |
+| FamiliarVaultFactory | `0xd36A6448130389d803d8F34D29acdf0B19Da6Eda` | `0x9290dcdc60E31f0C731FD9Cc13bc44A7411B8623` |
+| FamiliarHook | `0x3D41D1c7675B395Aa636216985BbA919Ef22Aa00` | `0x38Cb1825634A4ecd3CC74187BA93DB0D09812A00` |
+| Pool id | `0xcca2adb96c66efd7bd37182f1475563622f9426c9361071e4710c7b9486b2433` (tETH / tUSD test tokens, 0.30%) | `0xbf3145f9993a79f0d5203b4cf96315610f6fe92997311712a58c853f1c0d16dd` (tUSD / tHBAR test tokens, 0.30%) |
+| Demo vault | `0x631f853F5D758CC80DAA8dDEb94Da02bcD132E8E` | `0x92c82EFEEbf7819b6dA5ab44b59b7D49aCC5B0BC` |
+| ERC-8004 Identity / Reputation | `0x3884Baee7c2EDe2727F716efBB50A4E6e53467FC` / `0xB7beB978A8B25fAFE3010B0beCA823a00391894D` (our deploy of the v2.0.0 reference implementation; the agent wallet is agent #1, [`0xec02…906b`](https://unichain-sepolia.blockscout.com/tx/0xec026356674ffe9322cb3e344b6fad22c4cd5d8afba58a7db875d8d4e345906b)) | `0x8004A818BFB912233c491871b3d84c89A494BD9e` / `0x8004B663056A597Dffe9eCcC1965A193B7388713` (official v2.0.0) |
+| Agent move transaction | [`0xa653…b251`](https://unichain-sepolia.blockscout.com/tx/0xa653f0b09d7f8d344e985a76f5265eb7dabdc5edc85a8b493f09443bd8a7b251) (an executor test move at Tier 1, sent by the agent wallet from a script, not from a council meeting) | [`0x6ba5…dded`](https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded) (after the [demo flow](#part-of-the-hedera-testnet-pools-trading-is-a-demo-flow)) |
 | HCS topic (council records) | The same Hedera topic (one topic for both chains) | [`0.0.11718992`](https://hashscan.io/testnet/topic/0.0.11718992) |
-| Scorer transactions (ERC-8004 results for that move: agent #227, one each for Kit, Lumen, Nyx) | TBD after deploy | Kit [`0x9a7a…401f`](https://hashscan.io/testnet/transaction/0x9a7a79966751909972030c780d3e7253db8eef23d451d64750559952a190401f) · Lumen [`0x4757…ef53`](https://hashscan.io/testnet/transaction/0x4757de714545713531eb874a6be1edda5bfac705d2d1e93cef0e10163af8ef53) · Nyx [`0x4240…df21`](https://hashscan.io/testnet/transaction/0x4240243bdda8678bdf5c264756c53334e8607b81fe4de71d59dac868fedfdf21) |
-| Owner-signed move transaction | TBD after deploy | TBD after deploy |
-| Hook revert (over-limit move) | TBD after deploy | TBD after deploy |
+| Scorer transactions (ERC-8004 results for that move: agent #227, one each for Kit, Lumen, Nyx) | None on Unichain Sepolia yet. Three entries per scored move are checked on anvil: [`scorer/anvil.e2e.ts#L730-L768`](server/src/scorer/anvil.e2e.ts#L730-L768) | Kit [`0x9a7a…401f`](https://hashscan.io/testnet/transaction/0x9a7a79966751909972030c780d3e7253db8eef23d451d64750559952a190401f) · Lumen [`0x4757…ef53`](https://hashscan.io/testnet/transaction/0x4757de714545713531eb874a6be1edda5bfac705d2d1e93cef0e10163af8ef53) · Nyx [`0x4240…df21`](https://hashscan.io/testnet/transaction/0x4240243bdda8678bdf5c264756c53334e8607b81fe4de71d59dac868fedfdf21) |
+| Owner-signed move transaction | Not on chain yet. Checked on anvil with the same contracts: the owner signs, the agent wallet sends, `Rebalanced` mover = Signature ([`executor/anvil.e2e.ts#L408-L459`](server/src/executor/anvil.e2e.ts#L408-L459)) | Not on chain yet (same anvil test) |
+| Hook revert (over-limit move) | Not on chain: the executor checks the limit first and never sends an over-limit move ([`executor/anvil.e2e.ts#L378-L406`](server/src/executor/anvil.e2e.ts#L378-L406)). The hook's revert is checked in Foundry: [`FamiliarVault.t.sol#L46-L61`](contracts/test/FamiliarVault.t.sol#L46-L61) | Not on chain (same tests) |
 
 Deploy records: [`contracts/deployments/`](contracts/deployments/).
 
