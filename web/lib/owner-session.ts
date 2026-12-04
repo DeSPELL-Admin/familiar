@@ -1,12 +1,26 @@
 import { CHAINS, type ChainKey, type Hex } from "@familiar/shared";
+import { getAddress } from "viem";
 
 /**
  * The vault owner's session (DES-826 shape, shared by the chat and the ERC-8004 registration): one EIP-712 signature
- * per vault, good for up to 24 hours, sent as the `X-Familiar-Session` header.
+ * per vault, good for up to 24 hours, sent as the `x-familiar-session` header.
  *
- * Stand-in: the same types and names as the `session` module DES-826 adds to @familiar/shared (branch
- * dev/des-826-identity-owner, not merged yet). Once it is, import from "@familiar/shared" and delete this file.
+ * Stand-in: the same names and signatures as shared/src/session.ts in DES-826 PR #24 (not merged yet). Once it is,
+ * import these from "@familiar/shared" and delete this part of the file.
  */
+export const OWNER_SESSION_HEADER = "x-familiar-session";
+export const OWNER_SESSION_MAX_SECONDS = 24 * 60 * 60;
+
+export const OWNER_SESSION_TYPES = {
+  OwnerSession: [
+    { name: "owner", type: "address" },
+    { name: "chain", type: "string" },
+    { name: "vault", type: "address" },
+    { name: "issuedAt", type: "uint256" },
+    { name: "expiresAt", type: "uint256" },
+  ],
+} as const;
+
 export interface OwnerSession {
   owner: Hex;
   chain: ChainKey;
@@ -21,10 +35,7 @@ export interface SignedOwnerSession extends OwnerSession {
   signature: Hex;
 }
 
-export const OWNER_SESSION_HEADER = "X-Familiar-Session";
-export const OWNER_SESSION_MAX_SECONDS = 86_400;
-
-/** EIP-712 typed data for eth_signTypedData_v4, domain bound to the vault on its chain. */
+/** EIP-712 typed data (viem shape: no EIP712Domain type, bigint times), domain bound to the vault on its chain. */
 export function ownerSessionTypedData(session: OwnerSession) {
   return {
     domain: {
@@ -33,6 +44,53 @@ export function ownerSessionTypedData(session: OwnerSession) {
       chainId: CHAINS[session.chain].chainId,
       verifyingContract: session.vault,
     },
+    types: OWNER_SESSION_TYPES,
+    primaryType: "OwnerSession" as const,
+    message: {
+      owner: session.owner,
+      chain: session.chain,
+      vault: session.vault,
+      issuedAt: BigInt(session.issuedAt),
+      expiresAt: BigInt(session.expiresAt),
+    },
+  };
+}
+
+/** A new session for the vault, from now for `seconds` (24 hours at most). */
+export function newOwnerSession(
+  owner: Hex,
+  chain: ChainKey,
+  vault: Hex,
+  nowMs: number = Date.now(),
+  seconds: number = OWNER_SESSION_MAX_SECONDS,
+): OwnerSession {
+  const issuedAt = Math.floor(nowMs / 1000);
+  return { owner: getAddress(owner), chain, vault: getAddress(vault), issuedAt, expiresAt: issuedAt + seconds };
+}
+
+/** The header value: base64url of the JSON {owner, chain, vault, issuedAt, expiresAt, signature}. */
+export function encodeOwnerSession(signed: SignedOwnerSession): string {
+  const json = JSON.stringify({
+    owner: signed.owner,
+    chain: signed.chain,
+    vault: signed.vault,
+    issuedAt: signed.issuedAt,
+    expiresAt: signed.expiresAt,
+    signature: signed.signature,
+  });
+  return btoa(json).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/* ── Web only, stays after the switch: eth_signTypedData_v4 input, and the session kept per vault ── */
+
+/**
+ * The JSON MetaMask's eth_signTypedData_v4 takes for a session: the EIP712Domain type spelled out and the times as
+ * numbers (JSON has no bigint).
+ */
+export function ownerSessionSignRequest(session: OwnerSession): string {
+  const typed = ownerSessionTypedData(session);
+  return JSON.stringify({
+    ...typed,
     types: {
       EIP712Domain: [
         { name: "name", type: "string" },
@@ -40,39 +98,11 @@ export function ownerSessionTypedData(session: OwnerSession) {
         { name: "chainId", type: "uint256" },
         { name: "verifyingContract", type: "address" },
       ],
-      OwnerSession: [
-        { name: "owner", type: "address" },
-        { name: "chain", type: "string" },
-        { name: "vault", type: "address" },
-        { name: "issuedAt", type: "uint256" },
-        { name: "expiresAt", type: "uint256" },
-      ],
+      ...typed.types,
     },
-    primaryType: "OwnerSession",
-    message: session,
-  } as const;
+    message: { ...typed.message, issuedAt: session.issuedAt, expiresAt: session.expiresAt },
+  });
 }
-
-function base64url(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** The header value: base64url of the JSON {owner, chain, vault, issuedAt, expiresAt, signature}. */
-export function encodeOwnerSession(s: SignedOwnerSession): string {
-  const { owner, chain, vault, issuedAt, expiresAt, signature } = s;
-  return base64url(JSON.stringify({ owner, chain, vault, issuedAt, expiresAt, signature }));
-}
-
-/** A new session for the vault, starting now. */
-export function newOwnerSession(input: { owner: Hex; chain: ChainKey; vault: Hex }, nowMs = Date.now()): OwnerSession {
-  const issuedAt = Math.floor(nowMs / 1000);
-  return { ...input, issuedAt, expiresAt: issuedAt + OWNER_SESSION_MAX_SECONDS };
-}
-
-/* ── Kept per vault in this browser, so the chat and the registration reuse one signature ── */
 
 const KEY = "familiar.owner-sessions.v1";
 /** A session this close to its end is signed again rather than sent and refused halfway. */

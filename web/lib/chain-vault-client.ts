@@ -19,7 +19,7 @@ import {
   encodeOwnerSession,
   newOwnerSession,
   OWNER_SESSION_HEADER,
-  ownerSessionTypedData,
+  ownerSessionSignRequest,
   type SignedOwnerSession,
   storedOwnerSession,
   storeOwnerSession,
@@ -176,12 +176,12 @@ export function createChainVaultClient(opts: {
   async function signSession(draft: VaultDraft, vault: Hex): Promise<SignedOwnerSession> {
     const kept = storedOwnerSession(draft.pool.chain, vault, draft.owner, now());
     if (kept) return kept;
-    const s = newOwnerSession({ owner: draft.owner, chain: draft.pool.chain, vault }, now());
+    const s = newOwnerSession(draft.owner, draft.pool.chain, vault, now());
     let signature: Hex;
     try {
       signature = (await request({
         method: "eth_signTypedData_v4",
-        params: [draft.owner, JSON.stringify(ownerSessionTypedData(s))],
+        params: [draft.owner, ownerSessionSignRequest(s)],
       })) as Hex;
     } catch (e) {
       if (isUserRejection(e)) throw new WalletRejectedError();
