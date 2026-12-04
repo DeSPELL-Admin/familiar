@@ -182,7 +182,7 @@ export function DepositCard({
             More {short.join(" and ")} than you hold: the test tokens you lack are minted when you sign
           </span>
         )}
-        {balances === null && mintable && !balanceNote && (
+        {balances === null && mintable && (
           <span className="note">Test tokens: any amount you lack is minted when you sign</span>
         )}
         {blocked && (

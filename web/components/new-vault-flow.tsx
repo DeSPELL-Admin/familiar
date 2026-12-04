@@ -165,26 +165,34 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const { follow } = useFollowBottom(items.length * 2 + (typing ? 1 : 0));
 
   // A real vault's deposit card shows what the connected wallet holds of both tokens on the pool's chain.
+  // Read again when the owner comes back to the tab (they may have got tokens elsewhere).
   const account = wallet.status === "connected" ? wallet.account : null;
+  const walletLoading = wallet.status === "loading";
   const atDeposit = step >= STEP.deposit;
   useEffect(() => {
-    if (!real || !poolId || !atDeposit) return;
+    if (!real || !poolId || !atDeposit || walletLoading) return;
     if (!account) {
       setHeld({ state: "no-wallet" });
       return;
     }
     let on = true;
-    setHeld({ state: "loading" });
-    readTokenBalances(DEPLOYMENTS[poolId], account)
-      .then((amounts) => on && setHeld({ state: "ready", amounts }))
-      .catch((e: unknown) => {
-        console.error(e);
-        if (on) setHeld({ state: "failed" });
-      });
+    const read = (first: boolean) => {
+      if (first) setHeld({ state: "loading" });
+      readTokenBalances(DEPLOYMENTS[poolId], account)
+        .then((amounts) => on && setHeld({ state: "ready", amounts }))
+        .catch((e: unknown) => {
+          console.error(e);
+          if (on && first) setHeld({ state: "failed" });
+        });
+    };
+    read(true);
+    const onFocus = () => read(false);
+    window.addEventListener("focus", onFocus);
     return () => {
       on = false;
+      window.removeEventListener("focus", onFocus);
     };
-  }, [real, poolId, account, atDeposit]);
+  }, [real, poolId, account, atDeposit, walletLoading]);
 
   /** The live setup request; a pool picked before it answers waits for it, so the choice of client isn't a race. */
   const liveSetup = useRef<Promise<LiveSetup> | null>(null);
@@ -383,6 +391,14 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         networkLine.current = null;
         return true;
       }
+    }
+    if (result === "failed") {
+      await needNetwork(
+        key,
+        "switch",
+        `MetaMask didn’t switch to ${name}. Open MetaMask (a request may be waiting there), then press “Switch to ${name}”.`,
+      );
+      return false;
     }
     if (result === "missing") {
       await needNetwork(
@@ -716,7 +732,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
                 : held.state === "loading"
                   ? "Reading your balances…"
                   : held.state === "failed"
-                    ? "Couldn’t read your balances: any amount you lack is minted as test tokens when you sign"
+                    ? "Couldn’t read your balances"
                     : held.state === "no-wallet"
                       ? "Connect MetaMask to see your balances"
                       : null

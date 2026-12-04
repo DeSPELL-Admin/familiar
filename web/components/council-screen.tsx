@@ -127,8 +127,11 @@ function Council({ vref }: { vref: VaultRef }) {
   // A new line at the end of the thread (a reply, a raise card, a tier change, a new meeting or signature request) is
   // brought into view while the owner is at the bottom; one reading further up is left there. The first read of the
   // log is the starting point, not new lines.
-  const lines = session.length + local.length + decisions.length + requests.length;
-  const { follow } = useFollowBottom(lines, logState.state !== "loading");
+  // A signed request leaves `requests` as its decision joins the log, so requests count once each, ever seen.
+  const requestIds = useRef(new Set<string>());
+  for (const r of requests) requestIds.current.add(r.id);
+  const lines = session.length + local.length + decisions.length + requestIds.current.size;
+  const { follow } = useFollowBottom(lines, logState.state !== "loading" && signatures.state !== "loading");
 
   const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
   const setRaise = (key: string, status: RaiseStatus, more: Pick<RaiseItem, "note" | "txUrl" | "hash"> = {}) =>
