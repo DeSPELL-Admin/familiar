@@ -231,7 +231,8 @@ What we ran into building on v4: [FEEDBACK.md](FEEDBACK.md).
 ## Where Hedera is used
 
 - **The AI acts on Hedera.** The agent wallet moves the range of a vault in our v4 pool on Hedera Testnet (EVM). Example
-  transaction: TBD after deploy.
+  transaction: [`0x6ba5…dded`](https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded)
+  (after a [demo flow](#part-of-the-hedera-testnet-pools-trading-is-a-demo-flow)).
 - **HCS decision log.** Every meeting and every Tier change (from, to, by scorer or owner, the meetings it rests on)
   goes to one topic for both chains. A move's full record (snapshot hash, statements, tool calls, decision, outcome) is
   about 32 KB of JSON; it goes out behind a readable header line, brotli-compressed, in 5 to 7 chunks (one transaction
@@ -250,7 +251,7 @@ What we ran into building on v4: [FEEDBACK.md](FEEDBACK.md).
 ## Where pool prices come from: replayed trades
 
 Testnet pools have no outside traders, so nothing would move their price. A **price replayer** in the server trades in
-our own pools with a demo-only wallet (it never touches vaults) to steer each pool towards a reference price
+our own pools (the replayer code never calls a vault) to steer each pool towards a reference price
 (decision dec-2026-12-03-020; on Hedera, Chainlink replaced Pyth after Pyth dropped Hedera, DES-821):
 
 | Pool | Reference price | How |
@@ -262,9 +263,47 @@ The replayer wallet also supplies wide background liquidity to both pools so its
 position is held by the v4-core test router (test tokens; vault positions are separate) and the replayer refills it if
 it is removed, within limits (see [server/README.md](server/README.md#price-replayer-srcreplayer)).
 
-**All trading volume in our pools is replayer trades, so every fee a vault earns comes from replayed trades**, and agent
-scores are results on replayed prices, not real-market returns. The 30× replay speed is the market's clock, not video
-speed-up.
+**Trading volume in our pools is replayer trades, plus one demo flow on Hedera (below)**, so every fee a vault earns
+comes from these trades, and agent scores are results on replayed prices, not real-market returns. The 30× replay speed
+is the market's clock, not video speed-up.
+
+### Part of the Hedera testnet pool's trading is a demo flow
+
+The Hedera pool is thin, and the replayer only trades the gap to Chainlink when it passes 2%, so the pool sees little
+volume. Just before the flow below, the council's 24-hour volume figure for the pool was about $56 an hour, and most of
+it was one catch-up swap of $1,127 at 05:11 UTC. That is too little for any range move to pay for itself.
+
+To show an agent move on Hedera, the team ran these steps on 2026-12-04 between 08:40 and 08:49 UTC. All of them came
+from one team wallet,
+[`0xAA1A…07ee`](https://hashscan.io/testnet/account/0xAA1Ad3E8D3529356aC58E28feD9080Ff530f07ee). On Hedera testnet
+that wallet is also the replayer, the demo vault's owner, the scorer that writes Tier values and ERC-8004 results, and
+the HCS writer's account.
+
+1. **As the owner:** moved the demo vault's range to just outside the price and widened it from 210 to 1,000 ticks
+   (only the owner can change the width; the agents keep it). Then deposited 1,000 tUSD and set Tier 3. The vault had
+   already been out of range since its 02:54 UTC move (the price sat just below the range until a swap at 05:11
+   carried it above).
+2. **A scripted flow:** ten rounds. Each round sold tHBAR to push HBAR about 10.7% below Chainlink (12% in the pool's
+   tHBAR-per-tUSD price), then at once swapped back to the Chainlink price. Twice, the replayer's own step got there
+   first. That made 20 swaps and about $24,300 of volume in seven minutes, for about 4.3 HBAR of gas, plus 0.1 HBAR
+   for one swap back that reverted. The vault's range was outside these prices, so the vault earned none of their
+   fees.
+3. **As the owner, in the chat:** "Move now."
+
+The council's fee estimate averages the last 24 hours of volume. The flow raised that average from about $56 to
+$1,072 an hour. The script swapped back at once so that no pushed price landed in the hourly closing prices the council
+reads: the volume figure behind the fee estimate rose about 20 times, while the volatility figure (about 1.2% an hour)
+did not change. At that volume, with the owner's wider range and larger deposit, moving to a range around the price
+cleared the threshold: +$11.81 over holding, against a threshold of $1.98. Lumen noted the 100× volume as possibly
+noisy, and Nyx's verdict was to oppose; Kit moved anyway, as the owner had asked. The agent's move stayed within
+Tier 3's limits ([`0x6ba5…dded`](https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded);
+council record [HCS #232–237](https://testnet.mirrornode.hedera.com/api/v1/topics/0.0.11718992/messages/232)).
+
+The fees the council expected did not come. After the flow stopped, the pool stayed within 2% of Chainlink, so the
+replayer made no trades and the vault earned no fees. The scorer scored the move 30 minutes later: −0.001% against
+holding ($1,980.73 moved vs $1,980.75 held). The price stayed in the new range the whole time; Lumen had forecast 74%.
+The Tier stayed at 3. The vault's agent wallet has one ERC-8004 identity (#227), and the scorer wrote one result each
+for Kit, Lumen and Nyx under it (see [Deployments](#deployments)).
 
 ## Keys: where they live
 
@@ -281,6 +320,11 @@ Server values sit in the server's environment (a gitignored env file locally, th
 | Deployer | not in the server; injected per command by [`scripts/with-key.mjs`](scripts/with-key.mjs) as `DEPLOYER_PRIVATE_KEY` | A team member's machine | Testnet deploys | — |
 | LLM | `ANTHROPIC_API_KEY` | The council | Call Claude | See any wallet key |
 
+On the testnets the server roles share keys. On Hedera one team wallet
+([`0xAA1A…07ee`](https://hashscan.io/testnet/account/0xAA1Ad3E8D3529356aC58E28feD9080Ff530f07ee)) is the replayer,
+the scorer, the HCS writer's account and the demo vault's owner; the agent wallets are separate. A product would give
+each role its own key.
+
 The model never sees a key. If an agent wallet key leaked, the attacker could only move ranges within the limits of that
 user's vault. The hackathon derives every agent wallet from one seed in the server's environment; a product would move
 them to a KMS or a TEE-based wallet provider.
@@ -289,6 +333,11 @@ them to a KMS or a TEE-based wallet provider.
 
 - **Replayed trades.** Pool prices are driven by our replayer; scores and fees are results on replayed trades, not
   real-market returns.
+- **The Hedera agent move was set up.** Its volume came from a scripted demo flow run by the team, not from traders
+  ([details](#part-of-the-hedera-testnet-pools-trading-is-a-demo-flow)).
+- **Early Hedera council records show prices upside down.** Records written before the fix was deployed on 2026-12-04
+  (the last one at 08:32 UTC) give Hedera prices as tHBAR per tUSD (about 20) instead of USD per HBAR (about 0.049).
+  HCS messages cannot be edited, so the topic and the council screen still show them as written.
 - **Hook pools split liquidity.** A v4 hook is fixed at pool creation, so on-chain enforcement means our own pool. In
   a real market it would compete with the deep existing pool for the same pair and get almost no trades. The product
   direction is depositing into existing pools with the vault enforcing limits ([next steps](#next-steps)).
@@ -378,13 +427,15 @@ review.
 
 | | Unichain Sepolia (1301) | Hedera Testnet (296) |
 |---|---|---|
-| PoolManager | `0x00B036B58a818B1BC34d502D3fE730Db729e62AC` (Uniswap's) | TBD after deploy (v4-core 1.0.2, unmodified) |
-| FamiliarVaultFactory | TBD after deploy | TBD after deploy |
-| FamiliarHook | TBD after deploy | TBD after deploy |
-| Pool id | TBD after deploy | TBD after deploy |
-| Demo vault | TBD after deploy | TBD after deploy |
+| PoolManager | `0x00B036B58a818B1BC34d502D3fE730Db729e62AC` (Uniswap's) | `0x4a48f3554Ea195A6D5C6917FF6156168330ecC21` (v4-core 1.0.2, unmodified) |
+| FamiliarVaultFactory | TBD after deploy | `0x9290dcdc60E31f0C731FD9Cc13bc44A7411B8623` |
+| FamiliarHook | TBD after deploy | `0x38Cb1825634A4ecd3CC74187BA93DB0D09812A00` |
+| Pool id | TBD after deploy | `0xbf3145f9993a79f0d5203b4cf96315610f6fe92997311712a58c853f1c0d16dd` (tUSD / tHBAR test tokens, 0.30%) |
+| Demo vault | TBD after deploy | `0x92c82EFEEbf7819b6dA5ab44b59b7D49aCC5B0BC` |
 | ERC-8004 Identity / Reputation | TBD after deploy (reference implementation) | `0x8004A818BFB912233c491871b3d84c89A494BD9e` / `0x8004B663056A597Dffe9eCcC1965A193B7388713` (official v2.0.0) |
-| Agent move transaction | TBD after deploy | TBD after deploy |
+| Agent move transaction | TBD after deploy | [`0x6ba5…dded`](https://hashscan.io/testnet/transaction/0x6ba599875aa250ff13f7f9260bca8207c89a534dc4dd4cb2e62e7faba103dded) (after the [demo flow](#part-of-the-hedera-testnet-pools-trading-is-a-demo-flow)) |
+| HCS topic (council records) | The same Hedera topic (one topic for both chains) | [`0.0.11718992`](https://hashscan.io/testnet/topic/0.0.11718992) |
+| Scorer transactions (ERC-8004 results for that move: agent #227, one each for Kit, Lumen, Nyx) | TBD after deploy | Kit [`0x9a7a…401f`](https://hashscan.io/testnet/transaction/0x9a7a79966751909972030c780d3e7253db8eef23d451d64750559952a190401f) · Lumen [`0x4757…ef53`](https://hashscan.io/testnet/transaction/0x4757de714545713531eb874a6be1edda5bfac705d2d1e93cef0e10163af8ef53) · Nyx [`0x4240…df21`](https://hashscan.io/testnet/transaction/0x4240243bdda8678bdf5c264756c53334e8607b81fe4de71d59dac868fedfdf21) |
 | Owner-signed move transaction | TBD after deploy | TBD after deploy |
 | Hook revert (over-limit move) | TBD after deploy | TBD after deploy |
 
