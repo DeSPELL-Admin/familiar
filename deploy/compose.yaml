@@ -1,8 +1,9 @@
 # Familiar on the GCP VM: server, web and Caddy in front. scripts/deploy-vm.sh copies the repository here and runs
 #   docker compose -f deploy/compose.yaml up -d --build
 # Layout on the VM (see README "Deploy to the VM"):
-#   ~/familiar/src/       this repository at the deployed commit (replaced on every deploy)
-#   ~/familiar/server.env the server's secrets and settings, names as in .env.example (chmod 600, never committed)
+#   ~/familiar/src/       this repository at the deployed commit (synced on every deploy)
+#   ~/familiar/server.env the server's secrets, names as in .env.example (chmod 600, never committed); non-secret
+#                         settings are in deploy/server-settings.env
 #   ~/familiar/site.env   SITE_ADDRESS=<domain> once DNS points at the VM (optional; unset = HTTP on :80)
 name: familiar
 
@@ -14,6 +15,8 @@ services:
     image: familiar-server
     restart: unless-stopped
     env_file:
+      # Non-secret testnet settings from the repository, then the VM's secrets (a later file wins).
+      - path: server-settings.env
       - path: ../../server.env
         required: false
     environment:

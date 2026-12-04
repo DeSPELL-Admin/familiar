@@ -431,16 +431,23 @@ reach the server over the compose network (`SERVER_URL=http://server:3402`), so 
 no CORS to configure.
 
 ```sh
-scripts/put-server-env.sh <env file>   # once, or when a secret changes: the server names from .env.example
-scripts/deploy-vm.sh                   # ships the committed HEAD (git archive over ssh), builds on the VM, checks /health
+scripts/deploy-vm.sh            # ships the committed HEAD (git archive over ssh), builds on the VM, checks / and /health
+scripts/put-server-env.sh \
+  --as CAPTURE_PRIVATE_KEY=SCORER_PRIVATE_KEY,HEDERA_OPERATOR_KEY,REPLAYER_PRIVATE_KEY \
+  <env file>...                 # once, or when a secret changes; prints names only, never values
 ```
+
+`put-server-env.sh` merges the files in order, sends only the server names from `.env.example` that have a value,
+and lists the names the live app still needs. Non-secret settings (council model, Hedera pool, factory, HCS topic) are
+committed in [`deploy/server-settings.env`](deploy/server-settings.env); Unichain is off there because the replayer
+would spend the testnet ETH every few seconds.
 
 On the VM, in the `ubuntu` user's home:
 
 | Path | What |
 |---|---|
-| `~/familiar/src/` | The repository at the deployed commit (`REVISION`), replaced on every deploy |
-| `~/familiar/server.env` | The server's secrets and settings (mode 600). Only on the VM: not in the repository, the images or the web bundle |
+| `~/familiar/src/` | The repository at the deployed commit (`REVISION`), synced on every deploy |
+| `~/familiar/server.env` | The server's secrets (mode 600). Only on the VM: not in the repository, the images or the web bundle |
 | `~/familiar/site.env` | `SITE_ADDRESS=<domain>` once DNS points at the VM; Caddy then gets the HTTPS certificate by itself. Without it, plain HTTP on port 80 |
 
 Every service restarts `unless-stopped` and Docker starts on boot, so a VM reboot brings the app back. Logs:
