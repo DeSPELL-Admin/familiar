@@ -15,6 +15,11 @@
  * Keys and the mnemonic are generated for this run; the deployer key reaches forge through its environment only. The
  * run has its own port and chain id (3133700000 + port); its deploy records and broadcast files are removed afterwards.
  *
+ * The base token (tETH) is currency0 unless SCORER_E2E_BASE says currency1; anvil-base1.e2e.ts runs this file that
+ * way, the order of the Hedera demo pool, where the pool price is quote per base turned around. The run makes the
+ * pool's two tokens itself so the order is the one asked for: CreatePool's own tokens sit at CREATE2 addresses fixed by
+ * the compiled bytecode, so a build would only ever see one order.
+ *
  * Prices are driven by the owner's wallet through the pool's swap router (the replayer's PoolDriver). Each move's
  * outcome comes from where the price goes after it, in reference ticks (up = the base token is worth more):
  *
@@ -27,11 +32,11 @@
  */
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import { type AddressInfo, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
-import { after, before, test } from "node:test";
+import { after, before, test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -46,10 +51,12 @@ import {
   type TierChange,
 } from "@familiar/shared";
 import {
+  type Abi,
   createPublicClient,
   createWalletClient,
   defineChain,
   encodeFunctionData,
+  getContractAddress,
   http,
   keccak256,
   type PublicClient,
@@ -118,6 +125,14 @@ const HORIZON_S = 8 * 60;
 const TOPIC = "0.0.11718992";
 const PAYER = "0.0.11716147";
 const SOURCE = ["owner", "score", "owner-request"] as const;
+/** Which pool currency the base token is this run (see the header). */
+const WANT_BASE = (process.env.SCORER_E2E_BASE ?? "currency0") as BaseCurrency;
+if (WANT_BASE !== "currency0" && WANT_BASE !== "currency1") {
+  throw new Error(`SCORER_E2E_BASE is currency0 or currency1, not ${WANT_BASE}`);
+}
+/** node:test's `test`; the currency1 run adds its order to every name, so a failure says which order it was. */
+const test = (name: string, fn: () => Promise<void>) =>
+  nodeTest(WANT_BASE === "currency0" ? name : `${name} [base currency1]`, fn);
 
 const ownerKey = generatePrivateKey();
 const owner = privateKeyToAccount(ownerKey);
@@ -187,6 +202,34 @@ async function forge(script: string, env: Record<string, string> = {}): Promise<
     const out = `${(error as { stdout?: string }).stdout ?? ""}\n${(error as { stderr?: string }).stderr ?? ""}`;
     throw new Error(`forge ${script} failed:\n${out.split("\n").slice(-25).join("\n")}`);
   }
+}
+
+/**
+ * Makes the pool's test tokens (CreatePool's MockERC20, its names) so that the base is `want`, and records them for
+ * CreatePool, which keeps tokens already recorded. currency0 is the lower address; the owner's next two contract
+ * addresses are known before sending, so the base goes to whichever puts it on the side asked for.
+ */
+async function deployTokens(want: BaseCurrency): Promise<void> {
+  const artifact = JSON.parse(readFileSync(`${CONTRACTS}out/MockERC20.sol/MockERC20.json`, "utf8")) as {
+    abi: Abi;
+    bytecode: { object: Hex };
+  };
+  const nonce = BigInt(await client.getTransactionCount({ address: owner.address }));
+  const first = getContractAddress({ from: owner.address, nonce });
+  const second = getContractAddress({ from: owner.address, nonce: nonce + 1n });
+  const baseFirst = BigInt(first) < BigInt(second) === (want === "currency0");
+  const baseSpec = ["Familiar Test ETH", "tETH", 18] as const;
+  const quoteSpec = ["Familiar Test USD", "tUSD", 18] as const;
+  const made: Hex[] = [];
+  for (const args of baseFirst ? [baseSpec, quoteSpec] : [quoteSpec, baseSpec]) {
+    const hash = await ownerWallet().deployContract({ abi: artifact.abi, bytecode: artifact.bytecode.object, args });
+    const { contractAddress, status } = await client.waitForTransactionReceipt({ hash });
+    assert.ok(status === "success" && contractAddress, `${args[1]} deployed`);
+    made.push(contractAddress);
+  }
+  const [baseToken, quoteToken] = baseFirst ? made : made.toReversed();
+  const record = JSON.parse(readFileSync(RECORD, "utf8")) as Record<string, unknown>;
+  writeFileSync(RECORD, `${JSON.stringify({ ...record, baseToken, quoteToken }, null, 2)}\n`);
 }
 
 async function ownerSetTier(tier: number): Promise<Hex> {
@@ -414,6 +457,8 @@ before(async () => {
   await forge("DeployV4");
   // The factory gives every vault this run's scorer key.
   await forge("DeployFamiliar", { SCORER_ADDRESS: scorerAccount.address });
+  await deployTokens(WANT_BASE);
+  // INIT_TICK is the reference tick (tETH at about 2,500 tUSD); CreatePool turns it for a currency1 base.
   await forge("CreatePool", { INIT_TICK: "78240" });
   // The agent is the owner's derived agent wallet; the owner may let the score raise it up to Tier 2.
   await forge("CreateVault", { AGENT_ADDRESS: agent, TIER_CEILING: "2" });
@@ -440,6 +485,7 @@ before(async () => {
 
   const baseIsToken0 = BigInt(record.baseToken) < BigInt(record.quoteToken);
   base = baseIsToken0 ? "currency0" : "currency1";
+  assert.equal(base, WANT_BASE, "the pool's base is the currency this run asked for");
   const [currency0, currency1] = baseIsToken0
     ? [record.baseToken, record.quoteToken]
     : [record.quoteToken, record.baseToken];

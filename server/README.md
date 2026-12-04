@@ -415,7 +415,8 @@ up to the ceiling the owner chose. It is off unless `SCORER_PRIVATE_KEY` is set;
 factory was deployed with (DeployFamiliar's `SCORER_ADDRESS`), and the same key writes the ERC-8004 results (DES-831).
 
 ```sh
-pnpm --filter @familiar/server test:anvil     # includes src/scorer/anvil.e2e.ts: the whole ladder on anvil
+pnpm --filter @familiar/server test:anvil     # includes the whole ladder on anvil, in both token orders
+node --test src/scorer/anvil-base1.e2e.ts     # from server/: the ladder with the base as currency1 (the Hedera pool's order)
 ```
 
 - **When:** a move is scored `SCORER_UNICHAIN_MINUTES` (default 8, four pool hours of the 30x replay) or
