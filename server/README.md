@@ -325,6 +325,14 @@ The routes send no CORS headers yet; the web calls them through its own server o
 Records live in memory: a restart forgets them, and the vault's nonce, cooldown and deadlines keep a forgotten
 hand-off or approval from turning into a second move.
 
+**Testnet scenes** (DES-826 feature test). `src/executor/demo-owner.ts` plays the owner: run through
+`scripts/with-key.mjs` with the seed file, it signs with the injected deployer key and brings a vault the deployer owns
+to where the executor can move it (the tier, the owner's agent wallet as `agent`, gas in that wallet), each step only
+while still needed, with gas limits from the RPC's estimate (on Hedera that includes creating the agent wallet's
+account). `src/executor/demo.ts` then runs one executor step per call from the agent wallet: `status`, `move` (an
+in-limit move routed to execute), `sign` (a signature request) and `register` (ERC-8004). Both take the server's
+settings and read the seed only through `--env-file`.
+
 ## HCS decision log (`src/hcs/`)
 
 Every council decision and every tier change goes to one Hedera Consensus Service topic on Hedera testnet, for both
