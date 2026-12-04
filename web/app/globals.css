@@ -881,9 +881,15 @@ code.tool {
 }
 .tokin .r2 {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: 4px 12px;
   font-size: 13px;
   color: var(--muted);
+}
+.tokin .r2 > .bal {
+  margin-left: auto;
+  white-space: nowrap;
 }
 .max {
   border: 0;
