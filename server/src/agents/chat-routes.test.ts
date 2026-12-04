@@ -110,7 +110,23 @@ test("POST /chat: a body that is not one chat line or one lower is 400 and reach
   }
   const big = await post(onUrl, { ...base, text: "x".repeat(5000) });
   assert.equal(big.status, 413);
-  assert.deepEqual(sent, []);
+  // A cross-site form or no-cors fetch can only send these types; a JSON body under them is still refused.
+  for (const type of ["text/plain", "application/x-www-form-urlencoded", undefined]) {
+    const res = await fetch(`${onUrl}/chat`, {
+      method: "POST",
+      ...(type ? { headers: { "content-type": type } } : {}),
+      body: new Blob([JSON.stringify({ ...base, text: "Lower my tier to 0." })]),
+    });
+    assert.equal(res.status, 415, String(type));
+    assert.match(((await res.json()) as { error: string }).error, /application\/json/);
+  }
+  const typed = await fetch(`${onUrl}/chat`, {
+    method: "POST",
+    headers: { "content-type": "Application/JSON; charset=utf-8" },
+    body: JSON.stringify({ ...base, text: "Why?" }),
+  });
+  assert.equal(typed.status, 200, "the type's case and parameters do not matter");
+  assert.deepEqual(sent, [{ ...base, text: "Why?" }]);
 });
 
 test("POST /chat: a refusal keeps its status and names the running turn; another error is 502 with URLs cut", async () => {

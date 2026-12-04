@@ -5,12 +5,18 @@
  *                    the tier sheet's lower (0 to 3). Answers the turn (`ChatTurn`): 200 once it is done or failed,
  *                    202 while it still runs (a meeting the line opens takes minutes with Claude); then
  *                    GET /chat/:id until its status is not "running". 409 while the vault's last turn runs (the body
- *                    names it in `turn`), 404 for a vault the server does not watch, 429 when too many run at once.
+ *                    names it in `turn`), 404 for a vault the server does not watch, 429 when too many run at once,
+ *                    415 for a body not sent as application/json.
  *   GET  /chat/:id   one turn (`chat_<uuid>`)
  *
  * Who is asking is not checked, as on the signature routes: anyone who can reach the server can chat for any watched
  * vault, and so lower its tier or open a meeting (model calls, and a move within the vault's own limits). Turn ids
- * are not listed anywhere, so only the sender reads a turn back.
+ * are not listed anywhere, so only the sender reads a turn back. A POST must say `content-type: application/json`
+ * (415 otherwise), so a page on another site cannot send one from the owner's browser without a CORS preflight.
+ *
+ * The line reaches a model only as quoted data: `routeMessage` (no model) picks the kind, a question is one
+ * structured answer with no tools, a lower uses the tier parsed from the line, and a meeting's agents choose among
+ * candidates the tools computed, with failed checks binding.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { CHAIN_KEYS, type ChainKey, type Hex, isTier } from "@familiar/shared";
@@ -44,6 +50,9 @@ function send(res: ServerResponse, status: number, body: unknown): void {
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  // A page on another site can only POST here with a JSON type after a CORS preflight, which this server never allows.
+  const type = (req.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
+  if (type !== "application/json") throw new HttpError(415, "send the body as application/json");
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req as AsyncIterable<Buffer>) {
