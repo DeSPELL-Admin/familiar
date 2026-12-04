@@ -120,8 +120,8 @@ test("plan: mints what the wallet lacks, skips an approval already given, sends 
   const steps = await client.plan?.(draft);
   assert.ok(steps);
   assert.deepEqual(kinds(steps), [
-    ["mint", null],
-    ["approve", null],
+    ["mint", 0],
+    ["approve", 0],
     ["gas", null],
     ["deposit", null],
   ]);

@@ -24,13 +24,13 @@ import {
   storedOwnerSession,
   storeOwnerSession,
 } from "./owner-session.ts";
-import { presetById } from "./pools.ts";
 import {
   type AgentIdentity,
   type CreatedVault,
   SessionChangedError,
   type SignStep,
   type StepResult,
+  signSteps,
   type VaultClient,
   type VaultDraft,
   VaultExistsError,
@@ -142,47 +142,35 @@ export function createChainVaultClient(opts: {
     }
   }
 
-  function announce(draft: VaultDraft, d: PoolDeployment): SignStep[] {
-    const { pool, amounts } = draft;
-    const steps: SignStep[] = [];
-    const sides = [
-      { i: 0 as const, token: d.baseToken, symbol: pool.token0, test: d.baseSymbol, dp: pool.amountDecimals },
-      { i: 1 as const, token: d.quoteToken, symbol: pool.token1, test: d.quoteSymbol, dp: 2 },
-    ];
-    const units = amountUnits(d, amounts);
-    for (const s of sides) {
-      if (units[s.i] === 0n) continue;
-      steps.push({
-        kind: "approve",
-        label: `Approve ${s.symbol}`,
-        rows: [
-          ["Token", `${s.test} (test ${s.symbol})`],
-          ["Spender", "Familiar vault factory"],
-          ["Cap", `${amount(amounts[s.i], s.dp)} ${s.symbol}`],
-        ],
-        call: approveCall(s.token, d.factory, units[s.i]),
-      });
-    }
-    steps.push(depositStep(draft, d, null));
-    return steps;
-  }
-
-  function depositStep(draft: VaultDraft, d: PoolDeployment, agent: Hex | null): SignStep {
-    const { pool, amounts } = draft;
-    const step: SignStep = {
-      kind: "deposit",
-      label: "Deposit",
-      rows: [
-        [pool.token0, amount(amounts[0], pool.amountDecimals)],
-        [pool.token1, amount(amounts[1], 2)],
-        ["Autonomy", `${presetById(draft.preset).name} · starts at Tier 0`],
-        ...(agent ? ([["Agent wallet", `${agent.slice(0, 6)}…${agent.slice(-4)}`]] as [string, string][]) : []),
-      ],
-    };
-    if (agent) {
-      step.call = createVaultCall(d, { range: draft.range, amounts, agent, tierCeiling: draft.preset });
-    }
-    return step;
+  /** The announced steps (vault-client `signSteps`) with their transactions: approvals to the factory, then createVault. */
+  function announce(draft: VaultDraft, d: PoolDeployment, agent: Hex | null = null): SignStep[] {
+    const units = amountUnits(d, draft.amounts);
+    const tokens = [d.baseToken, d.quoteToken] as const;
+    const testSymbols = [d.baseSymbol, d.quoteSymbol] as const;
+    const symbols = [draft.pool.token0, draft.pool.token1] as const;
+    return signSteps(draft).flatMap((step): SignStep[] => {
+      if (step.kind === "approve" && step.token !== undefined) {
+        const i = step.token;
+        if (units[i] === 0n) return [];
+        return [
+          {
+            ...step,
+            rows: [["Token", `${testSymbols[i]} (test ${symbols[i]})`], ...step.rows],
+            call: approveCall(tokens[i], d.factory, units[i]),
+          },
+        ];
+      }
+      if (step.kind === "deposit" && agent) {
+        return [
+          {
+            ...step,
+            rows: [...step.rows, ["Agent wallet", `${agent.slice(0, 6)}…${agent.slice(-4)}`]],
+            call: createVaultCall(d, { range: draft.range, amounts: draft.amounts, agent, tierCeiling: draft.preset }),
+          },
+        ];
+      }
+      return [step];
+    });
   }
 
   async function signSession(draft: VaultDraft, vault: Hex): Promise<SignedOwnerSession> {
@@ -252,6 +240,7 @@ export function createChainVaultClient(opts: {
         if (short <= 0n) continue;
         steps.push({
           kind: "mint",
+          token: i,
           label: `Get test ${symbols[i]}`,
           rows: [
             ["Token", `${testSymbols[i]} (test ${symbols[i]}, free to mint)`],
@@ -261,10 +250,10 @@ export function createChainVaultClient(opts: {
           call: mintCall(tokens[i], owner, short),
         });
       }
-      for (const step of announce(draft, d)) {
-        if (step.kind !== "approve") continue;
-        const i = step.call?.to === d.baseToken ? 0 : 1;
-        if ((allowances[i] ?? 0n) >= units[i]) continue;
+      const announced = announce(draft, d, status.agent);
+      for (const step of announced) {
+        if (step.kind !== "approve" || step.token === undefined) continue;
+        if ((allowances[step.token] ?? 0n) >= units[step.token]) continue;
         steps.push(step);
       }
       const gas = AGENT_GAS[draft.pool.chain];
@@ -282,7 +271,9 @@ export function createChainVaultClient(opts: {
           call,
         });
       }
-      steps.push(depositStep(draft, d, status.agent));
+      const deposit = announced.at(-1);
+      if (deposit?.kind !== "deposit" || !deposit.call) throw new Error("No deposit step");
+      steps.push(deposit);
       return steps;
     },
 
