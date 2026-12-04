@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { ChainKey, Hex, MeetingRecord, TickRange, Tier } from "@familiar/shared";
 import { Council } from "../agents/council.ts";
 import { demoModel } from "../agents/fake.ts";
-import { tickToPrice } from "../agents/math.ts";
+import { type QuoteToken, tickToPrice } from "../agents/math.ts";
 import { cooldown, NOW, type Scenario, spike, trendMove, VAULT } from "../agents/scenarios.ts";
 import type { ExecutionRecord, SignatureRequestRecord } from "../executor/executor.ts";
 import { HcsLog } from "../hcs/log.ts";
@@ -14,7 +14,7 @@ import { TierMoved } from "./chain.ts";
 import { executorExecutions } from "./index.ts";
 import { ladderStep } from "./ladder.ts";
 import { MemoryReputation } from "./memory-reputation.ts";
-import { compare, positionFromValue, runPosition } from "./model.ts";
+import { compare, type Position, type PricePath, positionFromValue, runPosition } from "./model.ts";
 import {
   type MoveExecution,
   type MoveFacts,
@@ -73,6 +73,8 @@ class FakeChain implements ScorerChain {
   readonly moves = new Map<string, MoveFacts>();
   readonly ownerTxs = new Map<string, TierTx>();
   readonly writes: { fn: string; from: Tier; to: Tier }[] = [];
+  /** The pool's USD-like token: token0 when the base is currency1 (the Hedera demo pool's order). */
+  quote: QuoteToken = "token1";
   /** Runs between the scorer's tier check and its transaction (a race). */
   beforeWrite: (() => void) | null = null;
   /** Runs once right after the next tier read (a change that lands just after the scorer looked). */
@@ -132,7 +134,7 @@ class FakeChain implements ScorerChain {
   }
 
   async pool(): Promise<PoolFacts> {
-    return { poolId: this.poolId, ...D, feeRate: 0.003, quote: "token1" };
+    return { poolId: this.poolId, ...D, feeRate: 0.003, quote: this.quote };
   }
 
   async tiers(_chain: ChainKey, vault: Hex): Promise<TierState> {
@@ -334,6 +336,56 @@ test("the same position on both sides compares to zero; a counterfactual earns f
   assert.ok(Math.abs(runPosition(p, path, terms, p).feesUsd - runPosition({ ...p }, path, terms, p).feesUsd) < 1e-9);
 });
 
+test("the comparison is the same whichever pool currency the base is: a mirrored pool scores the same", () => {
+  // Base currency0 (quote token1): the moved position rides a rise the held one missed, with idle tokens on both sides.
+  const moved: Position = { ...positionFromValue(9_000, 2600, 2550, 2700), idle0: 0.2, idle1: 400 };
+  const held: Position = { ...positionFromValue(9_500, 2600, 2400, 2560), idle0: 0, idle1: 500 };
+  const path: PricePath = {
+    from: 0,
+    to: 40,
+    startPrice: 2600,
+    points: [2590, 2620, 2680, 2650].map((price, i) => ({
+      t: (i + 1) * 10,
+      price,
+      volumeUsd: 2000,
+      liquidity: moved.liquidity * 4,
+    })),
+  };
+  const asIs = compare(moved, held, 10_000, path, { feeRate: 0.003, quote: "token1" }, moved);
+  // The same pool with the base as currency1 (quote token0): prices turned around, ranges mirrored, idle tokens
+  // swapped; liquidity is the same number either way.
+  const mirror = (p: Position): Position => ({
+    Pa: 1 / p.Pb,
+    Pb: 1 / p.Pa,
+    liquidity: p.liquidity,
+    idle0: p.idle1,
+    idle1: p.idle0,
+  });
+  const mirrored: PricePath = {
+    ...path,
+    startPrice: 1 / path.startPrice,
+    points: path.points.map((q) => ({ ...q, price: 1 / q.price })),
+  };
+  const turned = compare(
+    mirror(moved),
+    mirror(held),
+    10_000,
+    mirrored,
+    { feeRate: 0.003, quote: "token0" },
+    mirror(moved),
+  );
+  assert.ok(asIs.difference > 0 && asIs.actual.feesUsd > 0, "the case is not trivial");
+  for (const [a, b] of [
+    [asIs.difference, turned.difference],
+    [asIs.actual.totalUsd, turned.actual.totalUsd],
+    [asIs.other.totalUsd, turned.other.totalUsd],
+    [asIs.actual.feesUsd, turned.actual.feesUsd],
+    [asIs.actual.inRangeShare, turned.actual.inRangeShare],
+  ] as const) {
+    assert.ok(Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a)), `${a} vs ${b}`);
+  }
+});
+
 // ------------------------------------------------------------------------------------------------------------ ladder
 
 test("the ladder: 4 of the last 5 since the last change raise one step to the ceiling; a loss over 1% drops one", () => {
@@ -396,6 +448,16 @@ test("a hold is recorded and never scored; a move waits for its scoring time, th
     ["early"],
     "holds are not in the track record",
   );
+});
+
+test("the end price is the base token's price in the quote token, whichever pool currency the base is", async () => {
+  const h = await harness(3, 3);
+  const end = UP.at(-1) as number;
+  // Base currency0: the pool price (token1 per token0) is already quote per base.
+  assert.equal((await h.scoredMove(UP)).numbers?.endPrice, end);
+  // Base currency1, as in the Hedera demo pool: the pool price is base per quote, so the scorer turns it around.
+  h.chain.quote = "token0";
+  assert.equal((await h.scoredMove(UP)).numbers?.endPrice, 1 / end);
 });
 
 test("Kit, Lumen and Nyx results go to one ERC-8004 identity, told apart by agent, with the decision's HCS record", async () => {

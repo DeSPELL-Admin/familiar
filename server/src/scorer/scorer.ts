@@ -32,9 +32,17 @@ import {
 import { humanLiquidity, type QuoteToken, tickToPrice, usdPerToken1 } from "../agents/math.ts";
 import type { ScoredResult, TierChangeLog, TrackRecord } from "../agents/ports.ts";
 import type { FeedbackReceipt, ReputationWriter } from "../erc8004/reputation.ts";
-import { sqrtPriceX96ToPrice } from "../replayer/pool-math.ts";
+import { poolToReferencePrice, sqrtPriceX96ToPrice } from "../replayer/pool-math.ts";
 import { type LadderResult, ladderStep, PROMOTION_WINDOW, PROMOTION_WINS, percent, signedPercent } from "./ladder.ts";
-import { compare, type PathPoint, type Position, type PricePath, positionFromValue, valueToken1 } from "./model.ts";
+import {
+  compare,
+  endPrice,
+  type PathPoint,
+  type Position,
+  type PricePath,
+  positionFromValue,
+  valueToken1,
+} from "./model.ts";
 
 // ------------------------------------------------------------------------------------------------------------- ports
 
@@ -233,6 +241,10 @@ export interface DecisionRecord {
     heldUsd: number;
     movedFeesUsd: number;
     heldFeesUsd: number;
+    /**
+     * The base token's price in the quote token where the scoring window ended (the reference price's terms, ETH or
+     * HBAR in USD), whichever pool currency the base is.
+     */
     endPrice: number;
     inRange: { forecast: number | null; actual: number };
   } | null;
@@ -545,7 +557,7 @@ export class Scorer implements TrackRecord {
         heldUsd: vault.other.totalUsd,
         movedFeesUsd: vault.actual.feesUsd,
         heldFeesUsd: vault.other.feesUsd,
-        endPrice: path.points.at(-1)?.price ?? path.startPrice,
+        endPrice: basePrice(endPrice(path), pool.quote),
         inRange: { forecast, actual: vault.actual.inRangeShare },
       };
       agents.push(agentResult("kit", vault.difference, "the vault's result against holding"));
@@ -1058,6 +1070,11 @@ function hypothetical(
 ): Position {
   const cost1 = candidate.moveCost.value / usdPerToken1(price, quote);
   return positionFromValue(Math.max(0, value1 - cost1), price, range.Pa, range.Pb);
+}
+
+/** A pool price (token1 per token0, as the model works in) as the base token's price in the quote token. */
+function basePrice(poolPrice: number, quote: QuoteToken): number {
+  return poolToReferencePrice(poolPrice, quote === "token1" ? "currency0" : "currency1");
 }
 
 function positionOf(v: VaultPosition, pool: PoolFacts): Position {
