@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import type { ChainKey, Hex } from "@familiar/shared";
+import { BaseError } from "viem";
 import { english, generateMnemonic } from "viem/accounts";
 import { createHttpServer } from "../http.ts";
 import { loadExecutorSettings, loadExecutorSettingsOrOff } from "./config.ts";
@@ -23,6 +24,18 @@ const request = {
   agent: AGENT,
   status: "pending",
 } as SignatureRequestRecord;
+/** A second move request, for reject and fit. */
+const other = { ...request, id: "sig_2" } as SignatureRequestRecord;
+/** A third, whose fit meets a chain that does not answer. */
+const flaky = { ...request, id: "sig_3" } as SignatureRequestRecord;
+const requests = () => [request, other, flaky];
+const answer = (id: string, then: (r: SignatureRequestRecord) => void) => {
+  const r = requests().find((x) => x.id === id);
+  if (!r) throw new Error(`no signature request ${id}`);
+  if (r.status !== "pending") throw new Error(`the request is ${r.status}`);
+  then(r);
+  return r;
+};
 
 const calls: string[] = [];
 const view: ExecutorView = {
@@ -41,12 +54,31 @@ const view: ExecutorView = {
     calls.push(`requests ${JSON.stringify(filter)}`);
     return [request];
   },
-  signatureRequest: (id) => (id === "sig_1" ? request : null),
+  signatureRequest: (id) => requests().find((r) => r.id === id) ?? null,
   submitSignature: async (id, signature) => {
     calls.push(`submit ${id} ${signature.slice(0, 6)}`);
-    if (request.status !== "pending") throw new Error(`the request is ${request.status}`);
-    request.status = "sent";
-    return request;
+    return answer(id, (r) => {
+      r.status = "sent";
+    });
+  },
+  rejectSignature: async (id) => {
+    calls.push(`reject ${id}`);
+    return answer(id, (r) => {
+      r.status = "rejected";
+    });
+  },
+  fitPreview: async (id) => {
+    calls.push(`fit? ${id}`);
+    if (id === "sig_3") throw new BaseError("The request took too long to respond.", { details: "timeout" });
+    answer(id, () => {});
+    return { fit: null, reason: "the wait between moves has 30 s left" };
+  },
+  sendFit: async (id, to) => {
+    calls.push(`fit ${id} ${to.tickLower}..${to.tickUpper}`);
+    return answer(id, (r) => {
+      r.status = "sent";
+      r.via = "alone";
+    });
   },
 };
 
@@ -115,9 +147,36 @@ test("signature requests are listed, read and signed", async () => {
   assert.equal(bad.status, 400);
 });
 
+test("the owner rejects a request or takes the shrunk move; each answers once", async () => {
+  calls.length = 0;
+  const fit = await fetch(`${onUrl}/signatures/sig_2/fit`);
+  assert.equal(fit.status, 200);
+  assert.deepEqual(await fit.json(), { fit: null, reason: "the wait between moves has 30 s left" });
+  for (const to of [undefined, { tickLower: 10, tickUpper: 10 }, { tickLower: 1.5, tickUpper: 20 }]) {
+    assert.equal((await post(`${onUrl}/signatures/sig_2/fit`, { to })).status, 400, JSON.stringify(to));
+  }
+  const taken = await post(`${onUrl}/signatures/sig_2/fit`, { to: { tickLower: -60, tickUpper: 60 } });
+  assert.equal(taken.status, 200);
+  assert.equal(((await taken.json()) as SignatureRequestRecord).via, "alone");
+  const late = await post(`${onUrl}/signatures/sig_2/reject`, {});
+  assert.equal(late.status, 409);
+  assert.deepEqual(await late.json(), { error: "the request is sent" });
+  assert.equal((await post(`${onUrl}/signatures/sig_404/reject`, {})).status, 404);
+  assert.deepEqual(calls, ["fit? sig_2", "fit sig_2 -60..60", "reject sig_2"]);
+});
+
+test("a refusal is a 409 with its reason; a chain that does not answer is a 502, so the owner may try again", async () => {
+  const res = await fetch(`${onUrl}/signatures/sig_3/fit`);
+  assert.equal(res.status, 502);
+  assert.match(((await res.json()) as { error: string }).error, /^the chain did not answer: The request took too long/);
+});
+
 test("executions are listed; other paths under the executor's roots are 404", async () => {
   assert.equal((await fetch(`${onUrl}/executions?vault=${VAULT}`)).status, 200);
   assert.equal((await fetch(`${onUrl}/executions/x`)).status, 404);
+  // Requests come from the council only; a tier raise is the scorer's (/scorer/raise).
+  assert.equal((await post(`${onUrl}/signatures`, { kind: "raise-tier" })).status, 404);
+  assert.equal((await post(`${onUrl}/signatures/sig_1/tier`, { txHash: `0x${"cd".repeat(32)}` })).status, 404);
   assert.equal((await fetch(`${onUrl}/agents/${OWNER}/keys`)).status, 404);
   // A malformed escape is the caller's mistake (400), not a server error.
   for (const path of ["/agents/%ZZ", "/signatures/%ZZ"]) {
