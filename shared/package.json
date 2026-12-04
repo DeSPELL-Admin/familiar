@@ -10,6 +10,9 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"src/**/*.test.ts\""
   },
+  "dependencies": {
+    "viem": "2.58.8"
+  },
   "devDependencies": {
     "@types/node": "24.19.4"
   }

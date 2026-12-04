@@ -1,18 +1,37 @@
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
-import type { ChainKey, Hex } from "@familiar/shared";
+import {
+  type ChainKey,
+  encodeOwnerSession,
+  type Hex,
+  newOwnerSession,
+  OWNER_SESSION_HEADER,
+  type OwnerSession,
+  ownerSessionTypedData,
+} from "@familiar/shared";
 import { BaseError } from "viem";
-import { english, generateMnemonic } from "viem/accounts";
+import {
+  english,
+  generateMnemonic,
+  generatePrivateKey,
+  type PrivateKeyAccount,
+  privateKeyToAccount,
+} from "viem/accounts";
 import { createHttpServer } from "../http.ts";
 import { loadExecutorSettings, loadExecutorSettingsOrOff } from "./config.ts";
 import type { AgentStatus, SignatureRequestRecord } from "./executor.ts";
 import type { AgentIdentity } from "./identity.ts";
 import type { ExecutorView } from "./routes.ts";
 
-const OWNER: Hex = "0x1111111111111111111111111111111111111111";
+const owner = privateKeyToAccount(generatePrivateKey());
+const stranger = privateKeyToAccount(generatePrivateKey());
+const OWNER: Hex = owner.address;
 const AGENT: Hex = "0x2222222222222222222222222222222222222222";
 const VAULT: Hex = "0x3333333333333333333333333333333333333333";
+/** The stranger's own vault; and an address whose owner the chain cannot be asked for. */
+const STRANGER_VAULT: Hex = "0x4444444444444444444444444444444444444444";
+const UNREADABLE_VAULT: Hex = "0x5555555555555555555555555555555555555555";
 const SIGNATURE = `0x${"ab".repeat(65)}` as Hex;
 
 const request = {
@@ -45,6 +64,11 @@ const view: ExecutorView = {
     calls.push(`register ${chain} ${owner}`);
     if (chain === "hedera-testnet") throw new Error("the agent wallet holds 0 HBAR\nURL: https://rpc.example/key");
     return { chain, registry: VAULT, address: AGENT, agentId: "7", txHash: null };
+  },
+  vaultOwner: async (chain, vault) => {
+    calls.push(`owner of ${chain} ${vault}`);
+    if (vault === UNREADABLE_VAULT) throw new Error("HTTP request failed\nURL: https://rpc.example/key");
+    return vault === VAULT ? OWNER : vault === STRANGER_VAULT ? stranger.address : null;
   },
   executions: (filter) => {
     calls.push(`executions ${JSON.stringify(filter)}`);
@@ -98,8 +122,19 @@ after(() => {
   off.close();
 });
 
-const post = (url: string, body: unknown) =>
-  fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+const post = (url: string, body: unknown, headers: Record<string, string> = {}) =>
+  fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+
+/** An owner's session header, signed by `by` (the session's owner unless told otherwise). */
+async function sessionHeader(over: Partial<OwnerSession> = {}, by: PrivateKeyAccount = owner) {
+  const session = { ...newOwnerSession(by.address, "hedera-testnet", VAULT), ...over };
+  const signature = await by.signTypedData(ownerSessionTypedData(session));
+  return { [OWNER_SESSION_HEADER]: encodeOwnerSession({ ...session, signature }) };
+}
 
 test("an owner's agent wallet is looked up by address", async () => {
   const res = await fetch(`${onUrl}/agents/${OWNER.toLowerCase()}`);
@@ -111,8 +146,9 @@ test("an owner's agent wallet is looked up by address", async () => {
 });
 
 test("registration runs on every chain unless one is named, and reports each chain's error without RPC details", async () => {
+  const session = await sessionHeader();
   calls.length = 0;
-  const all = await post(`${onUrl}/agents/${OWNER}/identity`, {});
+  const all = await post(`${onUrl}/agents/${OWNER}/identity`, {}, session);
   assert.equal(all.status, 200);
   const body = (await all.json()) as { identities: AgentIdentity[]; errors: { chain: string; error: string }[] };
   assert.deepEqual(
@@ -120,9 +156,43 @@ test("registration runs on every chain unless one is named, and reports each cha
     ["7"],
   );
   assert.deepEqual(body.errors, [{ chain: "hedera-testnet", error: "the agent wallet holds 0 HBAR" }]);
-  assert.deepEqual(calls, [`register unichain-sepolia ${OWNER}`, `register hedera-testnet ${OWNER}`]);
-  assert.equal((await post(`${onUrl}/agents/${OWNER}/identity`, { chain: "hedera-testnet" })).status, 409);
-  assert.equal((await post(`${onUrl}/agents/${OWNER}/identity`, { chain: "mainnet" })).status, 400);
+  assert.deepEqual(calls, [
+    `owner of hedera-testnet ${VAULT}`,
+    `register unichain-sepolia ${OWNER}`,
+    `register hedera-testnet ${OWNER}`,
+  ]);
+  assert.equal((await post(`${onUrl}/agents/${OWNER}/identity`, { chain: "hedera-testnet" }, session)).status, 409);
+  assert.equal((await post(`${onUrl}/agents/${OWNER}/identity`, { chain: "mainnet" }, session)).status, 400);
+});
+
+test("registration spends the agent wallet's gas, so it needs the owner's session for one of their vaults", async () => {
+  calls.length = 0;
+  const url = `${onUrl}/agents/${OWNER}/identity`;
+  const refused = async (headers: Record<string, string>, status: number, error: RegExp) => {
+    const res = await post(url, {}, headers);
+    assert.equal(res.status, status);
+    assert.match(((await res.json()) as { error: string }).error, error);
+  };
+  await refused({}, 401, /x-familiar-session header is missing/);
+  await refused({ [OWNER_SESSION_HEADER]: "not a session" }, 401, /not one base64url session/);
+  // Signed by someone else for the owner's vault, or by its owner for a vault they do not own.
+  await refused(await sessionHeader({ owner: OWNER }, stranger), 403, /not signed by its owner/);
+  await refused(await sessionHeader({ vault: STRANGER_VAULT }), 403, /does not own the vault/);
+  await refused(await sessionHeader({ vault: AGENT }), 403, /does not own the vault/);
+  // The stranger's good session for their own vault does not reach the owner's agent wallet.
+  await refused(
+    await sessionHeader({ vault: STRANGER_VAULT }, stranger),
+    403,
+    /the session is 0x[0-9a-fA-F]{40}'s, not/,
+  );
+  const day = 86_400_000;
+  await refused(await sessionHeader(newOwnerSession(OWNER, "hedera-testnet", VAULT, Date.now() - day)), 403, /expired/);
+  assert.ok(!calls.some((c) => c.startsWith("register")), "nothing registered");
+  // The chain cannot be asked: a server-side failure, with the RPC's address masked.
+  const unreadable = await post(url, {}, await sessionHeader({ vault: UNREADABLE_VAULT }));
+  assert.equal(unreadable.status, 502);
+  assert.deepEqual(await unreadable.json(), { error: "HTTP request failed" });
+  assert.ok(!calls.some((c) => c.startsWith("register")), "nothing registered");
 });
 
 test("signature requests are listed, read and signed", async () => {

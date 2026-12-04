@@ -53,6 +53,10 @@ importers:
         version: 24.19.4
 
   shared:
+    dependencies:
+      viem:
+        specifier: 2.58.8
+        version: 2.58.8(typescript@7.0.2)
     devDependencies:
       '@types/node':
         specifier: 24.19.4
