@@ -1,21 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { brotliCompressSync } from "node:zlib";
 import {
   chunkCount,
   decisionEntry,
   encodeEntry,
   HCS_CHUNK_BYTES,
+  holdEntry,
   type MeetingRecord,
   parseEntry,
   type TierChange,
 } from "@familiar/shared";
 import { Council } from "../agents/council.ts";
 import { demoModel } from "../agents/fake.ts";
-import { NOW, overLimit, trendMove, VAULT } from "../agents/scenarios.ts";
+import { cooldown, NOW, overLimit, smallGain, trendMove, VAULT } from "../agents/scenarios.ts";
+import { decodeFromTopic, encodeForTopic, MAX_JSON_BYTES } from "./codec.ts";
 import { loadHcsSettings, loadHcsSettingsOrOff, TopicFollower } from "./index.ts";
 import { HcsLog, type TopicSubmitter } from "./log.ts";
 import { MemoryTopic } from "./memory.ts";
-import { MirrorReadError, MirrorTopicReader, PENDING_WINDOW } from "./mirror.ts";
+import { lastMeetingOn, MirrorReadError, MirrorTopicReader, PENDING_WINDOW, servedVaultLog } from "./mirror.ts";
 
 const TOPIC = "0.0.7001";
 const PAYER = "0.0.11716147";
@@ -57,18 +60,30 @@ function tierChange(over: Partial<TierChange> = {}): TierChange {
   };
 }
 
-test("a meeting record over 1024 bytes goes out in chunks and the Mirror reader joins it back unchanged", async () => {
+test("a move's record goes out compressed behind a readable header line, and the Mirror reader joins it back unchanged", async () => {
   const record = await publicRecord();
+  assert.equal(record.decision.action, "move");
   // Small Mirror pages, so the chunks of one entry span several pages.
-  const { topic, log, reader } = setup(7);
-  const bytes = encodeEntry(decisionEntry(record));
-  assert.ok(bytes.length > HCS_CHUNK_BYTES * 10, `the full record is ${bytes.length} bytes`);
+  const { topic, log, reader } = setup(2);
+  const plain = encodeEntry(decisionEntry(record));
+  const bytes = encodeForTopic(decisionEntry(record));
+  assert.ok(plain.length > HCS_CHUNK_BYTES * 25, `the full record is ${plain.length} bytes as JSON`);
+  assert.ok(bytes.length * 4 < plain.length, `compressed it is ${bytes.length} bytes`);
 
   const { ref } = await log.logDecision(record);
   const chunks = chunkCount(bytes);
+  assert.ok(chunks > 1 && chunks <= 8, `${chunks} chunks`);
   assert.equal(topic.messages.length, chunks);
   assert.equal(ref, `${TOPIC}@1-${chunks}`);
-  for (const m of topic.messages) assert.ok(Buffer.from(m.message, "base64").length <= HCS_CHUNK_BYTES);
+  for (const m of topic.messages) {
+    const chunk = Buffer.from(m.message, "base64");
+    assert.ok(chunk.length <= HCS_CHUNK_BYTES);
+    // Printable text in every chunk, so HashScan shows each one as text.
+    assert.ok(
+      chunk.every((b) => b === 0x0a || (b >= 0x20 && b < 0x7f)),
+      "printable",
+    );
+  }
   const firstTx = topic.messages[0]?.chunk_info?.initial_transaction_id;
   assert.ok(topic.messages.every((m) => m.chunk_info?.initial_transaction_id === firstTx));
 
@@ -83,9 +98,129 @@ test("a meeting record over 1024 bytes goes out in chunks and the Mirror reader 
   );
   assert.equal(logged.transactionId, `${PAYER}@${firstTx?.transaction_valid_start}`);
   assert.equal(logged.bytes, bytes.length);
-  // The first chunk alone already says what the entry is.
+  // The first chunk alone already says what the entry is and what it came to.
   const head = Buffer.from(topic.messages[0]?.message ?? "", "base64").toString("utf8");
-  assert.ok(head.startsWith(`{"p":"familiar/1","kind":"decision","id":"${record.id}"`), head.slice(0, 80));
+  assert.deepEqual(JSON.parse(head.slice(0, head.indexOf("\n"))), {
+    p: "familiar/1",
+    kind: "decision",
+    id: record.id,
+    chain: record.chain,
+    vault: record.vault,
+    action: "move",
+    outcome: "handed-over",
+    z: "br64",
+  });
+});
+
+test("a hold goes to the topic as a one-message summary; the log keeps its full copy and the vault log serves it", async () => {
+  const move = await publicRecord(trendMove);
+  const hold = await publicRecord(smallGain);
+  assert.equal(hold.decision.action, "hold");
+  const { topic, log, reader } = setup();
+  await log.logDecision(hold);
+  assert.equal(topic.messages.length, 1);
+  assert.equal(topic.messages[0]?.chunk_info?.total ?? 1, 1);
+  await log.logDecision(move);
+  await reader.poll();
+
+  const raw = reader.vault("unichain-sepolia", VAULT);
+  assert.deepEqual(
+    raw.decisions.map((d) => d.entry.id),
+    [move.id],
+  );
+  assert.equal(raw.holds.length, 1);
+  const summary = raw.holds[0]?.entry;
+  assert.deepEqual(summary, holdEntry(hold));
+  assert.equal(summary?.hold.why, hold.decision.reasons.kit);
+  assert.equal(summary?.hold.snapshotHash, hold.snapshotHash);
+  assert.equal(summary?.hold.wake, "out-of-range");
+  assert.equal(summary?.hold.nyx, hold.nyx.verdict);
+  assert.deepEqual(summary?.hold.range, {
+    tickLower: hold.decision.from.tickLower,
+    tickUpper: hold.decision.from.tickUpper,
+  });
+
+  // GET /hcs/vault: the hold in its place on the topic, in full, marked as a summary there.
+  const served = servedVaultLog(raw, (id) => log.heldRecord(id));
+  assert.deepEqual(
+    served.decisions.map((d) => [d.entry.id, d.onTopic]),
+    [
+      [hold.id, "hold summary"],
+      [move.id, undefined],
+    ],
+  );
+  assert.deepEqual(served.decisions[0]?.entry, decisionEntry(hold));
+  assert.deepEqual(served.holds, [], "a hold served in full is not served again as a summary");
+  // A restarted server no longer has the copy: the hold stays a summary.
+  const restarted = servedVaultLog(raw, () => null);
+  assert.deepEqual(
+    restarted.decisions.map((d) => d.entry.id),
+    [move.id],
+  );
+  assert.equal(restarted.holds.length, 1);
+  assert.deepEqual(restarted.holds[0]?.entry, holdEntry(hold));
+});
+
+test("a hold summary cuts Kit's reason to fit one message and keeps the rest", async () => {
+  const hold = await publicRecord(cooldown);
+  const long = "The move pays, but the contract cooldown has not passed yet. ".repeat(40);
+  const entry = holdEntry({
+    ...hold,
+    decision: { ...hold.decision, reasons: { ...hold.decision.reasons, kit: long } },
+  });
+  assert.ok(encodeEntry(entry).length <= HCS_CHUNK_BYTES);
+  assert.ok(entry.hold.why.endsWith("…"));
+  assert.ok(long.startsWith(entry.hold.why.slice(0, -1)));
+  assert.ok(entry.hold.why.length > 300, `as much of the reason as fits: ${entry.hold.why.length} chars`);
+  assert.deepEqual(entry.hold.blocks, [...new Set(hold.decision.blocks.map((g) => g.id))]);
+  assert.ok(entry.hold.blocks.includes("cooldown"));
+  // A gate that failed for several candidates is named once.
+  const twice = holdEntry(await publicRecord(smallGain)).hold.blocks;
+  assert.deepEqual(twice, ["economics"]);
+  assert.deepEqual(parseEntry(encodeEntry(entry)), entry);
+  // Ids far longer than the UUIDs meetings use leave no room even for an empty reason: refused, never two messages.
+  assert.throws(() => holdEntry({ ...hold, id: "m".repeat(HCS_CHUNK_BYTES) }), /even without Kit's reason/);
+});
+
+test("the log keeps the newest full copies of holds only", async () => {
+  const topic = new MemoryTopic({ payer: PAYER });
+  const log = new HcsLog({ topicId: TOPIC, submitter: topic, keepHolds: 1, log: () => {} });
+  const a = await publicRecord(cooldown);
+  const b = await publicRecord(smallGain);
+  await log.logDecision(a);
+  await log.logDecision(b);
+  assert.equal(log.heldRecord(a.id), null);
+  assert.deepEqual(log.heldRecord(b.id), decisionEntry(b));
+  assert.equal(log.heldRecord("unknown"), null);
+});
+
+test("the reader takes plain and compressed entries, and skips a compressed one that is broken or does not match", async () => {
+  const record = await publicRecord();
+  const entry = decisionEntry(record);
+  // Entries written before DES-828 are plain JSON.
+  assert.deepEqual(decodeFromTopic(encodeEntry(entry)), entry);
+  const packed = new TextDecoder().decode(encodeForTopic(entry));
+  assert.deepEqual(decodeFromTopic(new TextEncoder().encode(packed)), entry);
+  const newline = packed.indexOf("\n");
+  const header = JSON.parse(packed.slice(0, newline));
+  const body = packed.slice(newline + 1);
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  const withHeader = (over: Record<string, unknown>) => bytes(`${JSON.stringify({ ...header, ...over })}\n${body}`);
+  assert.equal(decodeFromTopic(withHeader({ id: "another-meeting" })), null);
+  assert.equal(decodeFromTopic(withHeader({ vault: "0x000000000000000000000000000000000000beef" })), null);
+  assert.equal(decodeFromTopic(withHeader({ z: "gzip64" })), null);
+  assert.equal(decodeFromTopic(withHeader({ p: "familiar/2" })), null);
+  // HashScan shows only the header: one that says another action or outcome than the record is refused.
+  assert.equal(decodeFromTopic(withHeader({ action: header.action === "hold" ? "move" : "hold" })), null);
+  assert.equal(decodeFromTopic(withHeader({ outcome: `${header.outcome}-not` })), null);
+  // A body cut short, one with a stray character, and a header that is not JSON.
+  assert.equal(decodeFromTopic(bytes(packed.slice(0, -40))), null);
+  assert.equal(decodeFromTopic(bytes(`${packed.slice(0, newline + 1)}!${body}`)), null);
+  assert.equal(decodeFromTopic(bytes(`not json\n${body}`)), null);
+  // A body that would grow past what the log could ever write is not unpacked in full.
+  const huge = brotliCompressSync(Buffer.alloc(8 * 1024 * 1024, 0x20)).toString("base64");
+  assert.equal(decodeFromTopic(bytes(`${JSON.stringify(header)}\n${huge}`)), null);
+  assert.equal(decodeFromTopic(Uint8Array.from([0xff, 0xfe, 0x0a])), null);
 });
 
 test("the logged decision carries the input hash, the three agents' reasons, tool results, action, tier and wake", async () => {
@@ -161,7 +296,8 @@ test("chunks of two entries that interleave or arrive out of order are joined pe
   const a = await publicRecord(trendMove);
   const b = await publicRecord(overLimit);
   const source = new MemoryTopic({ payer: PAYER });
-  await source.submit(TOPIC, encodeEntry(decisionEntry(a)), 64);
+  // A compressed entry, and B as plain JSON the way entries were written before DES-828.
+  await source.submit(TOPIC, encodeForTopic(decisionEntry(a)), 64);
   await source.submit(TOPIC, encodeEntry(decisionEntry(b)), 64);
   const aChunks = source.messages.filter(
     (m) => m.chunk_info?.initial_transaction_id === source.messages[0]?.chunk_info?.initial_transaction_id,
@@ -187,6 +323,9 @@ test("chunks of two entries that interleave or arrive out of order are joined pe
   const joinedB = read.find((e) => e.entry.id === b.id);
   assert.ok(joinedB && joinedB.entry.kind === "decision");
   assert.deepEqual(joinedB.entry.record, { ...b, userMessage: null });
+  const joinedA = read.find((e) => e.entry.id === a.id);
+  assert.ok(joinedA && joinedA.entry.kind === "decision");
+  assert.deepEqual(joinedA.entry.record, { ...a, userMessage: null });
 });
 
 test("an entry whose chunks are still arriving waits for the rest; a write that failed half way stays pending", async () => {
@@ -260,6 +399,67 @@ test("an entry over the chunk limit is refused before anything is sent, and late
   await assert.rejects(log.logDecision(record), /over 2 chunks/);
   assert.equal(topic.messages.length, 0);
   assert.match((await log.logTierChange(tierChange())).ref, /^0\.0\.7001@1$/);
+});
+
+test("a move whose JSON is over what a reader unpacks is refused before anything is sent", async () => {
+  const record = await publicRecord();
+  assert.notEqual(record.decision.action, "hold");
+  const long = "The price left the range on heavy volume. ".repeat(Math.ceil(MAX_JSON_BYTES / 40));
+  const huge = { ...record, decision: { ...record.decision, reasons: { ...record.decision.reasons, kit: long } } };
+  // It would compress to a few chunks, so only this check stops it.
+  assert.throws(() => encodeForTopic(decisionEntry(huge)), /a reader unpacks/);
+  const { topic, log } = setup();
+  await assert.rejects(log.logDecision(huge), /a reader unpacks/);
+  assert.equal(topic.messages.length, 0);
+  assert.match((await log.logDecision(record)).ref, /^0\.0\.7001@1-\d+$/);
+});
+
+test("lastMeetingOn: the vault's newest meeting on the topic, a decision or a hold summary, and what woke it", async () => {
+  const move = { ...(await publicRecord(trendMove)), startedAt: "2026-12-05T01:00:00.000Z" };
+  const hold = { ...(await publicRecord(smallGain)), startedAt: "2026-12-05T02:00:00.000Z" };
+  const later = { ...move, id: "m-later", wake: "market-shift" as const, startedAt: "2026-12-05T03:00:00.000Z" };
+  const { log, reader } = setup();
+  assert.equal(lastMeetingOn(reader.vault("unichain-sepolia", VAULT)), null);
+  await log.logDecision(move);
+  await log.logDecision(hold);
+  await log.logTierChange(tierChange({ at: "2026-12-05T05:00:00.000Z" }));
+  await reader.poll();
+  // The hold went out as a summary; it is newer than the move.
+  assert.deepEqual(lastMeetingOn(reader.vault("unichain-sepolia", VAULT)), {
+    at: Date.parse(hold.startedAt),
+    wake: hold.wake,
+  });
+  await log.logDecision(later);
+  await reader.poll();
+  assert.deepEqual(lastMeetingOn(reader.vault("unichain-sepolia", VAULT)), {
+    at: Date.parse(later.startedAt),
+    wake: "market-shift",
+  });
+  assert.equal(lastMeetingOn(reader.vault("hedera-testnet", VAULT)), null, "another chain's log");
+});
+
+test("the reader says when a read has reached the end of the topic", async () => {
+  const topic = new MemoryTopic({ payer: PAYER, pageSize: 1 });
+  const log = new HcsLog({ topicId: TOPIC, submitter: topic, log: () => {} });
+  const reader = new MirrorTopicReader({
+    mirrorUrl: "https://mirror.test",
+    topicId: TOPIC,
+    payer: PAYER,
+    fetch: topic.fetch,
+    maxPages: 2,
+  });
+  assert.equal(reader.caughtUp, false, "not read yet");
+  for (let i = 0; i < 5; i++) await log.logTierChange(tierChange({ at: `2026-12-05T0${i}:00:00.000Z` }));
+  await reader.poll();
+  assert.equal(reader.caughtUp, false, "two pages of five");
+  assert.equal(reader.status().caughtUp, false);
+  await reader.catchUp();
+  assert.equal(reader.caughtUp, true);
+  assert.equal(reader.status().caughtUp, true);
+  // An empty topic is caught up after its first read.
+  const empty = setup().reader;
+  await empty.poll();
+  assert.equal(empty.caughtUp, true);
 });
 
 test("parseEntry refuses a decision whose header does not match its record", async () => {

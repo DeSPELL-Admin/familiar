@@ -14,6 +14,14 @@ export function describeEntry(e: LoggedEntry): string {
       ...(["lumen", "nyx", "kit"] as const).map((a) => `  ${a}: ${d.reasons[a]}`),
     ].join("\n");
   }
+  if (e.entry.kind === "hold") {
+    const h = e.entry.hold;
+    return [
+      `hold ${e.entry.id} ${e.entry.chain} vault ${e.entry.vault} | ${where}`,
+      `  input hash ${h.snapshotHash} | wake ${h.wake} | tier ${h.tier} | range [${h.range.tickLower}, ${h.range.tickUpper}) | nyx ${h.nyx}${h.blocks.length ? ` | blocked by ${h.blocks.join(", ")}` : ""}`,
+      `  kit: ${h.why}`,
+    ].join("\n");
+  }
   const c = e.entry.change;
   return [
     `tier-change ${c.chain} vault ${c.vault} | ${where}`,

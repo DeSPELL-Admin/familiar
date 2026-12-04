@@ -8,6 +8,7 @@ import {
   aloneLimit,
   currentTier,
   type Logged,
+  meetingItems,
   parseTierCommand,
   stampAfter,
   type TierEvent,
@@ -31,6 +32,7 @@ import { Avatar } from "./characters.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
 import {
   Erc8004Link,
+  HeldBlock,
   MeetingBlock,
   RaiseCard,
   type RaiseStatus,
@@ -46,6 +48,7 @@ import { MoveSignCard, TxLink } from "./sign-card.tsx";
 import { VaultGate, VaultTop } from "./vault-top.tsx";
 
 type DecisionLogged = Logged<Extract<Logged["entry"], { kind: "decision" }>>;
+type HoldLogged = Logged<Extract<Logged["entry"], { kind: "hold" }>>;
 
 /** Chat lines from this visit (not logged anywhere): what the owner typed and the replies. */
 type SessionItem =
@@ -67,6 +70,7 @@ type RaiseItem = Extract<SessionItem, { kind: "raise" }>;
 
 type TimelineItem =
   | { at: string; kind: "meeting"; logged: DecisionLogged; index: number }
+  | { at: string; kind: "held"; logged: HoldLogged; index: number }
   | { at: string; kind: "tier"; event: TierEvent; key: string }
   | { at: string; kind: "session"; item: SessionItem }
   | { at: string; kind: "sign"; request: SignatureRequest }
@@ -93,6 +97,8 @@ function Council({ vref }: { vref: VaultRef }) {
       ),
     [log],
   );
+  /** Every meeting, full and hold summaries, oldest first: the council numbers and the last calls count them all. */
+  const meetings = useMemo(() => meetingItems(log), [log]);
   const latest = decisions.at(-1)?.entry.record ?? null;
   const cap: Tier = vref.cap ?? latest?.decision.preset ?? 3;
   const value =
@@ -108,7 +114,7 @@ function Council({ vref }: { vref: VaultRef }) {
   /** Who set the tier now: the last change, or the owner when it is still the tier they started with. */
   const lastBy = events.at(-1)?.by ?? null;
   const scored = useScoredCalls(vref.chain, vref.vault);
-  const lastFive = decisions.slice(-5).reverse();
+  const lastFive = meetings.slice(-5).reverse();
 
   const [session, setSession] = useState<SessionItem[]>([]);
   const [open, setOpen] = useState<Set<string>>(new Set());
@@ -117,7 +123,7 @@ function Council({ vref }: { vref: VaultRef }) {
   const [text, setText] = useState("");
   const floor = Math.max(
     0,
-    ...decisions.map((d) => Date.parse(d.entry.record.decision.decidedAt)),
+    ...meetings.map((m) => Date.parse(m.decidedAt)),
     ...events.map((e) => Date.parse(e.at)),
     ...session.map((x) => Date.parse(x.at)),
   );
@@ -259,15 +265,17 @@ function Council({ vref }: { vref: VaultRef }) {
   function whyThisRange() {
     const at = stamp();
     add({ key: nextKey(), at, kind: "user", text: "Why this range?" });
-    const last = decisions.at(-1);
+    const last = meetings.at(-1);
     add({
       key: nextKey(),
       at: stamp(1),
       kind: "agent",
       agent: "kit",
-      text: last
-        ? `${last.entry.record.decision.reasons.kit} The full table is in Council #${decisions.length}.`
-        : "We haven’t met about this vault yet. The first council picks the range from the pool’s numbers.",
+      text: !last
+        ? "We haven’t met about this vault yet. The first council picks the range from the pool’s numbers."
+        : last.kind === "full"
+          ? `${last.logged.entry.record.decision.reasons.kit} The full table is in Council #${meetings.length}.`
+          : `${last.logged.entry.hold.why} Council #${meetings.length} held the range; its summary is on the log.`,
     });
   }
 
@@ -367,12 +375,12 @@ function Council({ vref }: { vref: VaultRef }) {
 
   const timeline: TimelineItem[] = [
     ...(vref.stored ? [{ at: vref.stored.createdAt, kind: "opened" as const }] : []),
-    ...decisions.map((logged, i) => ({
-      at: logged.entry.record.startedAt,
-      kind: "meeting" as const,
-      logged,
-      index: i + 1,
-    })),
+    ...meetings.map(
+      (m, i): TimelineItem =>
+        m.kind === "full"
+          ? { at: m.startedAt, kind: "meeting", logged: m.logged, index: i + 1 }
+          : { at: m.startedAt, kind: "held", logged: m.logged, index: i + 1 },
+    ),
     ...events.map((event, i) => ({ at: event.at, kind: "tier" as const, event, key: `t${i}` })),
     ...session.map((item) => ({ at: item.at, kind: "session" as const, item })),
     ...unplaced(requests, new Set(decisions.map((d) => d.entry.record.id))).map((request) => ({
@@ -442,6 +450,7 @@ function Council({ vref }: { vref: VaultRef }) {
                 />
               );
             }
+            if (t.kind === "held") return <HeldBlock key={t.logged.entry.id} logged={t.logged} index={t.index} />;
             if (t.kind === "sign") {
               return (
                 <AgentMessage
@@ -499,9 +508,10 @@ function Council({ vref }: { vref: VaultRef }) {
               />
             );
           })}
-          {logState.state === "ready" && decisions.length === 0 && (
+          {logState.state === "ready" && meetings.length === 0 && (
             <AgentMessage agent="lumen">
-              No council yet. We wake up when the price nears an edge, or on the routine check.
+              No council yet. We meet when the price nears an edge or leaves the range, when the market moves, or when
+              you ask.
             </AgentMessage>
           )}
         </div>
@@ -632,19 +642,23 @@ function Council({ vref }: { vref: VaultRef }) {
             {lastFive.length
               ? `${scoredCount(
                   scored,
-                  lastFive.map((l) => l.entry.record.id),
+                  lastFive.map((m) => m.id),
                 )} scored`
               : ""}
           </span>
         </div>
         <div className="card res">
-          {decisions.length === 0 ? (
+          {meetings.length === 0 ? (
             <div className="r dim">No calls yet</div>
           ) : (
-            lastFive.map((l) => (
-              <div key={l.entry.record.id} className="r">
-                <CallResult calls={scored} meetingId={l.entry.record.id} held={l.entry.record.outcome === "held"}>
-                  <span className="num dim">{timeText(l.entry.record.startedAt)}</span>
+            lastFive.map((m) => (
+              <div key={m.id} className="r">
+                <CallResult
+                  calls={scored}
+                  meetingId={m.id}
+                  held={m.kind === "held" || m.logged.entry.record.outcome === "held"}
+                >
+                  <span className="num dim">{timeText(m.startedAt)}</span>
                 </CallResult>
               </div>
             ))

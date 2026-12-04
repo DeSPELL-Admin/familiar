@@ -1,14 +1,21 @@
 /**
  * The once-a-minute wake loop: for every watched vault, read it from its contract, take its pool's fresh snapshot, run
- * the wake check and queue a meeting when it says so. Every decision (wake, ignored signal, routine hold) goes to the
- * wake log, which GET /collector serves and the server log prints.
+ * the wake check and queue a meeting when it says so. Every decision (wake, ignored or deferred signal, rule-only hold)
+ * goes to the wake log, which GET /collector serves and the server log prints.
  */
 import { type ChainKey, type Hex, isTier, type PoolSnapshot, presetById, type WakeReason } from "@familiar/shared";
 import type { Address } from "viem";
 import { type ReadClient, readVault, type VaultView } from "./chain.ts";
 import type { ChainCollector } from "./collector.ts";
 import type { MeetingJob, MeetingQueue } from "./queue.ts";
-import { checkWake, newVaultMemory, type VaultMemory, type WakeLogEntry } from "./wake.ts";
+import {
+  checkWake,
+  type LastMeeting,
+  newVaultMemory,
+  restoredMemory,
+  type VaultMemory,
+  type WakeLogEntry,
+} from "./wake.ts";
 
 export type WakeLogRecord = WakeLogEntry & {
   at: string;
@@ -34,9 +41,22 @@ export interface WakeLoopOptions {
   keep?: number;
   /** Vault reader; defaults to the contract reads in chain.ts. */
   readVault?: (client: ReadClient, vault: Address) => Promise<VaultView>;
+  /** Least ms from a vault's last meeting to an automatic wake. Default `MEETING_GAP_MS` (30 minutes). */
+  meetingGapMs?: number;
+  /**
+   * The vault's last meeting on the decision log (HCS), asked when the loop first checks a vault, so a restart does
+   * not reset the meeting gap: null when it has none, undefined while the log is not read yet. Until then the vault
+   * is not checked, for at most `logWaitMs`. Without this option every vault starts with no last meeting.
+   */
+  lastMeeting?: (chain: ChainKey, vault: Address) => LastMeeting | null | undefined;
+  /** How long a vault waits for the decision log before its first check goes ahead without it. Default 5 minutes. */
+  logWaitMs?: number;
 }
 
 const short = (vault: string) => `${vault.slice(0, 6)}…${vault.slice(-4)}`;
+
+/** Default `logWaitMs`. */
+export const LOG_WAIT_MS = 5 * 60_000;
 
 export class WakeLoop {
   readonly #o: WakeLoopOptions;
@@ -45,14 +65,17 @@ export class WakeLoop {
   readonly #memory = new Map<string, VaultMemory>();
   readonly #records: WakeLogRecord[] = [];
   readonly #read: (client: ReadClient, vault: Address) => Promise<VaultView>;
-  /** Vault state at the moment each queued job was last woken, for the meeting-start bookkeeping. */
-  readonly #lastView = new Map<string, { view: VaultView; snapshot: PoolSnapshot; swapBlock: number }>();
+  /** When the loop began, for `logWaitMs`. */
+  readonly #since: number;
+  /** Vaults already logged as waiting for the decision log. */
+  readonly #waiting = new Set<string>();
 
   constructor(options: WakeLoopOptions) {
     this.#o = options;
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? ((message) => console.log(`[wake] ${message}`));
     this.#read = options.readVault ?? readVault;
+    this.#since = this.#now();
   }
 
   /** One pass over every vault on every chain. */
@@ -100,12 +123,32 @@ export class WakeLoop {
     const now = this.#now();
     let memory = this.#memory.get(key);
     if (!memory) {
-      memory = newVaultMemory(now);
+      const last = this.#o.lastMeeting ? this.#o.lastMeeting(collector.chain, vault) : null;
+      if (last === undefined) {
+        const waitMs = this.#o.logWaitMs ?? LOG_WAIT_MS;
+        if (now - this.#since < waitMs) {
+          if (!this.#waiting.has(key)) {
+            this.#waiting.add(key);
+            this.#log(`${collector.chain} ${short(vault)}: waiting for the decision log before the first check`);
+          }
+          return;
+        }
+        this.#log(
+          `${collector.chain} ${short(vault)}: decision log not read after ${waitMs / 60_000} min, checking without the last meeting`,
+        );
+      }
+      memory = last ? restoredMemory(now, last) : newVaultMemory(now);
       this.#memory.set(key, memory);
     }
     const preset = presetById(isTier(view.tierCeiling) ? view.tierCeiling : 0);
-    const swapBlock = collector.lastSwapBlock(view.poolId);
-    const result = checkWake({ now, vault: view, snapshot, preset, lastSwapBlock: swapBlock, memory });
+    const result = checkWake({
+      now,
+      vault: view,
+      snapshot,
+      preset,
+      memory,
+      ...(this.#o.meetingGapMs !== undefined ? { gapMs: this.#o.meetingGapMs } : {}),
+    });
     for (const entry of result.entries) {
       const record: WakeLogRecord = {
         ...entry,
@@ -118,7 +161,6 @@ export class WakeLoop {
         // Already lined up for these reasons: the signal stays fresh until the meeting starts, so say it only once.
         const pending = this.#o.queue.pending(collector.chain, vault);
         if (pending && result.reasons.every((r) => pending.reasons.includes(r))) continue;
-        this.#lastView.set(key, { view, snapshot, swapBlock });
         record.queued = this.#o.queue.enqueue({
           chain: collector.chain,
           vault,
@@ -131,29 +173,18 @@ export class WakeLoop {
   }
 
   /**
-   * Call when a queued meeting starts: from then on its signals count as handled and the routine interval restarts.
-   * Uses the vault state and snapshot of the wake that queued it.
+   * Call when any meeting of the vault starts: a queued one (the queue's run) or the owner's chat (`ChatTurns`). From
+   * then on the signals that are on count as handled, and the meeting gap for automatic wakes runs from now.
    */
-  meetingStarted(job: MeetingJob): void {
+  meetingStarted(job: Pick<MeetingJob, "chain" | "vault">): void {
     const key = `${job.chain}:${job.vault.toLowerCase()}`;
     const now = this.#now();
     const memory = this.#memory.get(key) ?? newVaultMemory(now);
     this.#memory.set(key, memory);
-    // The wake that queued this job, used once: a later meeting the check did not call must not reuse it.
-    const seen = this.#lastView.get(key);
-    this.#lastView.delete(key);
-    // The meeting reads the pool's latest snapshot, so it has seen every swap up to now.
-    const collector = this.#o.chains.find((c) => c.collector.chain === job.chain)?.collector;
-    // A meeting the check did not call (chat, signature result) still handles the signals that are on. Without a
-    // vault reading of our own the range and tier are unknown, so the next routine check counts them as changed.
-    memory.lastMeeting = {
-      at: now,
-      swapBlock: collector?.lastSwapBlock(job.poolId) ?? seen?.swapBlock ?? 0,
-      tickLower: seen?.view.tickLower ?? Number.NaN,
-      tickUpper: seen?.view.tickUpper ?? Number.NaN,
-      tier: seen?.view.tier ?? Number.NaN,
-    };
-    memory.routineFrom = now;
+    memory.lastMeeting = { at: now };
+    memory.quietFrom = now;
+    // Not checked yet (just restarted): the meeting read the pool, so what is on at the first check is handled.
+    if (memory.range === undefined) memory.handledAtFirstCheck = "all";
   }
 
   /** Adds a wake that did not come from the check (chat, signature result) to the same queue and log. */
@@ -179,7 +210,9 @@ export class WakeLoop {
         ? `woke ${record.reasons.join(" + ")} -> ${record.queued}: ${record.detail}`
         : record.kind === "ignored"
           ? `ignored ${record.signal}: ${record.detail}`
-          : `routine hold: ${record.detail}`;
+          : record.kind === "deferred"
+            ? `deferred ${record.signal}: ${record.detail}`
+            : `rule hold: ${record.detail}`;
     this.#log(`${record.chain} ${short(record.vault)} ${what}`);
   }
 

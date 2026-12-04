@@ -65,7 +65,7 @@ Turns pool swaps into snapshots and decides, with plain numbers and no LLM, when
 | `snapshot.ts` | Builds the shared `PoolSnapshot` (same shape on both chains) and its hash (keccak256 of canonical JSON) |
 | `collector.ts` | `ChainCollector`: reads the pool once (`extsload`), backfills, then rebuilds the snapshot on every swap of our pools |
 | `chain.ts` | Contract reads: pool state, and each vault's range, tier, preset, `lastMoveAt` and `limit().cooldown` |
-| `wake.ts` | The wake check: out of range, near the preset's wake distance, volume or volatility at 2x, routine; cooldown |
+| `wake.ts` | The wake check: out of range, near the preset's wake distance, volume or volatility at 2x; cooldown, the 30-minute meeting gap, rule holds |
 | `queue.ts` | Meeting queue: out of range first, one meeting per vault, at most `MEETING_CONCURRENCY` at once |
 | `watcher.ts` | The wake loop (every `WAKE_INTERVAL_SECONDS`): reads every vault, checks it, queues meetings, keeps the wake log |
 | `index.ts` | Settings from env and `CollectorService`, which runs all of the above |
@@ -81,10 +81,37 @@ A snapshot needs a reference price. Unichain's is the replay record's; Hedera's 
 read, so with the replayer off Hedera pools wait and say why.
 
 The cooldown is the vault's own: `lastMoveAt + limit().cooldown`, read from the contract on every check; the server
-keeps none. Market signals and routine checks inside it are not acted on, and each is written once to the wake log with
-the time the vault is ready. A routine check with no swap and no range or tier change since the last meeting records
-"hold" without a meeting. Pool time runs at `REPLAY_SPEED` on Unichain (one pool hour every 2 minutes at 30x), so the
-volume and volatility windows are pool hours; wake distance and routine interval are the preset's, in wall minutes.
+keeps none. Market signals inside it are not acted on, and each is written once to the wake log with the time the vault
+is ready.
+
+Meetings cost a Claude call and an HCS entry each, so only a signal or the owner calls one (DES-828):
+
+- **No timer.** A vault in range with no signal holds by rule: no model, nothing on HCS. The wake log notes it once per
+  preset interval (`ruleCheckMin`: 60, 60, 30 or 15 minutes).
+- **30 minutes between automatic meetings** per vault (`MEETING_GAP_MS`), counted from the last meeting of any kind,
+  the owner's chat included. A signal inside the gap is written once to the wake log as `deferred` and meets when the
+  gap ends if it is still on. The owner's chat meets at once, gap or not; a chat meeting ("move now", not a question)
+  runs outside the queue, and `ChatTurns` tells the wake loop as it starts in the vault's turn
+  (`WakeLoop.meetingStarted`), so the gap counts from it too.
+- **A restart keeps the gap.** The wake memory lives in the process; a restarted server rebuilds a vault's from its
+  last meeting on the HCS topic (`lastMeetingOn`, a decision or a hold summary). Until the topic has been read to its
+  end, a vault's first check waits (logged once), for at most 5 minutes (`LOG_WAIT_MS`), then goes ahead without it.
+  At that first check a signal the last meeting woke for stays handled (a range signal only if the range has not moved
+  since); any other signal on then is new and waits for the gap. A meeting that starts before the first check (the
+  owner's chat right after a restart) read the pool, so what is on at that check counts as handled. With HCS off every
+  vault starts with no last meeting. Two limits, each at most one meeting per vault per restart: the record keeps one
+  wake reason, so after a meeting the owner called (or one woken for two signals) a signal still on is new and meets
+  once the gap is over; and a signal that cleared and came back before the restart counts as the one already met on,
+  so it waits until it clears again.
+- **A signal wakes once.** A signal still on after the meeting that handled it does not call another; it wakes again
+  after it clears and comes back, on a market shift, or when the owner asks. A vault parked out of range therefore
+  holds by rule until something changes.
+- **The reference is not a wake signal.** Pool price against the reference is Nyx's gate inside every meeting (the
+  Hedera replayer keeps the pool within `HEDERA_REPLAY_DEADBAND`, 2% by default); the 2x volume or volatility signal
+  stays.
+
+Pool time runs at `REPLAY_SPEED` on Unichain (one pool hour every 2 minutes at 30x), so the volume and volatility windows
+are pool hours; wake distance and the rule-hold note interval are the preset's, in wall minutes.
 
 HTTP: `GET /collector` returns each chain's pools (latest snapshot, or why there is none, and how far behind the last
 swap it is), the queue (running, waiting in order, next) and the latest wake log entries.
@@ -384,16 +411,26 @@ chains. Anyone can read the topic from the Mirror Node and recompute the scores 
 
 - **Entry format** (`@familiar/shared` `hcs.ts`, tag `familiar/1`): one JSON document per entry, header first
   (`p`, `kind`, `id`, `chain`, `vault`) so the first chunk on HashScan says what it is.
-  - `decision`: the council's public meeting record in full: the snapshot hash it was decided on, the three agents'
-    statements and reasons, every tool call and fact, the decision (action, route, tier, wake) and the outcome. The
-    owner's chat text is never in it (`userMessage` is null).
+  - `decision`: a meeting that moved, or tried to: the council's public meeting record in full: the snapshot hash it
+    was decided on, the three agents' statements and reasons, every tool call and fact, the decision (action, route,
+    tier, wake) and the outcome. The owner's chat text is never in it (`userMessage` is null).
+  - `hold`: a meeting that kept the range, in one message: wake, start and decision time, tier, preset, the range,
+    the snapshot hash, Nyx's verdict, the gates that blocked a move, and Kit's reason (cut to fit, ending in `…`).
+    Holds are never scored, so nothing is recomputed from them. Entries from before DES-828 have holds as `decision`.
   - `tier-change`: from, to, `by` (`scorer` or `owner`), a reason written by code, the meeting ids the scorer based it
     on, and the transaction hash when there is one.
+- **On the wire** (`codec.ts`): a `decision` (about 32 KB of JSON) goes out as its readable header line plus `action`,
+  `outcome` and `"z":"br64"`, a newline, then the entry's JSON brotli-compressed in base64: 5 to 7 chunks instead of
+  about 32, every one printable text. `hold` and `tier-change` stay plain JSON. The reader takes both, so entries
+  written before stay readable (plain JSON has no newline), and skips a compressed entry whose body does not unpack or
+  does not match its header (its kind, id, chain, vault, action and outcome: HashScan shows only the header). The
+  reader stops unpacking past 256 KiB of JSON (`MAX_JSON_BYTES`), so the log refuses a larger entry before sending
+  anything. A hold summary is always one message: Kit's reason is cut to fit, and a record whose ids leave no room even
+  for an empty reason is refused.
 - **Chunks:** HCS takes 1024 bytes per message. A longer entry goes out with the Hedera SDK's own chunking
   (`TopicMessageSubmitTransaction.setMaxChunks`, one transaction per chunk, each with the first transaction id, its
-  number and the total). A meeting record is about 32 KB, so 30-odd chunks; the cap is 64. Hedera Agent Kit's
-  `submit_topic_message_tool` keeps the SDK default of 20 chunks and returns only the first chunk's receipt, so the log
-  uses the SDK directly.
+  number and the total); the cap is 64. Hedera Agent Kit's `submit_topic_message_tool` keeps the SDK default of 20
+  chunks and returns only the first chunk's receipt, so the log uses the SDK directly.
 - **Writing** (`log.ts`, `sdk.ts`): `HcsLog` implements the council's `logDecision` and the `TierChangeLog` port. Entries
   go out one at a time; the ref is `<topicId>@<lowest sequence>-<highest>` (chunks can reach consensus out of order, so
   the first transaction id is what names an entry exactly). The topic's submit key is our account's key and
@@ -402,8 +439,12 @@ chains. Anyone can read the topic from the Mirror Node and recompute the scores 
   our account paid for, joins chunks that share a first transaction id in number order, and skips anything that is not
   a Familiar entry. A chunk set still missing a part waits for the next read, and is dropped once the topic is 1000
   messages past its first chunk (a write that failed half way). `vault(chain, vault)` returns a vault's
-  decisions and tier changes: the scorecard's data. The server reads the topic every `HCS_POLL_SECONDS` and serves
-  `GET /hcs` (status) and `GET /hcs/vault?chain=&vault=`. Reading needs `HEDERA_TOPIC_ID` and `HEDERA_ACCOUNT_ID`; a
+  decisions, hold summaries and tier changes: the scorecard's data. The server reads the topic every `HCS_POLL_SECONDS`
+  and serves `GET /hcs` (status) and `GET /hcs/vault?chain=&vault=`. There a hold whose full record this server still
+  keeps (the last 500 in memory, `HcsLog.heldRecord`) is served among `decisions`, in its place on the topic and marked
+  `onTopic: "hold summary"`, so the meeting screen shows it in full; the other holds (older ones, or all of them after
+  a restart) are served as summaries in `holds`, each in one place only, and the meeting screen shows them as short
+  "Range held" rows. Reading needs `HEDERA_TOPIC_ID` and `HEDERA_ACCOUNT_ID`; a
   malformed setting (or a non-testnet `HEDERA_MIRROR_NODE_URL`) turns HCS off with the reason and leaves the rest of the
   server running.
 - **Scripts:** `create-topic.ts` (once, with the key through `scripts/with-key.mjs`), `pnpm hcs:demo` (council demo

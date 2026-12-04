@@ -161,7 +161,12 @@ test("chat turns: a meeting waits for the vault's turn and is answered running; 
     release = resolve;
   });
   const exclusive = oneMeetingPerVault();
-  const { turns, requests } = setup({ exclusive, waitMs: 20 });
+  // The wake check is told when the chat's meeting starts (its 30-minute gap counts the owner's meetings).
+  const started: string[] = [];
+  const meetingStarted = (chain: ChainKey, vault: Hex) => {
+    started.push(`${chain}:${vault}`);
+  };
+  const { turns, requests } = setup({ exclusive, waitMs: 20, meetingStarted });
   // A woken meeting for the same vault holds its turn.
   const woken = exclusive(CHAIN, VAULT, () => held);
   const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
@@ -169,6 +174,7 @@ test("chat turns: a meeting waits for the vault's turn and is answered running; 
   assert.equal(turn.kind, "action");
   assert.equal(turn.reply, null);
   assert.equal(requests.length, 0, "the chat's meeting has not started");
+  assert.deepEqual(started, [], "not told while the meeting waits for the vault's turn");
   await assert.rejects(
     turns.send({ chain: CHAIN, vault: VAULT, text: "Why?" }),
     (e: unknown) => e instanceof ChatRefused && e.status === 409 && e.turn === turn.id,
@@ -179,23 +185,30 @@ test("chat turns: a meeting waits for the vault's turn and is answered running; 
   assert.equal(done.status, "done");
   assert.ok(done.meeting);
   assert.equal(requests.length, 1);
-  // The vault is free again.
+  assert.deepEqual(started, [`${CHAIN}:${VAULT}`], "told once, as the meeting started in the vault's turn");
+  // The vault is free again. A question opens no meeting, so the wake check is not told.
   assert.equal((await turns.send({ chain: CHAIN, vault: VAULT, text: "Why?" })).status, "done");
+  assert.equal(started.length, 1);
 });
 
 test("chat turns: no position or no pool snapshot yet: Kit says so and no meeting opens", async () => {
-  const empty = setup({ hasRange: false });
+  let told = 0;
+  const meetingStarted = () => {
+    told++;
+  };
+  const empty = setup({ hasRange: false, meetingStarted });
   const a = await empty.turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
   assert.equal(a.status, "done");
   assert.equal(a.meeting, null);
   assert.match(a.reply?.text ?? "", /no position yet/);
   assert.equal(empty.requests.length, 0);
 
-  const early = setup({ noSnapshot: true });
+  const early = setup({ noSnapshot: true, meetingStarted });
   const b = await early.turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
   assert.equal(b.meeting, null);
   assert.match(b.reply?.text ?? "", /has not read this vault's pool yet/);
   assert.equal(early.requests.length, 0);
+  assert.equal(told, 0, "no meeting, so the wake check's gap does not start");
 });
 
 test("chat turns: refused for a chain the council is off on, an unwatched vault, and too many at once", async () => {

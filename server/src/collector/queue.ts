@@ -1,7 +1,7 @@
 /**
  * The meeting queue (docs/plan.md "Burst control"): when one price move wakes many vaults they wait here and at most
- * `concurrency` meetings run at once. Out-of-range vaults go first, then near edge, sudden change and routine; ties go
- * in arrival order. Each vault has at most one meeting at a time: a wake for a vault already queued merges into its
+ * `concurrency` meetings run at once. Out-of-range vaults go first, then near edge and sudden change; ties go in
+ * arrival order. Each vault has at most one meeting at a time: a wake for a vault already queued merges into its
  * entry, and a wake for a vault in a meeting waits as that vault's next meeting.
  */
 import type { ChainKey, Hex, WakeReason } from "@familiar/shared";
