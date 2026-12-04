@@ -35,6 +35,7 @@ import { rangeLabel } from "./cards.tsx";
 import { Avatar } from "./characters.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
 import {
+  CAP_IDLE,
   CapSheet,
   type CapStep,
   Erc8004Link,
@@ -128,7 +129,7 @@ function Council({ vref }: { vref: VaultRef }) {
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [sheet, setSheet] = useState(false);
   const [capSheet, setCapSheet] = useState(false);
-  const [capStep, setCapStep] = useState<CapStep>({ state: "idle", note: null, txUrl: null });
+  const [capStep, setCapStep] = useState<CapStep>(CAP_IDLE);
   const [signing, setSigning] = useState<string | null>(null);
   const [text, setText] = useState("");
   const floor = Math.max(
@@ -275,12 +276,12 @@ function Council({ vref }: { vref: VaultRef }) {
    */
   async function setCap(to: Tier) {
     const from = cap;
-    const drops = tierAfterCap(tier, to) !== tier;
+    const drops = tierAfterCap(tier, from, to) !== tier;
     const done = (note: string | null) => {
       setCapSet(to);
       if (vref.stored) saveVault({ ...vref.stored, preset: to });
       setCapSheet(false);
-      setCapStep({ state: "idle", note: null, txUrl: null });
+      setCapStep(CAP_IDLE);
       add({
         key: nextKey(),
         at: stamp(),
@@ -298,7 +299,7 @@ function Council({ vref }: { vref: VaultRef }) {
       done(null);
       return;
     }
-    setCapStep({ state: "signing", note: null, txUrl: null });
+    setCapStep({ state: "signing", target: to, note: null, txUrl: null });
     const signal = chatStop.current?.signal;
     const out = await setCapWithWallet(
       wallet,
@@ -307,13 +308,26 @@ function Council({ vref }: { vref: VaultRef }) {
       vref.stored.owner as Hex,
       to,
       drops,
-      (hash) => setCapStep({ state: "sending", note: null, txUrl: explorerTxUrl(vref.chain, hash) }),
+      (hash) => setCapStep({ state: "sending", target: to, note: null, txUrl: explorerTxUrl(vref.chain, hash) }),
       signal,
     );
     if (signal?.aborted) return;
     if (out.status === "set") done(out.note);
-    else if (out.status === "waiting") setCapStep({ state: "idle", note: out.note, txUrl: null });
-    else setCapStep({ state: "idle", note: out.note, txUrl: out.txUrl });
+    else if (out.status === "waiting") setCapStep({ state: "idle", target: to, note: out.note, txUrl: null });
+    else {
+      setCapStep({ state: "idle", target: to, note: out.note, txUrl: out.txUrl });
+      // The sheet may have been closed while the chain answered: the chat keeps what happened to the transaction.
+      add({
+        key: nextKey(),
+        at: stamp(),
+        kind: "agent",
+        agent: "kit",
+        text:
+          out.status === "failed"
+            ? `The cap change to Tier ${to} reverted; the cap stays Tier ${from}. The Cap sheet links the transaction.`
+            : `The cap change to Tier ${to} was sent, but the chain did not show it yet: ${out.note} The Cap sheet links the transaction.`,
+      });
+    }
   }
 
   function whyThisRange() {
@@ -694,7 +708,6 @@ function Council({ vref }: { vref: VaultRef }) {
                   type="button"
                   className="capbtn"
                   onClick={() => {
-                    if (capStep.state === "idle") setCapStep({ state: "idle", note: null, txUrl: null });
                     setCapSheet(true);
                   }}
                   aria-label={`Cap Tier ${cap}. Change cap`}
@@ -784,7 +797,6 @@ function Council({ vref }: { vref: VaultRef }) {
           }}
           onCap={() => {
             setSheet(false);
-            if (capStep.state === "idle") setCapStep({ state: "idle", note: null, txUrl: null });
             setCapSheet(true);
           }}
         />
@@ -795,7 +807,11 @@ function Council({ vref }: { vref: VaultRef }) {
           tier={tier}
           wallet={real && vref.stored !== null}
           step={capStep}
-          onClose={() => setCapSheet(false)}
+          onClose={() => {
+            setCapSheet(false);
+            // A refusal or a failure shown in the sheet is read; a change still on its way keeps its state.
+            if (capStep.state === "idle") setCapStep(CAP_IDLE);
+          }}
           onApply={(to) => void setCap(to)}
         />
       )}

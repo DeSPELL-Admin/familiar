@@ -20,8 +20,12 @@ test("a cap outside 0..3 is refused before MetaMask", () => {
   assert.throws(() => ceilingCall(VAULT, 4 as never));
 });
 
-test("a cap below the tier pulls the tier down; a higher cap leaves it", () => {
-  assert.equal(tierAfterCap(3, 1), 1);
-  assert.equal(tierAfterCap(1, 3), 1);
-  assert.equal(tierAfterCap(2, 2), 2);
+test("only a lowered cap below the tier pulls the tier down (FamiliarVault _setCeiling)", () => {
+  assert.equal(tierAfterCap(3, 3, 1), 1);
+  assert.equal(tierAfterCap(1, 2, 3), 1);
+  assert.equal(tierAfterCap(2, 2, 2), 2);
+  // Lowered, but still at or above the tier: the tier stays.
+  assert.equal(tierAfterCap(1, 3, 2), 1);
+  // The owner set Tier 3 above a cap of 1; raising the cap to 2 keeps Tier 3.
+  assert.equal(tierAfterCap(3, 1, 2), 3);
 });

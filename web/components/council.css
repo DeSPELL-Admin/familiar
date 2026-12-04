@@ -318,6 +318,7 @@ span.tierchip,
 }
 .acts2 {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 10px;
   padding-top: 4px;

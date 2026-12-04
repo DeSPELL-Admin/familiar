@@ -13,9 +13,9 @@ export function ceilingCall(vault: Hex, to: Tier): { to: Hex; data: Hex } {
 }
 
 /**
- * What a new cap does to the tier: a cap below the tier pulls the tier down to it on chain (FamiliarVault
- * `_setCeiling`); any other cap leaves the tier where it is.
+ * What a new cap does to the tier, as FamiliarVault `_setCeiling` does it: only a lowered cap below the tier pulls the
+ * tier down to it. Raising the cap (or setting the same one) keeps a tier the owner set above it.
  */
-export function tierAfterCap(tier: Tier, cap: Tier): Tier {
-  return cap < tier ? cap : tier;
+export function tierAfterCap(tier: Tier, fromCap: Tier, toCap: Tier): Tier {
+  return toCap < fromCap && tier > toCap ? toCap : tier;
 }

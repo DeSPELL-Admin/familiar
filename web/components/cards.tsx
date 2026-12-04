@@ -326,7 +326,7 @@ function SlippageButton({ locked }: { locked: boolean }) {
       <button
         type="button"
         className="slipbtn num"
-        aria-expanded={open}
+        aria-expanded={open && !locked}
         aria-haspopup="dialog"
         disabled={locked}
         onClick={() => setOpen((o) => !o)}
