@@ -1,0 +1,59 @@
+# Familiar on the GCP VM: server, web and Caddy in front. scripts/deploy-vm.sh copies the repository here and runs
+#   docker compose -f deploy/compose.yaml up -d --build
+# Layout on the VM (see README "Deploy to the VM"):
+#   ~/familiar/src/       this repository at the deployed commit (replaced on every deploy)
+#   ~/familiar/server.env the server's secrets and settings, names as in .env.example (chmod 600, never committed)
+#   ~/familiar/site.env   SITE_ADDRESS=<domain> once DNS points at the VM (optional; unset = HTTP on :80)
+name: familiar
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    image: familiar-server
+    restart: unless-stopped
+    env_file:
+      - path: ../../server.env
+        required: false
+    environment:
+      # Listen on the compose network whatever server.env says; only Caddy and the web app reach it.
+      HOST: 0.0.0.0
+      PORT: "3402"
+    expose:
+      - "3402"
+
+  web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+    image: familiar-web
+    restart: unless-stopped
+    environment:
+      SERVER_URL: http://server:3402
+    expose:
+      - "3401"
+    depends_on:
+      - server
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+      - server
+
+volumes:
+  # Certificates and the ACME account; kept across deploys so Let's Encrypt is not asked again.
+  caddy_data:
+  caddy_config:
