@@ -5,6 +5,7 @@
  */
 import type { ChainKey, Hex, PoolSnapshot, ReferencePrice } from "@familiar/shared";
 import type { Address } from "viem";
+import type { HourlyBar } from "../agents/ports.ts";
 import type { BaseCurrency } from "../replayer/pool-math.ts";
 import { sqrtPriceX96ToPrice } from "../replayer/pool-math.ts";
 import { type ReadClient, readPoolState } from "./chain.ts";
@@ -69,9 +70,17 @@ interface PoolState {
   lastSwapAt: number | null;
   history: PoolHistory;
   snapshot: PoolSnapshot | null;
+  /**
+   * Wall ms of the latest snapshot taken at each recent block (at most SEEN_BLOCKS), so a meeting that reads its
+   * hourly bars after newer snapshots still ends them at its own snapshot.
+   */
+  seenAt: Map<number, number>;
   /** Why there is no snapshot, when there is none. */
   waiting?: string;
 }
+
+/** Snapshot blocks remembered per pool for `hourly`: at most one snapshot per poll, so at least ~17 min on Unichain. */
+const SEEN_BLOCKS = 512;
 
 export interface CollectorPoolStatus {
   poolId: Hex;
@@ -173,6 +182,7 @@ export class ChainCollector {
         lastSwapAt: null,
         history: new PoolHistory(this.poolTime(now - this.#o.lookbackMs), price),
         snapshot: null,
+        seenAt: new Map(),
       });
       this.#log(`watching pool ${key} from block ${state.blockNumber}, price ${price.toPrecision(6)}`);
     }
@@ -327,6 +337,12 @@ export class ChainCollector {
       reference,
       stats: pool.history.stats(poolNow),
     });
+    pool.seenAt.delete(pool.block);
+    pool.seenAt.set(pool.block, now);
+    for (const block of pool.seenAt.keys()) {
+      if (pool.seenAt.size <= SEEN_BLOCKS) break;
+      pool.seenAt.delete(block);
+    }
   }
 
   /** Logs a snapshot update; on busy pools at most once a minute, with the number of swaps folded in. */
@@ -401,6 +417,25 @@ export class ChainCollector {
         liquidity: p.liquidity ?? null,
       })),
     };
+  }
+
+  /**
+   * The council's hourly bars (`PoolData.hourly`), oldest first: pool hours ending when the latest snapshot at
+   * `atBlock` was taken (it is remembered for the last SEEN_BLOCKS snapshots, so newer snapshots taken during a
+   * meeting do not move the end; an older block ends at now), from swaps in blocks up to `atBlock` only. The history
+   * keeps about a day of pool time, so there are at most ~26 bars. `t` is the wall-clock end of each pool hour.
+   */
+  hourly(poolId: Hex, hours: number, atBlock: number): HourlyBar[] {
+    const pool = this.#pools.get(poolId.toLowerCase());
+    if (!pool) throw new Error(`pool ${poolId} is not watched on ${this.chain}`);
+    const end = pool.seenAt.get(atBlock) ?? this.#now();
+    const scale = this.#o.timeScale;
+    return pool.history.hourly(this.poolTime(end), hours, atBlock).map((b) => ({
+      t: new Date(b.end / scale).toISOString(),
+      price: b.price,
+      volumeUsd: b.volumeUsd,
+      block: b.block,
+    }));
   }
 
   snapshot(poolId: Hex): PoolSnapshot | null {

@@ -89,7 +89,8 @@ volume and volatility windows are pool hours; wake distance and routine interval
 HTTP: `GET /collector` returns each chain's pools (latest snapshot, or why there is none, and how far behind the last
 swap it is), the queue (running, waiting in order, next) and the latest wake log entries.
 
-Meetings are not connected to the agent council yet; the server logs each one it would start.
+With `COUNCIL_MODEL` set, each queued vault meets on the agent council (below); unset, the server logs each meeting it
+would start.
 
 ## Agent council (`src/agents/`)
 
@@ -196,6 +197,26 @@ a failed `preview_move` leaves the swap as planned and the simulation decides.
 
 Prices: the pool price is token1 per token0; the replayer's reference is quote per base (`ReferencePrice`), so a pool
 with the dollar token as currency0 compares 1 / pool price with the reference. USD values use the quote token.
+
+### On the server (`live.ts`)
+
+`COUNCIL_MODEL=claude` (needs `ANTHROPIC_API_KEY`) or `scripted` (the tests' fixed answers, no model calls) turns the
+council on for the chains the executor sends on; unset, it is off. Each queued vault then meets with its tier ceiling
+as the preset and its own range width, on these ports:
+
+| Port | From |
+|---|---|
+| `pools` | Decimals and symbols read once per pool, fee and tick spacing from the pool line; hourly bars from the collector's swap history (about a day of pool time, only swaps up to the snapshot's block, ending when that snapshot was taken) |
+| `vaults`, `simulator` | The vault contract (`chainVaultReader`), `eth_call` of the executor's `rebalance` bytes |
+| `reference` | The replayer's price (`replayerReference`) |
+| `costs` | 600,000 gas at the node's gas price, valued at the reference (the pools' base is the gas token) |
+| `record` | The scorer's recent scored decisions |
+| `act` | The executor (moves and signature requests), `HcsLog.logDecision`, `Scorer.lowerTier` for "lower my tier", replies logged until the chat exists |
+| `meetings` | The last meeting per vault, in memory |
+
+After each meeting the runner hands the record, with the HCS ref Kit's `log_decision` got, to `scorer.observe`. A
+vault on a chain the executor does not send on is passed over (logged, not met). The owner's chat goes through
+`chat` (not `council.handleMessage`), so a meeting the chat opens ("move now") is scored too.
 
 ## Executor and agent wallets (`src/executor/`)
 

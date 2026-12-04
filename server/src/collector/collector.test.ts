@@ -153,6 +153,32 @@ test("history: a scoring path after a block leaves that block's swaps out, thoug
   );
 });
 
+test("history: hourly bars close each pool hour from swaps up to the snapshot's block, inside coverage only", () => {
+  const h = new PoolHistory(1.5 * HOUR_MS, 100);
+  h.add({ t: 1.8 * HOUR_MS, price: 101, volumeUsd: 10, block: 1 });
+  h.add({ t: 2.5 * HOUR_MS, price: 102, volumeUsd: 20, block: 2 });
+  h.add({ t: 2.9 * HOUR_MS, price: 103, volumeUsd: 5, block: 3 });
+  // After the snapshot's block 3: its price and volume are never in that snapshot's bars.
+  h.add({ t: 3.2 * HOUR_MS, price: 104, volumeUsd: 7, block: 4 });
+  h.add({ t: 4.5 * HOUR_MS, price: 105, volumeUsd: 1, block: 5 });
+  // Hours ending at 0 h and 1 h are before coverage (1.5 h): no known close, left out. The 2 h bar starts before
+  // coverage, so its volume is the covered part only.
+  assert.deepEqual(h.hourly(4 * HOUR_MS, 5, 3), [
+    { end: 2 * HOUR_MS, price: 101, volumeUsd: 10, block: 1 },
+    { end: 3 * HOUR_MS, price: 103, volumeUsd: 25, block: 3 },
+    { end: 4 * HOUR_MS, price: 103, volumeUsd: 0, block: 3 },
+  ]);
+  assert.deepEqual(h.hourly(5 * HOUR_MS, 2, 5), [
+    { end: 4 * HOUR_MS, price: 104, volumeUsd: 7, block: 4 },
+    { end: 5 * HOUR_MS, price: 105, volumeUsd: 1, block: 5 },
+  ]);
+  // Before any swap the close is the anchor and the block 0.
+  assert.deepEqual(new PoolHistory(0, 100).hourly(HOUR_MS, 1, 9), [
+    { end: HOUR_MS, price: 100, volumeUsd: 0, block: 0 },
+  ]);
+  assert.deepEqual(h.hourly(4 * HOUR_MS, 0, 3), []);
+});
+
 test("history: under three covered hours both ratios stay 1", () => {
   const h = new PoolHistory(0, 100);
   h.add({ t: 30 * MINUTE_MS, price: 110, volumeUsd: 1000, block: 1 });
@@ -542,6 +568,52 @@ test("collector: a swap updates the pool snapshot on the next poll, with a new h
   assert.equal(snap.reference.source, "mainnet-replay");
   assert.equal(collector.status().pools[0]?.lastSwapLagSec, 3);
   assert.equal(collector.lastSwapBlock(POOL_ID), 104);
+});
+
+test("collector: the council's hourly bars end at the snapshot of that block and never use a later swap", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 };
+  const { collector, state } = makeCollector(source, now);
+  // Replay at 30x: one pool hour is two wall minutes.
+  source.queue.push([
+    swapLog({ price: 1980, block: 80, at: T0 - 30 * MINUTE_MS }),
+    swapLog({ price: 1990, block: 90, at: T0 - MINUTE_MS }),
+  ]);
+  await collector.start([WATCH]);
+  const first = collector.snapshot(POOL_ID) as PoolSnapshot;
+  const bars = collector.hourly(POOL_ID, 48, first.blockNumber);
+  // 48 wall minutes of look-back = 24 pool hours, all covered, plus the close at the start of coverage (so the 24h
+  // change has its day-ago price); the last bar ends when the snapshot was taken.
+  assert.equal(bars.length, 25);
+  assert.equal(bars[0]?.volumeUsd, 0);
+  assert.equal(bars.at(-1)?.t, first.observedAt);
+  assert.equal(Date.parse(bars.at(-1)?.t ?? "") - Date.parse(bars.at(-2)?.t ?? ""), 2 * MINUTE_MS);
+  assert.ok(Math.abs((bars.at(-1)?.price ?? 0) / 1990 - 1) < 1e-8);
+  assert.ok(Math.abs((bars.at(-2)?.price ?? 0) / 1980 - 1) < 1e-8, "the block 90 swap is in the last pool hour only");
+  assert.equal(bars.at(-1)?.block, 90);
+
+  now.t = T0 + 30_000;
+  source.queue.push([swapLog({ price: 2050, block: 104, at: T0 + 20_000 })]);
+  await collector.poll();
+  // The pool moved on; a meeting on the first snapshot still sees nothing after its block.
+  const late = collector.hourly(POOL_ID, 48, first.blockNumber);
+  assert.ok(late.every((b) => b.block <= first.blockNumber && Math.abs(b.price / 2050 - 1) > 1e-3));
+  assert.equal(late.at(-1)?.t, first.observedAt, "a newer snapshot does not move the end of an older one's bars");
+  const fresh = collector.hourly(POOL_ID, 48, 104);
+  assert.ok(Math.abs((fresh.at(-1)?.price ?? 0) / 2050 - 1) < 1e-8);
+  assert.equal(fresh.at(-1)?.t, new Date(now.t).toISOString());
+  assert.equal(collector.hourly(POOL_ID, 48, 95).at(-1)?.t, new Date(now.t).toISOString(), "no snapshot at 95: now");
+  assert.throws(() => collector.hourly(OTHER_POOL, 24, 104), /not watched/);
+
+  // 511 snapshots later the last 512 blocks are remembered: 104 still is, the first one's (100) is not.
+  for (let i = 1; i <= 511; i++) {
+    now.t += 2_000;
+    state.block = 104 + i;
+    await collector.refresh(POOL_ID);
+  }
+  assert.equal(collector.snapshot(POOL_ID)?.blockNumber, 615);
+  assert.equal(collector.hourly(POOL_ID, 48, 104).at(-1)?.t, new Date(T0 + 30_000).toISOString(), "still remembered");
+  assert.equal(collector.hourly(POOL_ID, 48, first.blockNumber).at(-1)?.t, new Date(now.t).toISOString());
 });
 
 test("collector: swaps on other pools or contracts, and vaults from other factories, are ignored", async () => {
