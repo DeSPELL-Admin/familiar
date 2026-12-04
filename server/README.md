@@ -275,8 +275,10 @@ users² / 2⁶³ (one in ten million at a million users). The wallet is:
 
 - the vault's `agent` (in-limit moves) and the sender of owner-signed moves (`rebalanceWithSignature`);
 - the agent's ERC-8004 identity: it calls `register(agentURI)` on each chain's Identity registry itself. A registration
-  whose receipt was not seen is waited on, not sent again; an identity registered before is found from the registry's
-  `Registered` log (back about 50,000 blocks, window by window, on an RPC that caps log ranges);
+  whose receipt was not seen is waited on, not sent again; an identity registered before (by another process, or before
+  a restart) is found from the registry's `Registered` log, also for `GET /agents/:owner`. On an RPC that caps log
+  ranges (both testnets' public RPCs), the block where the wallet's identity count turned positive is found first by
+  reading the count at past blocks, so a registration days old costs a few dozen reads and one 1,000-block log query;
 - gas only. The owner sends it gas from MetaMask when creating the vault (the web shows its address and balance from
   `GET /agents/:owner`); the server has no funding key.
 
@@ -284,6 +286,8 @@ Only the executor holds `AgentWallets`. The council and its model see addresses 
 the wallets object prints as `[AgentWallets]` and errors never echo the mnemonic. Create the mnemonic with
 `node server/src/executor/new-seed.ts <file>`: it writes `AGENT_WALLET_MNEMONIC=…` to a new file (mode 600, never
 overwrites) and prints nothing of it. Losing it loses every agent wallet; replacing it means `setAgent` on every vault.
+One seed in the server's environment is the hackathon setup (decided 2026-12-04); a product moves the agent wallets to
+a KMS or a TEE-based wallet provider, and the vault's limits still bound what a leaked key can do.
 
 **An in-limit move** (council route `execute`): Kit hands over the `rebalance` bytes Nyx simulated. The executor checks
 that the bytes are the decision's move, that the vault was made by the chain's factory (`isVault`: a contract posing as
@@ -316,10 +320,19 @@ pool price; `minAmountOut` = the input at the window's worst price, less the poo
 | Route | |
 |---|---|
 | `GET /agents/:owner` | agent wallet address, gas balance and ERC-8004 registration per chain |
-| `POST /agents/:owner/identity` | `{"chain"?}`: registers the agent wallet (every chain when left out); only for an owner with a vault |
+| `POST /agents/:owner/identity` | `{"chain"?}` with the owner's session header: registers the agent wallet (every chain when left out); only for an owner with a vault. Registering spends the agent wallet's gas, so without the header nothing is sent (401), nor with another owner's or an expired session (403) |
 | `GET /signatures?chain&vault`, `GET /signatures/:id` | signature requests with the typed data to sign |
 | `POST /signatures/:id` | `{"signature"}`: the agent wallet sends the signed move |
 | `GET /executions?chain&vault` | hand-offs, the executor's and the vault's checks, transaction links |
+
+**The owner's session** (`shared/src/session.ts`, also for the chat, DES-828): right after creating a vault the owner
+signs one EIP-712 `OwnerSession` (owner, chain, vault, issuedAt, expiresAt; at most 24 hours; domain `Familiar`, the
+vault's chain id, the vault as `verifyingContract`), and the web sends it as `X-Familiar-Session:
+base64url(JSON {owner, chain, vault, issuedAt, expiresAt, signature})` (`encodeOwnerSession`). The server recovers the
+signer, checks the times and reads the vault's `owner()` on its chain after the factory's `isVault`
+(`verifyOwnerSession`); a route then matches the session to its request (the path's owner here). The session is a
+bearer token for its lifetime: whoever holds the header acts as the owner on these routes until it expires. EOA
+signatures only (no ERC-1271).
 
 The routes send no CORS headers yet; the web calls them through its own server or adds them (DES-827, DES-829).
 Records live in memory: a restart forgets them, and the vault's nonce, cooldown and deadlines keep a forgotten

@@ -35,6 +35,7 @@ import {
 import {
   BaseError,
   type Chain,
+  ContractFunctionZeroDataError,
   createPublicClient,
   createWalletClient,
   decodeFunctionResult,
@@ -181,7 +182,7 @@ export interface AgentStatus {
         registry: Hex | null;
         /** Whether the wallet holds an identity in the registry (null without a registry). */
         registered: boolean | null;
-        /** The identity's agent id, when this server registered or looked it up. */
+        /** The identity's agent id (from this server's registration or the registry's log), null when not found. */
         agentId: string | null;
       }
     | { chain: ChainKey; error: string }
@@ -205,9 +206,15 @@ export function txUrl(chain: ChainKey, hash: Hex): string {
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const sameRange = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
-/** Log search when an RPC refuses the whole history: windows of this many blocks, at most this many windows. */
+/**
+ * Log search when an RPC refuses the whole history (the Hedera relay and Unichain's public RPC both do): one window of
+ * this many blocks, found by reading the wallet's identity count at past blocks; with an RPC that cannot read past
+ * blocks, at most this many windows back from the newest.
+ */
 const AGENT_ID_WINDOW = 1_000n;
 const AGENT_ID_WINDOWS = 50;
+/** How long a registered wallet whose agent id was not found is not searched for again (GET /agents is polled). */
+const AGENT_ID_MISS_MS = 60_000;
 /** Gas limit headroom over the estimate. Hedera charges at least 80% of the limit, so it stays small. */
 const GAS_HEADROOM = (gas: bigint) => (gas * 12n) / 10n;
 
@@ -228,6 +235,9 @@ export class Executor {
   readonly #signatures = new Map<string, SignatureRequestRecord>();
   readonly #signatureByMeeting = new Map<string, string>();
   readonly #identities = new Map<string, AgentIdentity>();
+  /** Agent id lookups on their way, and when one last found nothing (`chain:wallet`). */
+  readonly #agentIdLookups = new Map<string, Promise<string | null>>();
+  readonly #agentIdMisses = new Map<string, number>();
   readonly #locks = new Map<string, Promise<void>>();
   /** The move on its way for each vault (`chain:vault`), until its receipt, or until the node no longer knows it. */
   readonly #moving = new Map<string, Hex>();
@@ -257,6 +267,24 @@ export class Executor {
     return this.#wallets.of(owner);
   }
 
+  /**
+   * The owner of a vault the chain's factory made, read from the chain: what an owner's session is checked against
+   * (`verifyOwnerSession`). Null when the factory did not make the address or the executor does not serve the chain.
+   */
+  async vaultOwner(chain: ChainKey, vault: Hex): Promise<Hex | null> {
+    const factory = this.#chains[chain]?.factory;
+    if (!factory) return null;
+    const client = this.client(chain);
+    const made = await client.readContract({
+      address: factory,
+      abi: FACTORY_ABI,
+      functionName: "isVault",
+      args: [vault],
+    });
+    if (!made) return null;
+    return (await client.readContract({ address: vault, abi: VAULT_ABI, functionName: "owner" })) as Hex;
+  }
+
   /** The owner's agent wallet, its gas and its identity on each chain (for the vault page). */
   async agentStatus(owner: Hex): Promise<AgentStatus> {
     const agent = this.#wallets.of(owner);
@@ -282,7 +310,7 @@ export class Executor {
             balanceText: `${formatEther(balance)} ${CHAINS[chain].nativeSymbol}`,
             registry,
             registered: held === null ? null : held > 0n,
-            agentId: this.#identities.get(`${chain}:${agent.address.toLowerCase()}`)?.agentId ?? null,
+            agentId: registry && held ? await this.#agentId(chain, registry, agent.address) : null,
           };
         } catch (error) {
           return { chain, error: errorText(error) };
@@ -727,15 +755,8 @@ export class Executor {
         args: [agent.address],
       })) as bigint;
       if (held > 0n) {
-        const identity: AgentIdentity = {
-          chain,
-          registry,
-          address: agent.address,
-          agentId: await this.#findAgentId(client, registry, agent.address),
-          txHash: null,
-        };
-        if (identity.agentId !== null) this.#identities.set(key, identity);
-        return identity;
+        const agentId = await this.#agentId(chain, registry, agent.address);
+        return this.#identities.get(key) ?? { chain, registry, address: agent.address, agentId, txHash: null };
       }
       const data = encodeFunctionData({
         abi: IDENTITY_ABI,
@@ -765,19 +786,43 @@ export class Executor {
     const key = `${chain}:${agent.address.toLowerCase()}`;
     const known = this.#identities.get(key);
     if (known) return known.agentId;
-    const client = this.client(chain);
-    const held = (await client.readContract({
+    const held = (await this.client(chain).readContract({
       address: registry,
       abi: IDENTITY_ABI,
       functionName: "balanceOf",
       args: [agent.address],
     })) as bigint;
     if (held === 0n) return null;
-    const agentId = await this.#findAgentId(client, registry, agent.address);
+    const agentId = await this.#agentId(chain, registry, agent.address);
     if (agentId === null)
       throw new Error("the agent wallet holds an ERC-8004 identity whose id the RPC's logs do not show");
-    this.#identities.set(key, { chain, registry, address: agent.address, agentId, txHash: null });
     return agentId;
+  }
+
+  /**
+   * The agent id of a wallet that holds an identity: cached, or looked up in the registry's log once at a time and
+   * cached when found. A lookup that found nothing is not repeated for a minute.
+   */
+  async #agentId(chain: ChainKey, registry: Hex, agent: Hex): Promise<string | null> {
+    const key = `${chain}:${agent.toLowerCase()}`;
+    const known = this.#identities.get(key);
+    if (known) return known.agentId;
+    const missed = this.#agentIdMisses.get(key);
+    if (missed !== undefined && Date.now() - missed < AGENT_ID_MISS_MS) return null;
+    let lookup = this.#agentIdLookups.get(key);
+    if (!lookup) {
+      lookup = this.#findAgentId(this.client(chain), registry, agent)
+        .then((agentId) => {
+          if (agentId === null) this.#agentIdMisses.set(key, Date.now());
+          else if (!this.#identities.has(key)) {
+            this.#identities.set(key, { chain, registry, address: agent, agentId, txHash: null });
+          }
+          return agentId;
+        })
+        .finally(() => this.#agentIdLookups.delete(key));
+      this.#agentIdLookups.set(key, lookup);
+    }
+    return lookup;
   }
 
   /** The identity a registration's receipt shows (cached), or why it shows none. */
@@ -826,23 +871,70 @@ export class Executor {
 
   /**
    * The registered identity's agent id from the registry's `Registered` log, or null when the RPC cannot say. RPCs that
-   * cap a log query's block range (the Hedera relay among them) refuse the whole history; then the newest blocks are
-   * searched window by window, back about a day (registration comes right after the vault is made).
+   * cap a log query's block range (the Hedera relay and Unichain's public RPC among them) refuse the whole history.
+   * Then the block where the wallet's identity count first turned positive is found by reading the count at past
+   * blocks, doubling the distance back from the newest block and then halving the gap, and only that block's window is
+   * searched: a few dozen reads for a registration days old. An RPC that cannot read past blocks gets the newest
+   * windows searched one by one instead, back about a day.
    */
   async #findAgentId(client: PublicClient, registry: Hex, agent: Hex): Promise<string | null> {
     const query = { address: registry, event: REGISTERED_EVENT, args: { owner: agent } } as const;
-    const lastId = (logs: { args: { agentId?: bigint | undefined } }[]) =>
-      logs.at(-1)?.args.agentId?.toString() ?? null;
+    const idIn = async (fromBlock: bigint, toBlock?: bigint) =>
+      (await client.getLogs({ ...query, fromBlock, toBlock })).at(-1)?.args.agentId?.toString() ?? null;
     try {
-      return lastId(await client.getLogs({ ...query, fromBlock: 0n }));
+      return await idIn(0n);
     } catch {
-      // A capped range: search back below.
+      // A capped range: search below.
+    }
+    let head: bigint;
+    try {
+      head = await client.getBlockNumber({ cacheTime: 0 });
+    } catch {
+      return null;
+    }
+    const heldAt = async (blockNumber: bigint): Promise<boolean> => {
+      try {
+        const held = await client.readContract({
+          address: registry,
+          abi: IDENTITY_ABI,
+          functionName: "balanceOf",
+          args: [agent],
+          blockNumber,
+        });
+        return (held as bigint) > 0n;
+      } catch (error) {
+        // No registry code yet at that block: nothing held.
+        if (error instanceof BaseError && error.walk((e) => e instanceof ContractFunctionZeroDataError)) return false;
+        throw error;
+      }
+    };
+    try {
+      // held(hi) is true; lo is -1 or a block where nothing was held.
+      let hi = head;
+      let lo = -1n;
+      for (let back = AGENT_ID_WINDOW; ; back *= 2n) {
+        const at = head >= back ? head - back : 0n;
+        if (!(await heldAt(at))) {
+          lo = at;
+          break;
+        }
+        hi = at;
+        if (at === 0n) break;
+      }
+      while (hi - lo > AGENT_ID_WINDOW) {
+        const mid = (lo + hi) / 2n;
+        if (await heldAt(mid)) hi = mid;
+        else lo = mid;
+      }
+      return await idIn(lo + 1n, hi);
+    } catch {
+      // Past blocks cannot be read (a pruned node): search the newest windows below.
     }
     try {
-      let to = await client.getBlockNumber({ cacheTime: 0 });
+      let to = head;
       for (let i = 0; i < AGENT_ID_WINDOWS; i++) {
         const from = to >= AGENT_ID_WINDOW ? to - AGENT_ID_WINDOW + 1n : 0n;
-        const id = lastId(await client.getLogs({ ...query, fromBlock: from, toBlock: to }));
+        const id = await idIn(from, to);
         if (id !== null || from === 0n) return id;
         to = from - 1n;
       }

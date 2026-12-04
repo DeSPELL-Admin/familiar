@@ -2,8 +2,10 @@
  * The executor's HTTP routes (DES-826), for the vault page (DES-827) and the signature card (DES-829):
  *
  *   GET  /agents/:owner             the owner's agent wallet, its gas and ERC-8004 identity on each chain
- *   POST /agents/:owner/identity    registers the agent wallet in the ERC-8004 registry; body {"chain"?}: one chain, or
- *                                   every chain when left out (after the owner created a vault and sent gas)
+ *   POST /agents/:owner/identity    registers the agent wallet in the ERC-8004 registry, paid from its gas; body
+ *                                   {"chain"?}: one chain, or every chain when left out. Only with the owner's session
+ *                                   (`X-Familiar-Session`, `@familiar/shared` session.ts) for one of their vaults:
+ *                                   401 without one, 403 when it is not that owner's or no longer holds
  *   GET  /signatures?chain&vault    the owner's signature requests, newest first
  *   GET  /signatures/:id            one request, with the EIP-712 typed data for eth_signTypedData_v4
  *   POST /signatures/:id            body {"signature"}: the owner's signature; the agent wallet sends the move
@@ -12,8 +14,16 @@
  * No key ever leaves the executor; these routes return addresses, records and transaction links.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { CHAIN_KEYS, type ChainKey, type Hex } from "@familiar/shared";
-import { getAddress, isAddress, isHex } from "viem";
+import {
+  CHAIN_KEYS,
+  type ChainKey,
+  type Hex,
+  OWNER_SESSION_HEADER,
+  type OwnerSession,
+  OwnerSessionError,
+  verifyOwnerSession,
+} from "@familiar/shared";
+import { getAddress, isAddress, isAddressEqual, isHex } from "viem";
 import { type AgentStatus, type ExecutionRecord, errorText, type SignatureRequestRecord } from "./executor.ts";
 import type { AgentIdentity } from "./identity.ts";
 
@@ -22,6 +32,8 @@ export interface ExecutorView {
   chains(): ChainKey[];
   agentStatus(owner: Hex): Promise<AgentStatus>;
   registerIdentity(chain: ChainKey, owner: Hex): Promise<AgentIdentity>;
+  /** The owner of a vault the chain's factory made, or null (for the owner's session). */
+  vaultOwner(chain: ChainKey, vault: Hex): Promise<Hex | null>;
   executions(filter?: { chain?: ChainKey; vault?: Hex }): ExecutionRecord[];
   signatureRequests(filter?: { chain?: ChainKey; vault?: Hex }): SignatureRequestRecord[];
   signatureRequest(id: string): SignatureRequestRecord | null;
@@ -87,6 +99,18 @@ function chainParam(raw: unknown, name = "chain"): ChainKey {
   return raw as ChainKey;
 }
 
+/** The owner's session on the request, checked against the vault's owner on chain; 401 or 403 when it does not hold. */
+async function ownerSession(view: ExecutorView, req: IncomingMessage): Promise<OwnerSession> {
+  try {
+    return await verifyOwnerSession(req.headers[OWNER_SESSION_HEADER], {
+      readOwner: (chain, vault) => view.vaultOwner(chain, vault),
+    });
+  } catch (error) {
+    if (error instanceof OwnerSessionError) throw new HttpError(error.status, error.message);
+    throw error;
+  }
+}
+
 function filterParams(query: string): { chain?: ChainKey; vault?: Hex } {
   const params = new URLSearchParams(query);
   const filter: { chain?: ChainKey; vault?: Hex } = {};
@@ -115,6 +139,11 @@ async function route(
   }
   if (root === "agents" && id && sub === "identity" && parts.length === 3 && method === "POST") {
     const owner = ownerParam(id);
+    // Registration spends the agent wallet's gas: only its owner may ask for it.
+    const session = await ownerSession(view, req);
+    if (!isAddressEqual(session.owner, owner)) {
+      throw new HttpError(403, `the session is ${session.owner}'s, not ${owner}'s`);
+    }
     const body = await readJson(req);
     const chains = body.chain === undefined ? view.chains() : [chainParam(body.chain)];
     const identities: AgentIdentity[] = [];
