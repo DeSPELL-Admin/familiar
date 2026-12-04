@@ -406,10 +406,17 @@ function Council({ vref }: { vref: VaultRef }) {
           vref={vref}
           tab="council"
           extra={
-            <button type="button" className="tierchip" onClick={() => setSheet(true)} aria-label="Change tier">
-              <Pips n={tier} cap={cap} />
-              <span className="num">Tier {tier}</span>
-            </button>
+            vref.watch ? (
+              <span className="tierchip">
+                <Pips n={tier} cap={cap} />
+                <span className="num">Tier {tier}</span>
+              </span>
+            ) : (
+              <button type="button" className="tierchip" onClick={() => setSheet(true)} aria-label="Change tier">
+                <Pips n={tier} cap={cap} />
+                <span className="num">Tier {tier}</span>
+              </button>
+            )
           }
         />
         <div className="thread" aria-live="polite">
@@ -512,39 +519,48 @@ function Council({ vref }: { vref: VaultRef }) {
             </AgentMessage>
           )}
         </div>
-        {/* The owner's own line from here always brings the thread to the bottom. */}
-        <div className="composer" onClickCapture={follow} onSubmitCapture={follow}>
-          <div className="qr">
-            {tier > 0 && (
-              <button type="button" onClick={() => void changeTier((tier - 1) as Tier, `Drop to Tier ${tier - 1}`)}>
-                Drop to Tier {tier - 1}
-              </button>
-            )}
-            {tier < 3 && (
-              <button type="button" onClick={() => void changeTier((tier + 1) as Tier, `Raise to Tier ${tier + 1}`)}>
-                Raise to Tier {tier + 1}
-              </button>
-            )}
-            <button type="button" onClick={() => setSheet(true)}>
-              Change tier
-            </button>
-            <button type="button" onClick={whyThisRange}>
-              Why this range?
-            </button>
+        {vref.watch ? (
+          // A watched vault has no owner on this page: nothing here talks to the council or changes the tier.
+          <div className="composer" data-read-only>
+            <div className="lognote" style={{ margin: 0 }}>
+              Read only. Only the owner’s wallet talks to the council, changes the tier or signs a move.
+            </div>
           </div>
-          <form onSubmit={submit}>
-            <input
-              aria-label="Talk to the council"
-              placeholder="Talk to the council · try “tier 0”"
-              maxLength={MAX_CHAT_TEXT}
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-            />
-            <button type="submit" className="send" aria-label="Send" disabled={!text.trim()}>
-              <Icon.up />
-            </button>
-          </form>
-        </div>
+        ) : (
+          // The owner's own line from here always brings the thread to the bottom.
+          <div className="composer" onClickCapture={follow} onSubmitCapture={follow}>
+            <div className="qr">
+              {tier > 0 && (
+                <button type="button" onClick={() => void changeTier((tier - 1) as Tier, `Drop to Tier ${tier - 1}`)}>
+                  Drop to Tier {tier - 1}
+                </button>
+              )}
+              {tier < 3 && (
+                <button type="button" onClick={() => void changeTier((tier + 1) as Tier, `Raise to Tier ${tier + 1}`)}>
+                  Raise to Tier {tier + 1}
+                </button>
+              )}
+              <button type="button" onClick={() => setSheet(true)}>
+                Change tier
+              </button>
+              <button type="button" onClick={whyThisRange}>
+                Why this range?
+              </button>
+            </div>
+            <form onSubmit={submit}>
+              <input
+                aria-label="Talk to the council"
+                placeholder="Talk to the council · try “tier 0”"
+                maxLength={MAX_CHAT_TEXT}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+              />
+              <button type="submit" className="send" aria-label="Send" disabled={!text.trim()}>
+                <Icon.up />
+              </button>
+            </form>
+          </div>
+        )}
       </main>
       <aside className="right">
         {vref.stored && (
@@ -575,17 +591,29 @@ function Council({ vref }: { vref: VaultRef }) {
         <div className="rtitle">AUTONOMY</div>
         <div className="card tierc" data-card="autonomy">
           <div className="row">
-            <button
-              type="button"
-              className="big num"
-              onClick={() => setSheet(true)}
-              aria-label={`Tier ${tier}. Change tier`}
-            >
-              {tier}
-            </button>
+            {vref.watch ? (
+              <span className="big num">{tier}</span>
+            ) : (
+              <button
+                type="button"
+                className="big num"
+                onClick={() => setSheet(true)}
+                aria-label={`Tier ${tier}. Change tier`}
+              >
+                {tier}
+              </button>
+            )}
             <Pips n={tier} cap={cap} />
             <span className={`pill ${lastBy === "owner" ? "lilac" : "grey"}`} style={{ marginLeft: "auto" }}>
-              {lastBy === "owner" ? "Set by you" : lastBy === "scorer" ? "By results" : "Starting tier"}
+              {lastBy === "owner"
+                ? vref.watch
+                  ? "Set by the owner"
+                  : "Set by you"
+                : lastBy === "scorer"
+                  ? "By results"
+                  : vref.watch
+                    ? "Tier now"
+                    : "Starting tier"}
             </span>
           </div>
           <div className="kv">
@@ -604,12 +632,20 @@ function Council({ vref }: { vref: VaultRef }) {
             <span className="k">Climbs by results up to</span>
             <span className="v num">Tier {cap}</span>
           </div>
-          <button type="button" className="btn sm" onClick={() => setSheet(true)}>
-            Change tier
-          </button>
-          <div className="note">Lowering is instant. Raising needs your signature.</div>
+          {vref.watch ? (
+            <div className="note" data-read-only>
+              Only the owner’s wallet changes the tier.
+            </div>
+          ) : (
+            <>
+              <button type="button" className="btn sm" onClick={() => setSheet(true)}>
+                Change tier
+              </button>
+              <div className="note">Lowering is instant. Raising needs your signature.</div>
+            </>
+          )}
         </div>
-        <div className="rtitle">YOUR AGENT</div>
+        <div className="rtitle">{vref.watch ? "AGENT" : "YOUR AGENT"}</div>
         <div className="card agentc">
           <div className="row">
             <Avatar agent="kit" size={30} />
@@ -626,7 +662,7 @@ function Council({ vref }: { vref: VaultRef }) {
             ) : (
               <span>
                 <div className="mono">{shortAddress(vref.vault)}</div>
-                <div className="sub">Demo vault · agent of the demo run</div>
+                <div className="sub">{vref.watch ? "Vault · read only" : "Demo vault · agent of the demo run"}</div>
               </span>
             )}
           </div>

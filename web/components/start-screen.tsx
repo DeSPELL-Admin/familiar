@@ -122,8 +122,11 @@ function LiveVaults() {
               <b>
                 {w.pool.token0} / {w.pool.token1}
               </b>
-              <span className="mono" style={{ display: "block", fontSize: 12, color: "var(--muted)" }}>
-                {CHAINS[w.chain].name} · {shortAddress(w.vault)}
+              <span style={{ display: "block", fontSize: 12, color: "var(--muted)" }}>
+                {CHAINS[w.chain].name} ·{" "}
+                <span className="mono" style={{ whiteSpace: "nowrap" }}>
+                  {shortAddress(w.vault)}
+                </span>
               </span>
             </span>
             <span className="btn sm">Watch</span>
