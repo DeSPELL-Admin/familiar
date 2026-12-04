@@ -321,11 +321,11 @@ pool price; `minAmountOut` = the input at the window's worst price, less the poo
 |---|---|
 | `GET /agents/:owner` | agent wallet address, gas balance and ERC-8004 registration per chain |
 | `POST /agents/:owner/identity` | `{"chain"?}` with the owner's session header: registers the agent wallet (every chain when left out); only for an owner with a vault. Registering spends the agent wallet's gas, so without the header nothing is sent (401), nor with another owner's or an expired session (403) |
-| `GET /signatures?chain&vault`, `GET /signatures/:id` | signature requests with the typed data to sign |
-| `POST /signatures/:id` | `{"signature"}`: the agent wallet sends the signed move |
-| `POST /signatures/:id/reject` | the owner says no: the request ends `rejected`, nothing is sent |
-| `GET /signatures/:id/fit` | "Shrink to fit": the largest move the same way the agent may make alone (nothing sent) |
-| `POST /signatures/:id/fit` | `{"to":{"tickLower","tickUpper"}}`: the agent sends that move as its own (`execute`, the tier's limits) |
+| `GET /signatures?chain&vault`, `GET /signatures/:id` | signature requests with the typed data to sign (open: an id alone answers nothing below) |
+| `POST /signatures/:id` | `{"signature"}`: the agent wallet sends the signed move (the owner's EIP-712 signature is the check) |
+| `POST /signatures/:id/reject` | with the owner's session for the request's vault: the owner says no, the request ends `rejected`, nothing is sent |
+| `GET /signatures/:id/fit` | with the owner's session for the request's vault: "Shrink to fit", the largest move the same way the agent may make alone (nothing sent) |
+| `POST /signatures/:id/fit` | with the owner's session for the request's vault, `{"to":{"tickLower","tickUpper"}}`: the agent sends that move as its own (`execute`, the tier's limits) |
 | `GET /executions?chain&vault` | hand-offs, the executor's and the vault's checks, transaction links |
 
 **The owner's session** (`shared/src/session.ts`, also for the chat, DES-828): right after creating a vault the owner
@@ -333,7 +333,10 @@ signs one EIP-712 `OwnerSession` (owner, chain, vault, issuedAt, expiresAt; at m
 vault's chain id, the vault as `verifyingContract`), and the web sends it as `X-Familiar-Session:
 base64url(JSON {owner, chain, vault, issuedAt, expiresAt, signature})` (`encodeOwnerSession`). The server recovers the
 signer, checks the times and reads the vault's `owner()` on its chain after the factory's `isVault`
-(`verifyOwnerSession`); a route then matches the session to its request (the path's owner here). The session is a
+(`verifyOwnerSession`); a route then matches the session to its request (the path's owner for registration; for a
+reject or Shrink to fit, the request's chain, vault and owner, DES-861: both answer for the owner without their
+signature, and a shrunk move spends the agent wallet's gas). Without the header these routes answer 401, with a session
+for another vault, chain or owner 403, and nothing reaches the executor. The session is a
 bearer token for its lifetime: whoever holds the header acts as the owner on these routes until it expires. EOA
 signatures only (no ERC-1271).
 

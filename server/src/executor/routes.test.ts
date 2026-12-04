@@ -32,6 +32,8 @@ const VAULT: Hex = "0x3333333333333333333333333333333333333333";
 /** The stranger's own vault; and an address whose owner the chain cannot be asked for. */
 const STRANGER_VAULT: Hex = "0x4444444444444444444444444444444444444444";
 const UNREADABLE_VAULT: Hex = "0x5555555555555555555555555555555555555555";
+/** The owner's second vault. */
+const OWNERS_OTHER_VAULT: Hex = "0x6666666666666666666666666666666666666666";
 const SIGNATURE = `0x${"ab".repeat(65)}` as Hex;
 
 const request = {
@@ -47,7 +49,9 @@ const request = {
 const other = { ...request, id: "sig_2" } as SignatureRequestRecord;
 /** A third, whose fit meets a chain that does not answer. */
 const flaky = { ...request, id: "sig_3" } as SignatureRequestRecord;
-const requests = () => [request, other, flaky];
+/** A fourth, made for the vault's owner before `OWNER` (the chain now says `OWNER` owns it). */
+const formerOwners = { ...request, id: "sig_4", owner: stranger.address } as SignatureRequestRecord;
+const requests = () => [request, other, flaky, formerOwners];
 const answer = (id: string, then: (r: SignatureRequestRecord) => void) => {
   const r = requests().find((x) => x.id === id);
   if (!r) throw new Error(`no signature request ${id}`);
@@ -68,7 +72,8 @@ const view: ExecutorView = {
   vaultOwner: async (chain, vault) => {
     calls.push(`owner of ${chain} ${vault}`);
     if (vault === UNREADABLE_VAULT) throw new Error("HTTP request failed\nURL: https://rpc.example/key");
-    return vault === VAULT ? OWNER : vault === STRANGER_VAULT ? stranger.address : null;
+    if (vault === VAULT || vault === OWNERS_OTHER_VAULT) return OWNER;
+    return vault === STRANGER_VAULT ? stranger.address : null;
   },
   executions: (filter) => {
     calls.push(`executions ${JSON.stringify(filter)}`);
@@ -217,26 +222,80 @@ test("signature requests are listed, read and signed", async () => {
   assert.equal(bad.status, 400);
 });
 
-test("the owner rejects a request or takes the shrunk move; each answers once", async () => {
+test("rejecting and shrinking to fit answer for the owner, so they need the owner's session for the request's vault", async () => {
   calls.length = 0;
-  const fit = await fetch(`${onUrl}/signatures/sig_2/fit`);
+  const TO = { tickLower: -60, tickUpper: 60 };
+  const routes = [
+    ["GET", "fit"],
+    ["POST", "fit"],
+    ["POST", "reject"],
+  ] as const;
+  const refused = async (headers: Record<string, string>, status: number, error: RegExp, id = "sig_2") => {
+    for (const [method, action] of routes) {
+      const url = `${onUrl}/signatures/${id}/${action}`;
+      const res = method === "GET" ? await fetch(url, { headers }) : await post(url, { to: TO }, headers);
+      assert.equal(res.status, status, `${method} ${action}`);
+      assert.match(((await res.json()) as { error: string }).error, error, `${method} ${action}`);
+    }
+  };
+  await refused({}, 401, /x-familiar-session header is missing/);
+  // The session comes first: a body the route would refuse (400) is not looked at without one.
+  assert.equal((await post(`${onUrl}/signatures/sig_2/fit`, { to: { tickLower: 1, tickUpper: 1 } })).status, 401);
+  await refused(await sessionHeader({ owner: OWNER, chain: "unichain-sepolia" }, stranger), 403, /not signed by/);
+  // The stranger's good session for their own vault does not answer for the owner's.
+  await refused(
+    await sessionHeader({ chain: "unichain-sepolia", vault: STRANGER_VAULT }, stranger),
+    403,
+    new RegExp(`the session is for unichain-sepolia ${STRANGER_VAULT}, not this request's unichain-sepolia ${VAULT}`),
+  );
+  // The owner's session for their other vault, or for the same vault address on another chain, is not this vault.
+  await refused(
+    await sessionHeader({ chain: "unichain-sepolia", vault: OWNERS_OTHER_VAULT }),
+    403,
+    new RegExp(`the session is for unichain-sepolia ${OWNERS_OTHER_VAULT}, not`),
+  );
+  await refused(await sessionHeader({ chain: "hedera-testnet" }), 403, /the session is for hedera-testnet/);
+  // A request made for the vault's earlier owner is not answered by its owner now.
+  await refused(
+    await sessionHeader({ chain: "unichain-sepolia" }),
+    403,
+    new RegExp(`the request is ${stranger.address}'s, not ${OWNER}'s`),
+    "sig_4",
+  );
+  assert.ok(
+    calls.every((c) => c.startsWith("owner of ")),
+    `the executor was not asked: ${calls.join(", ")}`,
+  );
+  assert.equal(other.status, "pending");
+  assert.equal(formerOwners.status, "pending");
+});
+
+test("the owner rejects a request or takes the shrunk move; each answers once", async () => {
+  const session = await sessionHeader({ chain: "unichain-sepolia" });
+  calls.length = 0;
+  const fit = await fetch(`${onUrl}/signatures/sig_2/fit`, { headers: session });
   assert.equal(fit.status, 200);
   assert.deepEqual(await fit.json(), { fit: null, reason: "the wait between moves has 30 s left" });
   for (const to of [undefined, { tickLower: 10, tickUpper: 10 }, { tickLower: 1.5, tickUpper: 20 }]) {
-    assert.equal((await post(`${onUrl}/signatures/sig_2/fit`, { to })).status, 400, JSON.stringify(to));
+    assert.equal((await post(`${onUrl}/signatures/sig_2/fit`, { to }, session)).status, 400, JSON.stringify(to));
   }
-  const taken = await post(`${onUrl}/signatures/sig_2/fit`, { to: { tickLower: -60, tickUpper: 60 } });
+  const taken = await post(`${onUrl}/signatures/sig_2/fit`, { to: { tickLower: -60, tickUpper: 60 } }, session);
   assert.equal(taken.status, 200);
   assert.equal(((await taken.json()) as SignatureRequestRecord).via, "alone");
-  const late = await post(`${onUrl}/signatures/sig_2/reject`, {});
+  const late = await post(`${onUrl}/signatures/sig_2/reject`, {}, session);
   assert.equal(late.status, 409);
   assert.deepEqual(await late.json(), { error: "the request is sent" });
-  assert.equal((await post(`${onUrl}/signatures/sig_404/reject`, {})).status, 404);
-  assert.deepEqual(calls, ["fit? sig_2", "fit sig_2 -60..60", "reject sig_2"]);
+  assert.equal((await post(`${onUrl}/signatures/sig_404/reject`, {}, session)).status, 404);
+  assert.deepEqual(
+    calls.filter((c) => !c.startsWith("owner of ")),
+    ["fit? sig_2", "fit sig_2 -60..60", "reject sig_2"],
+  );
 });
 
 test("a refusal is a 409 with its reason; a chain that does not answer is a 502, so the owner may try again", async () => {
-  const res = await fetch(`${onUrl}/signatures/sig_3/fit`);
+  const res = await fetch(`${onUrl}/signatures/sig_3/fit`, {
+    headers: await sessionHeader({ chain: "unichain-sepolia" }),
+  });
   assert.equal(res.status, 502);
   assert.match(((await res.json()) as { error: string }).error, /^the chain did not answer: The request took too long/);
 });

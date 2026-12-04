@@ -12,6 +12,9 @@
  *   POST /signatures/:id/reject     the owner rejects the request; nothing is sent
  *   GET  /signatures/:id/fit        "Shrink to fit": the largest move the agent may make alone instead (nothing sent)
  *   POST /signatures/:id/fit        body {"to":{"tickLower","tickUpper"}}: the owner takes that move; the agent sends it
+ *                                   The three after the signature answer for the owner without their signature, so
+ *                                   they need the owner's session for the request's vault: 401 without one, 403 when
+ *                                   it is for another vault or chain, or not the request's owner's
  *   GET  /executions?chain&vault    the agent's hand-offs and what became of them
  *
  * A tier raise from the card is the scorer's (DES-828): GET /scorer/raise, then POST /scorer/owner-tier.
@@ -146,6 +149,27 @@ function known(view: ExecutorView, raw: string): string {
 }
 
 /**
+ * The owner's session for a signature request's vault (DES-861). Rejecting a request and taking the shrunk move
+ * answer for the owner without their signature, and a shrunk move spends the agent wallet's gas: only the owner of the
+ * request's vault, on its chain, may do either. Checked before the body is read and before the executor is asked.
+ */
+async function requestOwner(view: ExecutorView, req: IncomingMessage, requestId: string): Promise<void> {
+  const record = view.signatureRequest(requestId);
+  if (!record) throw new HttpError(404, `no signature request ${requestId}`);
+  const session = await ownerSession(view, req);
+  if (session.chain !== record.chain || !isAddressEqual(session.vault, record.vault)) {
+    throw new HttpError(
+      403,
+      `the session is for ${session.chain} ${session.vault}, not this request's ${record.chain} ${record.vault}`,
+    );
+  }
+  // The vault's owner on chain signed the session; the request was made for its owner then.
+  if (!isAddressEqual(session.owner, record.owner)) {
+    throw new HttpError(403, `the request is ${record.owner}'s, not ${session.owner}'s`);
+  }
+}
+
+/**
  * The executor's refusal of an answer (not pending, not the owner's, the vault moved, no fresh reference) is a 409 with
  * its reason. A chain or RPC failure on the way (viem's errors) is not a refusal: 502, and the owner may try again.
  */
@@ -212,11 +236,14 @@ async function route(
   }
   if (root === "signatures" && id && sub === "reject" && parts.length === 3 && method === "POST") {
     const requestId = known(view, id);
+    await requestOwner(view, req, requestId);
     send(res, 200, await conflict(() => view.rejectSignature(requestId)));
     return;
   }
   if (root === "signatures" && id && sub === "fit" && parts.length === 3 && (method === "GET" || method === "POST")) {
     const requestId = known(view, id);
+    // The preview too: it reads the chain for up to 30 s, and only the owner's card asks for it.
+    await requestOwner(view, req, requestId);
     if (method === "GET") {
       send(res, 200, await conflict(() => view.fitPreview(requestId)));
       return;

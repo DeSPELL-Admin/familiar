@@ -251,6 +251,16 @@ function decisionFor(intent: MoveIntent): CouncilDecision {
   } as CouncilDecision;
 }
 
+/** The owner's session for a vault as the web signs it once (`X-Familiar-Session`), here with `by`'s key. */
+async function sessionFor(vaultAddress: Hex = vault, by: LocalAccount = owner): Promise<string> {
+  const session = newOwnerSession(by.address, CHAIN, vaultAddress);
+  const signature = await by.signTypedData(ownerSessionTypedData(session));
+  return encodeOwnerSession({ ...session, signature });
+}
+
+/** The header the signature card sends with a reject or a shrink to fit (DES-861): the owner's session for the vault. */
+const asOwner = async (): Promise<Record<string, string>> => ({ [OWNER_SESSION_HEADER]: await sessionFor() });
+
 /** What MetaMask does with the request's eth_signTypedData_v4 JSON, here with the owner's key (or `by`'s). */
 function signApproval(
   typed: NonNullable<SignatureRequestRecord["move"]>["typedData"],
@@ -635,9 +645,10 @@ async function referenceAtPool(): Promise<number> {
 
 type FitAnswer = { fit: FitPlan | null; reason: string | null; error?: string };
 const fitOf = async (id: string, to?: { tickLower: number; tickUpper: number }) => {
+  const headers = await asOwner();
   const res = await fetch(
     `${api}/signatures/${id}/fit`,
-    to ? { method: "POST", body: JSON.stringify({ to }) } : undefined,
+    to ? { method: "POST", headers, body: JSON.stringify({ to }) } : { headers },
   );
   return { status: res.status, body: (await res.json()) as FitAnswer & Partial<SignatureRequestRecord> };
 };
@@ -736,13 +747,13 @@ test("the owner rejects: nothing is sent, and the request takes no signature or 
   assert.ok(typed);
   const signature = await signApproval(typed);
   const nonce = await agentNonce();
-  const rejected = await fetch(`${api}/signatures/${request.id}/reject`, { method: "POST" });
+  const rejected = await fetch(`${api}/signatures/${request.id}/reject`, { method: "POST", headers: await asOwner() });
   assert.equal(rejected.status, 200);
   assert.equal(((await rejected.json()) as SignatureRequestRecord).status, "rejected");
   const late = await fetch(`${api}/signatures/${request.id}`, { method: "POST", body: JSON.stringify({ signature }) });
   assert.equal(late.status, 409);
   assert.match(((await late.json()) as { error: string }).error, /the request is rejected/);
-  assert.equal((await fetch(`${api}/signatures/${request.id}/fit`)).status, 409);
+  assert.equal((await fetch(`${api}/signatures/${request.id}/fit`, { headers: await asOwner() })).status, 409);
   assert.equal(await agentNonce(), nonce, "nothing left the agent wallet");
   say(`rejected ${request.id}: no transaction, later answers refused`);
 });
@@ -757,7 +768,9 @@ test("shrink to fit: the agent sends the largest in-limit move toward the plan a
     const request = await overLimitRequest(500, 2_000n);
     await referenceAtPool();
     const before = await read();
-    const preview = (await (await fetch(`${api}/signatures/${request.id}/fit`)).json()) as {
+    const preview = (await (
+      await fetch(`${api}/signatures/${request.id}/fit`, { headers: await asOwner() })
+    ).json()) as {
       fit: FitPlan | null;
       reason: string | null;
     };
@@ -768,14 +781,34 @@ test("shrink to fit: the agent sends the largest in-limit move toward the plan a
     assert.ok(fit.view.shift <= fit.view.shiftMax);
     assert.ok(fit.to.tickLower > before.range.tickLower, "the same direction as the plan");
     assert.equal(fit.to.tickUpper - fit.to.tickLower, before.range.tickUpper - before.range.tickLower, "same width");
+    // Taking it answers for the owner and spends the agent wallet's gas: not without the owner's session (DES-861).
+    const unsent = await agentNonce();
+    const someone = privateKeyToAccount(generatePrivateKey());
+    for (const [who, headers, status] of [
+      ["no session", {}, 401],
+      ["someone else's session for the vault", { [OWNER_SESSION_HEADER]: await sessionFor(vault, someone) }, 403],
+    ] as const) {
+      for (const action of ["fit", "reject"]) {
+        const res = await fetch(`${api}/signatures/${request.id}/${action}`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ to: fit.to }),
+        });
+        assert.equal(res.status, status, `${action}, ${who}`);
+      }
+    }
+    assert.equal(await agentNonce(), unsent, "nothing sent without the owner's session");
+    assert.equal(executor.signatureRequest(request.id)?.status, "pending", "still the owner's to answer");
     // A range the owner did not see is refused.
     const wrong = await fetch(`${api}/signatures/${request.id}/fit`, {
       method: "POST",
+      headers: await asOwner(),
       body: JSON.stringify({ to: { tickLower: fit.to.tickLower + 10, tickUpper: fit.to.tickUpper + 10 } }),
     });
     assert.equal(wrong.status, 409);
     const taken = await fetch(`${api}/signatures/${request.id}/fit`, {
       method: "POST",
+      headers: await asOwner(),
       body: JSON.stringify({ to: fit.to }),
     });
     assert.equal(taken.status, 200);
@@ -842,7 +875,10 @@ test("a shrunk move gets the agent's reference checks: with the pool pushed off 
     const again = await fitOf(request.id);
     assert.equal(again.status, 200);
     assert.ok(again.body.fit, again.body.reason ?? "");
-    assert.equal((await fetch(`${api}/signatures/${request.id}/reject`, { method: "POST" })).status, 200);
+    assert.equal(
+      (await fetch(`${api}/signatures/${request.id}/reject`, { method: "POST", headers: await asOwner() })).status,
+      200,
+    );
   } finally {
     await ownerSends("setTier", [1]);
   }
@@ -874,7 +910,10 @@ test("a request within the tier came for another reason (no fresh reference): it
   }
   assert.equal(executor.signatureRequest(requestId)?.status, "pending");
   assert.equal(await agentNonce(), nonce, "nothing left the agent wallet");
-  assert.equal((await fetch(`${api}/signatures/${requestId}/reject`, { method: "POST" })).status, 200);
+  assert.equal(
+    (await fetch(`${api}/signatures/${requestId}/reject`, { method: "POST", headers: await asOwner() })).status,
+    200,
+  );
   say(`within the tier ${requestId}: Shrink to fit refused; sign or reject only`);
 });
 
@@ -1024,8 +1063,12 @@ test("past the limit only the owner's own signature or transaction counts: not a
   const nonce = await agentNonce();
   const range = (await read()).range;
   const stranger = privateKeyToAccount(generatePrivateKey());
-  const post = (path: string, body: unknown) =>
-    fetch(`${api}/signatures/${request.id}${path}`, { method: "POST", body: JSON.stringify(body) });
+  const post = async (path: string, body: unknown) =>
+    fetch(`${api}/signatures/${request.id}${path}`, {
+      method: "POST",
+      headers: path ? await asOwner() : {},
+      body: JSON.stringify(body),
+    });
 
   // The exact typed data, validly signed, by anyone but the owner: refused, nothing sent.
   for (const [who, by] of [
@@ -1142,11 +1185,6 @@ test("a deadline that passes while the agent wallet signs stops the send: the la
 
 test("the agent wallet registers itself as the agent's ERC-8004 identity, once, when its owner asks", async () => {
   // The web asks with the owner's session for the vault: signed once, checked against the vault's owner on chain.
-  const signed = async (vaultAddress: Hex, by = owner) => {
-    const session = newOwnerSession(by.address, CHAIN, vaultAddress);
-    const signature = await by.signTypedData(ownerSessionTypedData(session));
-    return encodeOwnerSession({ ...session, signature });
-  };
   const register = (session?: string) =>
     fetch(`${api}/agents/${owner.address}/identity`, {
       method: "POST",
@@ -1156,10 +1194,10 @@ test("the agent wallet registers itself as the agent's ERC-8004 identity, once, 
   const before = await agentNonce();
   const someone = privateKeyToAccount(generatePrivateKey());
   assert.equal((await register()).status, 401);
-  assert.equal((await register(await signed(vault, someone))).status, 403, "someone else's session for the vault");
-  assert.equal((await register(await signed(owner.address))).status, 403, "an address the factory did not make");
+  assert.equal((await register(await sessionFor(vault, someone))).status, 403, "someone else's session for the vault");
+  assert.equal((await register(await sessionFor(owner.address))).status, 403, "an address the factory did not make");
   assert.equal(await agentNonce(), before, "nothing sent without the owner's session");
-  const res = await register(await signed(vault));
+  const res = await register(await sessionFor(vault));
   assert.equal(res.status, 200);
   const { identities } = (await res.json()) as { identities: AgentIdentity[] };
   const identity = identities[0];
