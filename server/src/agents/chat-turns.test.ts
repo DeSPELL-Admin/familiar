@@ -86,7 +86,7 @@ test("chat turns: a question gets Kit's answer, with no meeting context; the own
   assert.equal(turn.reply?.agent, "kit");
   assert.match(
     turn.reply?.text ?? "",
-    /No meeting has run for this vault yet\. The council holds a new vault's first meeting within a few minutes; .*say "Move now" to have it meet now\./,
+    /No meeting has run for this vault yet, so there is nothing to answer from\. Say "Move now" to have the council meet now\./,
   );
   assert.deepEqual([turn.tier, turn.raise, turn.meeting, turn.error], [null, null, null, null]);
   assert.equal(requests.length, 1);
