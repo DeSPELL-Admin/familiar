@@ -28,6 +28,9 @@ export const RESTORE_WINDOW_MS = 5 * 24 * 3_600_000;
 /** Clock slack between a meeting's decision time (the server's clock) and its move's block time. */
 export const DECISION_SKEW_MS = 2 * 60_000;
 
+/** How long one read of the scorer's results serves the next restore. */
+const FEEDBACK_REUSE_MS = 60_000;
+
 /** Added to every basis rebuilt from the chain record: the words the scorer wrote at the time are not kept. */
 export const RESTORED = "restored from the chain record";
 
@@ -91,13 +94,32 @@ export interface ChainScoreEvidenceOptions {
 export class ChainScoreEvidence implements ScoreEvidence {
   readonly #o: ChainScoreEvidenceOptions;
   readonly #now: () => number;
+  readonly #feedback = new Map<ChainKey, { since: number; at: number; list: Promise<RecordedFeedback[]> }>();
 
   constructor(options: ChainScoreEvidenceOptions) {
     this.#o = options;
     this.#now = options.now ?? Date.now;
   }
 
-  async feedback(chain: ChainKey, sinceMs: number): Promise<RecordedFeedback[]> {
+  /**
+   * A restore reads the results once per vault, and they are the scorer's results on every vault: a read from the last
+   * minute that starts no later serves the next one.
+   */
+  feedback(chain: ChainKey, sinceMs: number): Promise<RecordedFeedback[]> {
+    const now = this.#now();
+    const cached = this.#feedback.get(chain);
+    if (cached && cached.since <= sinceMs && now - cached.at < FEEDBACK_REUSE_MS) {
+      return cached.list.then((list) => list.filter((f) => f.at >= sinceMs));
+    }
+    const list = this.#readFeedback(chain, sinceMs);
+    this.#feedback.set(chain, { since: sinceMs, at: now, list });
+    list.catch(() => {
+      if (this.#feedback.get(chain)?.list === list) this.#feedback.delete(chain);
+    });
+    return list;
+  }
+
+  async #readFeedback(chain: ChainKey, sinceMs: number): Promise<RecordedFeedback[]> {
     const registry = this.#o.registries[chain];
     if (!registry) return [];
     const scorer = pad(this.#o.scorer.toLowerCase() as Hex, { size: 32 });
@@ -206,11 +228,15 @@ export function tierChangeKind(change: TierChange): "score" | "owner-chat" | "ow
   return "owner-chain";
 }
 
-/** The first move not taken yet that made this decision's move: same ranges, at or after the decision. */
+/**
+ * The first move not taken yet that made this decision's move: same ranges, at or after the decision and before
+ * `before` (the vault's next move decision, which a later move with the same ranges belongs to).
+ */
 export function matchMove(
   moves: readonly RecordedMove[],
   decision: { from: TickRange; to: TickRange | null; decidedAt: string },
   taken: ReadonlySet<Hex> = new Set(),
+  before = Infinity,
 ): RecordedMove | null {
   const to = decision.to;
   if (!to) return null;
@@ -220,6 +246,7 @@ export function matchMove(
       (m) =>
         !taken.has(m.txHash) &&
         m.at >= after &&
+        m.at < before &&
         m.from.tickLower === decision.from.tickLower &&
         m.from.tickUpper === decision.from.tickUpper &&
         m.to.tickLower === to.tickLower &&

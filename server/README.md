@@ -493,9 +493,13 @@ node --test src/scorer/anvil-base1.e2e.ts     # from server/: the ladder with th
 Hackathon limits: one scorer key writes tiers and ERC-8004 results on both chains (one send lane per chain keeps its
 nonces apart); scores, progress and records live in memory. A restart rebuilds them from what is public, once the HCS
 topic is read: each decision and hold from the topic, each agent result from the scorer's own ERC-8004 `NewFeedback`
-entries (its `feedbackURI` names the HCS message), each move's transaction from the vault's `Rebalanced` events, and
-each tier change from the topic, so the count toward the next step goes on where it was. A move still in its scoring
-time waits again and is scored once, when due. What is not public stays empty and is marked "restored from the chain
-record": a score's USD breakdown, the in-range share behind Lumen's accuracy, and Nyx's objection to a hold that was not
-scored yet. The restore reads 5 days back. The council hands decisions over with `scorer.observe` once it is connected
+entries (its `feedbackURI` names the HCS message), each move's transaction from the vault's `Rebalanced` events (a
+move belongs to the latest decision with its ranges before it), and each tier change from the topic. The count toward
+the next step goes on where it was, and the last logged tier is the one the scorer knew, so a change the owner made
+while the server was down is found and logged. A move not due yet waits again and is scored when due; one without a
+transaction yet waits for one as long as a live decision would. A move already due with no result on chain (reputation
+off, or a write that failed) is shown as not scored and is not scored again, since its tier step may have been taken.
+What is not public stays empty and is marked "restored from the chain record": a score's USD breakdown, the in-range
+share behind Lumen's accuracy, and Nyx's objection to a hold that was not scored yet. The restore reads 5 days back, so
+older moves drop out of the count. The council hands decisions over with `scorer.observe` once it is connected
 to the server.
