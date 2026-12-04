@@ -6,7 +6,15 @@ import { loadConfig } from "./config.ts";
 import { loadReputationSettings } from "./erc8004/config.ts";
 import { loadExecutorSettingsOrOff } from "./executor/config.ts";
 import { Executor } from "./executor/executor.ts";
-import { type HcsLog, hcsLogFromEnv, loadHcsSettingsOrOff, TopicFollower, topicReader } from "./hcs/index.ts";
+import {
+  type HcsLog,
+  hcsLogFromEnv,
+  lastMeetingOn,
+  loadHcsSettingsOrOff,
+  servedVaultLog,
+  TopicFollower,
+  topicReader,
+} from "./hcs/index.ts";
 import { createHttpServer } from "./http.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
 import {
@@ -39,6 +47,14 @@ else for (const off of executorSettings.off) console.log(`[executor:${off.chain}
 const reputation = loadReputationSettings();
 if (reputation.state === "off") console.log(`[reputation] off: ${reputation.reason}`);
 else for (const off of reputation.off) console.log(`[reputation:${off.chain}] off: ${off.reason}`);
+// HCS decision log (DES-820): read back from the Mirror Node for the scorecard and the wake loop; one writer for the
+// council's decisions and the scorer's tier changes, so entries go out in the order they were made.
+const hcsSettings = loadHcsSettingsOrOff();
+const hcs = hcsSettings.settings
+  ? new TopicFollower(topicReader(hcsSettings.settings), hcsSettings.settings.pollSeconds)
+  : null;
+if (hcs) hcs.start();
+else if ("reason" in hcsSettings) console.log(`[hcs] off: ${hcsSettings.reason}`);
 // Collector, snapshots, wake check and queue (DES-825). Read-only; on for every chain with a pool line.
 const collectorSettings = loadCollectorSettings();
 const reference = replayerReference(replayer);
@@ -56,16 +72,14 @@ const collector = new CollectorService({
       `[meeting] ${job.chain} ${job.vault} (${job.reasons.join(", ")}) snapshot ${latest()?.hash ?? "none"}: council off`,
     );
   },
+  // After a restart the meeting gap counts from the vault's last meeting on the topic, once the topic is read.
+  lastMeeting: (chain, vault) => {
+    if (!hcs) return null;
+    if (!hcs.reader.caughtUp) return undefined;
+    return lastMeetingOn(hcs.reader.vault(chain, vault));
+  },
 });
 collector.start();
-// HCS decision log (DES-820): read back from the Mirror Node for the scorecard; one writer for the council's decisions
-// and the scorer's tier changes, so entries go out in the order they were made.
-const hcsSettings = loadHcsSettingsOrOff();
-const hcs = hcsSettings.settings
-  ? new TopicFollower(topicReader(hcsSettings.settings), hcsSettings.settings.pollSeconds)
-  : null;
-if (hcs) hcs.start();
-else if ("reason" in hcsSettings) console.log(`[hcs] off: ${hcsSettings.reason}`);
 let hcsLog: HcsLog | null = null;
 if (hcsSettings.settings) {
   try {
@@ -130,6 +144,8 @@ else {
     chains: live.chains,
     watches: (c, v) => collector.watches(c, v),
     snapshot: (c, poolId) => collector.snapshot(c, poolId),
+    // The owner's meeting starts the 30-minute gap for automatic wakes, as a woken one does.
+    meetingStarted: (c, v) => collector.meetingStarted(c, v),
   });
   chat = turns;
   chatView = {
@@ -144,7 +160,15 @@ const server = createHttpServer({
   collector,
   executor,
   executorOff: executorSettings.state === "off" ? executorSettings.reason : "",
-  ...(hcs ? { hcs: { status: () => hcs.status(), vault: (chain, vault) => hcs.reader.vault(chain, vault) } } : {}),
+  ...(hcs
+    ? {
+        hcs: {
+          status: () => hcs.status(),
+          vault: (chain, vault) =>
+            servedVaultLog(hcs.reader.vault(chain, vault), (id) => hcsLog?.heldRecord(id) ?? null),
+        },
+      }
+    : {}),
   scorer,
   scorerOff: scorerSettings.state === "off" ? scorerSettings.reason : "",
   chat: chatView,

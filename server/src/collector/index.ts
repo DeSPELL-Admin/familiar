@@ -33,7 +33,7 @@ import {
   vaultCreatedFilter,
 } from "./logs.ts";
 import { type MeetingJob, MeetingQueue } from "./queue.ts";
-import { type WakeLogRecord, WakeLoop, type WatchedChain } from "./watcher.ts";
+import { type WakeLogRecord, WakeLoop, type WakeLoopOptions, type WatchedChain } from "./watcher.ts";
 
 export const DEFAULT_MIRROR_NODE_URL = "https://testnet.mirrornode.hedera.com";
 
@@ -243,6 +243,8 @@ export interface CollectorServiceOptions {
    * not before (the meeting may first wait for the vault's turn).
    */
   runMeeting: (job: MeetingJob, latest: () => PoolSnapshot | null) => Promise<void>;
+  /** A vault's last meeting on the decision log, for the wake loop after a restart (`WakeLoopOptions.lastMeeting`). */
+  lastMeeting?: WakeLoopOptions["lastMeeting"];
   log?: (scope: string, message: string) => void;
 }
 
@@ -283,8 +285,18 @@ export class CollectorService implements CollectorView {
       const viemChain = c.chain === "unichain-sepolia" ? unichainSepolia : hederaTestnet;
       this.#clients.set(c.chain, createPublicClient({ chain: plainChain(viemChain), transport: http(c.rpcUrl) }));
     }
-    wake = new WakeLoop({ chains: this.#watched, queue: this.#queue, log: (m) => this.#log("wake", m) });
+    wake = new WakeLoop({
+      chains: this.#watched,
+      queue: this.#queue,
+      log: (m) => this.#log("wake", m),
+      ...(options.lastMeeting ? { lastMeeting: options.lastMeeting } : {}),
+    });
     this.#wake = wake;
+  }
+
+  /** The owner's chat meeting for the vault starts now: the wake loop's meeting gap counts it. */
+  meetingStarted(chain: ChainKey, vault: Hex): void {
+    this.#wake.meetingStarted({ chain, vault });
   }
 
   start(): void {

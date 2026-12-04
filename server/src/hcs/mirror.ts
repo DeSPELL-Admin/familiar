@@ -7,8 +7,22 @@
  * one entry share the first transaction id; they are joined in number order once all of them have arrived. A chunk set
  * still missing a part stays pending (the rest may land on the next read) until the topic has moved
  * `PENDING_WINDOW` messages past its first chunk; then it is dropped as a write that will not finish.
+ *
+ * A joined entry is plain JSON, or a move's compressed record behind its header line (`codec.ts`); both read back as
+ * the same `HcsEntry`.
  */
-import { type ChainKey, type HcsEntry, parseEntry, type TierChange } from "@familiar/shared";
+import type {
+  ChainKey,
+  DecisionEntry,
+  HcsEntry,
+  HoldEntry,
+  TierChange,
+  TierChangeEntry,
+  WakeReason,
+} from "@familiar/shared";
+import { decodeFromTopic } from "./codec.ts";
+
+export type { DecisionEntry, HoldEntry, TierChangeEntry };
 
 /** One message as `GET /api/v1/topics/{id}/messages` returns it. */
 export interface MirrorTopicMessage {
@@ -40,17 +54,57 @@ export interface LoggedEntry<E extends HcsEntry = HcsEntry> {
   /** Consensus time of the last chunk: when the entry became complete. */
   consensusTimestamp: string;
   payer: string;
-  /** Bytes of the joined JSON. */
+  /** Bytes of the joined message as written (compressed for a move). */
   bytes: number;
 }
 
-export type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
-export type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
-
-/** What a vault's scorecard is built from: its decisions and tier changes on the topic, oldest first. */
+/**
+ * What a vault's scorecard is built from: its decisions and tier changes on the topic, oldest first. `holds` are the
+ * one-message summaries of meetings that kept the range (never scored).
+ */
 export interface VaultLog {
   decisions: LoggedEntry<DecisionEntry>[];
+  holds: LoggedEntry<HoldEntry>[];
   tierChanges: LoggedEntry<TierChangeEntry>[];
+}
+
+/**
+ * A decision as `GET /hcs/vault` serves it. `onTopic: "hold summary"` marks a hold: the topic has its one-message
+ * summary at this place, and `entry` is the full public copy the server that ran the meeting still keeps.
+ */
+export type ServedDecision = LoggedEntry<DecisionEntry> & { onTopic?: "hold summary" };
+
+export interface ServedVaultLog extends VaultLog {
+  decisions: ServedDecision[];
+}
+
+/**
+ * The vault's log for the screens: holds whose full record the server still keeps (it ran the meeting and has not
+ * restarted since) are served as decisions, so the meeting screen shows them in full; the rest stay summaries in
+ * `holds`, which the screens show as short rows. Decisions are in topic order.
+ */
+export function servedVaultLog(log: VaultLog, heldRecord: (meetingId: string) => DecisionEntry | null): ServedVaultLog {
+  const held: ServedDecision[] = [];
+  const summaries: LoggedEntry<HoldEntry>[] = [];
+  for (const h of log.holds) {
+    const full = heldRecord(h.entry.id);
+    if (full) held.push({ ...h, entry: full, onTopic: "hold summary" });
+    else summaries.push(h);
+  }
+  const first = (e: LoggedEntry) => Math.min(...e.sequenceNumbers);
+  return { ...log, decisions: [...log.decisions, ...held].sort((a, b) => first(a) - first(b)), holds: summaries };
+}
+
+/** The vault's newest meeting on the topic, a decision or a hold summary: when it started and what woke it. */
+export function lastMeetingOn(log: VaultLog): { at: number; wake: WakeReason } | null {
+  let last: { at: number; wake: WakeReason } | null = null;
+  const see = (startedAt: string, wake: WakeReason) => {
+    const at = Date.parse(startedAt);
+    if (!Number.isNaN(at) && (!last || at > last.at)) last = { at, wake };
+  };
+  for (const d of log.decisions) see(d.entry.record.startedAt, d.entry.record.wake);
+  for (const h of log.holds) see(h.entry.hold.startedAt, h.entry.hold.wake);
+  return last;
 }
 
 export interface TopicReaderOptions {
@@ -76,6 +130,8 @@ export interface TopicReaderStatus {
   pendingChunks: number;
   /** Messages or entries left out: another payer, not a Familiar entry, inconsistent chunks, or a repeated id. */
   skipped: { payer: number; unreadable: number; chunks: number; duplicate: number };
+  /** A read has reached the end of the topic. */
+  caughtUp: boolean;
 }
 
 type Chunk = MirrorTopicMessage & { bytes: Uint8Array };
@@ -102,11 +158,17 @@ export class MirrorTopicReader {
   readonly #entries: LoggedEntry[] = [];
   readonly #ids = new Set<string>();
   readonly #skipped = { payer: 0, unreadable: 0, chunks: 0, duplicate: 0 };
+  #caughtUp = false;
 
   constructor(options: TopicReaderOptions) {
     this.#o = options;
     this.topicId = options.topicId;
     this.#fetch = options.fetch ?? fetch;
+  }
+
+  /** True once a read has reached the end of the topic: what is on the topic so far is all in `entries()`. */
+  get caughtUp(): boolean {
+    return this.#caughtUp;
   }
 
   /**
@@ -132,6 +194,7 @@ export class MirrorTopicReader {
         }
         path = body.links?.next ?? null;
       }
+      if (path === null) this.#caughtUp = true;
     } catch (error) {
       throw new MirrorReadError(error instanceof Error ? error.message : String(error), done);
     } finally {
@@ -161,6 +224,7 @@ export class MirrorTopicReader {
     const mine = this.#entries.filter((e) => e.entry.chain === chain && e.entry.vault.toLowerCase() === address);
     return {
       decisions: mine.filter((e): e is LoggedEntry<DecisionEntry> => e.entry.kind === "decision"),
+      holds: mine.filter((e): e is LoggedEntry<HoldEntry> => e.entry.kind === "hold"),
       tierChanges: mine.filter((e): e is LoggedEntry<TierChangeEntry> => e.entry.kind === "tier-change"),
     };
   }
@@ -179,6 +243,7 @@ export class MirrorTopicReader {
       entries: this.#entries.length,
       pendingChunks,
       skipped: { ...this.#skipped },
+      caughtUp: this.#caughtUp,
     };
   }
 
@@ -221,7 +286,7 @@ export class MirrorTopicReader {
 
   #finish(chunks: Chunk[]): LoggedEntry | null {
     const joined = Buffer.concat(chunks.map((c) => c.bytes));
-    const entry = parseEntry(joined);
+    const entry = decodeFromTopic(joined);
     if (!entry) {
       this.#skipped.unreadable++;
       return null;

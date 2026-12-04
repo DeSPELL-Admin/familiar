@@ -84,6 +84,10 @@ export interface ReplayerSettings {
   unichainIntervalMs: number;
   hederaIntervalMs: number;
   unichainDeadband: number;
+  /**
+   * How far the Hedera pool may sit off the reference before the driver swaps it back. Default 2% (DES-828): small
+   * gaps cost a testnet swap each and wake nobody, so they are left alone.
+   */
   hederaDeadband: number;
 }
 
@@ -244,7 +248,7 @@ export function loadReplayerSettings(env: NodeJS.ProcessEnv = process.env, nowMs
     unichainIntervalMs: numberEnv(env, "UNICHAIN_REPLAY_INTERVAL_SECONDS", 2) * 1000,
     hederaIntervalMs: numberEnv(env, "HEDERA_REPLAY_INTERVAL_SECONDS", 60) * 1000,
     unichainDeadband: numberEnv(env, "UNICHAIN_REPLAY_DEADBAND", 0.0005),
-    hederaDeadband: numberEnv(env, "HEDERA_REPLAY_DEADBAND", 0.002),
+    hederaDeadband: numberEnv(env, "HEDERA_REPLAY_DEADBAND", 0.02),
     hederaFeed: env.HEDERA_CHAINLINK_FEED?.trim()
       ? address(env.HEDERA_CHAINLINK_FEED.trim(), "HEDERA_CHAINLINK_FEED")
       : CHAINLINK_HBAR_USD_HEDERA_TESTNET,

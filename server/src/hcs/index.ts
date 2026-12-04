@@ -6,13 +6,18 @@ import { HcsLog } from "./log.ts";
 import { type LoggedEntry, MirrorReadError, MirrorTopicReader } from "./mirror.ts";
 import { SdkTopicSubmitter, testnetClient } from "./sdk.ts";
 
+export { COMPRESSED, decodeFromTopic, encodeForTopic } from "./codec.ts";
 export { HcsLog, type Submitted, type TopicSubmitter } from "./log.ts";
 export { MemoryTopic } from "./memory.ts";
 export {
   type LoggedEntry,
+  lastMeetingOn,
   MirrorReadError,
   MirrorTopicReader,
   PENDING_WINDOW,
+  type ServedDecision,
+  type ServedVaultLog,
+  servedVaultLog,
   type TopicReaderStatus,
   type VaultLog,
 } from "./mirror.ts";

@@ -90,6 +90,8 @@ export interface ChatTurnsOptions {
   watches(chain: ChainKey, vault: Hex): boolean;
   /** The pool's latest snapshot (the collector's). */
   snapshot(chain: ChainKey, poolId: Hex): PoolSnapshot | null;
+  /** Told as the owner's meeting starts, in the vault's turn, so the wake check's meeting gap counts it. */
+  meetingStarted?(chain: ChainKey, vault: Hex): void;
   /** How long `send` waits for the turn before answering it still running. Default 20 s. */
   waitMs?: number;
   /** Turns running at once over every vault. Default 4. */
@@ -236,6 +238,7 @@ export class ChatTurns {
         preset: isTier(view.tierCeiling) ? view.tierCeiling : 0,
         widthTicks: view.tickUpper - view.tickLower,
       };
+      this.#o.meetingStarted?.(chain, vault);
       this.#take(turn, await this.#o.chat({ chain, vault, text, context }));
     });
   }

@@ -80,7 +80,7 @@ function Ledger({ vref }: { vref: VaultRef }) {
           <div className="tiles">
             <div className="card tile">
               <div className="l">Council decisions</div>
-              <div className="n num">{decisions.length}</div>
+              <div className="n num">{decisions.length + (log?.holds.length ?? 0)}</div>
             </div>
             <div className="card tile">
               <div className="l">Alone · via signature</div>

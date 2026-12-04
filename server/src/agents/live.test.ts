@@ -182,7 +182,7 @@ const job = (poolId: Hex): MeetingJob => ({
   chain: CHAIN,
   vault: VAULT,
   poolId,
-  reasons: ["out-of-range", "routine"],
+  reasons: ["out-of-range", "market-shift"],
   enqueuedAt: 0,
 });
 
@@ -386,7 +386,7 @@ test("a woken vault's meeting reads the pool's snapshot when its turn comes, not
     met.push(snapshot?.hash);
     return null;
   });
-  const job: MeetingJob = { chain: CHAIN, vault: VAULT, poolId: POOL_ID, reasons: ["routine"], enqueuedAt: 0 };
+  const job: MeetingJob = { chain: CHAIN, vault: VAULT, poolId: POOL_ID, reasons: ["near-edge"], enqueuedAt: 0 };
   const woken = run(job, latest);
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(reads, 0, "nothing read while the chat's meeting runs");

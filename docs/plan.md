@@ -96,7 +96,7 @@ sets those numbers at once. The price range is chosen separately in the next cha
 only sets the ceiling the record can reach automatically. The user can still set the tier directly; the promotion and
 demotion rules, the immediate drop on a >1% loss, and the hook's checks are the same for every preset.
 
-| Preset | For whom | Max tier | Wake distance to range edge | Routine check |
+| Preset | For whom | Max tier | Wake distance to range edge | Rule-hold note (no meeting) |
 |---|---|---|---|---|
 | Watch | Wants to see what the AI does first | 0 — sign everything | 2% | 60 min |
 | Careful | Delegates a little, decides big moves | 1 — 10% alone | 1.5% | 60 min |
@@ -191,7 +191,7 @@ instead of borrowing others', and prices move by replaying mainnet history.
 
 - Collector: one log subscription per chain, only for pools that have vaults.
 - Pool snapshot: per pool, same shape on every chain, with a hash.
-- Wake check: numeric comparison every minute — near edge, out of range, sudden change, routine.
+- Wake check: numeric comparison every minute — near edge, out of range, sudden change. No timer meetings.
 - Queue: out-of-range first; one meeting per vault at a time.
 - Decision meeting (only when woken): analysis once per pool (shared by vaults on the same pool); risk and decision per
   vault.
@@ -236,15 +236,26 @@ recent chat afresh. The wake reason is also recorded on HCS.
 | Price near the range edge | Within 1% of the edge | All three |
 | Price out of range | Zero fees begin | All three |
 | Sudden market change | 1h volume or volatility at 2× normal | All three |
-| Routine check | Every 30 minutes even if nothing happened | All three |
 | User message | "Why not move?" / "Move now" | Questions: decision agent only. Action requests: all three |
 | Signature result | Signed / rejected / expired | Decision agent only (notify and execute) |
 
 - **No wake during cooldown:** after an execution (30 / 15 / 5 minutes by tier) market signals are ignored. User
   messages are still answered.
 - **One at a time:** one meeting per vault. Signals during a meeting are batched into the next.
-- **Holding is recorded too:** a meeting that ends in "no move" still goes to HCS. Nothing to compare, so no score.
-- **Cost:** calling the LLM every minute is over 4,000 calls per vault per day. Wake conditions bring it to dozens.
+- **No timer meetings:** a vault in range with no signal holds by rule: no LLM, nothing on HCS. The wake log notes it
+  once per preset interval (the table above).
+- **30 minutes between automatic meetings** per vault, counted from the last meeting of any kind (the owner's chat
+  included). A signal inside the gap is logged once and meets when the gap ends if it is still on. The owner's message
+  always meets at once. A restart keeps the gap: the server reads each vault's last meeting back from HCS first.
+- **A signal wakes once:** a signal still on after the meeting that handled it does not call another until it clears
+  and comes back, the market shifts, or the owner asks.
+- **The reference price is not a wake signal:** Nyx checks pool against reference inside every meeting; on Hedera the
+  replayer puts the pool back on the reference only when it is more than 2% off.
+- **Holding is recorded too:** a meeting that ends in "no move" goes to HCS as a one-message summary (input hash,
+  wake, tier, range, Nyx's verdict, blocking checks, the decision agent's reason). A move goes in full, compressed
+  behind a readable header line (5–7 messages instead of about 32). Holds are not scored.
+- **Cost:** calling the LLM every minute is over 4,000 calls per vault per day. Wake conditions bring it to dozens; the
+  rules above bring a quiet vault to none.
 - **Where it runs:** a one-minute loop does not fit request-based hosting, so one small always-on server runs one Node
   program.
 
@@ -283,10 +294,10 @@ there.
 | Decision meeting (LLM) | Vaults woken | Analysis runs once per pool and snapshot and is shared. Risk and decision run per vault, since range, preset and tier differ |
 | Execution | Vaults executing | Agent wallets are per user, so nonces do not collide |
 
-- **Cheap routine checks:** a 30-minute check on 1,000 vaults is 48,000 per day. If nothing changed since the last
-  meeting, skip the LLM and record "hold" deterministically.
+- **No routine meetings:** a 30-minute meeting on 1,000 vaults would be 48,000 LLM meetings per day. A vault with no
+  signal holds by rule instead, and automatic meetings are at least 30 minutes apart per vault.
 - **Burst control:** when one price move wakes many vaults, queue them and cap concurrency. Order: out of range → near
-  edge → sudden change → routine.
+  edge → sudden change.
 - **Model split:** small model for analysis, large model only for the decision.
 - **Pool count is capped:** on-chain limits need FamiliarHook on the pool, and hooks are fixed at pool creation, so only
   our hook pools can be registered. The hackathon uses an allow-list (our two pools).

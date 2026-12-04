@@ -50,7 +50,10 @@ export const TOOL_KINDS: Record<ToolName, ToolKind> = {
   reply: "act",
 };
 
-/** Why the agents were woken (T6 wake check, or the chat). */
+/**
+ * Why the agents were woken (T6 wake check, or the chat). `routine` (a timed check) no longer wakes them (DES-828);
+ * it stays for meetings recorded before.
+ */
 export type WakeReason =
   | "near-edge"
   | "out-of-range"

@@ -5,23 +5,41 @@
  *   out-of-range   the pool tick left the vault's range (zero fees from now)
  *   near-edge      the price is within the preset's wake distance of a range edge
  *   market-shift   last-hour volume or volatility at 2x its usual hourly level
- *   routine        the preset's routine interval passed since the last meeting
+ *
+ * Nothing else wakes the agents on its own (DES-828, to keep the model and the HCS topic's cost down): with the price
+ * in range and no signal, the vault holds by these rules alone, with no meeting, no model and nothing on HCS. The
+ * wake log notes that hold once per preset interval (`ruleCheckMin`). A gap from the reference price is not a signal
+ * either: past 2% Nyx's reference gate holds anyway, so a meeting would only cost. The owner's chat meets outside this
+ * check (`ChatTurns`) and tells the loop when its meeting starts (`WakeLoop.meetingStarted`).
  *
  * A market signal wakes once when it starts; it wakes again only after it clears and comes back, so a price parked near
- * an edge does not call a meeting every minute (the routine check still looks at it). Signals that start during a
- * meeting have a later start than the meeting and wake the next one.
+ * an edge does not call a meeting every minute. Signals that start during a meeting have a later start than the
+ * meeting and wake the next one.
+ *
+ * Meeting gap: an automatic wake comes at least `MEETING_GAP_MS` (30 minutes) after the vault's last meeting, the
+ * owner's included. A signal that starts sooner waits, is logged once, and wakes when the gap ends if it is still on.
+ * The owner's chat is never held back by it.
+ *
+ * Restart: the memory lives in the process. A restarted server starts a vault's memory from its last meeting on the
+ * HCS topic (`restoredMemory`), so the gap still counts from it. A signal already on at the first check counts as
+ * handled when that meeting woke for it (and, for a range signal, the range has not moved since); any other signal
+ * is new and waits for the gap like one that starts then. So a vault parked out of range does not meet again on every
+ * deploy, and one whose signal was waiting for the gap still meets when it ends.
  *
  * Cooldown: after any range move the vault's tier cooldown (read from the contract, never kept here) runs; market
- * signals and routine checks are ignored until it ends, and each ignored signal is logged once. A signal still on when
- * the cooldown ends wakes then. A range move restarts the range signals (out-of-range, near-edge), so the new range
- * leaving the price behind is a new signal.
+ * signals are ignored until it ends, and each ignored signal is logged once. A signal still on when the cooldown ends
+ * wakes then. A range move restarts the range signals (out-of-range, near-edge), so the new range leaving the price
+ * behind is a new signal.
  */
 import type { PoolSnapshot, Preset, WakeReason } from "@familiar/shared";
 import type { VaultView } from "./chain.ts";
 
 export type MarketSignal = "out-of-range" | "near-edge" | "market-shift";
 
-/** Queue order (docs/plan.md "Burst control"): out of range, then near edge, sudden change, routine. */
+/**
+ * Queue order (docs/plan.md "Burst control"): out of range, then near edge, sudden change. `routine` no longer wakes
+ * anything; it stays last for records and jobs from before.
+ */
 export const WAKE_PRIORITY: readonly WakeReason[] = [
   "out-of-range",
   "user-request",
@@ -37,29 +55,46 @@ export function wakeRank(reason: WakeReason): number {
 
 export const MARKET_SHIFT_RATIO = 2;
 
-/** What the wake check remembers per vault between ticks. In memory: a restart starts every signal fresh. */
+/** Least time between a vault's last meeting and an automatic wake. */
+export const MEETING_GAP_MS = 30 * 60_000;
+
+/** What the wake check remembers per vault between ticks. In memory; a restart rebuilds it with `restoredMemory`. */
 export interface VaultMemory {
   /** When each market signal started being continuously on, wall ms. */
   signalSince: Partial<Record<MarketSignal, number>>;
-  lastMeeting: {
-    /** Wall ms the meeting started. */
-    at: number;
-    /** Last pool swap block the meeting's snapshot had seen. */
-    swapBlock: number;
-    tickLower: number;
-    tickUpper: number;
-    tier: number;
-  } | null;
-  /** Routine interval counts from here: the last meeting, the last deterministic hold, or when watching began. */
-  routineFrom: number;
+  /** Wall ms the vault's last meeting started (any kind), or null. */
+  lastMeeting: { at: number } | null;
+  /** The rule-only hold is next noted `ruleCheckMin` after this: the last meeting, the last note, or when watching began. */
+  quietFrom: number;
   /** `${signal}@${since}` already logged as ignored during a cooldown. */
   ignoredLogged: Set<string>;
+  /** `${signal}@${since}` already logged as waiting for the meeting gap. */
+  deferredLogged: Set<string>;
   /** The range (and its last move) the signals were last checked against: `${tickLower}:${tickUpper}:${lastMoveAt}`. */
   range?: string;
+  /**
+   * Until the vault's first check: the signals on at that check that count as handled by `lastMeeting`, all of them
+   * (a meeting this process saw start) or the one it woke for (read back from the topic after a restart).
+   */
+  handledAtFirstCheck?: readonly MarketSignal[] | "all";
 }
 
 export function newVaultMemory(now: number): VaultMemory {
-  return { signalSince: {}, lastMeeting: null, routineFrom: now, ignoredLogged: new Set() };
+  return { signalSince: {}, lastMeeting: null, quietFrom: now, ignoredLogged: new Set(), deferredLogged: new Set() };
+}
+
+const MARKET_SIGNALS: readonly MarketSignal[] = ["out-of-range", "near-edge", "market-shift"];
+
+/** A vault's last meeting as the decision log has it: when it started (wall ms) and what woke it. */
+export interface LastMeeting {
+  at: number;
+  wake: WakeReason;
+}
+
+/** The memory of a vault first seen after a restart, starting from its last meeting on the topic. */
+export function restoredMemory(now: number, last: LastMeeting): VaultMemory {
+  const woke = (MARKET_SIGNALS as readonly WakeReason[]).includes(last.wake) ? [last.wake as MarketSignal] : [];
+  return { ...newVaultMemory(now), lastMeeting: { at: last.at }, handledAtFirstCheck: woke };
 }
 
 /** Signals measured against the vault's range: a new range starts them fresh. */
@@ -69,13 +104,14 @@ export type WakeLogEntry =
   | { kind: "wake"; reasons: WakeReason[]; detail: string }
   | {
       kind: "ignored";
-      signal: MarketSignal | "routine";
+      signal: MarketSignal;
       readyAt: string;
       cooldownSec: number;
       tier: number;
       detail: string;
     }
-  | { kind: "routine-hold"; detail: string };
+  | { kind: "deferred"; signal: MarketSignal; readyAt: string; gapMin: number; detail: string }
+  | { kind: "rule-hold"; detail: string };
 
 export interface WakeInput {
   /** Wall ms. */
@@ -83,9 +119,9 @@ export interface WakeInput {
   vault: VaultView;
   snapshot: PoolSnapshot;
   preset: Preset;
-  /** Block of the pool's last swap the collector has seen. */
-  lastSwapBlock: number;
   memory: VaultMemory;
+  /** Least ms from the last meeting to an automatic wake. Default `MEETING_GAP_MS`. */
+  gapMs?: number;
 }
 
 export interface WakeResult {
@@ -113,6 +149,7 @@ const pct = (x: number) => `${(x * 100).toFixed(2)}%`;
 
 export function checkWake(input: WakeInput): WakeResult {
   const { now, vault, snapshot, preset, memory } = input;
+  const gapMs = input.gapMs ?? MEETING_GAP_MS;
   const entries: WakeLogEntry[] = [];
   if (!vault.hasRange) return { reasons: [], entries };
 
@@ -137,23 +174,27 @@ export function checkWake(input: WakeInput): WakeResult {
     for (const signal of RANGE_SIGNALS) delete memory.signalSince[signal];
   }
   memory.range = range;
-  for (const signal of Object.keys(active) as MarketSignal[]) {
-    if (active[signal]) memory.signalSince[signal] ??= now;
+  const lastAt = memory.lastMeeting?.at ?? -Infinity;
+  // The vault's first check: a signal the last meeting handled dates from that meeting, unless it is a range signal and
+  // the range has moved since. Anything else on now dates from now.
+  const handledFirst = memory.handledAtFirstCheck;
+  delete memory.handledAtFirstCheck;
+  const handled = (signal: MarketSignal) =>
+    (handledFirst === "all" || (handledFirst?.includes(signal) ?? false)) &&
+    !(RANGE_SIGNALS.includes(signal) && vault.lastMoveAt * 1000 > lastAt);
+  const signals = Object.keys(active) as MarketSignal[];
+  for (const signal of signals) {
+    if (active[signal]) memory.signalSince[signal] ??= handled(signal) ? lastAt : now;
     else delete memory.signalSince[signal];
   }
-  const lastAt = memory.lastMeeting?.at ?? -Infinity;
-  const fresh = (Object.keys(active) as MarketSignal[]).filter(
-    (s) => active[s] && (memory.signalSince[s] ?? 0) > lastAt,
-  );
-  const routineDue = now - memory.routineFrom >= preset.routineMin * 60_000;
+  const fresh = signals.filter((s) => active[s] && (memory.signalSince[s] ?? 0) > lastAt);
 
   // Cooldown from the contract: lastMoveAt + the current tier's cooldown.
   const readyAtMs = (vault.lastMoveAt + vault.cooldownSec) * 1000;
   if (vault.lastMoveAt > 0 && vault.cooldownSec > 0 && now < readyAtMs) {
     const readyAt = new Date(readyAtMs).toISOString();
-    const ignored: (MarketSignal | "routine")[] = [...fresh, ...(routineDue ? ["routine" as const] : [])];
-    for (const signal of ignored) {
-      const key = `${signal}@${signal === "routine" ? memory.routineFrom : memory.signalSince[signal]}`;
+    for (const signal of fresh) {
+      const key = `${signal}@${memory.signalSince[signal]}`;
       if (memory.ignoredLogged.has(key)) continue;
       memory.ignoredLogged.add(key);
       entries.push({
@@ -162,7 +203,7 @@ export function checkWake(input: WakeInput): WakeResult {
         readyAt,
         cooldownSec: vault.cooldownSec,
         tier: vault.tier,
-        detail: `${signal === "routine" ? "routine check due" : why[signal]}; cooling down until ${readyAt} (tier ${vault.tier}, ${vault.cooldownSec} s from the vault)`,
+        detail: `${why[signal]}; cooling down until ${readyAt} (tier ${vault.tier}, ${vault.cooldownSec} s from the vault)`,
       });
     }
     return { reasons: [], entries };
@@ -170,31 +211,41 @@ export function checkWake(input: WakeInput): WakeResult {
   memory.ignoredLogged.clear();
 
   if (fresh.length > 0) {
-    const reasons = sortReasons([...fresh, ...(routineDue ? ["routine" as const] : [])]);
+    const gapEndsMs = lastAt + gapMs;
+    if (now < gapEndsMs) {
+      const readyAt = new Date(gapEndsMs).toISOString();
+      const gapMin = gapMs / 60_000;
+      for (const signal of fresh) {
+        const key = `${signal}@${memory.signalSince[signal]}`;
+        if (memory.deferredLogged.has(key)) continue;
+        memory.deferredLogged.add(key);
+        entries.push({
+          kind: "deferred",
+          signal,
+          readyAt,
+          gapMin,
+          detail: `${why[signal]}; the last meeting started at ${new Date(lastAt).toISOString()}, so the agents meet from ${readyAt} if it is still on (${gapMin} min between meetings)`,
+        });
+      }
+      return { reasons: [], entries };
+    }
+    memory.deferredLogged.clear();
+    const reasons = sortReasons(fresh);
     entries.push({ kind: "wake", reasons, detail: fresh.map((s) => why[s]).join("; ") });
     return { reasons, entries };
   }
-  if (!routineDue) return { reasons: [], entries };
+  memory.deferredLogged.clear();
 
-  const last = memory.lastMeeting;
-  const unchanged =
-    last !== null &&
-    input.lastSwapBlock <= last.swapBlock &&
-    last.tickLower === vault.tickLower &&
-    last.tickUpper === vault.tickUpper &&
-    last.tier === vault.tier;
-  if (unchanged) {
-    // Nothing moved since the last meeting: record "hold" without calling the LLM.
-    memory.routineFrom = now;
-    entries.push({
-      kind: "routine-hold",
-      detail: `no swaps since block ${last.swapBlock} and the same range and tier: hold, no meeting`,
-    });
-    return { reasons: [], entries };
-  }
-  const reasons: WakeReason[] = ["routine"];
-  entries.push({ kind: "wake", reasons, detail: `${preset.routineMin} min routine check (${preset.name})` });
-  return { reasons, entries };
+  if (now - memory.quietFrom < preset.ruleCheckMin * 60_000) return { reasons: [], entries };
+  memory.quietFrom = now;
+  const met = signals.filter((s) => active[s]);
+  entries.push({
+    kind: "rule-hold",
+    detail: met.length
+      ? `${met.map((s) => why[s]).join("; ")}, already met on: hold by rule, no meeting`
+      : `in range, no signal: hold by rule, no meeting`,
+  });
+  return { reasons: [], entries };
 }
 
 export function sortReasons(reasons: readonly WakeReason[]): WakeReason[] {

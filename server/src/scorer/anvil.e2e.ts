@@ -975,12 +975,13 @@ test("a woken vault meets on the live council: Kit moves through the executor, l
     assert.equal(opened.wake, "user-request");
     assert.equal(recordOf(opened.id).hcsRef, met.meeting.hcsRef, "the scorer holds it with Kit's HCS ref");
     await reader.poll();
-    const decisions = reader.vault(CHAIN, vault).decisions;
+    // A move goes to the topic in full, a hold as its one-message summary.
+    const onTopic = reader.vault(CHAIN, vault);
     assert.ok(
-      decisions.some((e) => e.entry.id === opened.id),
+      [...onTopic.decisions, ...onTopic.holds].some((e) => e.entry.id === opened.id),
       "the chat's meeting is on the topic",
     );
-    assert.ok(!JSON.stringify(decisions).includes("Move now"), "the owner's words never reach the log");
+    assert.ok(!JSON.stringify(onTopic).includes("Move now"), "the owner's words never reach the log");
     say(
       `POST /chat "Move now." -> 202 ${met.id}; GET /chat/:id -> ${met.meeting.action} ${met.meeting.candidate}, ` +
         `${met.meeting.outcome}, HCS ${met.meeting.hcsRef}: ${met.reply?.text}`,

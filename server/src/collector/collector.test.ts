@@ -23,7 +23,7 @@ import {
 } from "./logs.ts";
 import { type MeetingJob, MeetingQueue } from "./queue.ts";
 import { buildSnapshot, canonicalJson, snapshotHash } from "./snapshot.ts";
-import { checkWake, newVaultMemory, toEdge } from "./wake.ts";
+import { checkWake, type LastMeeting, newVaultMemory, restoredMemory, toEdge, type VaultMemory } from "./wake.ts";
 import { WakeLoop } from "./watcher.ts";
 
 const PM: Address = "0x00000000000000000000000000000000000000aa";
@@ -811,7 +811,6 @@ test("wake: out of range, near the edge per preset, market shift, and quiet", ()
       vault: vaultView(),
       snapshot: snapshotAt(price, extra),
       preset,
-      lastSwapBlock: 1,
       memory: newVaultMemory(T0),
     }).reasons;
   assert.deepEqual(check(2150), ["out-of-range"]);
@@ -829,7 +828,6 @@ test("wake: out of range, near the edge per preset, market shift, and quiet", ()
       vault: vaultView({ hasRange: false }),
       snapshot: snapshotAt(2150),
       preset: NORMAL,
-      lastSwapBlock: 1,
       memory: newVaultMemory(T0),
     }).reasons,
     [],
@@ -844,11 +842,11 @@ test("wake: a signal wakes once; it wakes again only after clearing and coming b
       vault: vaultView(),
       snapshot: snapshotAt(price),
       preset: NORMAL,
-      lastSwapBlock: 1,
       memory,
+      gapMs: 0, // the meeting gap has its own test
     }).reasons;
   assert.deepEqual(at(1, 2085), ["near-edge"]);
-  memory.lastMeeting = { at: T0 + 1.5 * MINUTE_MS, swapBlock: 1, tickLower: 0, tickUpper: 0, tier: 2 };
+  memory.lastMeeting = { at: T0 + 1.5 * MINUTE_MS };
   assert.deepEqual(at(2, 2085), [], "the meeting handled it");
   assert.deepEqual(at(3, 2000), []);
   assert.deepEqual(at(4, 2085), ["near-edge"], "came back");
@@ -864,7 +862,6 @@ test("wake: during the contract cooldown signals are ignored and logged once, th
       vault,
       snapshot: snapshotAt(price),
       preset: NORMAL,
-      lastSwapBlock: 1,
       memory,
     });
   const first = at(0, 2150);
@@ -886,7 +883,6 @@ test("wake: during the contract cooldown signals are ignored and logged once, th
     vault: vaultView({ tier: 0, cooldownSec: 0, lastMoveAt: T0 / 1000 - 60 }),
     snapshot: snapshotAt(2150),
     preset: NORMAL,
-    lastSwapBlock: 1,
     memory: newVaultMemory(T0),
   });
   assert.deepEqual(tier0.reasons, ["out-of-range"]);
@@ -900,12 +896,12 @@ test("wake: after a range move, leaving the new range is a new signal: ignored d
       vault,
       snapshot: snapshotAt(price),
       preset: NORMAL,
-      lastSwapBlock: 1,
       memory,
+      gapMs: 0, // the meeting gap has its own test
     });
   const old = vaultView();
   assert.deepEqual(check(0, old, 2150).reasons, ["out-of-range"]);
-  memory.lastMeeting = { at: T0 + 1000, swapBlock: 1, ...old };
+  memory.lastMeeting = { at: T0 + 1000 };
   // The meeting moved the range to 2050..2250; by the next check the price already left it.
   const moved = vaultView({
     tickLower: priceToTick(2050, 18, 6),
@@ -919,27 +915,165 @@ test("wake: after a range move, leaving the new range is a new signal: ignored d
   assert.deepEqual(check(16, moved, 2260).reasons, ["out-of-range"], "wakes when the cooldown ends");
 });
 
-test("wake: routine after the preset interval; unchanged since the last meeting holds without a meeting", () => {
+test("wake: nothing wakes on a timer; a quiet vault holds by rule, noted once per preset interval", () => {
   const memory = newVaultMemory(T0);
-  const vault = vaultView();
-  const run = (minutes: number, lastSwapBlock: number) =>
+  const run = (minutes: number, price = 2000) =>
     checkWake({
       now: T0 + minutes * MINUTE_MS,
-      vault,
-      snapshot: snapshotAt(2000),
+      vault: vaultView(),
+      snapshot: snapshotAt(price),
       preset: NORMAL,
-      lastSwapBlock,
       memory,
     });
-  assert.deepEqual(run(29, 5).reasons, []);
-  assert.deepEqual(run(30, 5).reasons, ["routine"], "no meeting yet: the first routine meets");
-  memory.lastMeeting = { at: T0 + 30 * MINUTE_MS, swapBlock: 5, ...vault };
-  memory.routineFrom = T0 + 30 * MINUTE_MS;
-  const hold = run(60, 5);
-  assert.deepEqual(hold.reasons, []);
-  assert.equal(hold.entries[0]?.kind, "routine-hold");
-  assert.deepEqual(run(90, 6).reasons, ["routine"], "a swap since: meet");
-  for (const preset of PRESETS) assert.ok(preset.routineMin >= 15);
+  // In range, no signal, no meeting yet: no meeting at any time, a rule hold in the log every 30 minutes (Normal).
+  assert.deepEqual(run(29), { reasons: [], entries: [] });
+  const note = run(30);
+  assert.deepEqual(note.reasons, []);
+  assert.deepEqual(note.entries, [{ kind: "rule-hold", detail: "in range, no signal: hold by rule, no meeting" }]);
+  assert.deepEqual(run(31), { reasons: [], entries: [] });
+  for (let minutes = 32; minutes <= 24 * 60; minutes++) assert.deepEqual(run(minutes).reasons, [], `minute ${minutes}`);
+  // A signal the last meeting already handled stays handled: the note says so, and still no meeting.
+  const parked = newVaultMemory(T0);
+  const at = (minutes: number) =>
+    checkWake({
+      now: T0 + minutes * MINUTE_MS,
+      vault: vaultView(),
+      snapshot: snapshotAt(2150),
+      preset: NORMAL,
+      memory: parked,
+    });
+  assert.deepEqual(at(0).reasons, ["out-of-range"]);
+  parked.lastMeeting = { at: T0 + MINUTE_MS };
+  parked.quietFrom = T0 + MINUTE_MS;
+  for (let minutes = 2; minutes < 31; minutes++) assert.deepEqual(at(minutes), { reasons: [], entries: [] });
+  const held = at(31);
+  assert.deepEqual(held.reasons, []);
+  assert.equal(held.entries[0]?.kind, "rule-hold");
+  assert.match(held.entries[0]?.detail ?? "", /^tick -?\d+ outside .*, already met on: hold by rule, no meeting$/);
+  for (const preset of PRESETS) assert.ok(preset.ruleCheckMin >= 15);
+});
+
+test("wake: an automatic wake waits 30 minutes from the last meeting (the owner's included), logged once", () => {
+  const memory = newVaultMemory(T0);
+  const at = (minutes: number, price: number, extra: Partial<PoolSnapshot> = {}) =>
+    checkWake({
+      now: T0 + minutes * MINUTE_MS,
+      vault: vaultView(),
+      snapshot: snapshotAt(price, extra),
+      preset: NORMAL,
+      memory,
+    });
+  // The owner's chat opened a meeting at minute 0 (WakeLoop.meetingStarted).
+  memory.lastMeeting = { at: T0 };
+  const early = at(5, 2085);
+  assert.deepEqual(early.reasons, []);
+  assert.equal(early.entries.length, 1);
+  const entry = early.entries[0];
+  assert.equal(entry?.kind, "deferred");
+  if (entry?.kind === "deferred") {
+    assert.equal(entry.signal, "near-edge");
+    assert.equal(entry.gapMin, 30);
+    assert.equal(entry.readyAt, new Date(T0 + 30 * MINUTE_MS).toISOString());
+    assert.match(entry.detail, /meet from .* if it is still on \(30 min between meetings\)$/);
+  }
+  assert.deepEqual(at(6, 2085), { reasons: [], entries: [] }, "logged once");
+  // A second signal during the gap is logged once too.
+  const shift = at(7, 2085, { volume1hRatio: 3 });
+  assert.deepEqual(
+    shift.entries.map((e) => e.kind === "deferred" && e.signal),
+    ["market-shift"],
+  );
+  assert.deepEqual(at(29, 2085, { volume1hRatio: 3 }).reasons, []);
+  assert.deepEqual(at(30, 2085, { volume1hRatio: 3 }).reasons, ["near-edge", "market-shift"], "still on: wakes");
+  // A signal that cleared during the gap does not wake when it ends.
+  const cleared = newVaultMemory(T0);
+  cleared.lastMeeting = { at: T0 };
+  const run = (minutes: number, price: number) =>
+    checkWake({
+      now: T0 + minutes * MINUTE_MS,
+      vault: vaultView(),
+      snapshot: snapshotAt(price),
+      preset: NORMAL,
+      memory: cleared,
+    }).reasons;
+  assert.deepEqual(run(5, 2150), []);
+  assert.deepEqual(run(10, 2000), []);
+  assert.deepEqual(run(30, 2000), []);
+  // No meeting yet: nothing to wait for.
+  assert.deepEqual(
+    checkWake({
+      now: T0,
+      vault: vaultView(),
+      snapshot: snapshotAt(2150),
+      preset: NORMAL,
+      memory: newVaultMemory(T0),
+    }).reasons,
+    ["out-of-range"],
+  );
+});
+
+test("wake: a cooldown that ends inside the meeting gap hands the signal on to the gap, logged once each", () => {
+  const memory = newVaultMemory(T0);
+  // A meeting at minute 0 moved the range half a minute later; tier 2 cools down for 15 minutes.
+  memory.lastMeeting = { at: T0 };
+  const moved = vaultView({ lastMoveAt: (T0 + 30_000) / 1000, cooldownSec: 900 });
+  const at = (minutes: number) =>
+    checkWake({ now: T0 + minutes * MINUTE_MS, vault: moved, snapshot: snapshotAt(2150), preset: NORMAL, memory });
+  const cooling = at(1);
+  assert.deepEqual(
+    cooling.entries.map((e) => e.kind),
+    ["ignored"],
+  );
+  assert.deepEqual(at(10).entries, [], "logged once");
+  // The cooldown is over at 15.5 minutes; the gap from the meeting runs to 30.
+  const waiting = at(16);
+  assert.deepEqual(waiting.reasons, []);
+  assert.equal(waiting.entries.length, 1);
+  const entry = waiting.entries[0];
+  assert.ok(entry?.kind === "deferred" && entry.signal === "out-of-range");
+  assert.equal(entry.readyAt, new Date(T0 + 30 * MINUTE_MS).toISOString());
+  assert.deepEqual(at(20).entries, [], "logged once");
+  assert.deepEqual(at(30).reasons, ["out-of-range"], "still out when the gap ends: wakes");
+});
+
+test("wake: after a restart the memory starts from the last meeting on the topic: what it woke for stays handled", () => {
+  const check = (memory: VaultMemory, minutes: number, view = vaultView(), extra: Partial<PoolSnapshot> = {}) =>
+    checkWake({
+      now: T0 + minutes * MINUTE_MS,
+      vault: view,
+      snapshot: snapshotAt(2150, extra),
+      preset: NORMAL,
+      memory,
+    });
+  const last: LastMeeting = { at: T0 - 10 * MINUTE_MS, wake: "out-of-range" };
+  // The restart came 10 minutes after a meeting woken by out-of-range that held; the price is still out.
+  const parked = restoredMemory(T0, last);
+  assert.deepEqual(check(parked, 0), { reasons: [], entries: [] }, "handled: no meeting, nothing deferred");
+  assert.deepEqual(check(parked, 5).reasons, []);
+  assert.equal(check(parked, 30).entries[0]?.kind, "rule-hold", "only the rule-hold note, as before the restart");
+  // A signal that meeting did not wake for is new, and the gap still counts from the meeting on the topic.
+  const shift = restoredMemory(T0, last);
+  const deferred = check(shift, 0, vaultView(), { volume1hRatio: 3 });
+  assert.deepEqual(deferred.reasons, []);
+  assert.deepEqual(
+    deferred.entries.map((e) => e.kind === "deferred" && [e.signal, e.readyAt]),
+    [["market-shift", new Date(T0 + 20 * MINUTE_MS).toISOString()]],
+  );
+  assert.deepEqual(check(shift, 20, vaultView(), { volume1hRatio: 3 }).reasons, ["market-shift"]);
+  // The range moved after that meeting: out of the new range is new, and waits for the gap.
+  const afterMove = restoredMemory(T0, last);
+  const newRange = vaultView({ lastMoveAt: (T0 - 9 * MINUTE_MS) / 1000, cooldownSec: 0 });
+  assert.equal(check(afterMove, 0, newRange).entries[0]?.kind, "deferred");
+  assert.deepEqual(check(afterMove, 20, newRange).reasons, ["out-of-range"]);
+  // A market shift the meeting woke for stays handled too.
+  const shifted = restoredMemory(T0, { at: T0 - 10 * MINUTE_MS, wake: "market-shift" });
+  assert.deepEqual(check(shifted, 0, vaultView({ tickUpper: priceToTick(2300, 18, 6) }), { volume1hRatio: 3 }), {
+    reasons: [],
+    entries: [],
+  });
+  // The owner's meeting long ago: the signal on now is new and, past the gap, wakes at once.
+  const asked = restoredMemory(T0, { at: T0 - 40 * MINUTE_MS, wake: "user-request" });
+  assert.deepEqual(check(asked, 0).reasons, ["out-of-range"]);
 });
 
 // --- queue -------------------------------------------------------------------------------------------------------
@@ -1096,42 +1230,143 @@ test("wake loop: reads vaults, logs wakes and ignored signals, queues out-of-ran
   assert.deepEqual(started, [VAULT_A, VAULT_C]);
 });
 
-test("wake loop: a meeting the check did not call does not reuse the range of an earlier check's wake", async () => {
+test("wake loop: the owner's chat meeting (outside the queue) starts the 30-minute gap for automatic wakes", async () => {
   const source = new FakeSource();
   const now = { t: T0 };
-  const { collector, client } = makeCollector(source, now, { price: 2150, block: 100 });
+  // In range (1900..2100) at 2000: nothing to wake for.
+  const { collector, client, state } = makeCollector(source, now, { price: 2000, block: 100 });
   source.queue.push([]);
   await collector.start([WATCH]);
   const jobs: MeetingJob[] = [];
+  let loop: WakeLoop | null = null;
   const queue = new MeetingQueue({
     concurrency: 1,
     log: () => {},
     now: () => now.t,
     run: async (job) => {
+      loop?.meetingStarted(job);
       jobs.push(job);
     },
   });
-  const loop = new WakeLoop({
+  loop = new WakeLoop({
     chains: [{ collector, client }],
     queue,
     now: () => now.t,
     log: () => {},
     readVault: async () => vaultView(),
   });
+  const settle = () => new Promise((r) => setImmediate(r));
   await loop.tick();
-  await new Promise((r) => setImmediate(r));
-  const woken = jobs[0];
-  assert.ok(woken, "out of range: woken by the check");
-  loop.meetingStarted(woken);
-  // A chat meeting later: the range and tier it worked with are unknown to the check.
+  assert.deepEqual(loop.records(), [], "in range, no signal: no meeting and nothing to note yet");
+  // The owner's chat meets in the vault's turn, not through the queue, and tells the loop as it starts
+  // (ChatTurns' meetingStarted, through CollectorService.meetingStarted).
+  loop.meetingStarted({ chain: "unichain-sepolia", vault: VAULT_A });
+  // Five minutes later the price leaves the range: the automatic wake waits for the gap, logged once.
+  now.t = T0 + 5 * MINUTE_MS;
+  state.price = 2150;
+  await collector.poll();
+  await loop.tick();
+  now.t = T0 + 6 * MINUTE_MS;
+  await loop.tick();
+  await settle();
+  assert.equal(jobs.length, 0);
+  assert.deepEqual(
+    loop.records().map((r) => r.kind),
+    ["deferred"],
+  );
+  // 30 minutes after the chat's meeting the price is still out: the check wakes the agents.
+  now.t = T0 + 30 * MINUTE_MS;
+  await loop.tick();
+  await settle();
+  assert.deepEqual(
+    jobs.map((j) => j.reasons),
+    [["out-of-range"]],
+  );
+  // The owner chats inside the new gap: nothing holds the owner back, and the gap starts again from it.
+  now.t = T0 + 35 * MINUTE_MS;
+  loop.meetingStarted({ chain: "unichain-sepolia", vault: VAULT_A });
+  // Still out of range, but met on: no automatic meeting, only the rule-hold note (Normal: every 30 minutes).
+  now.t = T0 + 70 * MINUTE_MS;
+  await loop.tick();
+  await settle();
+  assert.equal(jobs.length, 1);
+  assert.equal(loop.records().at(-1)?.kind, "rule-hold");
+});
+
+test("wake loop: after a restart a vault's first check waits for the decision log, then starts from its last meeting", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 };
+  // Out of range (1900..2100) at 2150.
+  const { collector, client } = makeCollector(source, now, { price: 2150, block: 100 });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  const jobs: MeetingJob[] = [];
+  const settle = () => new Promise((r) => setImmediate(r));
+  const loopWith = (lastMeeting: () => LastMeeting | null | undefined, lines: string[] = []) => {
+    let loop: WakeLoop | null = null;
+    const queue = new MeetingQueue({
+      concurrency: 1,
+      log: () => {},
+      now: () => now.t,
+      run: async (job) => {
+        loop?.meetingStarted(job);
+        jobs.push(job);
+      },
+    });
+    loop = new WakeLoop({
+      chains: [{ collector, client }],
+      queue,
+      now: () => now.t,
+      log: (line) => lines.push(line),
+      readVault: async () => vaultView({ cooldownSec: 0 }),
+      lastMeeting: () => lastMeeting(),
+    });
+    return loop;
+  };
+  // The log is not read yet: no check, logged once.
+  let read: LastMeeting | null | undefined;
+  const lines: string[] = [];
+  const restarted = loopWith(() => read, lines);
+  await restarted.tick();
   now.t = T0 + MINUTE_MS;
-  loop.meetingStarted({ ...woken, reasons: ["user-request"], enqueuedAt: now.t });
-  // 30 minutes on (Normal's routine), no new swap: the range counts as changed, so the routine check meets.
-  now.t = T0 + 31 * MINUTE_MS;
-  await loop.tick();
-  const last = loop.records().at(-1);
-  assert.equal(last?.kind, "wake");
-  assert.deepEqual(last?.kind === "wake" && last.reasons, ["routine"]);
+  await restarted.tick();
+  await settle();
+  assert.equal(jobs.length, 0);
+  assert.deepEqual(restarted.records(), []);
+  assert.equal(lines.filter((l) => l.includes("waiting for the decision log")).length, 1);
+  // Read: the last meeting woke for out-of-range 10 minutes ago and the price is still out, so it stays handled.
+  read = { at: T0 - 9 * MINUTE_MS, wake: "out-of-range" };
+  now.t = T0 + 2 * MINUTE_MS;
+  await restarted.tick();
+  await settle();
+  assert.equal(jobs.length, 0, "no new meeting on a restart");
+  assert.deepEqual(restarted.records(), []);
+
+  // A log that is never read: after 5 minutes the check goes ahead as with no last meeting.
+  now.t = T0;
+  const unread: string[] = [];
+  const blind = loopWith(() => undefined, unread);
+  await blind.tick();
+  now.t = T0 + 5 * MINUTE_MS;
+  await blind.tick();
+  await settle();
+  assert.ok(unread.some((l) => /decision log not read after 5 min/.test(l)));
+  assert.deepEqual(
+    jobs.map((j) => j.reasons),
+    [["out-of-range"]],
+  );
+
+  // A meeting that starts before the vault's first check (the owner's chat right after the restart) read the pool:
+  // what is on at that check is handled.
+  jobs.length = 0;
+  now.t = T0;
+  const chatted = loopWith(() => null);
+  chatted.meetingStarted({ chain: "unichain-sepolia", vault: VAULT_A });
+  now.t = T0 + MINUTE_MS;
+  await chatted.tick();
+  await settle();
+  assert.equal(jobs.length, 0);
+  assert.deepEqual(chatted.records(), []);
 });
 
 // --- settings ----------------------------------------------------------------------------------------------------
