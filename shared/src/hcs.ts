@@ -6,12 +6,18 @@
  * bytes per message, so a longer document goes out as several chunks (the SDK's own chunking: every chunk carries the
  * first chunk's transaction id, its number and the total) and the reader joins them in order before parsing.
  *
+ * What a meeting leaves on the topic depends on what it decided (DES-828, to keep the topic's cost down):
+ * - a move (sent, handed to the owner's signature, or not sent): the full record, a `decision` entry. The server writes
+ *   it compressed behind a readable header line (server `hcs/codec.ts`); it is the same JSON once read back.
+ * - a hold: a one-message summary, a `hold` entry (`holdEntry`). Holds are never scored, so nothing is recomputed
+ *   from them.
+ *
  * The log is public and permanent: no owner chat text, no keys, no RPC URLs. Decisions are the council's public copy
  * (`userMessage` is always null), and tier-change reasons are written by code.
  */
 import type { ChainKey } from "./chains.ts";
-import type { MeetingRecord } from "./decision.ts";
-import { isTier, type Tier } from "./policy.ts";
+import type { GateId, MeetingRecord, TickRange, WakeReason } from "./decision.ts";
+import { isTier, type PresetId, type Tier } from "./policy.ts";
 import type { Hex } from "./snapshot.ts";
 
 /** Tag on every entry. A reader skips entries with any other tag. */
@@ -20,7 +26,7 @@ export const HCS_PROTOCOL = "familiar/1";
 /** Bytes per HCS message (SDK `CHUNK_SIZE`). */
 export const HCS_CHUNK_BYTES = 1024;
 
-/** Most chunks one entry may take (64 KiB). A full meeting record is about 32 chunks. */
+/** Most chunks one entry may take (64 KiB). A full meeting record is about 32 chunks as JSON, 5 to 7 compressed. */
 export const HCS_MAX_CHUNKS = 64;
 
 /**
@@ -47,6 +53,28 @@ export interface TierChange {
 }
 
 /**
+ * A meeting that kept the range, in one HCS message. The full record stays with the server that ran it (served by
+ * `GET /hcs/vault` while it remembers it); the topic keeps what was decided and why.
+ */
+export interface HoldSummary {
+  wake: WakeReason;
+  startedAt: string;
+  decidedAt: string;
+  tier: Tier;
+  preset: PresetId;
+  /** The range the council kept. */
+  range: TickRange;
+  /** The pool snapshot the meeting read. */
+  snapshotHash: Hex;
+  /** Nyx's verdict. */
+  nyx: "pass" | "oppose";
+  /** Gates that failed, each named once (a gate checked per candidate can fail for several), if any. */
+  blocks: GateId[];
+  /** Kit's reason, cut to fit the message (ending in "…" when cut). */
+  why: string;
+}
+
+/**
  * One entry. The header fields (`p`, `kind`, `id`, `chain`, `vault`) come first in the JSON, so the first chunk on
  * HashScan already says what the entry is.
  */
@@ -62,6 +90,15 @@ export type HcsEntry =
     }
   | {
       p: typeof HCS_PROTOCOL;
+      kind: "hold";
+      /** The meeting id (`MeetingRecord.id`). */
+      id: string;
+      chain: ChainKey;
+      vault: Hex;
+      hold: HoldSummary;
+    }
+  | {
+      p: typeof HCS_PROTOCOL;
       kind: "tier-change";
       /** `tier:<chain>:<vault>:<at>`. */
       id: string;
@@ -71,8 +108,11 @@ export type HcsEntry =
     };
 
 export type HcsEntryKind = HcsEntry["kind"];
+export type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
+export type HoldEntry = Extract<HcsEntry, { kind: "hold" }>;
+export type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
 
-export function decisionEntry(record: MeetingRecord): HcsEntry {
+export function decisionEntry(record: MeetingRecord): DecisionEntry {
   return {
     p: HCS_PROTOCOL,
     kind: "decision",
@@ -82,6 +122,51 @@ export function decisionEntry(record: MeetingRecord): HcsEntry {
     // The owner's chat text never goes to the public log, whatever the caller passed.
     record: { ...record, userMessage: null },
   };
+}
+
+/**
+ * The one-message summary of a hold (`record.decision.action === "hold"`). Kit's reason is cut, at a character
+ * boundary, until the whole entry fits one HCS message. Throws when even an empty reason does not fit (ids far longer
+ * than the UUIDs meetings use), so a hold is always one message.
+ */
+export function holdEntry(record: MeetingRecord): HoldEntry {
+  const d = record.decision;
+  const entry = (why: string): HoldEntry => ({
+    p: HCS_PROTOCOL,
+    kind: "hold",
+    id: record.id,
+    chain: record.chain,
+    vault: record.vault,
+    hold: {
+      wake: record.wake,
+      startedAt: record.startedAt,
+      decidedAt: d.decidedAt,
+      tier: d.tier,
+      preset: d.preset,
+      range: { tickLower: d.from.tickLower, tickUpper: d.from.tickUpper },
+      snapshotHash: record.snapshotHash,
+      nyx: record.nyx.verdict,
+      blocks: [...new Set(d.blocks.map((g) => g.id))],
+      why,
+    },
+  });
+  const fits = (e: HcsEntry) => encodeEntry(e).length <= HCS_CHUNK_BYTES;
+  const whole = entry(d.reasons.kit);
+  if (fits(whole)) return whole;
+  const chars = Array.from(d.reasons.kit);
+  const cut = (n: number) => entry(`${chars.slice(0, n).join("").trimEnd()}…`);
+  if (!fits(cut(0))) {
+    throw new Error(`hold ${record.id}: the summary is over ${HCS_CHUNK_BYTES} bytes even without Kit's reason`);
+  }
+  // The longest prefix that fits: fits(cut(lo)) holds throughout, starting from the bare header cut(0).
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(cut(mid))) lo = mid;
+    else hi = mid - 1;
+  }
+  return cut(lo);
 }
 
 export function tierChangeEntry(change: TierChange): HcsEntry {
@@ -124,6 +209,12 @@ export function parseEntry(bytes: Uint8Array): HcsEntry | null {
     const record = raw.record;
     if (!isObject(record) || record.id !== id || record.chain !== chain || record.vault !== vault) return null;
     if (!isObject(record.decision)) return null;
+    return raw as HcsEntry;
+  }
+  if (kind === "hold") {
+    const hold = raw.hold;
+    if (!isObject(hold) || typeof hold.why !== "string" || typeof hold.startedAt !== "string") return null;
+    if (!isTier(hold.tier) || !isObject(hold.range) || !Array.isArray(hold.blocks)) return null;
     return raw as HcsEntry;
   }
   if (kind === "tier-change") {

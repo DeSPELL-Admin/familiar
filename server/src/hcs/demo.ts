@@ -1,6 +1,6 @@
 /**
- * Writes council decisions and tier changes to the HCS topic, then reads the topic back from the Mirror Node, joins the
- * chunks and checks every entry came back byte for byte. The meetings are the council demo's (scripted model, fake
+ * Writes council decisions (two moves, compressed, and a hold summary) and tier changes to the HCS topic, then reads the
+ * topic back from the Mirror Node, joins the chunks and checks every entry came back byte for byte. The meetings are the council demo's (scripted model, fake
  * chain); the HCS writes and reads are real on Hedera testnet with `--live`.
  *
  *   pnpm --filter @familiar/server hcs:demo [out-dir]               # in memory, no key, nothing sent
@@ -11,10 +11,17 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { decisionEntry, type HcsEntry, hashscanTopicUrl, type MeetingRecord, tierChangeEntry } from "@familiar/shared";
+import {
+  decisionEntry,
+  type HcsEntry,
+  hashscanTopicUrl,
+  holdEntry,
+  type MeetingRecord,
+  tierChangeEntry,
+} from "@familiar/shared";
 import { Council } from "../agents/council.ts";
 import { demoModel } from "../agents/fake.ts";
-import { NOW, staleReference, trendMove } from "../agents/scenarios.ts";
+import { NOW, smallGain, staleReference, trendMove } from "../agents/scenarios.ts";
 import { describeEntry } from "./describe.ts";
 import { hcsLogFromEnv, loadHcsSettings, topicReader } from "./index.ts";
 import { HcsLog } from "./log.ts";
@@ -63,10 +70,12 @@ async function meeting(make: typeof trendMove): Promise<MeetingRecord> {
 try {
   const unichain = await meeting(trendMove);
   const hedera = await meeting(staleReference);
+  const held = await meeting(smallGain);
   const at = new Date().toISOString();
   const sent: HcsEntry[] = [
     decisionEntry(unichain),
     decisionEntry(hedera),
+    holdEntry(held),
     tierChangeEntry({
       chain: unichain.chain,
       vault: unichain.vault,
@@ -118,7 +127,7 @@ try {
   }
   const vault = reader.vault(unichain.chain, unichain.vault);
   console.log(
-    `\nscorecard data for ${unichain.vault} on ${unichain.chain}: ${vault.decisions.length} decision(s), tier changes ${vault.tierChanges.map((t) => `${t.entry.change.from}->${t.entry.change.to} by ${t.entry.change.by}`).join(", ")}`,
+    `\nscorecard data for ${unichain.vault} on ${unichain.chain}: ${vault.decisions.length} decision(s), ${vault.holds.length} hold summary(ies), tier changes ${vault.tierChanges.map((t) => `${t.entry.change.from}->${t.entry.change.to} by ${t.entry.change.by}`).join(", ")}`,
   );
   console.log(`reader status ${JSON.stringify(reader.status())}`);
   if (live) console.log(hashscanTopicUrl(reader.topicId));

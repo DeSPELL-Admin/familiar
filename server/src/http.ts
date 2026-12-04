@@ -3,7 +3,7 @@ import { CHAIN_KEYS, type ChainKey, hashscanTopicUrl, type ReplayerChainStatus }
 import { type ChatView, handleChatRoute } from "./agents/chat-routes.ts";
 import type { CollectorView } from "./collector/index.ts";
 import { type ExecutorView, handleExecutorRoute } from "./executor/routes.ts";
-import type { TopicReaderStatus, VaultLog } from "./hcs/index.ts";
+import type { ServedVaultLog, TopicReaderStatus } from "./hcs/index.ts";
 import type { ReferenceHistory } from "./replayer/index.ts";
 import { handleScorerRoute, type ScorerView } from "./scorer/routes.ts";
 
@@ -23,7 +23,8 @@ export interface ReplayerView {
 /** What the HTTP layer needs from the HCS topic reader (DES-820). */
 export interface HcsView {
   status(): TopicReaderStatus & { lastError: string | null };
-  vault(chain: ChainKey, vault: string): VaultLog;
+  /** The vault's log as the screens read it (`servedVaultLog`). */
+  vault(chain: ChainKey, vault: string): ServedVaultLog;
 }
 
 export interface HttpDeps {
@@ -90,7 +91,8 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
       return;
     }
     if (req.method === "GET" && path === "/hcs/vault") {
-      // A vault's decisions and tier changes from the topic: what its scorecard is computed from.
+      // A vault's decisions and tier changes from the topic: what its scorecard is computed from. Holds are one-message
+      // summaries there; those this server ran and still keeps come with their full record (`onTopic`).
       if (!deps.hcs) {
         sendJson(res, 503, { error: "hcs_off", reason: "HEDERA_TOPIC_ID is not set" });
         return;

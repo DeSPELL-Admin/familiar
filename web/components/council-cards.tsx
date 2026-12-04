@@ -302,6 +302,68 @@ export function MeetingBlock({
   );
 }
 
+/**
+ * A meeting that held the range, known only by its one-message summary on the topic (the server that ran it has
+ * restarted since, so the full meeting is not served). Kit's reason, the gates that held it, and the proof.
+ */
+export function HeldBlock({
+  logged,
+  index,
+}: {
+  logged: Logged<Extract<Logged["entry"], { kind: "hold" }>>;
+  index: number;
+}) {
+  const h = logged.entry.hold;
+  return (
+    <div className="meeting" data-meeting={logged.entry.id} data-held="summary">
+      <div className="council in">
+        <span className="stack">
+          <Avatar agent="lumen" size={22} />
+          <Avatar agent="nyx" size={22} />
+          <Avatar agent="kit" size={22} />
+        </span>
+        <b>
+          Council #{index} · {timeText(h.startedAt)}
+        </b>
+        <span className="pill amber wake">
+          <Icon.eye />
+          {wakeLabel(h.wake)}
+        </span>
+        {h.nyx === "oppose" && <span className="pill coral">Nyx objects</span>}
+      </div>
+      <AgentMessage
+        agent="kit"
+        card={
+          <div className="card ocard" data-card="outcome">
+            <div className="hd">
+              <b>Range held</b>
+              <span className="pill grey">Held</span>
+              <span className="num when">{timeText(h.decidedAt)}</span>
+            </div>
+            <div>
+              {h.blocks.length > 0 && (
+                <div className="kv why">
+                  <span className="k">Held by</span>
+                  <span className="v">{h.blocks.join(", ")}</span>
+                </div>
+              )}
+              <div className="kv">
+                <span className="k">On the log</span>
+                <span className="v">Summary · the full meeting is not kept for holds</span>
+              </div>
+            </div>
+            <div className="links">
+              <HcsLink label={`${hcsLabel(logged.sequenceNumbers)} · hold`} url={hashscanTxUrl(logged.transactionId)} />
+            </div>
+          </div>
+        }
+      >
+        {h.why || "The council held the range."}
+      </AgentMessage>
+    </div>
+  );
+}
+
 /** A tier change line in the chat: diamonds before and after, who changed it, and its proof. */
 export function TierChangeCard({ event, cap }: { event: TierEvent; cap: Tier }) {
   return (

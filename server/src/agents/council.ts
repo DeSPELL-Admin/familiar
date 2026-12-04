@@ -35,6 +35,7 @@ import {
   type ToolCallRecord,
   type WakeReason,
 } from "@familiar/shared";
+import { referenceToPoolPrice } from "../replayer/pool-math.ts";
 import { routeMessage } from "./chat.ts";
 import { formatValue, renderStatement, sourced, templateProblems } from "./facts.ts";
 import { centeredRange, priceToTick } from "./math.ts";
@@ -179,7 +180,7 @@ export class Council {
     const session = new ToolSession("A", "a");
     const lumen = session.hand("lumen");
     const pool = await poolState(lumen, this.#ports, snapshot);
-    const history = await priceHistory(lumen, this.#ports, snapshot, this.#historyHours);
+    const history = await priceHistory(lumen, this.#ports, snapshot, pool.info.base, this.#historyHours);
     const market = await marketStats(lumen, snapshot, history);
     const facts = session.book.facts;
     const centers = [
@@ -187,8 +188,10 @@ export class Council {
       history.twap24h ? `twap = {${history.twap24h.id}}` : "twap = unavailable (no history)",
       `reference = {${pool.snapshotReference.id}}`,
     ];
+    const [base, quote] =
+      pool.info.base === "currency0" ? [pool.info.symbol0, pool.info.symbol1] : [pool.info.symbol1, pool.info.symbol0];
     const prompt = [
-      `Pool ${pool.info.symbol0}/${pool.info.symbol1} on ${snapshot.chain}, snapshot taken ${snapshot.observedAt}.`,
+      `Pool ${base}/${quote} on ${snapshot.chain}, snapshot taken ${snapshot.observedAt}. Prices are ${quote} per ${base}.`,
       `Possible range centers: ${centers.join(", ")}.`,
       factsTable(facts),
     ].join("\n\n");
@@ -239,7 +242,9 @@ export class Council {
       const center = centers[id];
       // No center, or a price of 0 (for example a reference that has not been posted yet): no candidate.
       if (!center || !(center.value > 0) || !Number.isFinite(center.value)) continue;
-      const range = centeredRange(priceToTick(center.value, pool.info), width, pool.info.tickSpacing);
+      // The centers are facts, quote per base; ticks are in the pool's unit.
+      const tick = priceToTick(referenceToPoolPrice(center.value, pool.info.base), pool.info);
+      const range = centeredRange(tick, width, pool.info.tickSpacing);
       if (ranges.some((r) => sameRange(r.range, range))) continue;
       ranges.push({ id, range });
     }
