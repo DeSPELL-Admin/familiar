@@ -599,51 +599,89 @@ test("the public HCS copy never carries the owner's chat, even when a model quot
   assert.match(kitPublic?.fallback ?? "", /public copy/);
 });
 
-test("the public HCS copy's Nyx words say the same as Nyx's verdict, checks passed or not", async () => {
+test("the public HCS copy's Nyx words say the same as Nyx's verdict, and only that", async (t) => {
   const own = "My own words, which read the owner's message.";
-  // Every check passes here, as in the Hedera move of 2026-12-04; the stale reference fails one for the whole meeting.
+  const PRIVATE = "My own words stay private because I read the owner's message.";
+  // Every check passes here, as in the Hedera move of 2026-12-04.
   const allPass = () => {
     const { world, poolId } = buildWorld(
       { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 5 } },
       { tier: 3, center: 2800 },
     );
-    return { world, request: request(world, poolId), failing: false };
+    return { world, request: request(world, poolId) };
   };
-  const stale = () => ({ ...staleReference(), failing: true });
   const cases = [
-    { scene: allPass, verdict: "oppose", said: /^I oppose, although every check passed\. My own words stay private/ },
-    { scene: allPass, verdict: "pass", said: /^All checks passed; I have no objection\.$/ },
+    { name: "every check passed, Nyx opposes", scene: allPass, model: "oppose", verdict: "oppose", says: "I oppose." },
     {
-      scene: stale,
-      verdict: "oppose",
-      said: /^I oppose; these checks failed: reference missing .*\. My own words stay private/,
+      name: "every check passed, Nyx passes",
+      scene: allPass,
+      model: "pass",
+      verdict: "pass",
+      says: "I have no objection.",
     },
-    { scene: stale, verdict: "pass", said: /^I have no objection; these checks failed: reference missing / },
+    // Only spot's economics fails; the council moves to the TWAP. Nyx's words must not list spot as its grounds.
+    {
+      name: "a candidate not chosen failed, Nyx opposes",
+      scene: trendMove,
+      model: "oppose",
+      verdict: "oppose",
+      says: "I oppose.",
+    },
+    {
+      name: "a candidate not chosen failed, Nyx passes",
+      scene: trendMove,
+      model: "pass",
+      verdict: "pass",
+      says: "I have no objection.",
+    },
+    {
+      name: "the reference failed, Nyx passes",
+      scene: staleReference,
+      model: "pass",
+      verdict: "pass",
+      says: "I have no objection.",
+    },
+    // No move is allowed, so the verdict is oppose whatever the model said.
+    {
+      name: "no move allowed, the model passes",
+      scene: smallGain,
+      model: "pass",
+      verdict: "oppose",
+      says: "I oppose: there is no move the checks allow.",
+    },
   ] as const;
-  for (const { scene, verdict, said } of cases) {
-    const s = scene();
-    const model = new ScriptedModel((req: ModelRequest) =>
-      req.agent === "nyx" ? { verdict, statement: own } : demoAnswer(req),
-    );
-    const c = new Council({ ports: s.world.ports(), model, now: () => NOW });
-    const record = await c.meet({ ...s.request, wake: "user-request", userMessage: "Move now." });
-    const label = `${s.failing ? "a check failed" : "every check passed"}, Nyx ${verdict}`;
-    assert.equal(
-      record.nyx.gates.some((g) => !g.passed),
-      s.failing,
-      `${label}: the scene's checks`,
-    );
-    assert.equal(record.nyx.verdict, verdict, `${label}: the model's verdict is kept`);
-    const privateNyx = record.statements.find((x) => x.agent === "nyx");
-    assert.equal(privateNyx?.text, own, `${label}: the private record keeps Nyx's words`);
+  for (const c of cases) {
+    await t.test(c.name, async () => {
+      const s = c.scene();
+      const model = new ScriptedModel((req: ModelRequest) =>
+        req.agent === "nyx" ? { verdict: c.model, statement: own } : demoAnswer(req),
+      );
+      const council = new Council({ ports: s.world.ports(), model, now: () => NOW });
+      const record = await council.meet({ ...s.request, wake: "user-request", userMessage: "Move now." });
+      if (c.scene === allPass)
+        assert.ok(
+          record.nyx.gates.every((g) => g.passed),
+          "every check passed",
+        );
+      if (c.scene === trendMove) {
+        const failed = record.nyx.gates.filter((g) => !g.passed);
+        assert.deepEqual(
+          failed.map((g) => `${g.id} ${g.candidate}`),
+          ["economics spot"],
+        );
+        assert.equal(record.decision.action, "move");
+      }
+      assert.equal(record.nyx.verdict, c.verdict, "the recorded verdict");
+      assert.equal(record.statements.find((x) => x.agent === "nyx")?.text, own, "the private record keeps Nyx's words");
 
-    const logged = s.world.logged.at(-1);
-    assert.equal(logged?.nyx.verdict, verdict, `${label}: the public copy keeps the verdict`);
-    const nyxPublic = logged?.statements.find((x) => x.agent === "nyx");
-    assert.equal(nyxPublic?.model, "code");
-    assert.match(nyxPublic?.text ?? "", said, label);
-    assert.equal(logged?.decision.reasons.nyx, nyxPublic?.text, `${label}: the decision's reason is the same text`);
-    assert.doesNotMatch(JSON.stringify(logged), /Move now\.|My own words, which/, `${label}: no chat, no own words`);
+      const logged = s.world.logged.at(-1);
+      assert.equal(logged?.nyx.verdict, c.verdict, "the public copy keeps the verdict");
+      const nyxPublic = logged?.statements.find((x) => x.agent === "nyx");
+      assert.equal(nyxPublic?.model, "code");
+      assert.equal(nyxPublic?.text, `${c.says} ${PRIVATE}`);
+      assert.equal(logged?.decision.reasons.nyx, nyxPublic?.text, "the decision's reason is the same text");
+      assert.doesNotMatch(JSON.stringify(logged), /Move now\.|My own words, which/, "no chat, no own words");
+    });
   }
 });
 

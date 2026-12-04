@@ -339,10 +339,10 @@ them to a KMS or a TEE-based wallet provider.
   (the last one at 08:32 UTC) give Hedera prices as tHBAR per tUSD (about 20) instead of USD per HBAR (about 0.049).
   HCS messages cannot be edited, so the topic and the council screen still show them as written.
 - **One Hedera council record contradicts itself on Nyx.** In the record of the 2026-12-04 agent move
-  ([message 232](https://testnet.mirrornode.hedera.com/api/v1/topics/0.0.11718992/messages/232)), Nyx's verdict is
+  ([HCS #232–237](https://testnet.mirrornode.hedera.com/api/v1/topics/0.0.11718992/messages/232)), Nyx's verdict is
   "oppose" but its statement reads "All checks passed; I have no objection." Nyx had read the owner's message, so the
-  public copy replaced its words with a statement written in code, and that statement looked only at the checks. Public
-  copies now say the same as the verdict; the message itself cannot be edited.
+  public copy replaced its words with a statement written in code, and that statement looked only at the checks.
+  Code-written public statements now say only the verdict; the record itself cannot be edited.
 - **Hook pools split liquidity.** A v4 hook is fixed at pool creation, so on-chain enforcement means our own pool. In
   a real market it would compete with the deep existing pool for the same pair and get almost no trades. The product
   direction is depositing into existing pools with the vault enforcing limits ([next steps](#next-steps)).

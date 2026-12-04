@@ -700,7 +700,7 @@ export class Council {
     await logDecision(
       kit,
       ports,
-      this.#publicCopy(meeting, request.userMessage ?? null, gates, factsNow, () =>
+      this.#publicCopy(meeting, request.userMessage ?? null, nyxForced, () =>
         kitFallback(choice, gainOf, thresholdOf, ranked[0]?.id ?? bestMove(moves, economics)),
       ),
     ).catch(() => null);
@@ -827,15 +827,14 @@ export class Council {
   #publicCopy(
     meeting: MeetingRecord,
     userMessage: string | null,
-    gates: Gate[],
-    facts: readonly Fact[],
+    nyxForced: boolean,
     kit: () => { statement: string },
   ): MeetingRecord {
     if (!userMessage) return { ...meeting, userMessage: null };
     const lookup = (id: string) => meeting.facts.find((f) => f.id === id);
     const note = "public copy: written from tool facts, because this agent read the owner's chat message";
-    // The model's verdict stays (it shaped Kit's options and is scored); the words say the same thing.
-    const said = nyxPublicStatement(meeting.nyx.verdict, gates, facts);
+    // The verdict stays as recorded (it shaped Kit's options and is scored); the words say the same thing.
+    const said = nyxPublicStatement(meeting.nyx.verdict, nyxForced);
     const nyx = { ...renderStatement("nyx", "code", said, lookup), fallback: note };
     const kitSays = { ...renderStatement("kit", "code", kit().statement, lookup), fallback: note };
     const [lumen] = meeting.statements;
@@ -1002,35 +1001,28 @@ function lumenFallback(
 }
 
 function nyxFallback(gates: Gate[], facts: readonly Fact[]): { verdict: "pass" | "oppose"; statement: string } {
-  const failed = failedChecks(gates, facts);
-  if (!failed) return { verdict: "pass", statement: "All checks passed; I have no objection." };
-  return { verdict: "oppose", statement: `I object: these checks failed: ${failed}.` };
-}
-
-/** The failed checks, each citing its first fact, or null when every check passed. */
-function failedChecks(gates: Gate[], facts: readonly Fact[]): string | null {
   const failed = gates.filter((g) => !g.passed);
-  if (failed.length === 0) return null;
+  if (failed.length === 0) return { verdict: "pass", statement: "All checks passed; I have no objection." };
   const cite = (g: Gate) => {
     const first = g.facts.find((id) => facts.some((f) => f.id === id));
     const name = `${g.id.replace("-", " ")}${g.candidate ? ` for ${g.candidate}` : ""}`;
     return first ? `${name} ({${first}})` : name;
   };
-  return failed.map(cite).join(", ");
+  return { verdict: "oppose", statement: `I object: these checks failed: ${failed.map(cite).join(", ")}.` };
 }
 
 /**
- * Nyx's words in the public copy when Nyx read the owner's message. Its own words stay private and the copy keeps
- * its verdict, so these say the same as the verdict, whatever the checks did: an objection reads as an objection even
- * when every check passed, and a pass never reads as one.
+ * Nyx's words in the public copy when Nyx read the owner's message. Its own words stay private, so these say only its
+ * verdict, which the copy keeps: an objection never reads as a pass, or a pass as an objection. The checks are in the
+ * record beside them. `forced` is a verdict code set because no move was allowed, whatever the model said.
  */
-function nyxPublicStatement(verdict: "pass" | "oppose", gates: Gate[], facts: readonly Fact[]): string {
-  const failed = failedChecks(gates, facts);
-  if (verdict === "oppose") {
-    const checks = failed ? `; these checks failed: ${failed}` : ", although every check passed";
-    return `I oppose${checks}. My own words stay private because I read the owner's message.`;
-  }
-  return failed ? `I have no objection; these checks failed: ${failed}.` : "All checks passed; I have no objection.";
+function nyxPublicStatement(verdict: "pass" | "oppose", forced: boolean): string {
+  const stance = forced
+    ? "I oppose: there is no move the checks allow."
+    : verdict === "oppose"
+      ? "I oppose."
+      : "I have no objection.";
+  return `${stance} My own words stay private because I read the owner's message.`;
 }
 
 /** Kit's output schema with the choice limited to this meeting's options. */
