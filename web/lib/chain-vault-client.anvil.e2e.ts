@@ -16,6 +16,8 @@ import {
   createPublicClient,
   createWalletClient,
   defineChain,
+  encodeFunctionData,
+  formatEther,
   type Hex,
   http,
   parseAbi,
@@ -26,6 +28,17 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createChainVaultClient } from "./chain-vault-client.ts";
 import { splitValue } from "./deposit.ts";
 import { AGENT_GAS, baseIsToken0, FACTORY_ABI, type PoolDeployment, rangeTicks } from "./onchain.ts";
+import {
+  BPS,
+  depositSteps,
+  isClosed,
+  pairedAmounts,
+  previewWithdraw,
+  type ReadCall,
+  readHoldings,
+  revokeAgentCall,
+  withdrawCall,
+} from "./owner-liquidity.ts";
 import { OWNER_SESSION_HEADER } from "./owner-session.ts";
 import { POOLS } from "./pools.ts";
 import { rangeAround } from "./range.ts";
@@ -64,6 +77,8 @@ let anvil: ChildProcess;
 const client = createPublicClient({ chain: anvilChain, transport: http(RPC), pollingInterval: 50 });
 const wallet = createWalletClient({ account: user, chain: anvilChain, transport: http(RPC) });
 let deployment: PoolDeployment;
+/** The vault the first test opens; the owner's liquidity test goes on with it. */
+let opened: Hex | null = null;
 
 async function forge(script: string, env: Record<string, string> = {}): Promise<void> {
   try {
@@ -218,6 +233,7 @@ test("a new user opens a vault: mint, approve, agent gas, createVault, then one 
     args: [user.address, deployment.poolId],
   });
   assert.equal(created.vault, vault);
+  opened = vault;
   const read = (functionName: (typeof VAULT_ABI)[number]["name"]) =>
     client.readContract({ address: vault, abi: VAULT_ABI, functionName } as never) as Promise<unknown>;
   assert.equal(String(await read("owner")).toLowerCase(), user.address.toLowerCase());
@@ -262,4 +278,77 @@ test("a new user opens a vault: mint, approve, agent gas, createVault, then one 
 
   // One vault per owner and pool: a second try stops before anything is signed.
   await assert.rejects(vaults.plan?.(draft) ?? Promise.resolve(), VaultExistsError);
+});
+
+/** The page's reads (DES-890) go to the chain's RPC; here, this anvil. */
+const anvilRead: ReadCall = async (call) => (await rpc("eth_call", [call, "latest"])) as Hex;
+
+/** The owner's MetaMask stand-in: send one call and wait for it, as the card does for each step. */
+async function ownerSends(call: { to: Hex; data: Hex }): Promise<void> {
+  const hash = await wallet.sendTransaction({ to: call.to, data: call.data } as never);
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  assert.equal(receipt.status, "success");
+}
+
+const tokenAbi = parseAbi(["function balanceOf(address) view returns (uint256)"]);
+const balances = async () =>
+  Promise.all(
+    [deployment.baseToken, deployment.quoteToken].map((address) =>
+      client.readContract({ address, abi: tokenAbi, functionName: "balanceOf", args: [user.address] }),
+    ),
+  );
+
+test("the owner adds liquidity, removes 25% as previewed, then closes the vault and revokes the agent", async () => {
+  assert.ok(opened, "the first test opened a vault");
+  const vault = opened;
+  const before = await readHoldings(deployment, vault, anvilRead);
+  assert.ok(before.amounts[0] > 0 && before.amounts[1] > 0, "the vault is in range: both tokens");
+  assert.equal(before.agent.toLowerCase(), agent.toLowerCase());
+  assert.ok(Math.abs((before.price ?? 0) / 1.0001 ** INIT_TICK - 1) < 0.01, `price ${before.price}`);
+
+  // Add: 0.01 tETH and the tUSD the vault's split asks for. The first test minted only what the vault took, so the
+  // user gets test tokens first.
+  const add = pairedAmounts(0, 0.01, before.amounts);
+  assert.ok(add);
+  const mint = parseAbi(["function mint(address to, uint256 value)"]);
+  for (const t of [deployment.baseToken, deployment.quoteToken]) {
+    await ownerSends({
+      to: t,
+      data: encodeFunctionData({ abi: mint, functionName: "mint", args: [user.address, parseEther("100000")] }),
+    });
+  }
+  const steps = await depositSteps(deployment, vault, user.address, add, anvilRead);
+  assert.deepEqual(
+    steps.map((x) => x.label),
+    ["Approve tETH", "Approve tUSD", "Add liquidity"],
+  );
+  for (const step of steps) await ownerSends(step.call);
+  const added = await readHoldings(deployment, vault, anvilRead);
+  const grew = (added.amounts[0] - before.amounts[0]) / add[0];
+  assert.ok(grew > 0.99 && grew < 1.01, `the vault grew by the deposit (${grew})`);
+  // A second add with the same amounts needs no new approvals beyond what is left: the exact amounts were approved.
+  const again = await depositSteps(deployment, vault, user.address, add, anvilRead);
+  assert.equal(again.at(-1)?.label, "Add liquidity");
+
+  // Remove 25%: what reaches the wallet is what the preview said.
+  const preview = await previewWithdraw(deployment, vault, user.address, 2500, added.amounts, anvilRead);
+  assert.ok(preview.fees, "anvil simulates the owner's withdraw");
+  const b0 = await balances();
+  await ownerSends(withdrawCall(vault, 2500));
+  const b1 = await balances();
+  const got = [Number(formatEther((b1[0] ?? 0n) - (b0[0] ?? 0n))), Number(formatEther((b1[1] ?? 0n) - (b0[1] ?? 0n)))];
+  assert.ok(Math.abs((got[0] ?? 0) - preview.amounts[0]) < 1e-12, `base ${got[0]} vs ${preview.amounts[0]}`);
+  assert.ok(Math.abs((got[1] ?? 0) - preview.amounts[1]) < 1e-9, `quote ${got[1]} vs ${preview.amounts[1]}`);
+  const left = await readHoldings(deployment, vault, anvilRead);
+  const kept = left.amounts[0] / added.amounts[0];
+  assert.ok(kept > 0.749 && kept < 0.751, `75% stays (${kept})`);
+
+  // Close: everything out, then the agent revoked. The agent can no longer move it.
+  await ownerSends(withdrawCall(vault, BPS));
+  await ownerSends(revokeAgentCall(vault));
+  const closed = await readHoldings(deployment, vault, anvilRead);
+  assert.equal(isClosed(closed), true);
+  console.log(
+    `  added ${add[0]} tETH + ${add[1].toFixed(2)} tUSD · 25% out ${preview.amounts.map((x) => x.toFixed(6)).join(" / ")} · closed`,
+  );
 });
