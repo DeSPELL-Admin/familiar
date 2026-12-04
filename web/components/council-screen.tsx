@@ -307,7 +307,8 @@ function Council({ vref }: { vref: VaultRef }) {
     refreshHoldings();
     const [base, quote] = d.amounts;
     const tokens = `${amount(base, vref.pool.amountDecimals)} ${vref.pool.token0} and ${amount(quote, 2)} ${vref.pool.token1}`;
-    const fees = d.fees === null ? "" : `, plus ${usd(d.fees)} in fees`;
+    // No fees line when the preview did not know them or there were none to speak of.
+    const fees = d.fees === null || d.fees < 0.005 ? "" : `, plus ${usd(d.fees)} in fees`;
     const say = (agent: "kit" | "nyx" | "lumen", text: string, offset: number) =>
       ({ key: nextKey(), at: stamp(offset), kind: "agent", agent, text }) as const;
     if (d.op === "add") {

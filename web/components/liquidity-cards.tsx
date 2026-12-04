@@ -244,7 +244,7 @@ export function RemoveCard({
               ? { text: s.note }
               : null
       }
-      links={<Links chain={t.chain} links={s.links} />}
+      links={s.links.length ? <Links chain={t.chain} links={s.links} /> : undefined}
       actions={
         open ? (
           <>
@@ -417,7 +417,7 @@ export function AddCard({
                 ? { text: "That’s more than your wallet holds." }
                 : null
       }
-      links={<Links chain={t.chain} links={s.links} />}
+      links={s.links.length ? <Links chain={t.chain} links={s.links} /> : undefined}
       actions={
         open ? (
           <>
@@ -553,7 +553,7 @@ export function CloseCard({
               ? { text: s.note }
               : null
       }
-      links={<Links chain={t.chain} links={s.links} />}
+      links={s.links.length ? <Links chain={t.chain} links={s.links} /> : undefined}
       actions={
         open ? (
           <>
