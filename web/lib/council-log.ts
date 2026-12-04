@@ -102,6 +102,7 @@ const WAKE_LABELS: Record<WakeReason, string> = {
   "near-edge": "Woke: near the range edge",
   "out-of-range": "Woke: out of range",
   "market-shift": "Woke: market moved",
+  "new-vault": "First meeting",
   routine: "Scheduled check",
   "user-request": "You asked",
   "signature-result": "Your signature came back",

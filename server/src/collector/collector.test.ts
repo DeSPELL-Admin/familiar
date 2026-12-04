@@ -1369,6 +1369,69 @@ test("wake loop: after a restart a vault's first check waits for the decision lo
   assert.deepEqual(chatted.records(), []);
 });
 
+test("wake loop: a vault with no meeting on the decision log meets once, in range with no signal (DES-889)", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 };
+  // In range (1900..2100) at 2000, away from the edges, no swaps: no market signal.
+  const { collector, client } = makeCollector(source, now, { price: 2000, block: 100 });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  const jobs: MeetingJob[] = [];
+  const settle = () => new Promise((r) => setImmediate(r));
+  const loopWith = (lastMeeting?: () => LastMeeting | null | undefined) => {
+    let loop: WakeLoop | null = null;
+    const queue = new MeetingQueue({
+      concurrency: 1,
+      log: () => {},
+      now: () => now.t,
+      run: async (job) => {
+        loop?.meetingStarted(job);
+        jobs.push(job);
+      },
+    });
+    loop = new WakeLoop({
+      chains: [{ collector, client }],
+      queue,
+      now: () => now.t,
+      log: () => {},
+      readVault: async () => vaultView({ cooldownSec: 0 }),
+      ...(lastMeeting ? { lastMeeting } : {}),
+    });
+    return loop;
+  };
+  const fresh = loopWith(() => null);
+  for (let i = 0; i < 3; i++) {
+    await fresh.tick();
+    await settle();
+    now.t += MINUTE_MS;
+  }
+  assert.deepEqual(
+    jobs.map((j) => j.reasons),
+    [["new-vault"]],
+    "once: the meeting it starts is its last meeting",
+  );
+  assert.deepEqual(
+    fresh.records().map((r) => [r.kind, r.kind === "wake" ? r.reasons : null]),
+    [["wake", ["new-vault"]]],
+  );
+
+  // A vault with a meeting on the log, a log not read (even after the wait), or no log at all: no first meeting.
+  for (const lastMeeting of [
+    () => ({ at: T0 - 60 * MINUTE_MS, wake: "near-edge" as const }),
+    () => undefined,
+    undefined,
+  ]) {
+    jobs.length = 0;
+    now.t = T0;
+    const loop = loopWith(lastMeeting);
+    await loop.tick();
+    now.t = T0 + 6 * MINUTE_MS;
+    await loop.tick();
+    await settle();
+    assert.deepEqual(jobs, []);
+  }
+});
+
 // --- settings ----------------------------------------------------------------------------------------------------
 
 test("settings: pools from the deploy record lines, factory and demo vault included; missing pools are off", () => {
