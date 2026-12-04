@@ -169,6 +169,10 @@
   color: var(--text);
   font-weight: 650;
 }
+/* A range is two prices; HBAR's (0.0512 – 0.0523) is as long as ETH's and must not break between them. */
+.scard .t td.num {
+  white-space: nowrap;
+}
 .scard tr.pick td:first-child {
   box-shadow: inset 2px 0 0 var(--mint);
   padding-left: 12px;
