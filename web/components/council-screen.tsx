@@ -137,10 +137,14 @@ function Council({ vref }: { vref: VaultRef }) {
   const setRaise = (key: string, status: RaiseStatus, more: Pick<RaiseItem, "note" | "txUrl" | "hash"> = {}) =>
     setSession((xs) => xs.map((x) => (x.key === key && x.kind === "raise" ? { ...x, status, ...more } : x)));
 
-  async function changeTier(to: Tier, said: string | null) {
-    const userAt = stamp();
-    if (said) add({ key: nextKey(), at: userAt, kind: "user", text: said });
+  /** `here`: change it on this screen only (the server has no council for this vault). */
+  async function changeTier(to: Tier, said: string | null, here = false) {
     const move = tierMove(tier, to);
+    // A real vault's lower, from the sheet, a chip or a line, goes to the council on the server (DES-828): the scorer
+    // sends it and the tier on screen follows the log. Without a council there it is lowered here, as before.
+    const toServer = move === "lower" && real && !here;
+    const userAt = stamp();
+    if (said && !toServer) add({ key: nextKey(), at: userAt, kind: "user", text: said });
     if (move === "same") {
       add({ key: nextKey(), at: stamp(1), kind: "agent", agent: "kit", text: `We’re already at Tier ${to}.` });
       return;
@@ -150,7 +154,16 @@ function Council({ vref }: { vref: VaultRef }) {
       xs.map((x) => (x.kind === "raise" && x.status === "waiting" ? { ...x, status: "replaced" } : x)),
     );
     if (move === "lower") {
-      await localTierPort.apply({ chain: vref.chain, vault: vref.vault, from: tier, to, signed: false, at: stamp(1) });
+      if (toServer) await ask(said, to);
+      else
+        await localTierPort.apply({
+          chain: vref.chain,
+          vault: vref.vault,
+          from: tier,
+          to,
+          signed: false,
+          at: stamp(1),
+        });
       return;
     }
     add(
@@ -261,17 +274,20 @@ function Council({ vref }: { vref: VaultRef }) {
    * One line to the council on the server (DES-828): a question, "move now", or a lower read from the line. When the
    * server has no council for this vault, the screen answers as before (and lowers on this screen only).
    */
-  async function ask(said: string, lowerTo: Tier | null) {
+  async function ask(said: string | null, lowerTo: Tier | null) {
     const waiting = nextKey();
     const kitSays = (text: ReactNode) =>
       setSession((xs) => xs.map((x) => (x.key === waiting && x.kind === "agent" ? { ...x, text } : x)));
-    add(
-      { key: nextKey(), at: stamp(), kind: "user", text: said },
-      { key: waiting, at: stamp(1), kind: "agent", agent: "kit", text: <span className="dim">Thinking…</span> },
-    );
+    add(...(said ? [{ key: nextKey(), at: stamp(), kind: "user" as const, text: said }] : []), {
+      key: waiting,
+      at: stamp(1),
+      kind: "agent",
+      agent: "kit",
+      text: <span className="dim">Thinking…</span>,
+    });
     const answer = await sendChat(
       lowerTo === null
-        ? { chain: vref.chain, vault: vref.vault, text: said }
+        ? { chain: vref.chain, vault: vref.vault, text: said ?? "" }
         : { chain: vref.chain, vault: vref.vault, lowerTo },
       { onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>) },
     );
@@ -282,7 +298,7 @@ function Council({ vref }: { vref: VaultRef }) {
     }
     if (lowerTo !== null) {
       setSession((xs) => xs.filter((x) => x.key !== waiting));
-      await changeTier(lowerTo, null);
+      await changeTier(lowerTo, null, true);
       return;
     }
     kitSays(
