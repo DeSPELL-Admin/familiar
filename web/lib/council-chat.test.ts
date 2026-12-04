@@ -178,6 +178,54 @@ test("sendChat sends the owner's session on the line, not on the reads by id", a
   ]);
 });
 
+test("sendChat tells the screen when the server refuses the owner's session, and only then", async () => {
+  const send = async (status: number, body: unknown) => {
+    let refused = 0;
+    const fetchImpl = (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
+    const out = await sendChat(
+      { chain: "unichain-sepolia", vault: "0x1", text: "why this range?" },
+      { fetchImpl, sleep: async () => {}, session: "eyJvd25lciI6IjB4In0", onSessionRefused: () => refused++ },
+    );
+    return { out, refused };
+  };
+  for (const status of [401, 403]) {
+    const { out, refused } = await send(status, { error: "the owner session has expired" });
+    assert.equal(refused, 1, `${status}`);
+    assert.equal(out.kind, "said");
+    assert.match(
+      String((out as { text: string }).text),
+      /Nothing was sent: the owner session has expired\. The next try asks MetaMask/,
+    );
+  }
+  for (const [status, body] of [
+    [200, turn({ reply: { agent: "kit", text: "Because." } })],
+    [429, { error: "busy" }],
+    [503, { error: "council_off" }],
+    [400, { error: "too long" }],
+    [404, { error: "vault_not_watched" }],
+    [409, { error: "chat_off", turn: null }],
+    [502, { error: "server_unreachable" }],
+  ] as const) {
+    assert.equal((await send(status, body)).refused, 0, `${status}`);
+  }
+  // The screen left while the line was out: the refusal still counts, and nothing is said.
+  const stop = new AbortController();
+  let refused = 0;
+  const out = await sendChat(
+    { chain: "unichain-sepolia", vault: "0x1", text: "why this range?" },
+    {
+      fetchImpl: (async () => {
+        stop.abort();
+        return new Response(JSON.stringify({ error: "the owner session has expired" }), { status: 403 });
+      }) as unknown as typeof fetch,
+      signal: stop.signal,
+      onSessionRefused: () => refused++,
+    },
+  );
+  assert.equal(refused, 1);
+  assert.equal(out.kind, "off");
+});
+
 test("readChatAnswer: a refused owner session is said, never off (the screen must not lower by itself)", () => {
   const missing = readChatAnswer(401, {
     error: "sign in as the vault's owner: the x-familiar-session header is missing",

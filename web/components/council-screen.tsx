@@ -17,6 +17,7 @@ import {
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
+import { clearOwnerSession } from "../lib/owner-session.ts";
 import { WalletStep } from "../lib/owner-wallet.ts";
 import { explorerTxUrl, finishRaise, type RaiseOutcome, raiseWithWallet } from "../lib/raise-signer.ts";
 import { requestForMeeting, type SignatureRequest, unplaced, whySign } from "../lib/signatures.ts";
@@ -336,6 +337,8 @@ function Council({ vref }: { vref: VaultRef }) {
       answer = await sendChat(input, {
         session,
         onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>),
+        // As the signature card does: forget the session the server refused, so the next line signs a new one.
+        onSessionRefused: () => clearOwnerSession(vref.chain, vref.vault as Hex),
         signal,
       });
     }
