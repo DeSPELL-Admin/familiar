@@ -23,7 +23,7 @@ Every `TBD after deploy` / `TBD after recording` in these files:
 | Rule | What it means for us | Check |
 |---|---|---|
 | Public GitHub repository | Judges read the code by hand | The repository opens without signing in; README, FEEDBACK.md and `docs/` render |
-| Commit often, no single large commit | Judges look at how the code grew | `main` has one squash commit per pull request up to #14, with each pull request's own commits on its page; from then on pull requests merge with merge commits. The README's "How it was built" links the list |
+| Commit often, no single large commit | Judges look at how the code grew | `main` has one squash commit per pull request merged through #14 (#1, #2, #4–#14), with each pull request's own commits on its page; from then on pull requests merge with merge commits. The README's "How it was built" links the list |
 | Finalists need a live deployment | A video, the repository or slides do not count; anyone with the link must reach it | The live app link opens in a private window with no login, shows the demo vaults on both chains, and stays up through judging |
 | Demo video uploaded to ETHGlobal.com | The file goes up with the submission | 2–4 minutes, 720p or higher, voice only (no music, no text-to-speech or AI voice), no speed-up |
 | Every form field filled | The rules ask for all of them | Every field in [forms.md](forms.md) has a value, including video and live demo |
@@ -50,6 +50,6 @@ Every `TBD after deploy` / `TBD after recording` in these files:
 - [ ] Live app link opens in a private window, no login, both chains' demo vaults load
 - [ ] Video on ETHGlobal.com: 2–4 min, 720p or higher, voice only, no music, 30× caption shown
 - [ ] Repository public; README, FEEDBACK.md, `docs/` and pull requests open without signing in
-- [ ] No `TBD` left in README.md, FEEDBACK.md or [forms.md](forms.md) (`grep -rn TBD README.md FEEDBACK.md docs/submission`)
+- [ ] No `TBD` left in README.md, FEEDBACK.md or [forms.md](forms.md) (`grep -rn TBD README.md FEEDBACK.md docs/submission/forms.md`)
 - [ ] Every ETHGlobal form field filled; Hedera and Uniswap prizes picked
 - [ ] Uniswap Developer Feedback Form submitted

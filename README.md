@@ -335,8 +335,8 @@ before that. The mockups are not in this repository; the screens were rebuilt fr
 
 ### How it was built
 
-Pull requests up to #14 were squash-merged, so `main` shows one commit per pull request; each pull request's
-step-by-step commits and its review stay on its page ([merged pull requests](https://github.com/DeSPELL-Admin/familiar/pulls?q=is%3Apr+is%3Amerged+sort%3Acreated-asc)).
+Pull requests merged through #14 (#1, #2, #4–#14) were squash-merged, so `main` shows one commit per pull request;
+each pull request's step-by-step commits and its description stay on its page ([merged pull requests](https://github.com/DeSPELL-Admin/familiar/pulls?q=is%3Apr+is%3Amerged+sort%3Acreated-asc)).
 Later pull requests are merged with merge commits, so their commits also appear on `main`.
 
 ### Code by path
