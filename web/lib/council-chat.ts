@@ -136,11 +136,12 @@ export function readChatAnswer(status: number, body: unknown): ChatAnswer | { ki
     return { kind: "said", text: `I couldn’t take that line: ${reasonOf(body, status)}.`, raise: null };
   }
   // The server's owner check: no readable session (401), or one that does not hold for this vault (403). Nothing ran,
-  // and the screen must not act on the line by itself either.
+  // and the screen must not act on the line by itself either. The screen forgets the refused session
+  // (`onSessionRefused`), so the next line asks MetaMask for a new one.
   if (status === 401 || status === 403) {
     return {
       kind: "said",
-      text: `Only this vault’s owner can talk to the council. Nothing was sent: ${reasonOf(body, status)}.`,
+      text: `Only this vault’s owner can talk to the council. Nothing was sent: ${reasonOf(body, status)}. The next try asks MetaMask for a new sign-in.`,
       raise: null,
     };
   }
@@ -153,6 +154,12 @@ export interface SendOptions {
   session?: string;
   /** Called once when the server says the turn is still running (a meeting takes minutes). */
   onRunning?: () => void;
+  /**
+   * Called when the server refuses the owner's session on the line (401/403: its clock, or the vault changed hands).
+   * The screen forgets the kept session there, so the next line signs a new one instead of sending the refused one
+   * until it ends.
+   */
+  onSessionRefused?: () => void;
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   pollMs?: number;
@@ -188,6 +195,8 @@ export async function sendChat(input: ChatInput, o: SendOptions = {}): Promise<C
     headers: { "content-type": "application/json", ...(o.session ? { [CHAT_SESSION_HEADER]: o.session } : {}) },
     body: JSON.stringify(input),
   });
+  // Even when the screen has gone: the server said the kept session no longer holds.
+  if (status === 401 || status === 403) o.onSessionRefused?.();
   if (o.signal?.aborted) return stopped;
   let answer = readChatAnswer(status, body);
   if (answer.kind !== "running") return answer;
