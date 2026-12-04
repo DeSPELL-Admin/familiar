@@ -1,7 +1,7 @@
 "use client";
 
 import { CHAINS } from "@familiar/shared";
-import { Fragment, type ReactNode, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
 import { type Amounts, balanceFrom, depositValue, exceedsBalance, isAmount, token0Share } from "../lib/deposit.ts";
 import { amount, amountInputText, compactUsd, fmt, pct, usd } from "../lib/format.ts";
 import { type AutonomyPreset, type PoolOption, PRESETS, type PresetId, presetById } from "../lib/pools.ts";
@@ -166,7 +166,7 @@ export function DepositCard({
           {usd(value)}
         </span>
       </div>
-      <FeeRows />
+      <FeeRows locked={locked} />
       <div
         className="hide-when-locked"
         style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 10, alignItems: "center" }}
@@ -278,7 +278,11 @@ function AmountInput({
   );
 }
 
-export function FeeRows() {
+/** The max slippage the card shows: Auto at 0.5%. */
+const SLIPPAGE_SHOWN = { auto: true, pct: 0.5 } as const;
+const SLIPPAGE_CHOICES = ["Auto", "0.1%", "0.5%", "1%"] as const;
+
+export function FeeRows({ locked = false }: { locked?: boolean }) {
   return (
     <>
       <div className="kv">
@@ -287,11 +291,64 @@ export function FeeRows() {
       </div>
       <div className="kv">
         <span className="k">Max slippage</span>
-        <span className="slipbtn num">
-          Auto · 0.5% <Icon.chev />
-        </span>
+        <SlippageButton locked={locked} />
       </div>
     </>
+  );
+}
+
+/** The max slippage button and its small window, which shows the value in use (Auto). */
+function SlippageButton({ locked }: { locked: boolean }) {
+  const [open, setOpen] = useState(false);
+  /** Opens above the button when the room below it (over the fixed composer) is too small. */
+  const [up, setUp] = useState(false);
+  const box = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const r = box.current?.getBoundingClientRect();
+    setUp(r ? window.innerHeight - r.bottom < 260 && r.top > 160 : false);
+    const away = (e: PointerEvent) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  const label = `${SLIPPAGE_SHOWN.auto ? "Auto · " : ""}${SLIPPAGE_SHOWN.pct}%`;
+  return (
+    <span className="slipw" ref={box}>
+      <button
+        type="button"
+        className="slipbtn num"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        disabled={locked}
+        onClick={() => setOpen((o) => !o)}
+      >
+        {label} <Icon.chev />
+      </button>
+      {open && !locked && (
+        <span className={`slippop${up ? " up" : ""}`} role="dialog" aria-label="Max slippage">
+          <span className="seg">
+            {SLIPPAGE_CHOICES.map((c) => (
+              <button key={c} type="button" className={c === "Auto" ? "on" : ""} aria-pressed={c === "Auto"} disabled>
+                {c}
+              </button>
+            ))}
+          </span>
+          <span className="slipin">
+            <input aria-label="Custom max slippage" placeholder={`${SLIPPAGE_SHOWN.pct}`} readOnly disabled />
+            <span>%</span>
+          </span>
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -451,7 +508,7 @@ export function SignCard({
         <span className="k">Autonomy</span>
         <span className="v">{presetById(preset).name} · starts at Tier 0</span>
       </div>
-      <FeeRows />
+      <FeeRows locked={busy !== null || (steps.length > 0 && done >= steps.length)} />
       <div
         style={{
           display: "flex",
