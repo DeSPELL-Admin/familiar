@@ -1,4 +1,4 @@
-import { chatBody } from "../../../lib/council-chat.ts";
+import { chatBody, isJsonType } from "../../../lib/council-chat.ts";
 import { serverUrl } from "../../../lib/server-proxy.ts";
 
 /** A chat body is a line of up to 500 characters and the vault: anything larger is not one. */
@@ -34,6 +34,11 @@ async function readSmall(req: Request): Promise<string | null> {
  * Who is asking is not checked here, as on the server's chat and signature routes (a known limit in the server README).
  */
 export async function POST(req: Request): Promise<Response> {
+  // As on the server: a page on another site can only POST JSON here after a CORS preflight, which this app never
+  // allows, so a plain form or text post from it stops here instead of reaching the council as JSON.
+  if (!isJsonType(req.headers.get("content-type"))) {
+    return Response.json({ error: "send the body as application/json" }, { status: 415 });
+  }
   const text = await readSmall(req);
   if (text === null) return tooLarge();
   let raw: unknown;
