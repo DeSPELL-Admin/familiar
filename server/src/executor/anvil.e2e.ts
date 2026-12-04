@@ -18,7 +18,7 @@ import { type AddressInfo, createServer as createNetServer } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { CouncilDecision, Hex } from "@familiar/shared";
+import type { CouncilDecision, Hex, ReferencePrice } from "@familiar/shared";
 import {
   createPublicClient,
   createWalletClient,
@@ -43,6 +43,7 @@ import type { MoveIntent } from "../agents/ports.ts";
 import { decodeRevert, FAMILIAR_ERRORS } from "../agents/revert.ts";
 import { chainSimulator } from "../agents/simulate.ts";
 import { createHttpServer } from "../http.ts";
+import { PoolDriver } from "../replayer/driver.ts";
 import { ViemScorerChain } from "../scorer/chain.ts";
 import { AGENT_WINDOW, buildMoveRequest, encodeRebalance, judgeMove, SIGNATURE_WINDOW } from "./encode.ts";
 import { type AgentStatus, Executor, type FitPlan, type SignatureRequestRecord } from "./executor.ts";
@@ -90,6 +91,8 @@ let vault: Hex;
 let factory: Hex;
 let registry: Hex;
 let executor: Executor;
+/** The reference price the executor reads for the pool (the replayer's, on a testnet); the tests set it. */
+let truth: ReferencePrice | null = null;
 /** The server's HTTP routes over the same executor, as the web calls them. */
 let http_: Server;
 let api = "";
@@ -167,7 +170,12 @@ before(async () => {
 
   registry = await deployRegistry();
 
-  executor = new Executor({ wallets, chains: link(), log: (line) => say(`[executor] ${line}`) });
+  executor = new Executor({
+    wallets,
+    chains: link(),
+    reference: { read: () => truth },
+    log: (line) => say(`[executor] ${line}`),
+  });
   http_ = createHttpServer({ executor });
   await new Promise<void>((resolve) => http_.listen(0, "127.0.0.1", resolve));
   api = `http://127.0.0.1:${(http_.address() as AddressInfo).port}`;
@@ -548,6 +556,63 @@ async function recentre(): Promise<void> {
   assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success", "the owner re-centres");
 }
 
+let driver: PoolDriver | null = null;
+/** The owner's swaps through the pool's test router (the replayer's driver): they move the pool price like any trader. */
+async function poolDriver(): Promise<PoolDriver> {
+  if (driver) return driver;
+  const record = JSON.parse(readFileSync(RECORD, "utf8")) as {
+    poolManager: Hex;
+    swapRouter: Hex;
+    modifyLiquidityRouter: Hex;
+    baseToken: Hex;
+  };
+  const v = await read();
+  for (const token of [v.pool.token0, v.pool.token1]) {
+    const hash = await ownerWallet().writeContract({
+      address: token,
+      abi: parseAbi(["function mint(address to, uint256 amount)"]),
+      functionName: "mint",
+      args: [owner.address, 10n ** 30n],
+    });
+    await client.waitForTransactionReceipt({ hash });
+  }
+  const { token0, token1, fee, tickSpacing, hooks } = v.pool;
+  driver = new PoolDriver({
+    pool: {
+      chain: CHAIN,
+      key: { currency0: token0, currency1: token1, fee, tickSpacing, hooks },
+      decimals0: 18,
+      decimals1: 18,
+      base: token0.toLowerCase() === record.baseToken.toLowerCase() ? "currency0" : "currency1",
+      poolManager: record.poolManager,
+      swapRouter: record.swapRouter,
+      liquidityRouter: record.modifyLiquidityRouter,
+    },
+    publicClient: client as never,
+    walletClient: ownerWallet() as never,
+    maxInput: { currency0: 10n ** 28n, currency1: 10n ** 28n },
+    deadband: 1e-9,
+  });
+  await driver.ensureApprovals();
+  return driver;
+}
+
+/** The reference agrees with the pool now, as the replay price does when nobody pushed the pool; returns it. */
+async function referenceAtPool(): Promise<number> {
+  const price = (await (await poolDriver()).read()).referencePrice;
+  truth = { source: "mainnet-replay", price, at: new Date().toISOString() };
+  return price;
+}
+
+type FitAnswer = { fit: FitPlan | null; reason: string | null; error?: string };
+const fitOf = async (id: string, to?: { tickLower: number; tickUpper: number }) => {
+  const res = await fetch(
+    `${api}/signatures/${id}/fit`,
+    to ? { method: "POST", body: JSON.stringify({ to }) } : undefined,
+  );
+  return { status: res.status, body: (await res.json()) as FitAnswer & Partial<SignatureRequestRecord> };
+};
+
 /** An over-limit move request as Kit makes it after Nyx's simulation reverts (DES-829's card). */
 async function overLimitRequest(shift: number, bps: bigint): Promise<SignatureRequestRecord> {
   const v = await read();
@@ -614,48 +679,156 @@ test("shrink to fit: the agent sends the largest in-limit move toward the plan a
   // Tier 2 (25%, two widths): the test range is narrow (200 ticks, about ±1%), so at Tier 1 a shift of one or two
   // tick spacings already takes the whole 10%.
   await ownerSends("setTier", [2]);
+  try {
+    await recentre();
+    await passCooldown();
+    const request = await overLimitRequest(500, 2_000n);
+    await referenceAtPool();
+    const before = await read();
+    const preview = (await (await fetch(`${api}/signatures/${request.id}/fit`)).json()) as {
+      fit: FitPlan | null;
+      reason: string | null;
+    };
+    assert.ok(preview.fit, preview.reason ?? "");
+    const { fit } = preview;
+    assert.equal(fit.view.violation, null);
+    assert.ok(fit.view.swap <= fit.view.swapMax, JSON.stringify(fit.view));
+    assert.ok(fit.view.shift <= fit.view.shiftMax);
+    assert.ok(fit.to.tickLower > before.range.tickLower, "the same direction as the plan");
+    assert.equal(fit.to.tickUpper - fit.to.tickLower, before.range.tickUpper - before.range.tickLower, "same width");
+    // A range the owner did not see is refused.
+    const wrong = await fetch(`${api}/signatures/${request.id}/fit`, {
+      method: "POST",
+      body: JSON.stringify({ to: { tickLower: fit.to.tickLower + 10, tickUpper: fit.to.tickUpper + 10 } }),
+    });
+    assert.equal(wrong.status, 409);
+    const taken = await fetch(`${api}/signatures/${request.id}/fit`, {
+      method: "POST",
+      body: JSON.stringify({ to: fit.to }),
+    });
+    assert.equal(taken.status, 200);
+    const sent = (await taken.json()) as SignatureRequestRecord;
+    assert.equal(sent.status, "sent");
+    assert.equal(sent.via, "alone");
+    const receipt = await client.waitForTransactionReceipt({ hash: sent.txHash as Hex });
+    assert.equal(receipt.status, "success");
+    assert.equal(receipt.from.toLowerCase(), agent.toLowerCase());
+    const [moved] = parseEventLogs({ abi: VAULT_ABI, logs: receipt.logs, eventName: "Rebalanced" });
+    assert.equal(moved?.args.mover, 0, "mover = Agent: no signature");
+    const [recorded] = parseEventLogs({ abi: HOOK_EVENTS, logs: receipt.logs, eventName: "VaultRangeRecorded" });
+    assert.equal(recorded?.args.approved, false, "the hook checked it as the agent's own move");
+    assert.deepEqual((await read()).range, fit.to);
+    await until("the shrunk move is confirmed", () => executor.signatureRequest(request.id)?.status === "confirmed");
+    say(
+      `shrink to fit ${request.id}: plan ${request.move?.to.tickLower}..${request.move?.to.tickUpper}, fit ${fit.to.tickLower}..${fit.to.tickUpper} (swap ${fit.view.swap.toFixed(2)} ≤ ${fit.view.swapMax.toFixed(2)}), tx ${sent.txHash}, mover Agent, hook approved=false`,
+    );
+  } finally {
+    await ownerSends("setTier", [1]);
+  }
+});
+
+test("a shrunk move gets the agent's reference checks: with the pool pushed off the reference, none is shown or sent", async () => {
+  await ownerSends("setTier", [2]);
+  try {
+    await recentre();
+    await passCooldown();
+    const request = await overLimitRequest(500, 2_000n);
+    const reference = await referenceAtPool();
+    const preview = await fitOf(request.id);
+    assert.equal(preview.status, 200);
+    const shown = preview.body.fit;
+    assert.ok(shown, preview.body.reason ?? "");
+
+    // Someone swaps the pool 5% over the reference while the card is open. The request still stands (the vault did
+    // not move), but the agent would not move alone at that price, so neither does the shrunk move.
+    const pool = await poolDriver();
+    await pool.stepTowards(reference * 1.05);
+    const pushed = (await pool.read()).referencePrice;
+    assert.ok(pushed / reference - 1 > 0.04, `the pool is at ${pushed}, the reference ${reference}`);
+    const nonce = await agentNonce();
+    const range = (await read()).range;
+    const refused = [await fitOf(request.id), await fitOf(request.id, shown.to)];
+    for (const answer of refused) {
+      assert.equal(answer.status, 409, JSON.stringify(answer.body));
+      assert.match(answer.body.error ?? "", /% from the reference .*possible manipulation, so the agent holds/);
+    }
+    // With no reference at all, the same.
+    truth = null;
+    const blind = await fitOf(request.id, shown.to);
+    assert.equal(blind.status, 409);
+    assert.match(blind.body.error ?? "", /no reference price/);
+    assert.equal(executor.signatureRequest(request.id)?.status, "pending", "the owner can still sign or reject it");
+    assert.equal(await agentNonce(), nonce, "nothing left the agent wallet");
+    assert.deepEqual((await read()).range, range, "the vault did not move");
+    say(
+      `reference check ${request.id}: pool pushed ${((pushed / reference - 1) * 100).toFixed(2)}% over the reference ${reference.toFixed(2)} -> fit refused: ${refused[0]?.body.error}; with no reference: ${blind.body.error}`,
+    );
+
+    // The price comes back to the reference: the shrunk move is shown again.
+    await pool.stepTowards(reference);
+    await referenceAtPool();
+    const again = await fitOf(request.id);
+    assert.equal(again.status, 200);
+    assert.ok(again.body.fit, again.body.reason ?? "");
+    assert.equal((await fetch(`${api}/signatures/${request.id}/reject`, { method: "POST" })).status, 200);
+  } finally {
+    await ownerSends("setTier", [1]);
+  }
+});
+
+test("a request within the tier came for another reason (no fresh reference): it is only signed or rejected, never shrunk", async () => {
   await recentre();
   await passCooldown();
-  const request = await overLimitRequest(500, 2_000n);
-  const before = await read();
-  const preview = (await (await fetch(`${api}/signatures/${request.id}/fit`)).json()) as {
-    fit: FitPlan | null;
-    reason: string | null;
-  };
-  assert.ok(preview.fit, preview.reason ?? "");
-  const { fit } = preview;
-  assert.equal(fit.view.violation, null);
-  assert.ok(fit.view.swap <= fit.view.swapMax, JSON.stringify(fit.view));
-  assert.ok(fit.view.shift <= fit.view.shiftMax);
-  assert.ok(fit.to.tickLower > before.range.tickLower, "the same direction as the plan");
-  assert.equal(fit.to.tickUpper - fit.to.tickLower, before.range.tickUpper - before.range.tickLower, "same width");
-  // A range the owner did not see is refused.
-  const wrong = await fetch(`${api}/signatures/${request.id}/fit`, {
-    method: "POST",
-    body: JSON.stringify({ to: { tickLower: fit.to.tickLower + 10, tickUpper: fit.to.tickUpper + 10 } }),
+  const v = await read();
+  const intent = moveIntent(v, 20, 100n); // a 1% swap a tenth of a width over: within Tier 1
+  const { requestId } = await executor.requestSignature({
+    kind: "move",
+    meetingId: `anvil-${++meeting}`,
+    chain: CHAIN,
+    vault,
+    to: intent.to,
+    toTier: null,
+    swap: intent.swap,
+    reasons: ["There is no reference price for this pool"],
+    revert: null,
   });
-  assert.equal(wrong.status, 409);
-  const taken = await fetch(`${api}/signatures/${request.id}/fit`, {
-    method: "POST",
-    body: JSON.stringify({ to: fit.to }),
-  });
-  assert.equal(taken.status, 200);
-  const sent = (await taken.json()) as SignatureRequestRecord;
-  assert.equal(sent.status, "sent");
-  assert.equal(sent.via, "alone");
-  const receipt = await client.waitForTransactionReceipt({ hash: sent.txHash as Hex });
-  assert.equal(receipt.status, "success");
-  assert.equal(receipt.from.toLowerCase(), agent.toLowerCase());
-  const [moved] = parseEventLogs({ abi: VAULT_ABI, logs: receipt.logs, eventName: "Rebalanced" });
-  assert.equal(moved?.args.mover, 0, "mover = Agent: no signature");
-  const [recorded] = parseEventLogs({ abi: HOOK_EVENTS, logs: receipt.logs, eventName: "VaultRangeRecorded" });
-  assert.equal(recorded?.args.approved, false, "the hook checked it as the agent's own move");
-  assert.deepEqual((await read()).range, fit.to);
-  await until("the shrunk move is confirmed", () => executor.signatureRequest(request.id)?.status === "confirmed");
-  await ownerSends("setTier", [1]);
-  say(
-    `shrink to fit ${request.id}: plan ${request.move?.to.tickLower}..${request.move?.to.tickUpper}, fit ${fit.to.tickLower}..${fit.to.tickUpper} (swap ${fit.view.swap.toFixed(2)} ≤ ${fit.view.swapMax.toFixed(2)}), tx ${sent.txHash}, mover Agent, hook approved=false`,
-  );
+  assert.equal(executor.signatureRequest(requestId)?.move?.view.violation, null, "the move is within Tier 1");
+  await referenceAtPool();
+  const nonce = await agentNonce();
+  for (const answer of [await fitOf(requestId), await fitOf(requestId, intent.to)]) {
+    assert.equal(answer.status, 409, JSON.stringify(answer.body));
+    assert.match(answer.body.error ?? "", /within Tier 1; it came to you for another reason \(There is no reference/);
+  }
+  assert.equal(executor.signatureRequest(requestId)?.status, "pending");
+  assert.equal(await agentNonce(), nonce, "nothing left the agent wallet");
+  assert.equal((await fetch(`${api}/signatures/${requestId}/reject`, { method: "POST" })).status, 200);
+  say(`within the tier ${requestId}: Shrink to fit refused; sign or reject only`);
+});
+
+test("a shrunk move stands only for the vault as the request found it: once the owner moves it on, the request is superseded", async () => {
+  await ownerSends("setTier", [2]);
+  try {
+    await recentre();
+    await passCooldown();
+    const request = await overLimitRequest(500, 2_000n);
+    await referenceAtPool();
+    const preview = await fitOf(request.id);
+    assert.equal(preview.status, 200);
+    assert.ok(preview.body.fit, preview.body.reason ?? "");
+    await ownerSends("invalidateNonce");
+    const nonce = await agentNonce();
+    const shown = await fitOf(request.id);
+    assert.equal(shown.status, 409);
+    assert.match(shown.body.error ?? "", /no longer holds/);
+    assert.equal(executor.signatureRequest(request.id)?.status, "superseded");
+    const taken = await fitOf(request.id, preview.body.fit.to);
+    assert.equal(taken.status, 409);
+    assert.match(taken.body.error ?? "", /the request is superseded/);
+    assert.equal(await agentNonce(), nonce, "nothing left the agent wallet");
+    say(`superseded ${request.id}: the owner moved the vault on, Shrink to fit refused`);
+  } finally {
+    await ownerSends("setTier", [1]);
+  }
 });
 
 test("a signed move passes the hook as approved", async () => {

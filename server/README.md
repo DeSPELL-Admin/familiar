@@ -291,11 +291,17 @@ pool price; `minAmountOut` = the input at the window's worst price, less the poo
 
 The routes send no CORS headers yet; the web calls them through its own server or adds them (DES-827, DES-829).
 
+Shrink to fit stands only where the agent could move alone, so both fit routes refuse (409, nothing sent) when: the
+vault moved since the request (its nonce or range; the request becomes `superseded`); the requested move was within
+the tier and came to the owner for another reason, such as no fresh reference (it can only be signed or rejected); or
+the pool fails the council's reference checks now (no reference from the chain's source, a Pyth price over 60 s old,
+or the pool more than 2% from the reference: possible manipulation). A chain or RPC failure is a 502.
+
 Known limitations (testnet, DES-829): the routes do not check who is asking. `GET /signatures?chain&vault` lists a
 vault's requests, ids included, to anyone; with an id, anyone can reject a request or take its shrunk move. Neither
-moves money outside the tier's limits: a shrunk move is one the agent may make alone, and a rejection only passes the
-chance up. Ids are random (`sig_` and a UUID), and a move over the limits or a tier raise still needs the owner's own
-signature or `setTier` transaction.
+moves money outside the tier's limits: a shrunk move is one the agent may make alone (the checks above), and a
+rejection only passes the chance up. Ids are random (`sig_` and a UUID), and a move over the limits or a tier raise
+still needs the owner's own signature or `setTier` transaction.
 Records live in memory: a restart forgets them, and the vault's nonce, cooldown and deadlines keep a forgotten
 hand-off or approval from turning into a second move.
 

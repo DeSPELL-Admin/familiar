@@ -17,7 +17,7 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { CHAIN_KEYS, type ChainKey, type Hex, type TickRange } from "@familiar/shared";
-import { getAddress, isAddress, isHex } from "viem";
+import { BaseError, getAddress, isAddress, isHex } from "viem";
 import {
   type AgentStatus,
   type ExecutionRecord,
@@ -120,11 +120,15 @@ function known(view: ExecutorView, raw: string): string {
   return requestId;
 }
 
-/** The executor's refusal of an answer (not pending, not the owner's, the vault moved) is a 409 with its reason. */
+/**
+ * The executor's refusal of an answer (not pending, not the owner's, the vault moved, no fresh reference) is a 409 with
+ * its reason. A chain or RPC failure on the way (viem's errors) is not a refusal: 502, and the owner may try again.
+ */
 async function conflict<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (error) {
+    if (error instanceof BaseError) throw new HttpError(502, `the chain did not answer: ${errorText(error)}`);
     throw new HttpError(409, errorText(error));
   }
 }

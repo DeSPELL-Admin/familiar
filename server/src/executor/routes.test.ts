@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import type { ChainKey, Hex } from "@familiar/shared";
+import { BaseError } from "viem";
 import { english, generateMnemonic } from "viem/accounts";
 import { createHttpServer } from "../http.ts";
 import { loadExecutorSettings, loadExecutorSettingsOrOff } from "./config.ts";
@@ -25,7 +26,9 @@ const request = {
 } as SignatureRequestRecord;
 /** A second move request, for reject and fit. */
 const other = { ...request, id: "sig_2" } as SignatureRequestRecord;
-const requests = () => [request, other];
+/** A third, whose fit meets a chain that does not answer. */
+const flaky = { ...request, id: "sig_3" } as SignatureRequestRecord;
+const requests = () => [request, other, flaky];
 const answer = (id: string, then: (r: SignatureRequestRecord) => void) => {
   const r = requests().find((x) => x.id === id);
   if (!r) throw new Error(`no signature request ${id}`);
@@ -66,6 +69,7 @@ const view: ExecutorView = {
   },
   fitPreview: async (id) => {
     calls.push(`fit? ${id}`);
+    if (id === "sig_3") throw new BaseError("The request took too long to respond.", { details: "timeout" });
     answer(id, () => {});
     return { fit: null, reason: "the wait between moves has 30 s left" };
   },
@@ -159,6 +163,12 @@ test("the owner rejects a request or takes the shrunk move; each answers once", 
   assert.deepEqual(await late.json(), { error: "the request is sent" });
   assert.equal((await post(`${onUrl}/signatures/sig_404/reject`, {})).status, 404);
   assert.deepEqual(calls, ["fit? sig_2", "fit sig_2 -60..60", "reject sig_2"]);
+});
+
+test("a refusal is a 409 with its reason; a chain that does not answer is a 502, so the owner may try again", async () => {
+  const res = await fetch(`${onUrl}/signatures/sig_3/fit`);
+  assert.equal(res.status, 502);
+  assert.match(((await res.json()) as { error: string }).error, /^the chain did not answer: The request took too long/);
 });
 
 test("executions are listed; other paths under the executor's roots are 404", async () => {

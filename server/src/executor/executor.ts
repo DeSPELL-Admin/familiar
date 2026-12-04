@@ -75,7 +75,8 @@ import {
   type WindowRule,
 } from "./encode.ts";
 import { type AgentIdentity, agentRegistrationUri, IDENTITY_ABI, REGISTERED_EVENT } from "./identity.ts";
-import { fitMove, type MoveView, moveView, type PoolToken, type PoolTokens, quoteOf } from "./plan.ts";
+import { fitMove, type MoveView, moveView, type PoolToken, type PoolTokens, poolPrice, quoteOf } from "./plan.ts";
+import { REFERENCE_LIMITS, type ReferenceLimits, type ReferenceReader, referenceRefusal } from "./reference.ts";
 import { rebalanceDigest, typedDataJson } from "./signature.ts";
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
 import type { AgentWallet, AgentWallets } from "./wallets.ts";
@@ -105,6 +106,13 @@ export interface ExecutorOptions {
   sendLookupDelaysMs?: number[];
   /** How long one wait for a sent transaction's receipt lasts (default 5 minutes). */
   receiptTimeoutMs?: number;
+  /**
+   * The reference price the council checks pools against (the replayer's). A shrunk move ("Shrink to fit") goes out as
+   * the agent's own, so it gets the agent's reference checks first; without a reference no shrunk move is shown or sent.
+   */
+  reference?: ReferenceReader;
+  /** The limits of those checks (default the council's: 2% from the reference, Pyth at most 60 s old). */
+  referenceLimits?: ReferenceLimits;
   /** Pause before waiting again after an RPC error in that wait (default 5 s). */
   receiptRetryMs?: number;
   log?: (line: string) => void;
@@ -214,8 +222,8 @@ export interface AgentStatus {
   )[];
 }
 
-/** A refusal: nothing was sent. */
-class Refusal extends Error {
+/** A refusal: nothing was sent (as opposed to a chain or RPC failure). */
+export class Refusal extends Error {
   readonly reason: "expired" | "limit" | "other";
 
   constructor(reason: "expired" | "limit" | "other", detail: string) {
@@ -252,6 +260,8 @@ export class Executor {
   readonly #receiptTimeout: number;
   readonly #receiptRetry: number;
   readonly #log: (line: string) => void;
+  readonly #reference: ReferenceReader | null;
+  readonly #referenceLimits: ReferenceLimits;
   readonly #executions = new Map<string, { record: ExecutionRecord; done: Promise<HandoffResult> }>();
   readonly #signatures = new Map<string, SignatureRequestRecord>();
   readonly #signatureByMeeting = new Map<string, string>();
@@ -275,6 +285,8 @@ export class Executor {
     this.#receiptTimeout = options.receiptTimeoutMs ?? 300_000;
     this.#receiptRetry = options.receiptRetryMs ?? 5_000;
     this.#log = options.log ?? ((line) => console.log(`[executor] ${line}`));
+    this.#reference = options.reference ?? null;
+    this.#referenceLimits = options.referenceLimits ?? REFERENCE_LIMITS;
   }
 
   /** The chains this executor can send on. */
@@ -692,9 +704,9 @@ export class Executor {
 
   async #submitSignature(id: string, signature: Hex): Promise<SignatureRequestRecord> {
     const record = this.signatureRequest(id);
-    if (!record) throw new Error(`no signature request ${id}`);
-    if (record.kind !== "move" || !record.move) throw new Error("only move requests carry a signature");
-    if (record.status !== "pending") throw new Error(`the request is ${record.status}`);
+    if (!record) throw new Refusal("other", `no signature request ${id}`);
+    if (record.kind !== "move" || !record.move) throw new Refusal("other", "only move requests carry a signature");
+    if (record.status !== "pending") throw new Refusal("other", `the request is ${record.status}`);
     const { typedData } = record.move;
     const request = typedMessageToRequest(typedData.message);
     const deadline = BigInt(typedData.message.deadline);
@@ -713,14 +725,16 @@ export class Executor {
       },
       signature,
     }).catch(() => null);
-    if (!signer || !isAddressEqual(signer, record.owner)) throw new Error("the signature is not the vault owner's");
+    if (!signer || !isAddressEqual(signer, record.owner)) {
+      throw new Refusal("other", "the signature is not the vault owner's");
+    }
 
     const client = this.client(record.chain);
     const vault = await readVault(client, record.chain, record.vault);
     if (vault.nonce.toString() !== record.move.nonce || !sameRange(vault.range, record.move.from)) {
       record.status = "superseded";
       record.detail = "the vault moved after the request, so this approval no longer holds";
-      throw new Error(record.detail);
+      throw new Refusal("other", record.detail);
     }
     const agent = await this.#agentFor(vault);
     const data = encodeFunctionData({
@@ -729,7 +743,8 @@ export class Executor {
       args: [request, deadline, signature],
     });
     const hash = await this.#sendMove(vault, data, () => {
-      if (BigInt(Math.floor(this.#now() / 1000)) > deadline) throw new Error("the signature's deadline passed");
+      if (BigInt(Math.floor(this.#now() / 1000)) > deadline)
+        throw new Refusal("expired", "the signature's deadline passed");
     });
     record.status = "sent";
     record.via = "signature";
@@ -764,10 +779,12 @@ export class Executor {
    */
   async fitPreview(id: string): Promise<{ fit: FitPlan | null; reason: string | null }> {
     const record = this.#pending(id);
-    if (!record.move) throw new Error("only a move request can shrink to fit");
+    if (!record.move) throw new Refusal("other", "only a move request can shrink to fit");
     const client = this.client(record.chain);
     const vault = await readVault(client, record.chain, record.vault);
-    const found = fitMove(vault, await this.#poolTokens(client, vault), record.move.to, this.#agentWindow);
+    const tokens = await this.#poolTokens(client, vault);
+    this.#fitGuard(record, record.move, vault, tokens);
+    const found = fitMove(vault, tokens, record.move.to, this.#agentWindow);
     if (!found.fit) return { fit: null, reason: found.reason };
     return { fit: await this.#fitPlan(client, vault, found.fit.request, found.fit.judged), reason: null };
   }
@@ -780,11 +797,13 @@ export class Executor {
   sendFit(id: string, to: TickRange): Promise<SignatureRequestRecord> {
     return this.#serial(`signature:${id}`, async () => {
       const record = this.#pending(id);
-      if (!record.move) throw new Error("only a move request can shrink to fit");
+      if (!record.move) throw new Refusal("other", "only a move request can shrink to fit");
       const client = this.client(record.chain);
       const vault = await readVault(client, record.chain, record.vault);
       const agent = await this.#agentFor(vault);
-      const found = fitMove(vault, await this.#poolTokens(client, vault), record.move.to, this.#agentWindow);
+      const tokens = await this.#poolTokens(client, vault);
+      this.#fitGuard(record, record.move, vault, tokens);
+      const found = fitMove(vault, tokens, record.move.to, this.#agentWindow);
       if (!found.fit) throw new Refusal("limit", `nothing smaller fits now: ${found.reason}`);
       if (!sameRange(found.fit.to, to)) {
         throw new Refusal(
@@ -821,9 +840,44 @@ export class Executor {
   /** A request that still takes an answer (pending and not past its deadline). */
   #pending(id: string): SignatureRequestRecord {
     const record = this.signatureRequest(id);
-    if (!record) throw new Error(`no signature request ${id}`);
-    if (record.status !== "pending") throw new Error(`the request is ${record.status}`);
+    if (!record) throw new Refusal("other", `no signature request ${id}`);
+    if (record.status !== "pending") throw new Refusal("other", `the request is ${record.status}`);
     return record;
+  }
+
+  /**
+   * What a shrunk move must pass before it is shown or sent, besides the tier's limits: the request still stands (the
+   * vault's nonce and range are as when it was made; otherwise it is superseded), it came to the owner over the tier's
+   * limits (a move within them came for another reason, such as no fresh reference, and is only signed or rejected),
+   * and the pool price passes the agent's reference checks, since the agent sends the move as its own.
+   */
+  #fitGuard(
+    record: SignatureRequestRecord,
+    move: NonNullable<SignatureRequestRecord["move"]>,
+    vault: VaultSnapshot,
+    tokens: PoolTokens,
+  ): void {
+    if (vault.nonce.toString() !== move.nonce || !sameRange(vault.range, move.from)) {
+      record.status = "superseded";
+      record.detail = "the vault moved after the request, so this approval no longer holds";
+      throw new Refusal("other", record.detail);
+    }
+    if (move.view.violation === null) {
+      throw new Refusal(
+        "other",
+        `this move is within Tier ${record.fromTier}; it came to you for another reason (${record.reasons[0] ?? "the council's checks"}), so it can only be signed or rejected`,
+      );
+    }
+    const p = poolPrice(vault.pool.sqrtPriceX96, tokens);
+    const inReference = tokens.quote === "token1" ? p : 1 / p;
+    let quote: ReturnType<ReferenceReader["read"]> = null;
+    try {
+      quote = this.#reference?.read(vault.chain, vault.pool.id) ?? null;
+    } catch {
+      quote = null;
+    }
+    const refused = referenceRefusal(vault.chain, quote, inReference, this.#now(), this.#referenceLimits);
+    if (refused) throw new Refusal("other", refused);
   }
 
   async #fitPlan(client: PublicClient, vault: VaultSnapshot, m: MoveRequest, judged: LimitJudgement): Promise<FitPlan> {
