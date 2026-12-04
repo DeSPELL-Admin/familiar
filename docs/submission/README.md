@@ -30,7 +30,8 @@ Every `TBD after deploy` / `TBD after recording` in these files:
 
 ## Human steps before 2026-12-07 02:00 KST
 
-1. **Live deployment.** Web on Vercel and the server on the VM, reachable over HTTPS by anyone with the link. Open
+1. **Live deployment.** Web app and server on the VM behind Caddy (README "Deploy to the VM"), reachable over
+   HTTPS by anyone with the link. Point the DNS name at the VM and set `SITE_ADDRESS` there. Open
    the live app link in a private window: the demo vaults load with no login. Put the link in the README top table
    and the form.
 2. **Fill the deploy items** above (addresses, transactions, screenshots) and check the README and FEEDBACK.md on

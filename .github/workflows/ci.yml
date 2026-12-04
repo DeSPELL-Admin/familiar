@@ -41,3 +41,19 @@ jobs:
           done
           docker logs familiar-server
           exit 1
+
+  web-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build web image
+        run: docker build -f web/Dockerfile -t familiar-web .
+      - name: Run container and check that the page renders
+        run: |
+          docker run -d --name familiar-web -p 3401:3401 familiar-web
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3401/ | grep -q '<html'; then exit 0; fi
+            sleep 1
+          done
+          docker logs familiar-web
+          exit 1
