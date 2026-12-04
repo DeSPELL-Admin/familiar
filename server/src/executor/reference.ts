@@ -59,3 +59,16 @@ export function referenceRefusal(
   }
   return null;
 }
+
+/**
+ * When a reference stops being fresh enough for the agent to move alone (ms since the epoch): a Pyth price at its publish
+ * time plus the age limit. Null when it does not age (the Unichain replay price) or there is none.
+ */
+export function referenceNotAfter(
+  quote: ReferencePrice | null,
+  limits: ReferenceLimits = REFERENCE_LIMITS,
+): number | null {
+  if (quote?.source !== "pyth") return null;
+  const at = Date.parse(quote.at);
+  return Number.isFinite(at) ? at + limits.maxAgeSec * 1000 : null;
+}

@@ -615,12 +615,12 @@ const fitOf = async (id: string, to?: { tickLower: number; tickUpper: number }) 
 };
 
 /** An over-limit move request as Kit makes it after Nyx's simulation reverts (DES-829's card). */
-async function overLimitRequest(shift: number, bps: bigint): Promise<SignatureRequestRecord> {
+async function overLimitRequest(shift: number, bps: bigint, by: Executor = executor): Promise<SignatureRequestRecord> {
   const v = await read();
   const intent = moveIntent(v, shift, bps);
   const simulated = await simulator().simulate(await simulator().prepare(intent));
   assert.equal(simulated.ok, false, "the agent's move alone reverts");
-  const { requestId } = await executor.requestSignature({
+  const { requestId } = await by.requestSignature({
     kind: "move",
     meetingId: `anvil-${++meeting}`,
     chain: CHAIN,
@@ -631,7 +631,7 @@ async function overLimitRequest(shift: number, bps: bigint): Promise<SignatureRe
     reasons: [],
     revert: simulated.ok ? null : decodeRevert(simulated.data),
   });
-  const record = executor.signatureRequest(requestId);
+  const record = by.signatureRequest(requestId);
   assert.ok(record);
   return record;
 }
@@ -872,6 +872,102 @@ test("a shrunk move stands only for the vault as the request found it: once the 
     assert.equal(await agentNonce(), nonce, "nothing left the agent wallet");
     say(`superseded ${request.id}: the owner moved the vault on, Shrink to fit refused`);
   } finally {
+    await ownerSends("setTier", [1]);
+  }
+});
+
+test("answers that land while a shrink is checked stand: the preview leaves them as they are, and a deadline passed meanwhile stops the send", {
+  timeout: 180_000,
+}, async () => {
+  // An executor whose next eth_call can be held (a preview waiting on a slow chain) and whose clock the test moves.
+  // Not a block-number read: viem shares one in flight with every caller, so holding it would hold the answer the
+  // test lets through meanwhile too.
+  let hold: Promise<void> | null = null;
+  let release: (() => void) | null = null;
+  let onEstimate: (() => void) | null = null;
+  let clock = Date.now();
+  const gated = custom({
+    async request({ method, params }: { method: string; params?: unknown[] }) {
+      if (hold && method === "eth_call") {
+        const held = hold;
+        hold = null;
+        await held;
+      }
+      if (method === "eth_estimateGas") onEstimate?.();
+      return client.request({ method, params } as never);
+    },
+  });
+  const ex = new Executor({
+    wallets,
+    chains: { [CHAIN]: { ...link()[CHAIN], transport: gated } },
+    reference: { read: () => truth },
+    now: () => clock,
+    log: () => {},
+  });
+  /** Starts a preview and holds one of its vault reads until the test lets it go. */
+  const heldPreview = async (id: string) => {
+    hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const preview = ex.fitPreview(id);
+    preview.catch(() => {});
+    await until("the preview reads the chain", () => hold === null);
+    return { preview };
+  };
+  const letGo = () => {
+    release?.();
+    release = null;
+  };
+  await ownerSends("setTier", [2]);
+  try {
+    await recentre();
+    await passCooldown();
+    await referenceAtPool();
+
+    // The owner rejects while the preview reads: the request stays rejected and no fit is shown for it.
+    const first = await overLimitRequest(500, 2_000n, ex);
+    const a = await heldPreview(first.id);
+    await ex.rejectSignature(first.id);
+    letGo();
+    await assert.rejects(a.preview, /the request is rejected/);
+    assert.equal(ex.signatureRequest(first.id)?.status, "rejected");
+
+    // The owner's signed move lands while the preview reads: the vault's nonce moved, but the request was answered,
+    // so it is not marked superseded.
+    const second = await overLimitRequest(500, 2_000n, ex);
+    assert.ok(second.move);
+    const signature = await signApproval(second.move.typedData);
+    const b = await heldPreview(second.id);
+    const sent = await ex.submitSignature(second.id, signature);
+    assert.equal(sent.status, "sent");
+    letGo();
+    await assert.rejects(b.preview, /the request is (sent|confirmed)/);
+    await until("the signed move is confirmed", () => ex.signatureRequest(second.id)?.status === "confirmed");
+
+    // The request's deadline passes while the shrunk move is checked and its gas estimated: nothing is sent.
+    await recentre();
+    await passCooldown();
+    await referenceAtPool();
+    const third = await overLimitRequest(500, 2_000n, ex);
+    const shown = await ex.fitPreview(third.id);
+    assert.ok(shown.fit, shown.reason ?? "");
+    const nonce = await agentNonce();
+    const range = (await read()).range;
+    onEstimate = () => {
+      clock = Date.parse(third.deadline) + 1000;
+    };
+    await assert.rejects(ex.sendFit(third.id, shown.fit.to), /the request is expired/);
+    onEstimate = null;
+    assert.equal(ex.signatureRequest(third.id)?.status, "expired");
+    assert.equal(await agentNonce(), nonce, "nothing left the agent wallet");
+    assert.deepEqual((await read()).range, range, "the vault did not move");
+    say(
+      `answers during a shrink: rejected ${first.id} and signed ${second.id} stand through a held preview; ${third.id} expired during its checks and was not sent`,
+    );
+  } finally {
+    hold = null;
+    letGo();
+    onEstimate = null;
     await ownerSends("setTier", [1]);
   }
 });

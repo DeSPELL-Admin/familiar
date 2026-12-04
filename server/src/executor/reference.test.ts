@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { REFERENCE_LIMITS, referenceRefusal } from "./reference.ts";
+import { REFERENCE_LIMITS, referenceNotAfter, referenceRefusal } from "./reference.ts";
 
 const NOW = Date.parse("2026-12-04T00:00:00Z");
 const ago = (sec: number) => new Date(NOW - sec * 1000).toISOString();
@@ -47,4 +47,15 @@ test("a pool price pushed more than 2% from the reference is refused as possible
   assert.match(referenceRefusal("unichain-sepolia", replay, 2041, NOW) ?? "", /2\.05% from the reference 2000\.00/);
   assert.match(referenceRefusal("unichain-sepolia", replay, 1950, NOW) ?? "", /possible manipulation/);
   assert.match(referenceRefusal("unichain-sepolia", replay, Number.NaN, NOW) ?? "", /possible manipulation/);
+});
+
+test("a Pyth reference stops being fresh at its publish time plus the age limit; the replay price does not age", () => {
+  const at = ago(30);
+  assert.equal(referenceNotAfter({ source: "pyth", price: 0.28, at }), Date.parse(at) + 60_000);
+  assert.equal(
+    referenceNotAfter({ source: "pyth", price: 0.28, at }, { maxDeviation: 0.02, maxAgeSec: 10 }),
+    Date.parse(at) + 10_000,
+  );
+  assert.equal(referenceNotAfter({ source: "mainnet-replay", price: 2000, at: "2025-06-01T00:00:00Z" }), null);
+  assert.equal(referenceNotAfter(null), null);
 });

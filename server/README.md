@@ -330,7 +330,9 @@ Shrink to fit stands only where the agent could move alone, so both fit routes r
 vault moved since the request (its nonce or range; the request becomes `superseded`); the requested move was within
 the tier and came to the owner for another reason, such as no fresh reference (it can only be signed or rejected); or
 the pool fails the council's reference checks now (no reference from the chain's source, a Pyth price over 60 s old,
-or the pool more than 2% from the reference: possible manipulation). A chain or RPC failure is a 502.
+or the pool more than 2% from the reference: possible manipulation). A request answered meanwhile (signed, shrunk,
+rejected) or past its deadline is left as it is and refused. Right before the shrunk move leaves, its request's
+deadline and a Pyth reference's age are checked again. A chain or RPC failure is a 502.
 
 Known limitations (testnet, DES-829): the routes do not check who is asking. `GET /signatures?chain&vault` lists a
 vault's requests, ids included, to anyone; with an id, anyone can reject a request or take its shrunk move. Neither

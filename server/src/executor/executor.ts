@@ -76,7 +76,13 @@ import {
 } from "./encode.ts";
 import { type AgentIdentity, agentRegistrationUri, IDENTITY_ABI, REGISTERED_EVENT } from "./identity.ts";
 import { fitMove, type MoveView, moveView, type PoolToken, type PoolTokens, poolPrice, quoteOf } from "./plan.ts";
-import { REFERENCE_LIMITS, type ReferenceLimits, type ReferenceReader, referenceRefusal } from "./reference.ts";
+import {
+  REFERENCE_LIMITS,
+  type ReferenceLimits,
+  type ReferenceReader,
+  referenceNotAfter,
+  referenceRefusal,
+} from "./reference.ts";
 import { rebalanceDigest, typedDataJson } from "./signature.ts";
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "./vault.ts";
 import type { AgentWallet, AgentWallets } from "./wallets.ts";
@@ -805,7 +811,10 @@ export class Executor {
     this.#fitGuard(record, record.move, vault, tokens);
     const found = fitMove(vault, tokens, record.move.to, this.#agentWindow);
     if (!found.fit) return { fit: null, reason: found.reason };
-    return { fit: await this.#fitPlan(client, vault, found.fit.request, found.fit.judged), reason: null };
+    const fit = await this.#fitPlan(client, vault, found.fit.request, found.fit.judged);
+    // Not serialized with the answers (a preview only reads): one that landed meanwhile stands, and no fit is shown.
+    this.#stillPending(record);
+    return { fit, reason: null };
   }
 
   /**
@@ -821,7 +830,7 @@ export class Executor {
       const vault = await readVault(client, record.chain, record.vault);
       const agent = await this.#agentFor(vault);
       const tokens = await this.#poolTokens(client, vault);
-      this.#fitGuard(record, record.move, vault, tokens);
+      const freshUntil = this.#fitGuard(record, record.move, vault, tokens);
       const found = fitMove(vault, tokens, record.move.to, this.#agentWindow);
       if (!found.fit) throw new Refusal("limit", `nothing smaller fits now: ${found.reason}`);
       if (!sameRange(found.fit.to, to)) {
@@ -833,8 +842,16 @@ export class Executor {
       const m = found.fit.request;
       await this.#checkAlone(client, vault, m, () => {});
       const plan = await this.#fitPlan(client, vault, m, found.fit.judged);
+      // The checks, the gas estimate and the send queue take time: the request's deadline and a Pyth reference's age
+      // are checked again right before the move leaves, as for a meeting's move.
       const hash = await this.#sendMove(vault, encodeRebalance(m), () => {
-        if (record.status !== "pending") throw new Refusal("other", `the request is ${record.status}`);
+        this.#stillPending(record);
+        if (freshUntil !== null && !(this.#now() <= freshUntil)) {
+          throw new Refusal(
+            "expired",
+            `the reference price expired at ${iso(freshUntil)}, before the shrunk move was sent`,
+          );
+        }
       });
       record.status = "sent";
       record.via = "alone";
@@ -860,22 +877,31 @@ export class Executor {
   #pending(id: string): SignatureRequestRecord {
     const record = this.signatureRequest(id);
     if (!record) throw new Refusal("other", `no signature request ${id}`);
-    if (record.status !== "pending") throw new Refusal("other", `the request is ${record.status}`);
+    this.#stillPending(record);
     return record;
+  }
+
+  /** Throws, leaving the request as it is, once it no longer takes an answer: answered, superseded or past its deadline. */
+  #stillPending(record: SignatureRequestRecord): void {
+    this.#expire(record);
+    if (record.status !== "pending") throw new Refusal("other", `the request is ${record.status}`);
   }
 
   /**
    * What a shrunk move must pass before it is shown or sent, besides the tier's limits: the request still stands (the
    * vault's nonce and range are as when it was made; otherwise it is superseded), it came to the owner over the tier's
    * limits (a move within them came for another reason, such as no fresh reference, and is only signed or rejected),
-   * and the pool price passes the agent's reference checks, since the agent sends the move as its own.
+   * and the pool price passes the agent's reference checks, since the agent sends the move as its own. Returns when the
+   * reference stops being fresh (a Pyth price), or null when it does not age.
    */
   #fitGuard(
     record: SignatureRequestRecord,
     move: NonNullable<SignatureRequestRecord["move"]>,
     vault: VaultSnapshot,
     tokens: PoolTokens,
-  ): void {
+  ): number | null {
+    // The chain was read before this: an answer that landed meanwhile (signed, shrunk, rejected) is not overwritten.
+    this.#stillPending(record);
     if (vault.nonce.toString() !== move.nonce || !sameRange(vault.range, move.from)) {
       record.status = "superseded";
       record.detail = "the vault moved after the request, so this approval no longer holds";
@@ -897,6 +923,7 @@ export class Executor {
     }
     const refused = referenceRefusal(vault.chain, quote, inReference, this.#now(), this.#referenceLimits);
     if (refused) throw new Refusal("other", refused);
+    return referenceNotAfter(quote, this.#referenceLimits);
   }
 
   async #fitPlan(client: PublicClient, vault: VaultSnapshot, m: MoveRequest, judged: LimitJudgement): Promise<FitPlan> {
