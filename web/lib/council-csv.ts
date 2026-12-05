@@ -1,4 +1,4 @@
-import type { HcsEntry } from "@familiar/shared";
+import { goalChips, type HcsEntry } from "@familiar/shared";
 import type { Logged, VaultLog } from "./council-log.ts";
 
 /**
@@ -52,6 +52,14 @@ function fields(e: HcsEntry): Record<"tier" | "action" | "outcome" | "reason" | 
         outcome: e.change.by,
         reason: e.change.reason,
         tx_hash: e.change.txHash,
+      };
+    case "goal":
+      return {
+        tier: null,
+        action: "goal",
+        outcome: "owner",
+        reason: goalChips(e.goal.goal, { token0: "token0", token1: "token1" }).join(", "),
+        tx_hash: null,
       };
     case "reverted":
       return {

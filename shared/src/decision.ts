@@ -7,6 +7,7 @@
  * meeting screen (T13) read these shapes.
  */
 import type { ChainKey, ReferencePriceSource } from "./chains.ts";
+import type { GoalStatus, VaultGoal } from "./goal.ts";
 import type { PresetId, Tier } from "./policy.ts";
 import type { BigIntString, Hex } from "./snapshot.ts";
 
@@ -313,4 +314,9 @@ export interface MeetingRecord {
   superseded: string[];
   decision: CouncilDecision;
   outcome: MeetingOutcome;
+  /**
+   * The owner's goal the meeting judged by (DES-932) and where the vault stood against it, or null without a goal.
+   * Absent on meetings recorded before goals.
+   */
+  goal?: { goal: VaultGoal; status: GoalStatus | null } | null;
 }

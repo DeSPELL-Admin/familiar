@@ -74,3 +74,57 @@ test("tier changes are routed without a meeting, with the target tier when given
   assert.deepEqual(routeMessage("단계를 1로 낮춰 주세요"), { kind: "lower-tier", toTier: 1 });
   assert.deepEqual(routeMessage("Lower my tier."), { kind: "lower-tier", toTier: null });
 });
+
+test("a wish about the goal becomes a goal card, only in the careful direction; a question or negation stays one", () => {
+  const goal = (careful: boolean, end: "stack" | "keep" | null, named: "HBAR" | "ETH" | null = null) => ({
+    kind: "goal",
+    careful,
+    end,
+    named,
+  });
+  assert.deepEqual(routeMessage("Be careful this week"), goal(true, null));
+  assert.deepEqual(routeMessage("play it safe for a while."), goal(true, null));
+  assert.deepEqual(routeMessage("Move less, I'm traveling"), goal(true, null));
+  assert.deepEqual(routeMessage("이번 주는 조심해 줘"), goal(true, null));
+  assert.deepEqual(routeMessage("Stack HBAR"), goal(false, "stack", "HBAR"));
+  assert.deepEqual(routeMessage("keep my eth"), goal(false, "stack", "ETH"));
+  assert.deepEqual(routeMessage("I'd rather keep dollars"), goal(false, "keep"));
+  assert.deepEqual(routeMessage("Be careful and keep USDC"), goal(true, "keep"));
+  assert.deepEqual(routeMessage("USDC로 남겨 줘"), goal(false, "keep"));
+  // Both tokens is no clear wish about the end token.
+  assert.deepEqual(routeMessage("be careful, keep HBAR and keep USDC"), goal(true, null));
+  // A remark that only mentions the words is not a wish.
+  for (const text of [
+    "The market looks calm today.",
+    "I hold ETH.",
+    "Nice, more ETH for me",
+    "Good job being conservative.",
+    "You were careful last time",
+    "시장이 조용하고 천천히 움직이네",
+    "HBAR 많이 모았네",
+    // A wish the other way is never read as careful: tightening cannot be undone this round.
+    "Be less careful",
+    "be less conservative",
+    "덜 조심해",
+    "Be more aggressive, less calm",
+    "Don't be so careful, be bolder",
+    "Play it safe? No, be braver",
+    "덜 안전하게 해",
+    "덜 천천히 해 줘",
+    "Be less overly careful",
+    "Move less carefully",
+  ]) {
+    assert.deepEqual(routeMessage(text), { kind: "question" }, text);
+  }
+  for (const text of [
+    "Should we be careful this week?",
+    "Don't be so careful",
+    "be bolder",
+    "take more risk",
+    "왜 조심해?",
+    "Can you stack HBAR?",
+    'She said "be careful"',
+  ]) {
+    assert.deepEqual(routeMessage(text), { kind: "question" }, text);
+  }
+});

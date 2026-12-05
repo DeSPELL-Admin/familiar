@@ -26,12 +26,14 @@ const turn = (over: Partial<ChatTurn>): ChatTurn => ({
   chain: "unichain-sepolia",
   vault: VAULT,
   kind: "question",
+  to: null,
   status: "done",
   startedAt: "2026-12-04T00:00:00.000Z",
   finishedAt: "2026-12-04T00:00:01.000Z",
   reply: { agent: "kit", text: "No meeting has run for this vault yet." },
   tier: null,
   raise: null,
+  goal: null,
   meeting: null,
   error: null,
   ...over,
@@ -115,10 +117,19 @@ test("POST /chat: a finished turn is 200, a running one 202; the line is trimmed
   const lower = await post(onUrl, { chain: "hedera-testnet", vault: VAULT, lowerTo: 0 });
   assert.equal(lower.status, 200);
   assert.deepEqual(((await lower.json()) as ChatTurn).tier, { from: 3, to: 0 });
+  // The group chat's "@": the line names the agent it is for; null is the same as leaving it out.
+  for (const to of ["nyx", "lumen", "kit", null]) {
+    const res = await post(onUrl, { chain: "unichain-sepolia", vault: VAULT, text: "why did you oppose?", to });
+    assert.equal(res.status, 200);
+  }
   assert.deepEqual(sent, [
     { chain: "unichain-sepolia", vault: VAULT, text: "Why this range?" },
     { chain: "unichain-sepolia", vault: VAULT, text: "Move now." },
     { chain: "hedera-testnet", vault: VAULT, lowerTo: 0 },
+    { chain: "unichain-sepolia", vault: VAULT, text: "why did you oppose?", to: "nyx" },
+    { chain: "unichain-sepolia", vault: VAULT, text: "why did you oppose?", to: "lumen" },
+    { chain: "unichain-sepolia", vault: VAULT, text: "why did you oppose?", to: "kit" },
+    { chain: "unichain-sepolia", vault: VAULT, text: "why did you oppose?" },
   ]);
 });
 
@@ -137,6 +148,10 @@ test("POST /chat: a body that is not one chat line or one lower is 400 and reach
     [{ ...base, text: 42 }, /1 to 500 characters/],
     [{ ...base, lowerTo: 4 }, /lowerTo must be a tier/],
     [{ ...base, lowerTo: "1" }, /lowerTo must be a tier/],
+    [{ ...base, text: "hi", to: "Nyx" }, /to must be one of lumen, nyx, kit/],
+    [{ ...base, text: "hi", to: "owner" }, /to must be one of/],
+    [{ ...base, text: "hi", to: ["nyx"] }, /to must be one of/],
+    [{ ...base, lowerTo: 1, to: "nyx" }, /to goes with a chat line/],
   ];
   for (const [body, error] of bad) {
     const res = await post(onUrl, body);

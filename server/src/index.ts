@@ -165,6 +165,7 @@ else {
     chains: live.chains,
     watches: (c, v) => collector.watches(c, v),
     snapshot: (c, poolId) => collector.snapshot(c, poolId),
+    stackToken: live.stackToken,
     // The owner's meeting starts the 30-minute gap for automatic wakes, as a woken one does.
     meetingStarted: (c, v) => collector.meetingStarted(c, v),
   });

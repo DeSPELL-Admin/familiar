@@ -14,12 +14,15 @@ export function AgentMessage({
   agent,
   mood,
   replyTo,
+  answering,
   children,
   card,
 }: {
   agent: AgentKey;
   mood?: Mood | undefined;
   replyTo?: AgentKey | undefined;
+  /** The owner addressed this agent with "@" (DES-931): its line says it is answering them. */
+  answering?: boolean | undefined;
   children?: ReactNode;
   card?: ReactNode;
 }) {
@@ -32,6 +35,7 @@ export function AgentMessage({
           <b style={{ color: a.color }}>{a.name}</b>
           {a.role}
           {replyTo && <span className="re">↩ {AGENTS[replyTo].name}</span>}
+          {answering && <span className={`ans ${agent}`}>· answering you</span>}
         </div>
         {children && <div className="bub">{children}</div>}
         {card}
