@@ -708,7 +708,8 @@ code.tool {
   padding: 0 14px;
   border-radius: 999px;
   border: 1px solid var(--line2);
-  background: transparent;
+  /* Filled: with more replies the row wraps up into the composer's clear top, over the thread. */
+  background: var(--bg);
   font-size: 13px;
   color: var(--muted);
   cursor: pointer;
@@ -1408,6 +1409,7 @@ code.tool {
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
+    max-width: none;
     margin: 0 -14px 10px;
     padding: 0 14px;
   }
@@ -1433,4 +1435,159 @@ code.tool {
   .wallet.off {
     padding: 6px;
   }
+  /* Two price boxes side by side with their steps: a six-character price (0.2792) fits at this size. */
+  .pricebox {
+    padding: 10px 12px;
+    column-gap: 8px;
+  }
+  .pricebox input {
+    font-size: 18px;
+  }
+}
+
+/* Move card price picture (move-chart.tsx): time across, price up; old range band, new range band, price, now. */
+.mchart {
+  margin: 10px 0 12px;
+}
+.mchart .plot {
+  position: relative;
+  height: 150px;
+  border-bottom: 1px solid var(--line);
+}
+.mchart svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.mchart rect.old {
+  fill: rgba(255, 255, 255, 0.025);
+  stroke: var(--muted);
+  stroke-opacity: 0.5;
+  stroke-dasharray: 4 4;
+}
+.mchart rect.new {
+  fill: rgba(255, 138, 61, 0.09);
+  stroke: var(--ember);
+  stroke-opacity: 0.55;
+}
+.mchart rect.new.proposed {
+  fill: rgba(242, 193, 78, 0.06);
+  stroke: var(--amber);
+  stroke-dasharray: 4 4;
+}
+.mchart line.mv {
+  stroke: var(--mint);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 3;
+}
+.mchart path.px {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.5;
+}
+.mchart line.nowl {
+  stroke: var(--text);
+  stroke-dasharray: 3 3;
+}
+.mchart .tag {
+  position: absolute;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.mchart .tag.old {
+  color: var(--muted);
+  transform: translate(6px, 5px);
+}
+.mchart .tag.new {
+  color: var(--ember);
+  font-weight: 700;
+  transform: translate(calc(-100% - 6px), 5px);
+}
+.mchart .tag.new.proposed {
+  color: var(--amber);
+}
+.mchart .tag.now {
+  color: var(--text);
+  font-weight: 700;
+  background: var(--panel);
+  padding: 2px 4px;
+  border-radius: 4px;
+  transform: translate(calc(-100% - 8px), -50%);
+}
+.mchart .dot {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+.mchart .dot.mv {
+  background: var(--mint);
+  box-shadow: 0 0 0 3px var(--mint-soft);
+}
+.mchart .dot.now {
+  background: var(--text);
+}
+.mchart .axis {
+  position: relative;
+  height: 18px;
+  font-size: 11px;
+  color: var(--dim);
+}
+.mchart .axis span {
+  position: absolute;
+  top: 4px;
+  white-space: nowrap;
+}
+.mchart .axis .middle {
+  transform: translateX(-50%);
+  color: var(--mint);
+}
+.mchart .axis .end,
+.mchart .axis .middle.flush {
+  transform: translateX(-100%);
+}
+.mchart .legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.mchart .legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mchart .legend i {
+  display: inline-block;
+  width: 12px;
+  height: 8px;
+  border-radius: 2px;
+}
+.mchart .legend i.old {
+  border: 1px dashed var(--muted);
+}
+.mchart .legend i.new {
+  background: rgba(255, 138, 61, 0.25);
+  border: 1px solid var(--ember);
+}
+.mchart .legend i.new.proposed {
+  background: rgba(242, 193, 78, 0.15);
+  border: 1px dashed var(--amber);
+}
+.mchart .legend i.mv {
+  width: 8px;
+  border-radius: 50%;
+  background: var(--mint);
+}
+.mchart .src {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--dim);
 }

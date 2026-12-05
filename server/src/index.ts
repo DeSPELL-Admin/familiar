@@ -90,6 +90,15 @@ if (hcsSettings.settings) {
     console.log(`[hcs] not written (decisions and tier changes): ${shortReason(error)}`);
   }
 }
+// A sent move the chain reverted goes on the topic after its decision, for the meeting screen's failure card.
+if (executor && hcsLog) {
+  const log = hcsLog;
+  executor.watchReverted((move) => {
+    log.logReverted(move).catch((error: unknown) => {
+      console.log(`[hcs] reverted move ${move.txHash} not written: ${shortReason(error)}`);
+    });
+  });
+}
 // Scorer (DES-828): scores each executed move against holding, moves the tier ladder and logs tier changes to HCS.
 // Decisions reach it from the council (`scorer.observe`).
 const scorerSettings = loadScorerSettings(

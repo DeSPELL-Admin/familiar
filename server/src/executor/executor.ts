@@ -31,6 +31,7 @@ import {
   type CouncilDecision,
   type DecodedRevert,
   type Hex,
+  type RevertedMove,
   type SignatureRequestDraft,
   type TickRange,
   type Tier,
@@ -76,7 +77,16 @@ import {
   type WindowRule,
 } from "./encode.ts";
 import { type AgentIdentity, agentRegistrationUri, IDENTITY_ABI, REGISTERED_EVENT } from "./identity.ts";
-import { fitMove, type MoveView, moveView, type PoolToken, type PoolTokens, poolPrice, quoteOf } from "./plan.ts";
+import {
+  fitMove,
+  type MoveView,
+  moveView,
+  type PoolToken,
+  type PoolTokens,
+  poolPrice,
+  quoteOf,
+  swapInto,
+} from "./plan.ts";
 import {
   REFERENCE_LIMITS,
   type ReferenceLimits,
@@ -130,6 +140,9 @@ export interface ExecutorOptions {
 
 export type ExecutionStatus = "checking" | "sent" | "confirmed" | "reverted" | "refused";
 
+/** A sent move as a reverted-move report names it (`RevertedMove`): whose it was, how it went, and where to. */
+type Tried = Pick<RevertedMove, "meetingId" | "via" | "to">;
+
 /** One hand-off and what became of it. */
 export interface ExecutionRecord {
   meetingId: string;
@@ -168,6 +181,45 @@ export interface FitPlan {
   view: MoveView;
   blockNumber: string;
 }
+
+/** The owner's own range ("Adjust the range"), as read at one block: what the card shows before anything is sent. */
+export interface OwnerMovePlan {
+  from: TickRange;
+  to: TickRange;
+  /** `to` is the vault's range now: nothing to move. */
+  same: boolean;
+  /** The move as the card prints it; `view.violation` is what the vault answers the agent sending it alone. */
+  view: MoveView;
+  /** The vault's answer to the agent alone, encoded ("0x" when it fits). */
+  violation: Hex;
+  /** The agent may send it alone now: within the tier, inside the price window, and past its reference checks. */
+  alone: boolean;
+  /** Why not alone: the vault's limit, the price window or the reference check; null when alone. */
+  reason: string | null;
+  /** "Shrink to fit": the largest move toward it the agent may send alone, when over the tier's limits. */
+  fit: FitPlan | null;
+  /** Why there is no shrunk move, when over the limits. */
+  fitReason: string | null;
+  /**
+   * The vault's pool as the card turns the owner's prices (quote per base) into its ticks: whether the base token is
+   * currency0, both tokens' decimals and the tick spacing. Read from the vault, so a pool whose tokens sort the other
+   * way than the web's deploy record still gets its own ticks.
+   */
+  pool: OwnerPoolGrid;
+  blockNumber: string;
+}
+
+export interface OwnerPoolGrid {
+  baseIsToken0: boolean;
+  baseDecimals: number;
+  quoteDecimals: number;
+  tickSpacing: number;
+}
+
+/** What became of the owner's range: sent by the agent alone, or a signature request for the owner. */
+export type OwnerMoveResult =
+  | { via: "alone"; execution: ExecutionRecord }
+  | { via: "signature"; request: SignatureRequestRecord };
 
 /** What the owner is asked to sign, and what became of it. */
 export interface SignatureRequestRecord {
@@ -256,6 +308,8 @@ export function txUrl(chain: ChainKey, hash: Hex): string {
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
+/** The pool's outermost tick (Uniswap v4 `TickMath.MAX_TICK`). */
+const MAX_TICK = 887272;
 const sameRange = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
 /**
  * Log search when an RPC refuses the whole history (the Hedera relay and Unichain's public RPC both do): one window of
@@ -298,6 +352,8 @@ export class Executor {
   readonly #agentIdLookups = new Map<string, Promise<string | null>>();
   readonly #agentIdMisses = new Map<string, number>();
   readonly #locks = new Map<string, Promise<void>>();
+  /** Told of each sent move the chain reverted (`watchReverted`). */
+  readonly #revertWatchers = new Set<(move: RevertedMove) => void>();
   /** The move on its way for each vault (`chain:vault`), until its receipt, or until the node no longer knows it. */
   readonly #moving = new Map<string, Hex>();
   /** A registration sent for an agent wallet (`chain:wallet`) whose receipt was not seen yet. */
@@ -318,6 +374,17 @@ export class Executor {
     this.#log = options.log ?? ((line) => console.log(`[executor] ${line}`));
     this.#reference = options.reference ?? null;
     this.#referenceLimits = options.referenceLimits ?? REFERENCE_LIMITS;
+  }
+
+  /**
+   * Calls `listener` once for each move this executor sent that the chain reverted, after its receipt, with why (the
+   * transaction run again on the state after its block), its fee and the range the vault kept. Returns a stop function.
+   */
+  watchReverted(listener: (move: RevertedMove) => void): () => void {
+    this.#revertWatchers.add(listener);
+    return () => {
+      this.#revertWatchers.delete(listener);
+    };
   }
 
   /** The chains this executor can send on. */
@@ -497,7 +564,8 @@ export class Executor {
     record.explorerUrl = txUrl(intent.chain, hash);
     record.sentAt = iso(this.#now());
     this.#log(`sent ${intent.chain}:${decision.meetingId} ${record.explorerUrl} (share ${ours.shareBps} bps)`);
-    void this.#settle(intent.chain, hash, record, vault, () => {
+    const tried = { meetingId: decision.meetingId, via: "alone", to: intent.to } as const;
+    void this.#settle(intent.chain, hash, record, vault, tried, () => {
       record.status = "refused";
       record.refusal = "other";
       record.detail = "the transaction never reached the chain, so nothing was sent";
@@ -811,7 +879,8 @@ export class Executor {
     record.txHash = hash;
     record.explorerUrl = txUrl(record.chain, hash);
     this.#log(`sent signed move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
-    void this.#settle(record.chain, hash, record, vault, () => {
+    const tried = { meetingId: record.meetingId ?? record.id, via: "signature", to: record.move.to } as const;
+    void this.#settle(record.chain, hash, record, vault, tried, () => {
       // Nothing landed and the approval still holds: the owner's signature can be sent again before its deadline.
       record.status = "pending";
       record.via = null;
@@ -895,7 +964,8 @@ export class Executor {
       record.explorerUrl = txUrl(record.chain, hash);
       record.detail = null;
       this.#log(`sent shrunk move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
-      void this.#settle(record.chain, hash, record, vault, () => {
+      const tried = { meetingId: record.meetingId ?? record.id, via: "alone", to: plan.to } as const;
+      void this.#settle(record.chain, hash, record, vault, tried, () => {
         record.status = "pending";
         record.via = null;
         record.fit = null;
@@ -948,6 +1018,15 @@ export class Executor {
         `this move is within Tier ${record.fromTier}; it came to you for another reason (${record.reasons[0] ?? "the council's checks"}), so it can only be signed or rejected`,
       );
     }
+    return this.#referenceGuard(vault, tokens);
+  }
+
+  /**
+   * The agent's reference checks on the pool price, for a move the agent sends as its own outside a meeting (a shrunk
+   * move, the owner's own range). Throws a refusal when they fail; returns when the reference stops counting (a
+   * Chainlink price), or null when it never does (the Unichain replay price).
+   */
+  #referenceGuard(vault: VaultSnapshot, tokens: PoolTokens): number | null {
     const p = poolPrice(vault.pool.sqrtPriceX96, tokens);
     const inReference = tokens.quote === "token1" ? p : 1 / p;
     let quote: ReturnType<ReferenceReader["read"]> = null;
@@ -959,6 +1038,185 @@ export class Executor {
     const refused = referenceRefusal(vault.chain, quote, inReference, this.#now(), this.#referenceLimits);
     if (refused) throw new Refusal("other", refused);
     return referenceNotAfter(quote, this.#referenceLimits);
+  }
+
+  // ------------------------------------------------------------------------------------------ the owner's own range
+
+  /**
+   * What moving the vault to a range the owner picked takes ("Adjust the range"), read at one block: the rebalancing
+   * swap, the vault's answer to the agent sending it alone, and when the agent may not, the largest move toward it that
+   * it may ("Shrink to fit"). `to` null plans the range the vault has now (the card's starting point). Nothing is sent.
+   */
+  async ownerMovePlan(chain: ChainKey, vault: Hex, to: TickRange | null): Promise<OwnerMovePlan> {
+    const client = this.client(chain);
+    const snapshot = await readVault(client, chain, vault);
+    const { plan } = await this.#ownerPlan(client, snapshot, to ?? snapshot.range);
+    return plan;
+  }
+
+  /**
+   * Moves the vault to the owner's range. Within the tier (and the agent's reference checks) the agent wallet sends it
+   * alone at once, with the same checks as a meeting's move; otherwise it becomes a signature request for the owner,
+   * answered like a meeting's (sign, Shrink to fit, reject). One at a time per vault. The routes take the owner's
+   * session first: the agent's gas is the owner's.
+   */
+  ownerMove(chain: ChainKey, vault: Hex, to: TickRange): Promise<OwnerMoveResult> {
+    return this.#serial(`owner-move:${chain}:${vault.toLowerCase()}`, async () => {
+      const client = this.client(chain);
+      const snapshot = await readVault(client, chain, vault);
+      const agent = await this.#agentFor(snapshot);
+      const { plan, request, freshUntil } = await this.#ownerPlan(client, snapshot, to);
+      if (plan.same) throw new Refusal("other", "that is the vault's range now; nothing to move");
+      if (!plan.alone) {
+        const { requestId } = await this.#requestSignature(
+          {
+            kind: "move",
+            meetingId: null,
+            chain,
+            vault,
+            to,
+            toTier: null,
+            swap: {
+              zeroForOne: request.swap.zeroForOne,
+              amountIn: request.swap.amountIn.toString(),
+              amountUsd: plan.view.swap,
+            },
+            // The card shows the vault's answer (`revert`) under it; the price window or the reference say why here.
+            reasons: [
+              plan.violation !== "0x"
+                ? "You picked this range, and the agents may not move there alone"
+                : `You picked this range, and the agents may not move there alone now: ${plan.reason ?? "it needs your signature"}`,
+            ],
+            revert: plan.violation !== "0x" ? decodeRevert(plan.violation) : null,
+          },
+          null,
+        );
+        const record = this.#signatures.get(requestId);
+        if (!record) throw new Error(`signature request ${requestId} was not kept`);
+        return { via: "signature", request: record };
+      }
+      const record: ExecutionRecord = {
+        meetingId: `owner_${randomUUID()}`,
+        chain,
+        vault,
+        agent: agent.address,
+        to,
+        swap: {
+          zeroForOne: request.swap.zeroForOne,
+          amountIn: request.swap.amountIn.toString(),
+          minAmountOut: request.swap.minAmountOut.toString(),
+        },
+        status: "checking",
+        refusal: null,
+        detail: null,
+        check: null,
+        txHash: null,
+        explorerUrl: null,
+        receivedAt: iso(this.#now()),
+        sentAt: null,
+        settledAt: null,
+      };
+      await this.#checkAlone(client, snapshot, request, (check) => {
+        record.check = check;
+      });
+      // The checks and the send queue take time: the reference is checked again right before the move leaves.
+      const hash = await this.#sendMove(snapshot, encodeRebalance(request), () => {
+        if (freshUntil !== null && !(this.#now() <= freshUntil)) {
+          throw new Refusal("expired", `the reference price expired at ${iso(freshUntil)}, before the move was sent`);
+        }
+      });
+      record.status = "sent";
+      record.txHash = hash;
+      record.explorerUrl = txUrl(chain, hash);
+      record.sentAt = iso(this.#now());
+      this.#executions.set(`${chain}:${record.meetingId}`, {
+        record,
+        done: Promise.resolve({ status: "accepted", txHash: hash }),
+      });
+      this.#log(`sent the owner's range ${record.meetingId} for ${chain}:${vault}: ${record.explorerUrl}`);
+      // A revert is reported under this move's own id: no meeting has it, so the council screen does not draw it.
+      const tried = { meetingId: record.meetingId, via: "alone", to } as const;
+      void this.#settle(chain, hash, record, snapshot, tried, () => {
+        record.status = "refused";
+        record.refusal = "other";
+        record.detail = "the transaction never reached the chain, so nothing was sent";
+        record.settledAt = iso(this.#now());
+      });
+      return { via: "alone", execution: record };
+    });
+  }
+
+  async #ownerPlan(
+    client: PublicClient,
+    vault: VaultSnapshot,
+    to: TickRange,
+  ): Promise<{ plan: OwnerMovePlan; request: MoveRequest; freshUntil: number | null }> {
+    if (!vault.hasRange) throw new Refusal("other", "the vault has no position yet, so there is no range to move");
+    const spacing = vault.pool.tickSpacing;
+    if (
+      !Number.isInteger(to.tickLower) ||
+      !Number.isInteger(to.tickUpper) ||
+      to.tickLower >= to.tickUpper ||
+      to.tickLower % spacing !== 0 ||
+      to.tickUpper % spacing !== 0 ||
+      to.tickLower < -MAX_TICK ||
+      to.tickUpper > MAX_TICK
+    ) {
+      throw new Refusal(
+        "other",
+        `the range ${to.tickLower}..${to.tickUpper} is not one the pool takes: lower < upper, both multiples of ${spacing}`,
+      );
+    }
+    const tokens = await this.#poolTokens(client, vault);
+    const request = buildMoveRequest(vault, to, swapInto(vault, tokens, to), this.#agentWindow);
+    const judged = judgeMove(vault, request);
+    const view = moveView(vault, tokens, request, judged);
+    const same = sameRange(to, vault.range);
+    let reason: string | null = null;
+    let freshUntil: number | null = null;
+    if (same) reason = "that is the vault's range now";
+    else if (judged.violation !== "0x") reason = decodeRevert(judged.violation).reason;
+    else if (!judged.inWindow) reason = "the pool price is outside the move's price window";
+    else {
+      try {
+        freshUntil = this.#referenceGuard(vault, tokens);
+      } catch (error) {
+        reason = errorText(error);
+      }
+    }
+    // A shrunk move goes out as the agent's own: only over the tier's limits, and only with the reference checks passed.
+    let fit: FitPlan | null = null;
+    let fitReason: string | null = null;
+    if (!same && judged.violation !== "0x") {
+      const found = fitMove(vault, tokens, to, this.#agentWindow);
+      if (found.fit) {
+        try {
+          this.#referenceGuard(vault, tokens);
+          fit = await this.#fitPlan(client, vault, found.fit.request, found.fit.judged);
+        } catch (error) {
+          fitReason = errorText(error);
+        }
+      } else fitReason = found.reason;
+    }
+    const plan: OwnerMovePlan = {
+      from: vault.range,
+      to,
+      same,
+      view,
+      violation: judged.violation,
+      alone: reason === null,
+      reason,
+      fit,
+      fitReason,
+      pool: {
+        baseIsToken0: tokens.quote === "token1",
+        baseDecimals: tokens.quote === "token1" ? tokens.token0.decimals : tokens.token1.decimals,
+        quoteDecimals: tokens.quote === "token1" ? tokens.token1.decimals : tokens.token0.decimals,
+        tickSpacing: vault.pool.tickSpacing,
+      },
+      blockNumber: vault.blockNumber.toString(),
+    };
+    return { plan, request, freshUntil };
   }
 
   async #fitPlan(client: PublicClient, vault: VaultSnapshot, m: MoveRequest, judged: LimitJudgement): Promise<FitPlan> {
@@ -1365,6 +1623,7 @@ export class Executor {
     hash: Hex,
     record: { status: string; detail: string | null; settledAt?: string | null },
     vault: VaultSnapshot,
+    tried: Tried,
     gone: () => void,
   ): Promise<void> {
     const key = this.#moveKey(vault);
@@ -1384,6 +1643,8 @@ export class Executor {
           if (receipt.status !== "success") record.detail = "the transaction reverted on chain";
           if ("settledAt" in record) record.settledAt = iso(this.#now());
           this.#log(`${record.status} ${txUrl(chain, hash)}`);
+          // Reading why takes two more RPC calls: the vault is free for its next move meanwhile.
+          if (receipt.status !== "success") void this.#reportReverted(chain, receipt, vault, tried);
           return;
         } catch (error) {
           record.detail = `no receipt yet: ${errorText(error)}`;
@@ -1392,6 +1653,66 @@ export class Executor {
       }
     } finally {
       if (this.#moving.get(key) === hash) this.#moving.delete(key);
+    }
+  }
+
+  /** Tells the `watchReverted` listeners of a sent move the chain reverted. Never throws (`#settle` does not wait). */
+  async #reportReverted(chain: ChainKey, receipt: TransactionReceipt, vault: VaultSnapshot, tried: Tried) {
+    if (this.#revertWatchers.size === 0) return;
+    const hash = receipt.transactionHash;
+    let revert: RevertedMove["revert"] = null;
+    try {
+      revert = await this.#whyReverted(chain, receipt);
+    } catch (error) {
+      this.#log(`no reason for the reverted ${txUrl(chain, hash)}: ${errorText(error)}`);
+    }
+    const move: RevertedMove = {
+      meetingId: tried.meetingId,
+      chain,
+      vault: vault.vault,
+      via: tried.via,
+      from: { tickLower: vault.range.tickLower, tickUpper: vault.range.tickUpper },
+      to: { tickLower: tried.to.tickLower, tickUpper: tried.to.tickUpper },
+      txHash: hash,
+      blockNumber: receipt.blockNumber.toString(),
+      fee: (receipt.gasUsed * receipt.effectiveGasPrice).toString(),
+      revert,
+      at: iso(this.#now()),
+    };
+    for (const listener of this.#revertWatchers) {
+      try {
+        listener(move);
+      } catch (error) {
+        this.#log(`a reverted-move listener failed for ${txUrl(chain, hash)}: ${errorText(error)}`);
+      }
+    }
+  }
+
+  /**
+   * Why a mined transaction reverted. With no trace API on the public RPCs, the transaction is run again as a call on
+   * the state after its block: what stopped it there (a tier lowered, a price moved earlier in the block) is still
+   * there, and the reverted transaction itself changed nothing. A transaction that used all its gas ran out of it.
+   */
+  async #whyReverted(chain: ChainKey, receipt: TransactionReceipt): Promise<RevertedMove["revert"]> {
+    const client = this.client(chain);
+    const tx = await client.getTransaction({ hash: receipt.transactionHash });
+    if (receipt.gasUsed >= tx.gas) {
+      return { error: "OutOfGas", origin: "unknown", reason: "The move ran out of gas" };
+    }
+    try {
+      await client.call({
+        account: tx.from,
+        to: tx.to,
+        data: tx.input,
+        value: tx.value,
+        blockNumber: receipt.blockNumber,
+      });
+      return null;
+    } catch (error) {
+      const data = revertDataFromError(error);
+      if (!data || data === "0x") return null;
+      const { error: name, origin, reason } = decodeRevert(data);
+      return { error: name, origin, reason };
     }
   }
 
