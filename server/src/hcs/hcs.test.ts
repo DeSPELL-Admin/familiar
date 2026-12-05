@@ -9,7 +9,9 @@ import {
   holdEntry,
   type MeetingRecord,
   parseEntry,
+  type RevertedMove,
   referenceGuard,
+  revertedEntry,
   type TierChange,
 } from "@familiar/shared";
 import { Council } from "../agents/council.ts";
@@ -318,6 +320,57 @@ test("tier changes record who changed the tier, and the reader serves a vault's 
   assert.deepEqual(mine.tierChanges[0]?.entry.change.meetings, ["m-1", "m-2", "m-3"]);
   assert.equal(reader.lastTierChange("unichain-sepolia", VAULT)?.by, "owner");
   assert.equal(reader.vault("hedera-testnet", VAULT).tierChanges.length, 0);
+});
+
+test("a reverted move goes out in one message after its decision, and the vault log serves it next to the meeting", async () => {
+  const { log, reader } = setup();
+  const record = await publicRecord();
+  await log.logDecision(record);
+  const move: RevertedMove = {
+    meetingId: record.id,
+    chain: "unichain-sepolia",
+    vault: VAULT,
+    via: "alone",
+    from: { tickLower: 78000, tickUpper: 78600 },
+    to: { tickLower: 78300, tickUpper: 78900 },
+    txHash: `0x${"5a".repeat(32)}`,
+    blockNumber: "41007",
+    fee: "27315000000000",
+    revert: {
+      error: "TierShareExceeded",
+      origin: "hook",
+      reason:
+        "Hook blocked the move (beforeSwap): The rebalancing swap is 12.40% of the vault; this tier may move 10.00% alone",
+    },
+    at: "2026-12-05T04:00:38.000Z",
+  };
+  assert.equal(chunkCount(encodeEntry(revertedEntry(move))), 1, "one message");
+  const { ref } = await log.logReverted(move);
+  assert.match(ref, /^0\.0\.7001@\d+$/);
+  await log.logReverted({
+    ...move,
+    txHash: `0x${"5b".repeat(32)}`,
+    vault: "0x000000000000000000000000000000000000beef",
+  });
+  await reader.poll();
+
+  const mine = reader.vault("unichain-sepolia", VAULT);
+  assert.equal(mine.reverted.length, 1);
+  assert.deepEqual(mine.reverted[0]?.entry.move, move);
+  assert.equal(mine.reverted[0]?.entry.id, `reverted:unichain-sepolia:0x${"5a".repeat(32)}`);
+  assert.ok(
+    Math.min(...(mine.reverted[0]?.sequenceNumbers ?? [])) > Math.max(...(mine.decisions[0]?.sequenceNumbers ?? [])),
+  );
+  assert.equal(servedVaultLog(mine, () => null).reverted.length, 1, "GET /hcs/vault serves it");
+  assert.equal(lastMeetingOn(mine)?.at, Date.parse(record.startedAt), "a reverted move is not a meeting");
+
+  // A reverted entry whose body does not match its header, or misses what the card needs, is skipped.
+  const entry = revertedEntry(move);
+  const bytes = (e: unknown) => new TextEncoder().encode(JSON.stringify(e));
+  assert.deepEqual(parseEntry(bytes(entry)), entry);
+  assert.equal(parseEntry(bytes({ ...entry, chain: "hedera-testnet" })), null);
+  assert.equal(parseEntry(bytes({ ...entry, move: { ...move, txHash: null } })), null);
+  assert.equal(parseEntry(bytes({ ...entry, move: { ...move, to: null } })), null);
 });
 
 test("chunks of two entries that interleave or arrive out of order are joined per entry", async () => {

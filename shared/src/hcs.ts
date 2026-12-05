@@ -11,12 +11,14 @@
  *   it compressed behind a readable header line (server `hcs/codec.ts`); it is the same JSON once read back.
  * - a hold: a one-message summary, a `hold` entry (`holdEntry`). Holds are never scored, so nothing is recomputed
  *   from them.
+ * A move that was sent and then reverted on chain gets one more entry, `reverted` (`revertedEntry`): the decision says
+ * it was handed to the executor, this says what became of it.
  *
  * The log is public and permanent: no owner chat text, no keys, no RPC URLs. Decisions are the council's public copy
  * (`userMessage` is always null), and tier-change reasons are written by code.
  */
 import type { ChainKey, ReferencePriceSource } from "./chains.ts";
-import type { Fact, GateId, MeetingRecord, TickRange, WakeReason } from "./decision.ts";
+import type { DecodedRevert, Fact, GateId, MeetingRecord, TickRange, WakeReason } from "./decision.ts";
 import { isTier, type PresetId, type Tier } from "./policy.ts";
 import type { Hex } from "./snapshot.ts";
 
@@ -110,6 +112,34 @@ export function referenceGuard(record: Pick<MeetingRecord, "nyx" | "facts" | "re
 }
 
 /**
+ * A move that was sent and that the chain reverted. A reverted transaction changes nothing in the vault: its range
+ * and funds stay as they were, and only the network fee is spent.
+ */
+export interface RevertedMove {
+  /** The meeting that decided the move, or the id of the request that sent it when no meeting did. */
+  meetingId: string;
+  chain: ChainKey;
+  vault: Hex;
+  /** "alone": the agent sent it within the tier; "signature": the owner's signed approval, sent by the agent wallet. */
+  via: "alone" | "signature";
+  /** The vault's range when the move was sent, which it still has. */
+  from: TickRange;
+  /** The range the move tried. */
+  to: TickRange;
+  txHash: Hex;
+  blockNumber: string;
+  /** What the transaction paid for gas (gas used x effective gas price), in the chain's smallest native unit. */
+  fee: string;
+  /**
+   * Why it reverted: the transaction run again on the state after its block, decoded like a simulation's revert. Null
+   * when that run went through or the node gave no revert data.
+   */
+  revert: Pick<DecodedRevert, "error" | "origin" | "reason"> | null;
+  /** ISO time the receipt was read. */
+  at: string;
+}
+
+/**
  * One entry. The header fields (`p`, `kind`, `id`, `chain`, `vault`) come first in the JSON, so the first chunk on
  * HashScan already says what the entry is.
  */
@@ -140,12 +170,22 @@ export type HcsEntry =
       chain: ChainKey;
       vault: Hex;
       change: TierChange;
+    }
+  | {
+      p: typeof HCS_PROTOCOL;
+      kind: "reverted";
+      /** `reverted:<chain>:<txHash>`. */
+      id: string;
+      chain: ChainKey;
+      vault: Hex;
+      move: RevertedMove;
     };
 
 export type HcsEntryKind = HcsEntry["kind"];
 export type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
 export type HoldEntry = Extract<HcsEntry, { kind: "hold" }>;
 export type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
+export type RevertedEntry = Extract<HcsEntry, { kind: "reverted" }>;
 
 export function decisionEntry(record: MeetingRecord): DecisionEntry {
   return {
@@ -217,6 +257,17 @@ export function tierChangeEntry(change: TierChange): HcsEntry {
   };
 }
 
+export function revertedEntry(move: RevertedMove): RevertedEntry {
+  return {
+    p: HCS_PROTOCOL,
+    kind: "reverted",
+    id: `reverted:${move.chain}:${move.txHash.toLowerCase()}`,
+    chain: move.chain,
+    vault: move.vault,
+    move,
+  };
+}
+
 /** The entry as the bytes written to the topic (UTF-8 JSON, no whitespace). */
 export function encodeEntry(entry: HcsEntry): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(entry));
@@ -259,6 +310,14 @@ export function parseEntry(bytes: Uint8Array): HcsEntry | null {
     if (!isObject(change) || change.chain !== chain || change.vault !== vault) return null;
     if (change.by !== "scorer" && change.by !== "owner") return null;
     if (!isTier(change.from) || !isTier(change.to)) return null;
+    return raw as HcsEntry;
+  }
+  if (kind === "reverted") {
+    const move = raw.move;
+    if (!isObject(move) || move.chain !== chain || move.vault !== vault) return null;
+    if (typeof move.meetingId !== "string" || typeof move.txHash !== "string" || typeof move.at !== "string")
+      return null;
+    if (!isObject(move.from) || !isObject(move.to)) return null;
     return raw as HcsEntry;
   }
   return null;
