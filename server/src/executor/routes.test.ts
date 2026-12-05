@@ -20,7 +20,7 @@ import {
 } from "viem/accounts";
 import { createHttpServer } from "../http.ts";
 import { loadExecutorSettings, loadExecutorSettingsOrOff } from "./config.ts";
-import type { AgentStatus, SignatureRequestRecord } from "./executor.ts";
+import type { AgentStatus, OwnerMovePlan, OwnerMoveResult, SignatureRequestRecord } from "./executor.ts";
 import type { AgentIdentity } from "./identity.ts";
 import type { ExecutorView } from "./routes.ts";
 
@@ -108,6 +108,15 @@ const view: ExecutorView = {
       r.status = "sent";
       r.via = "alone";
     });
+  },
+  ownerMovePlan: async (chain, vault, to) => {
+    calls.push(`plan ${chain} ${vault} ${to ? `${to.tickLower}..${to.tickUpper}` : "now"}`);
+    return { to, alone: true } as unknown as OwnerMovePlan;
+  },
+  ownerMove: async (chain, vault, to): Promise<OwnerMoveResult> => {
+    calls.push(`move ${chain} ${vault} ${to.tickLower}..${to.tickUpper}`);
+    if (to.tickLower === -60) throw new Error("that is the vault's range now; nothing to move");
+    return { via: "signature", request };
   },
 };
 
@@ -298,6 +307,49 @@ test("a refusal is a 409 with its reason; a chain that does not answer is a 502,
   });
   assert.equal(res.status, 502);
   assert.match(((await res.json()) as { error: string }).error, /^the chain did not answer: The request took too long/);
+});
+
+test("the owner's own range: plan and move only with the owner's session for that vault", async () => {
+  const mine = await sessionHeader();
+  const plan = (q: string, headers: Record<string, string> = {}) => fetch(`${onUrl}/moves/plan?${q}`, { headers });
+  const q = `chain=hedera-testnet&vault=${VAULT}`;
+
+  calls.length = 0;
+  assert.equal((await plan(q)).status, 401, "no session");
+  assert.equal((await plan(`chain=hedera-testnet&vault=${OWNERS_OTHER_VAULT}`, mine)).status, 403, "another vault");
+  assert.equal((await plan(`chain=unichain-sepolia&vault=${VAULT}`, mine)).status, 403, "another chain");
+  assert.equal((await plan(`${q}&tickLower=60&tickUpper=60`, mine)).status, 400, "lower not below upper");
+  assert.equal((await plan(`${q}&tickLower=1.5&tickUpper=60`, mine)).status, 400, "not whole ticks");
+  assert.equal((await plan(`${q}&tickLower=60`, mine)).status, 400, "one edge only");
+  assert.equal((await plan(`${q}&tickLower=-60`, mine)).status, 400, "one edge only, below 0");
+  assert.equal((await plan(`${q}&tickUpper=60`, mine)).status, 400, "the other edge only");
+  assert.equal((await plan(`${q}&tickLower=&tickUpper=60`, mine)).status, 400, "an empty edge is not 0");
+  assert.equal((await plan(`${q}&tickLower=-6e1&tickUpper=60`, mine)).status, 400, "whole numbers as written");
+  assert.equal((await plan(`chain=base&vault=${VAULT}`, mine)).status, 400);
+  assert.ok(!calls.some((c) => c.startsWith("plan")), "nothing planned for a refused request");
+
+  const now = await plan(q, mine);
+  assert.equal(now.status, 200);
+  assert.deepEqual(((await now.json()) as OwnerMovePlan).to, null);
+  assert.equal((await plan(`${q}&tickLower=-120&tickUpper=120`, mine)).status, 200);
+  assert.deepEqual(
+    calls.filter((c) => c.startsWith("plan")),
+    [`plan hedera-testnet ${VAULT} now`, `plan hedera-testnet ${VAULT} -120..120`],
+  );
+
+  const body = { chain: "hedera-testnet", vault: VAULT, to: { tickLower: -120, tickUpper: 120 } };
+  calls.length = 0;
+  assert.equal((await post(`${onUrl}/moves`, body)).status, 401);
+  assert.equal((await post(`${onUrl}/moves`, body, await sessionHeader({}, stranger))).status, 403, "not the owner");
+  assert.equal((await post(`${onUrl}/moves`, { ...body, to: { tickLower: 5 } }, mine)).status, 400);
+  assert.equal((await post(`${onUrl}/moves`, { ...body, vault: "0x12" }, mine)).status, 400);
+  assert.ok(!calls.some((c) => c.startsWith("move")), "nothing moved for a refused request");
+  const moved = await post(`${onUrl}/moves`, body, mine);
+  assert.equal(moved.status, 200);
+  assert.equal(((await moved.json()) as OwnerMoveResult).via, "signature");
+  const same = await post(`${onUrl}/moves`, { ...body, to: { tickLower: -60, tickUpper: 60 } }, mine);
+  assert.equal(same.status, 409, "the executor's refusal");
+  assert.match(((await same.json()) as { error: string }).error, /nothing to move/);
 });
 
 test("executions are listed; other paths under the executor's roots are 404", async () => {

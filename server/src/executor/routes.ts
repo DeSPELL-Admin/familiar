@@ -16,6 +16,13 @@
  *                                   they need the owner's session for the request's vault: 401 without one, 403 when
  *                                   it is for another vault or chain, or not the request's owner's
  *   GET  /executions?chain&vault    the agent's hand-offs and what became of them
+ *   GET  /moves/plan?chain&vault[&tickLower&tickUpper]
+ *                                   "Adjust the range": what moving the vault to the owner's range takes (the swap, the
+ *                                   tier's answer, the shrunk move when over it); without ticks, the range it has now
+ *   POST /moves                     body {"chain","vault","to":{"tickLower","tickUpper"}}: within the tier the agent
+ *                                   wallet sends it at once ({"via":"alone","execution"}); over it, it becomes a
+ *                                   signature request ({"via":"signature","request"}) answered as above
+ *                                   Both only with the owner's session for that vault: 401 without one, 403 otherwise
  *
  * A tier raise from the card is the scorer's (DES-828): GET /scorer/raise, then POST /scorer/owner-tier.
  * No key ever leaves the executor; these routes return addresses, records and transaction links.
@@ -37,6 +44,8 @@ import {
   type ExecutionRecord,
   errorText,
   type FitPlan,
+  type OwnerMovePlan,
+  type OwnerMoveResult,
   type SignatureRequestRecord,
 } from "./executor.ts";
 import type { AgentIdentity } from "./identity.ts";
@@ -55,6 +64,8 @@ export interface ExecutorView {
   rejectSignature(id: string): Promise<SignatureRequestRecord>;
   fitPreview(id: string): Promise<{ fit: FitPlan | null; reason: string | null }>;
   sendFit(id: string, to: TickRange): Promise<SignatureRequestRecord>;
+  ownerMovePlan(chain: ChainKey, vault: Hex, to: TickRange | null): Promise<OwnerMovePlan>;
+  ownerMove(chain: ChainKey, vault: Hex, to: TickRange): Promise<OwnerMoveResult>;
 }
 
 class HttpError extends Error {
@@ -134,11 +145,41 @@ function filterParams(query: string): { chain?: ChainKey; vault?: Hex } {
   const chain = params.get("chain");
   if (chain !== null) filter.chain = chainParam(chain);
   const vault = params.get("vault");
-  if (vault !== null) {
-    if (!isAddress(vault, { strict: false })) throw new HttpError(400, "vault is not an address");
-    filter.vault = getAddress(vault);
-  }
+  if (vault !== null) filter.vault = vaultParam(vault);
   return filter;
+}
+
+function vaultParam(raw: unknown): Hex {
+  if (typeof raw !== "string" || !isAddress(raw, { strict: false })) {
+    throw new HttpError(400, "vault is not an address");
+  }
+  return getAddress(raw);
+}
+
+/** A range of whole ticks, lower below upper (the executor checks the pool's tick spacing). */
+function rangeParam(raw: unknown, name: string): TickRange {
+  const range = raw as Partial<TickRange> | null;
+  if (
+    typeof range !== "object" ||
+    range === null ||
+    !Number.isInteger(range.tickLower) ||
+    !Number.isInteger(range.tickUpper) ||
+    (range.tickLower as number) >= (range.tickUpper as number)
+  ) {
+    throw new HttpError(400, `${name} must be {tickLower, tickUpper}: whole ticks, lower below upper`);
+  }
+  return { tickLower: range.tickLower as number, tickUpper: range.tickUpper as number };
+}
+
+/**
+ * The owner's session for this vault on this chain: the owner's own range spends the agent wallet's gas and moves the
+ * vault, so only its owner asks for it, or for its plan (which reads the chain).
+ */
+async function vaultOwner(view: ExecutorView, req: IncomingMessage, chain: ChainKey, vault: Hex): Promise<void> {
+  const session = await ownerSession(view, req);
+  if (session.chain !== chain || !isAddressEqual(session.vault, vault)) {
+    throw new HttpError(403, `the session is for ${session.chain} ${session.vault}, not ${chain} ${vault}`);
+  }
 }
 
 /** The request id in the path, when the executor knows it. */
@@ -263,6 +304,32 @@ async function route(
     send(res, 200, await conflict(() => view.sendFit(requestId, target)));
     return;
   }
+  if (root === "moves" && id === "plan" && !sub && method === "GET") {
+    const params = new URLSearchParams(query);
+    const chain = chainParam(params.get("chain"));
+    const vault = vaultParam(params.get("vault"));
+    const lower = params.get("tickLower");
+    const upper = params.get("tickUpper");
+    // Both edges or neither (the range now); each a whole number as written, so a missing or empty one is not 0.
+    const tick = (v: string | null) => (v !== null && /^-?\d{1,7}$/.test(v) ? Number(v) : Number.NaN);
+    const to =
+      lower === null && upper === null
+        ? null
+        : rangeParam({ tickLower: tick(lower), tickUpper: tick(upper) }, "tickLower and tickUpper");
+    await vaultOwner(view, req, chain, vault);
+    send(res, 200, await conflict(() => view.ownerMovePlan(chain, vault, to)));
+    return;
+  }
+  if (root === "moves" && !id && method === "POST") {
+    // The body names the vault (16 KiB at most); its owner's session is checked before the executor reads the chain.
+    const body = await readJson(req);
+    const chain = chainParam(body.chain);
+    const vault = vaultParam(body.vault);
+    const to = rangeParam(body.to, "to");
+    await vaultOwner(view, req, chain, vault);
+    send(res, 200, await conflict(() => view.ownerMove(chain, vault, to)));
+    return;
+  }
   if (root === "executions" && !id && method === "GET") {
     send(res, 200, { executions: view.executions(filterParams(query)) });
     return;
@@ -270,7 +337,7 @@ async function route(
   throw new HttpError(404, "not_found");
 }
 
-const ROOTS = new Set(["agents", "signatures", "executions"]);
+const ROOTS = new Set(["agents", "signatures", "executions", "moves"]);
 
 /**
  * Handles the executor's routes. Returns false for any other path. With the executor off they answer 503 and the

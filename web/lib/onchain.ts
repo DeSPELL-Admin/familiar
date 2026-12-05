@@ -96,11 +96,32 @@ export const MIN_TICK = -887272;
 export const MAX_TICK = 887272;
 const LOG_BASE = Math.log(1.0001);
 
+/**
+ * What turns screen prices into one pool's ticks: whether the base token is currency0, both decimals, the tick spacing.
+ * A deploy record has it; so does the server's plan for a vault (the vault's own pool).
+ */
+export interface TickGrid {
+  baseIsToken0: boolean;
+  baseDecimals: number;
+  quoteDecimals: number;
+  tickSpacing: number;
+}
+
+const gridOf = (d: PoolDeployment | TickGrid): TickGrid =>
+  "baseToken" in d
+    ? {
+        baseIsToken0: baseIsToken0(d),
+        baseDecimals: d.baseDecimals,
+        quoteDecimals: d.quoteDecimals,
+        tickSpacing: d.tickSpacing,
+      }
+    : d;
+
 /** The pool's raw price (token1 units per token0 unit) for a screen price (quote per base). */
-function rawPoolPrice(d: PoolDeployment, quotePerBase: number): number {
-  return baseIsToken0(d)
-    ? quotePerBase * 10 ** (d.quoteDecimals - d.baseDecimals)
-    : (1 / quotePerBase) * 10 ** (d.baseDecimals - d.quoteDecimals);
+function rawPoolPrice(g: TickGrid, quotePerBase: number): number {
+  return g.baseIsToken0
+    ? quotePerBase * 10 ** (g.quoteDecimals - g.baseDecimals)
+    : (1 / quotePerBase) * 10 ** (g.baseDecimals - g.quoteDecimals);
 }
 
 /** Screen price (quote per base) from the pool's human price (token1 per token0, PoolSnapshot.price). */
@@ -108,19 +129,52 @@ export function quotePerBase(d: PoolDeployment, token1PerToken0: number): number
   return baseIsToken0(d) ? token1PerToken0 : 1 / token1PerToken0;
 }
 
+// A price that is a tick's own (the server's range, read back) lands on that tick, not a spacing out from it.
+const EDGE = 1e-6;
+
+/** The tick one edge of a screen range rounds to (outwards, as `rangeTicks`): the min price's, or the max price's. */
+export function edgeTick(d: PoolDeployment | TickGrid, price: number, side: "lo" | "hi"): number {
+  const g = gridOf(d);
+  const s = g.tickSpacing;
+  const t = Math.log(rawPoolPrice(g, price)) / LOG_BASE / s;
+  // The min price is the lower tick when the base is currency0; otherwise the price runs the other way.
+  return ((side === "lo") === g.baseIsToken0 ? Math.floor(t + EDGE) : Math.ceil(t - EDGE)) * s;
+}
+
+/** A screen price's tick, not rounded to the spacing: how far a price moved, counted in ticks. */
+export function exactTick(d: PoolDeployment | TickGrid, price: number): number {
+  return Math.log(rawPoolPrice(gridOf(d), price)) / LOG_BASE;
+}
+
+/** The screen range (quote per base) a tick range covers: the way back from `rangeTicks`, without its rounding. */
+export function tickRangePrices(
+  d: PoolDeployment | TickGrid,
+  ticks: { tickLower: number; tickUpper: number },
+): PriceRange {
+  const g = gridOf(d);
+  const price = (tick: number) =>
+    g.baseIsToken0
+      ? 1.0001 ** tick * 10 ** (g.baseDecimals - g.quoteDecimals)
+      : 10 ** (g.baseDecimals - g.quoteDecimals) / 1.0001 ** tick;
+  return g.baseIsToken0
+    ? { lo: price(ticks.tickLower), hi: price(ticks.tickUpper) }
+    : { lo: price(ticks.tickUpper), hi: price(ticks.tickLower) };
+}
+
 /**
  * Ticks for a screen range, rounded outwards to the tick spacing so the position covers at least the range the user
  * chose. On a pool where the base token is currency1 the price runs the other way, so the edges swap.
  */
-export function rangeTicks(d: PoolDeployment, range: PriceRange): { tickLower: number; tickUpper: number } {
+export function rangeTicks(d: PoolDeployment | TickGrid, range: PriceRange): { tickLower: number; tickUpper: number } {
   if (!(range.lo > 0 && range.hi > range.lo)) throw new Error("the range needs 0 < min < max");
-  const a = Math.log(rawPoolPrice(d, range.lo)) / LOG_BASE;
-  const b = Math.log(rawPoolPrice(d, range.hi)) / LOG_BASE;
-  const s = d.tickSpacing;
+  const g = gridOf(d);
+  const a = Math.log(rawPoolPrice(g, range.lo)) / LOG_BASE;
+  const b = Math.log(rawPoolPrice(g, range.hi)) / LOG_BASE;
+  const s = g.tickSpacing;
   const minUsable = Math.ceil(MIN_TICK / s) * s;
   const maxUsable = Math.floor(MAX_TICK / s) * s;
-  let tickLower = Math.max(minUsable, Math.floor(Math.min(a, b) / s) * s);
-  let tickUpper = Math.min(maxUsable, Math.ceil(Math.max(a, b) / s) * s);
+  let tickLower = Math.max(minUsable, Math.floor(Math.min(a, b) / s + EDGE) * s);
+  let tickUpper = Math.min(maxUsable, Math.ceil(Math.max(a, b) / s - EDGE) * s);
   if (tickUpper <= tickLower) {
     if (tickUpper + s <= maxUsable) tickUpper += s;
     else tickLower -= s;

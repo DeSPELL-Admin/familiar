@@ -169,7 +169,7 @@ export function readSignatureRequest(x: unknown): SignatureRequest | null {
 
 export type Answer<T> = { ok: true; value: T } | { ok: false; status: number; error: string };
 
-async function call<T>(
+export async function call<T>(
   url: string,
   read: (body: unknown) => T | null,
   body?: unknown,
@@ -331,13 +331,23 @@ export function isLive(r: Pick<SignatureRequest, "status">): boolean {
   return r.status === "pending" || r.status === "sent";
 }
 
-/** Kit's line over a request that stands on its own in the thread: past the tier, or within it for another reason. */
-export function whySign(r: Pick<SignatureRequest, "fromTier" | "reasons" | "move">): string {
+/** The server's first reason on a request the owner made by picking a range ("Adjust the range"). */
+const OWNER_PICKED = "You picked this range";
+
+/**
+ * Kit's line over a request that stands on its own in the thread: past the tier, or within it for another reason. A
+ * range the owner picked says so: it is theirs, not the council's.
+ */
+export function whySign(r: Pick<SignatureRequest, "fromTier" | "reasons" | "move" | "meetingId">): string {
+  const first = r.reasons[0]?.trim() ?? "";
+  const picked = r.meetingId === null && first.startsWith(OWNER_PICKED);
+  const lead = picked ? "You picked this range. It is" : "This move is";
   if (!r.move || r.move.overLimit) {
-    return `This move is past what Tier ${r.fromTier} lets us do alone, so it needs your signature.`;
+    return `${lead} past what Tier ${r.fromTier} lets us do alone, so it needs your signature.`;
   }
-  const reason = r.reasons[0]?.trim().replace(/\.$/, "");
-  return `This move is within Tier ${r.fromTier}, but we won't make it alone, so it needs your signature.${reason ? ` Why: ${reason}.` : ""}`;
+  // The owner's request carries its reason after a colon ("…may not move there alone now: <why>").
+  const reason = (picked ? first.split(": ").slice(1).join(": ") : first).replace(/\.$/, "");
+  return `${lead} within Tier ${r.fromTier}, but we won't make it alone, so it needs your signature.${reason ? ` Why: ${reason}.` : ""}`;
 }
 
 /** A request that belongs to no logged meeting stands on its own in the thread; the rest sit in their meeting. */
