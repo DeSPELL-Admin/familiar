@@ -184,6 +184,7 @@ const SETUPS = [
   // HBAR near 0.05, where one shown unit is two spacings; and the local chain's tHBAR over tUSD (18 decimals each).
   { name: "HBAR at 0.05", g: HBAR, dp: 4, from: 76000, unit: 0.0001 },
   { name: "tHBAR over tUSD", g: { ...HBAR, baseDecimals: 18, quoteDecimals: 18 }, dp: 4, from: 12500, unit: 0.0001 },
+  { name: "tHBAR at 0.05", g: { ...HBAR, baseDecimals: 18, quoteDecimals: 18 }, dp: 4, from: 29400, unit: 0.0001 },
 ];
 
 test("one box after the other, or a drag, moves the range at the vault's width", () => {
@@ -202,6 +203,13 @@ test("one box after the other, or a drag, moves the range at the vault's width",
           const down = cardOn(g, vault, dp, planned);
           down.min(down.vault.lo - d);
           assert.equal(widthOf(down.max(down.vault.hi - d)), 720, `down ${at}`);
+          // And the other way round: the first box narrows the range, the second follows it.
+          const upMinFirst = cardOn(g, vault, dp, planned);
+          upMinFirst.min(upMinFirst.vault.lo + d);
+          assert.equal(widthOf(upMinFirst.max(upMinFirst.vault.hi + d)), 720, `up, Min first ${at}`);
+          const downMaxFirst = cardOn(g, vault, dp, planned);
+          downMaxFirst.max(downMaxFirst.vault.hi - d);
+          assert.equal(widthOf(downMaxFirst.min(downMaxFirst.vault.lo - d)), 720, `down, Max first ${at}`);
         }
         // Dragged slowly about 1%, then again from where it stopped, then back until the min edge is the vault's.
         const dragged = cardOn(g, vault, dp, planned);

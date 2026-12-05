@@ -214,13 +214,18 @@ function pickRaw(grid: TickGrid, p: CardPick): { owner: OwnerPrices; ticks: Tick
   // Quote per base rises with the tick when the base is currency0; otherwise the low price is the upper tick.
   const keyOf = (side: "lo" | "hi") => ((side === "lo") === grid.baseIsToken0 ? "tickLower" : "tickUpper");
   const alone = touched.lo === touched.hi ? null : touched.lo ? "lo" : "hi";
-  // The box set alone just before, still at the tick its typed price gives: the first half of a shift.
+  // The box that began a shift (`half`): still on the tick its typed price gives, or on the vault's tick within a
+  // spacing of it, put back because the boxes would show that tick's price as the vault's own.
   const half = intent.half;
+  const typed = half === null ? null : edgeTick(grid, intent.range[half], half);
+  const unseen = (h: "lo" | "hi", t: number) =>
+    sameTicks(shown.ticks, now.ticks) && Math.abs(t - shown.ticks[keyOf(h)]) <= spacing;
   const partner =
     alone !== null &&
     half !== null &&
     half !== alone &&
-    edgeTick(grid, intent.range[half], half) === shown.ticks[keyOf(half)]
+    typed !== null &&
+    (typed === shown.ticks[keyOf(half)] || unseen(half, typed))
       ? half
       : null;
   const priceOf = (side: "lo" | "hi") =>
@@ -239,7 +244,7 @@ function pickRaw(grid: TickGrid, p: CardPick): { owner: OwnerPrices; ticks: Tick
       // would move the first box, and keep moving it through an edge drag that passes this width.
       const width = now.ticks.tickUpper - now.ticks.tickLower;
       const key = keyOf(partner);
-      const at = shown.ticks[key];
+      const at = typed ?? shown.ticks[key];
       return done(
         key === "tickLower" ? { tickLower: at, tickUpper: at + width } : { tickLower: at - width, tickUpper: at },
         null,
