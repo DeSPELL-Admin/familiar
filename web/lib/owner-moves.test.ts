@@ -264,6 +264,54 @@ test("a preset whose edge shows at the vault's price keeps the vault's tick for 
   assert.ok(t.tickLower < vault.tickLower, "the max edge moved up");
 });
 
+test("correcting the second box of a shift still shifts at the vault's width", () => {
+  for (const { name, g, dp, from, unit } of SETUPS) {
+    for (const planned of [true, false]) {
+      for (let k = 0; k < 30; k++) {
+        const vault = vaultAt(g, from + k * 10, 720);
+        for (let i = 1; i <= 5; i++) {
+          const at = `${name} ${planned ? "planned" : "unplanned"} ${k} i=${i}`;
+          // Max up i units, Min mistyped, then Min corrected to the same i units.
+          const up = cardOn(g, vault, dp, planned);
+          up.max(up.vault.hi + i * unit);
+          up.min(up.vault.lo - 3 * unit);
+          assert.equal(widthOf(up.min(up.vault.lo + i * unit)), 720, `up ${at}`);
+          // Min down first, Max mistyped twice, then corrected.
+          const down = cardOn(g, vault, dp, planned);
+          down.min(down.vault.lo - i * unit);
+          down.max(down.vault.hi + 2 * unit);
+          down.max(down.vault.hi - (i + 4) * unit);
+          assert.equal(widthOf(down.max(down.vault.hi - i * unit)), 720, `down ${at}`);
+        }
+      }
+    }
+  }
+});
+
+test("a drag back onto the vault's prices as the boxes show them is no move", () => {
+  for (const { name, g, dp, from, unit } of SETUPS) {
+    let home = 0;
+    for (const planned of [true, false]) {
+      for (let k = 0; k < 30; k++) {
+        const vault = vaultAt(g, from + k * 10, 720);
+        for (let i = 1; i <= 8; i++) {
+          const card = cardOn(g, vault, dp, planned);
+          card.max(card.vault.hi + i * unit);
+          card.min(card.vault.lo + i * unit);
+          const start = card.shown().range;
+          const by = card.vault.lo - start.lo;
+          const t = card.drag(by, 25);
+          const end = { lo: roundTo(start.lo + by, dp), hi: roundTo(start.hi + by, dp) };
+          if (end.lo !== card.vault.lo || end.hi !== card.vault.hi) continue;
+          home++;
+          assert.deepEqual(t, vault, `${name} ${planned ? "planned" : "unplanned"} ${k} i=${i}`);
+        }
+      }
+    }
+    assert.ok(home > 0, `${name}: no drag ended on the vault's prices`);
+  }
+});
+
 test("a new width stays a new width", () => {
   const vault = { tickLower: 58420, tickUpper: 59140 };
   const card = cardOn(HBAR, vault, 4);

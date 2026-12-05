@@ -149,8 +149,8 @@ export function roundingSlack(price: number, decimals: number, spacing: number):
 export type RangeEdges = { range: PriceRange; ticks: TickRange };
 
 /**
- * The owner's own prices on the Adjust card, edge by edge, and the edge they set alone in their last pick (`half`): the
- * first box of a shift typed one box after the other, until the other box follows.
+ * The owner's own prices on the Adjust card, edge by edge, and the box that began a shift typed one box after the other
+ * (`half`): set alone, then kept while the other box is typed and retyped, until the two are the vault's width apart.
  */
 export interface OwnerPrices {
   range: PriceRange;
@@ -176,7 +176,8 @@ export interface CardPick {
 /**
  * The owner's next pick on the Adjust card: their own prices, and the ticks to plan.
  *
- * - A drag of the whole range keeps the card's width, centred where the owner put it.
+ * - A drag of the whole range keeps the card's width, centred where the owner put it; dragged back onto the vault's
+ *   prices as the boxes show them, it is the vault's range.
  * - A box this pick did not change keeps the tick the card shows: turning its shown price back into a tick would round
  *   it outwards again.
  * - A box the owner changed rounds outwards to the spacing, or takes the vault's tick back at the vault's price.
@@ -188,13 +189,15 @@ export function pickTicks(grid: TickGrid, p: CardPick): { owner: OwnerPrices; ti
   const { now, shown, intent, picked, decimals } = p;
   const spacing = grid.tickSpacing;
   const all = Number.POSITIVE_INFINITY;
+  const same = (a: number, b: number) => roundTo(a, decimals) === roundTo(b, decimals);
   if (p.shift) {
+    // Dragged back onto the vault's prices as the boxes show them: no move, whatever the width rounding says.
+    const home = same(picked.lo, now.range.lo) && same(picked.hi, now.range.hi);
     return {
       owner: { range: picked, half: null },
-      ticks: keepWidth(rangeTicks(grid, picked), shown.ticks, spacing, all),
+      ticks: home ? now.ticks : keepWidth(rangeTicks(grid, picked), shown.ticks, spacing, all),
     };
   }
-  const same = (a: number, b: number) => roundTo(a, decimals) === roundTo(b, decimals);
   const touched = { lo: !same(picked.lo, shown.range.lo), hi: !same(picked.hi, shown.range.hi) };
   if (!touched.lo && !touched.hi) return { owner: intent, ticks: shown.ticks };
   // Quote per base rises with the tick when the base is currency0; otherwise the low price is the upper tick.
@@ -230,7 +233,8 @@ export function pickTicks(grid: TickGrid, p: CardPick): { owner: OwnerPrices; ti
   const hi = edge("hi");
   const next = keyOf("lo") === "tickLower" ? { tickLower: lo, tickUpper: hi } : { tickLower: hi, tickUpper: lo };
   if (!(next.tickLower < next.tickUpper)) return done(raw, null);
-  return alone === null ? done(keepWidth(next, now.ticks, spacing, p.slack), null) : done(next, alone);
+  // A second box corrected stays the second half of the shift the first box began.
+  return alone === null ? done(keepWidth(next, now.ticks, spacing, p.slack), null) : done(next, partner ?? alone);
 }
 
 export const sameTicks = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
