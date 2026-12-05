@@ -16,6 +16,7 @@ import type {
   DecisionEntry,
   HcsEntry,
   HoldEntry,
+  RevertedEntry,
   TierChange,
   TierChangeEntry,
   WakeReason,
@@ -60,12 +61,13 @@ export interface LoggedEntry<E extends HcsEntry = HcsEntry> {
 
 /**
  * What a vault's scorecard is built from: its decisions and tier changes on the topic, oldest first. `holds` are the
- * one-message summaries of meetings that kept the range (never scored).
+ * one-message summaries of meetings that kept the range (never scored); `reverted` are sent moves the chain reverted.
  */
 export interface VaultLog {
   decisions: LoggedEntry<DecisionEntry>[];
   holds: LoggedEntry<HoldEntry>[];
   tierChanges: LoggedEntry<TierChangeEntry>[];
+  reverted: LoggedEntry<RevertedEntry>[];
 }
 
 /**
@@ -226,6 +228,7 @@ export class MirrorTopicReader {
       decisions: mine.filter((e): e is LoggedEntry<DecisionEntry> => e.entry.kind === "decision"),
       holds: mine.filter((e): e is LoggedEntry<HoldEntry> => e.entry.kind === "hold"),
       tierChanges: mine.filter((e): e is LoggedEntry<TierChangeEntry> => e.entry.kind === "tier-change"),
+      reverted: mine.filter((e): e is LoggedEntry<RevertedEntry> => e.entry.kind === "reverted"),
     };
   }
 

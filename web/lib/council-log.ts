@@ -5,10 +5,16 @@
  */
 import {
   type CandidateId,
+  CHAINS,
   type ChainKey,
   type HcsEntry,
+  type HoldSummary,
   isTier,
   type MeetingRecord,
+  type ReferenceGuard,
+  type RevertedMove,
+  referenceGuard,
+  type TickRange,
   type Tier,
   type TierChange,
   type TierChangeBy,
@@ -19,6 +25,7 @@ import {
 type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
 type HoldEntry = Extract<HcsEntry, { kind: "hold" }>;
 type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
+type RevertedEntry = Extract<HcsEntry, { kind: "reverted" }>;
 
 /** One entry as the server's Mirror Node reader returns it (chunks already joined). */
 export interface Logged<E extends HcsEntry = HcsEntry> {
@@ -36,6 +43,8 @@ export interface VaultLog {
   /** Holds known only by their one-message summary on the topic (the server has restarted since the meeting). */
   holds: Logged<HoldEntry>[];
   tierChanges: Logged<TierChangeEntry>[];
+  /** Moves a meeting sent that the chain reverted (the executor writes them after the decision). */
+  reverted: Logged<RevertedEntry>[];
 }
 
 /** One council meeting for the screens: in full, or a hold's summary. */
@@ -499,6 +508,158 @@ function isHoldLogged(x: unknown): x is Logged<HoldEntry> {
   );
 }
 
+const REFERENCE_SOURCES = new Set<string>(Object.values(CHAINS).map((c) => c.referencePrice));
+const isFiniteNumber = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
+
+/** A price check the card can print, or null. */
+function readGuard(x: unknown): ReferenceGuard | null {
+  if (!isObj(x) || typeof x.source !== "string" || !REFERENCE_SOURCES.has(x.source)) return null;
+  if (![x.pool, x.reference, x.deviation, x.limit].every(isFiniteNumber) || typeof x.passed !== "boolean") return null;
+  return x as unknown as ReferenceGuard;
+}
+
+/** A full meeting's reference price check (Nyx's `reference-deviation` gate), or null when it has none to print. */
+export function meetingGuard(record: MeetingRecord): ReferenceGuard | null {
+  const gate = record.nyx.gates.find((g) => g.id === "reference-deviation");
+  // The log check reads a gate's id, reason and result only: the fact ids are checked here.
+  if (!gate || !Array.isArray(gate.facts)) return null;
+  return readGuard(referenceGuard(record));
+}
+
+/**
+ * The price check a hold summary carries when it failed (`HoldSummary.reference`), or null: none, or one the card
+ * cannot print (the summary itself still shows).
+ */
+export function holdGuard(hold: HoldSummary): ReferenceGuard | null {
+  return readGuard(hold.reference);
+}
+
+/**
+ * Why the executor did not take a move the council decided: Kit's failed `execute_move` error on the record, or null.
+ * The log check does not read the tool calls, so a missing list or an odd call is skipped here.
+ */
+export function notSentReason(record: MeetingRecord): string | null {
+  if (record.outcome !== "not-sent") return null;
+  const calls: unknown = record.toolCalls;
+  if (!Array.isArray(calls)) return null;
+  const call = calls.find((c: unknown) => isObj(c) && c.tool === "execute_move" && c.ok === false);
+  return isObj(call) && typeof call.error === "string" && call.error ? call.error : null;
+}
+
+const REVERT_ORIGINS = new Set(["hook", "vault", "pool-manager", "unknown"]);
+const isHash = (x: unknown): boolean => typeof x === "string" && /^0x[0-9a-fA-F]{64}$/.test(x);
+
+function isRevertedLogged(x: unknown): x is Logged<RevertedEntry> {
+  if (!isLoggedShell(x) || x.entry.kind !== "reverted" || typeof x.entry.id !== "string") return false;
+  const m = x.entry.move;
+  const r = isObj(m) ? m.revert : undefined;
+  return (
+    isObj(m) &&
+    typeof m.meetingId === "string" &&
+    typeof m.chain === "string" &&
+    m.chain in CHAINS &&
+    (m.via === "alone" || m.via === "signature") &&
+    isTicks(m.from) &&
+    isTicks(m.to) &&
+    isHash(m.txHash) &&
+    typeof m.fee === "string" &&
+    /^[0-9]+$/.test(m.fee) &&
+    isTime(m.at) &&
+    (r === null ||
+      (isObj(r) &&
+        typeof r.error === "string" &&
+        typeof r.origin === "string" &&
+        REVERT_ORIGINS.has(r.origin) &&
+        typeof r.reason === "string"))
+  );
+}
+
+/** The meeting's move the chain reverted (the latest, if it was sent more than once), or null. */
+export function revertedFor(log: VaultLog | null, meetingId: string): Logged<RevertedEntry> | null {
+  const mine = (log?.reverted ?? []).filter((l) => l.entry.move.meetingId === meetingId);
+  return mine.reduce<Logged<RevertedEntry> | null>(
+    (last, l) => (last && Date.parse(last.entry.move.at) >= Date.parse(l.entry.move.at) ? last : l),
+    null,
+  );
+}
+
+/**
+ * The ranges on a reverted move's card: the one it tried and the one the vault kept. A range the meeting scored prints
+ * the meeting's own prices (as its From and To do); another (a move shrunk to fit) is read from its ticks.
+ */
+export function revertedRanges(
+  record: MeetingRecord,
+  move: RevertedMove,
+  atTicks: (ticks: TickRange) => [number, number],
+): { tried: [number, number]; kept: [number, number] } {
+  const prices = (t: TickRange): [number, number] => {
+    const c = record.candidates.find(
+      (x) => isObj(x.range) && x.range.tickLower === t.tickLower && x.range.tickUpper === t.tickUpper,
+    );
+    return c ? [c.priceLower.value, c.priceUpper.value] : atTicks(t);
+  };
+  return { tried: prices(move.to), kept: prices(move.from) };
+}
+
+/** Errors that mean the price moved while the move was landing: the design calls these "Reverted", and Kit explains. */
+const PRICE_MOVED = new Set(["SlippageExceeded", "PriceOutsideWindow", "PriceLimitAlreadyExceeded"]);
+
+/** Who stopped the move: an on-chain check (the hook, or the vault's own), or the price and the pool (`null`). */
+function stoppedBy(move: RevertedMove): "hook" | "vault" | null {
+  const r = move.revert;
+  if (r?.origin === "hook") return "hook";
+  if (r?.origin === "vault" && !PRICE_MOVED.has(r.error)) return "vault";
+  return null;
+}
+
+/** The failure card's pill: who stopped the move, as the design's exception card names it. */
+export function revertLabel(move: RevertedMove): string {
+  const by = stoppedBy(move);
+  return by === "hook" ? "Blocked by vault hook" : by === "vault" ? "Blocked by the vault" : "Reverted";
+}
+
+/**
+ * Why the move reverted, without the decoder's "who" prefix (the card's pill says who): "Hook blocked the move
+ * (beforeRemoveLiquidity): At Tier 0 every move needs the owner's signature" reads "At Tier 0 every move needs the
+ * owner's signature". Null when the chain gave no reason.
+ */
+export function revertWhy(move: RevertedMove): string | null {
+  const reason = move.revert?.reason.trim();
+  if (!reason) return null;
+  const m =
+    /^(?:Hook blocked the move|Vault blocked the move|Pool manager rejected the move|The move reverted)(?: \([^)]*\))?: (.+)$/.exec(
+      reason,
+    );
+  return m?.[1] ?? reason;
+}
+
+/** "0.000111 ETH": the network fee a reverted move spent, in the chain's coin (the fee is in its smallest unit). */
+export function feeText(chain: ChainKey, fee: string): string {
+  const coin = Number(BigInt(fee)) / 1e18;
+  // Three significant digits below 1, written out (an L2 fee of 3e-7 ETH reads 0.0000003, not "3e-7").
+  const places = coin >= 1 ? 4 : coin > 0 ? Math.min(18, 2 - Math.floor(Math.log10(coin))) : 0;
+  const text = coin.toFixed(places).replace(/\.?0+$/, "") || "0";
+  return `${text} ${CHAINS[chain].nativeSymbol}`;
+}
+
+/**
+ * The line after the failure card: Nyx when an on-chain check (the hook or the vault) stopped the move, Kit when the
+ * price moved past the move's limits or the pool or the chain refused it. The reason is the decoded revert's, word for word.
+ */
+export function revertLine(move: RevertedMove): { agent: "nyx" | "kit"; text: string } {
+  const why = revertWhy(move);
+  const by = stoppedBy(move);
+  if (!why) return { agent: "kit", text: "It didn’t go through, and the chain did not say why." };
+  // Mid-sentence after the colon: "At Tier 0…" reads "at Tier 0…"; a name like "ETH" or "OverTierLimit" stays.
+  const said = /^[A-Z][a-z]/.test(why) && !/^[A-Z][a-z]+[A-Z]/.test(why) ? why[0]?.toLowerCase() + why.slice(1) : why;
+  const text = `${said}${/[.!?]$/.test(why) ? "" : "."}`;
+  if (by === "hook") return { agent: "nyx", text: `The vault hook stopped it on chain: ${text}` };
+  if (by === "vault") return { agent: "nyx", text: `The vault refused it on chain: ${text}` };
+  return { agent: "kit", text: `It didn’t go through: ${text}` };
+}
+
+export const REVERTED_AFTER = "Nothing changed: same range, same funds. Only the network fee was spent.";
+
 /** The server's `/hcs/vault` answer as a log, keeping only entries the screens can read. Null when it is not a log. */
 export function readVaultLog(body: unknown): { log: VaultLog; skipped: number } | null {
   if (!isObj(body) || !Array.isArray(body.decisions) || !Array.isArray(body.tierChanges)) return null;
@@ -509,12 +670,17 @@ export function readVaultLog(body: unknown): { log: VaultLog; skipped: number } 
   const full = new Set(decisions.map((d) => d.entry.record.id));
   const readable = rawHolds.filter(isHoldLogged);
   const holds = readable.filter((h) => !full.has(h.entry.id));
+  // Nor `reverted`, from before the executor wrote them.
+  const rawReverted: unknown[] = Array.isArray(body.reverted) ? body.reverted : [];
+  const reverted = rawReverted.filter(isRevertedLogged);
   const skipped =
     body.decisions.length +
     body.tierChanges.length +
-    rawHolds.length -
+    rawHolds.length +
+    rawReverted.length -
     decisions.length -
     tierChanges.length -
-    readable.length;
-  return { log: { decisions, holds, tierChanges }, skipped };
+    readable.length -
+    reverted.length;
+  return { log: { decisions, holds, tierChanges, reverted }, skipped };
 }

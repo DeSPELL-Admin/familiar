@@ -1,5 +1,5 @@
 /**
- * Writes council decisions and tier changes to the HCS topic (DES-820). One entry is one JSON document
+ * Writes council decisions, tier changes and reverted moves to the HCS topic (DES-820). One entry is one JSON document
  * (`@familiar/shared` `HcsEntry`); over 1024 bytes it goes out as several HCS chunks that share the first chunk's
  * transaction id, and the Mirror Node reader (`mirror.ts`) joins them again.
  *
@@ -14,6 +14,8 @@ import {
   type HcsEntry,
   holdEntry,
   type MeetingRecord,
+  type RevertedMove,
+  revertedEntry,
   type TierChange,
   tierChangeEntry,
 } from "@familiar/shared";
@@ -95,6 +97,11 @@ export class HcsLog {
 
   logTierChange(change: TierChange): Promise<{ ref: string }> {
     return this.write(tierChangeEntry(change));
+  }
+
+  /** A sent move the chain reverted (the executor's `watchReverted`), after the decision that sent it. */
+  logReverted(move: RevertedMove): Promise<{ ref: string }> {
+    return this.write(revertedEntry(move));
   }
 
   /**

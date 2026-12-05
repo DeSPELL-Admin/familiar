@@ -10,6 +10,7 @@ import {
   FACTORY_ABI,
   poolKey,
   quotePerBase,
+  rangeAtTicks,
   rangeTicks,
   tickRangePrices,
   toUnits,
@@ -102,6 +103,18 @@ test("range ticks from a vault's own pool: the same prices in a pool whose token
   assert.ok(flipped.tickLower < 0 && flipped.tickUpper < 0, JSON.stringify(flipped));
   assert.ok(1.0001 ** flipped.tickLower <= 1 / 2100 && 1.0001 ** flipped.tickUpper >= 1 / 1900);
   assert.equal(rangeTicks({ ...grid, tickSpacing: 60 }, range).tickLower % 60, 0);
+});
+
+test("a range read back from its ticks covers the range the ticks were made for, on both pool orders", () => {
+  for (const [id, range] of [
+    ["eth-usdc", { lo: 1900, hi: 2100 }],
+    ["hbar-usdc", { lo: 0.05, hi: 0.055 }],
+  ] as const) {
+    const d = DEPLOYMENTS[id];
+    const [lo, hi] = rangeAtTicks(d, rangeTicks(d, range));
+    assert.ok(lo <= range.lo && lo > range.lo * 0.998, `${id} lower ${lo}`);
+    assert.ok(hi >= range.hi && hi < range.hi * 1.002, `${id} upper ${hi}`);
+  }
 });
 
 test("createVault: amounts go in pool order and the preset is the tier ceiling", () => {

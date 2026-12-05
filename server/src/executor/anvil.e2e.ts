@@ -27,6 +27,7 @@ import {
   OWNER_SESSION_HEADER,
   ownerSessionTypedData,
   type ReferencePrice,
+  type RevertedMove,
 } from "@familiar/shared";
 import {
   createPublicClient,
@@ -43,6 +44,7 @@ import {
   parseAbi,
   parseEther,
   parseEventLogs,
+  parseGwei,
   RpcRequestError,
   TimeoutError,
   type Transport,
@@ -1684,6 +1686,68 @@ test("a sent move holds its vault until the chain answers: through RPC errors un
   await until("the next move is confirmed", () => recordOf(hashOf(next))?.status === "confirmed");
   assert.equal(await agentNonce(), nonce + 1, "only the next move took a nonce");
   say(`send lost on the way: ${hashOf(lost)} given up after the receipt wait; the next move ${hashOf(next)} went`);
+});
+
+test("a sent move the chain reverts is reported once: why, its fee, and the range the vault kept", async () => {
+  await ownerSends("setTier", [1]);
+  await passCooldown();
+  const before = await read();
+  const intent = await nextMove(20);
+  const decision = decisionFor(intent);
+  const prepared = await simulator().prepare(intent);
+  const reports: RevertedMove[] = [];
+  const stop = executor.watchReverted((m) => reports.push(m));
+  let lowered: Hex = "0x";
+  // The move passes every check and waits in the pool; the owner drops the vault to Tier 0 with a higher tip, so that
+  // lands first in the same block and the move reverts on chain.
+  await rpc("evm_setAutomine", [false]);
+  try {
+    const sent = await executor.execute(decision, prepared, { notAfter: null });
+    assert.equal(sent.status, "accepted", JSON.stringify(sent));
+    lowered = await ownerWallet().sendTransaction({
+      to: vault,
+      data: encodeFunctionData({ abi: OWNER_ABI, functionName: "setTier", args: [0] }),
+      maxPriorityFeePerGas: parseGwei("50"),
+      maxFeePerGas: parseGwei("100"),
+    } as never);
+  } finally {
+    await rpc("evm_mine", []);
+    await rpc("evm_setAutomine", [true]);
+  }
+  try {
+    assert.equal((await client.waitForTransactionReceipt({ hash: lowered })).status, "success", "the owner's setTier");
+    await until("the reverted move is reported", () => reports.length > 0);
+    const [m] = reports;
+    assert.ok(m);
+    const receipt = await client.getTransactionReceipt({ hash: m.txHash });
+    assert.equal(receipt.status, "reverted");
+    assert.equal(
+      receipt.blockNumber,
+      (await client.getTransactionReceipt({ hash: lowered })).blockNumber,
+      "same block",
+    );
+    assert.equal(m.meetingId, decision.meetingId);
+    assert.equal(m.chain, CHAIN);
+    assert.equal(m.vault.toLowerCase(), vault.toLowerCase());
+    assert.equal(m.via, "alone");
+    assert.deepEqual(m.from, before.range);
+    assert.deepEqual(m.to, intent.to);
+    assert.equal(m.blockNumber, receipt.blockNumber.toString());
+    assert.equal(m.fee, (receipt.gasUsed * receipt.effectiveGasPrice).toString());
+    assert.ok(BigInt(m.fee) > 0n);
+    // At Tier 0 every move needs the owner's signature: the re-run on the state after the block says so.
+    assert.equal(m.revert?.error, "SignatureRequired", JSON.stringify(m.revert));
+    assert.match(m.revert?.reason ?? "", /every move needs the owner's signature/);
+    assert.deepEqual((await read()).range, before.range, "nothing moved");
+    const record = executor.executions().find((r) => r.meetingId === decision.meetingId);
+    assert.equal(record?.status, "reverted");
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(reports.length, 1, "reported once");
+    say(`reverted move ${m.txHash}: ${m.revert?.origin}: ${m.revert?.reason} (fee ${m.fee} wei)`);
+  } finally {
+    stop();
+    await ownerSends("setTier", [1]);
+  }
 });
 
 test("a registration whose receipt was not seen is waited on, not sent again; its agent id is found under a log range cap", async () => {

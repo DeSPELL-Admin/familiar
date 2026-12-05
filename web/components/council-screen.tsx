@@ -1,6 +1,6 @@
 "use client";
 
-import { type Hex, type Tier, tierPolicy } from "@familiar/shared";
+import { type Hex, type MeetingRecord, type Tier, tierPolicy } from "@familiar/shared";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { tierAfterCap } from "../lib/ceiling-call.ts";
 import { setCapWithWallet } from "../lib/ceiling-signer.ts";
@@ -12,15 +12,18 @@ import {
   type Logged,
   meetingItems,
   parseTierCommand,
+  revertedFor,
+  revertedRanges,
   stampAfter,
   type TierEvent,
   tierEvents,
   tierMove,
+  type VaultLog,
   vaultValue,
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
-import { DEPLOYMENTS } from "../lib/onchain.ts";
+import { DEPLOYMENTS, rangeAtTicks } from "../lib/onchain.ts";
 import { isClosed, publicRead, readHoldings, type VaultHoldings } from "../lib/owner-liquidity.ts";
 import { clearOwnerSession } from "../lib/owner-session.ts";
 import { WalletStep } from "../lib/owner-wallet.ts";
@@ -42,6 +45,7 @@ import {
   CapSheet,
   type CapStep,
   Erc8004Link,
+  type FailedMove,
   HeldBlock,
   MeetingBlock,
   RaiseCard,
@@ -98,6 +102,14 @@ export function CouncilScreen({ id }: { id: string }) {
   const state = useVaultRef(id);
   if (state.status !== "ready") return <VaultGate id={id} state={state} />;
   return <Council key={state.ref.id} vref={state.ref} />;
+}
+
+/** The meeting's move the chain reverted, if any, with the ranges its card prints. */
+function failedMove(log: VaultLog | null, record: MeetingRecord, vref: VaultRef): FailedMove | null {
+  const logged = revertedFor(log, record.id);
+  if (!logged) return null;
+  const d = DEPLOYMENTS[vref.pool.id];
+  return { logged, ...revertedRanges(record, logged.entry.move, (ticks) => rangeAtTicks(d, ticks)) };
 }
 
 let seq = 0;
@@ -649,6 +661,7 @@ function Council({ vref }: { vref: VaultRef }) {
                   open={open.has(mid)}
                   onToggle={() => toggle(mid)}
                   sign={request && <MoveSignCard request={request} onUpdate={signatures.put} />}
+                  failed={failedMove(log, t.logged.entry.record, vref)}
                 />
               );
             }
