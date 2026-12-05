@@ -5,6 +5,8 @@ import {
   type AgentStatement,
   type ChainKey,
   type MeetingRecord,
+  type ReferenceGuard,
+  type ReferencePriceSource,
   TIERS,
   type Tier,
   type ToolName,
@@ -18,7 +20,9 @@ import {
   decisionRanges,
   hashscanTxUrl,
   hcsLabel,
+  holdGuard,
   type Logged,
+  meetingGuard,
   type TierEvent,
   tierMove,
   wakeLabel,
@@ -172,6 +176,64 @@ function ChecksCard({ record }: { record: MeetingRecord }) {
   );
 }
 
+const SOURCE_LABELS: Record<ReferencePriceSource, string> = {
+  chainlink: "Chainlink",
+  "mainnet-replay": "mainnet replay",
+};
+
+/** Nyx's line over a failed price check: the council holds, and a move can still go to the owner as a signature. */
+const GUARD_LINE =
+  "The pool and the reference disagree by more than the limit, so this may not be the market. Nothing moves alone until the two agree again.";
+
+/**
+ * The reference price check when it stopped the council (`reference-deviation`): the pool's price, the reference, the
+ * gap against the limit, and what that means. Only drawn for a failed check; a passed one is a line in Nyx's checks.
+ */
+export function GuardCard({ guard, hcs }: { guard: ReferenceGuard; hcs: { label: string; url: string } }) {
+  return (
+    <div className="card ocard excard fail" data-card="guard">
+      <div className="hd">
+        <span className="pill coral">
+          {Icon.x()}
+          Blocked · price check
+        </span>
+        <code className="tool">reference_price</code>
+      </div>
+      <div>
+        <div className="kv">
+          <span className="k">Pool price</span>
+          <span className="v num">{priceText(guard.pool)}</span>
+        </div>
+        <div className="kv">
+          <span className="k">Reference · {SOURCE_LABELS[guard.source]}</span>
+          <span className="v num">{priceText(guard.reference)}</span>
+        </div>
+        <div className="kv">
+          <span className="k">Gap</span>
+          <span className="v num">
+            <span className="bad">{pct(guard.deviation, 1)}</span>
+            <span className="dim"> · limit {pct(guard.limit, guard.limit * 100 < 1 ? 1 : 0)}</span>
+          </span>
+        </div>
+        <div className="kv">
+          <span className="k">What happens</span>
+          <span className="v">No move alone until they agree again</span>
+        </div>
+      </div>
+      <div className="links">
+        <HcsLink label={hcs.label} url={hcs.url} />
+      </div>
+    </div>
+  );
+}
+
+/** Why the executor did not take a move the council decided (Kit's `execute_move` error on the record), if logged. */
+function notSentReason(record: MeetingRecord): string | null {
+  if (record.outcome !== "not-sent") return null;
+  const call = record.toolCalls?.find((c) => c.tool === "execute_move" && !c.ok);
+  return typeof call?.error === "string" && call.error ? call.error : null;
+}
+
 /** What the meeting did: the move it sent, the signature it asked for, or the hold. */
 export function OutcomeCard({ logged }: { logged: Logged<Extract<Logged["entry"], { kind: "decision" }>> }) {
   const record = logged.entry.record;
@@ -186,6 +248,7 @@ export function OutcomeCard({ logged }: { logged: Logged<Extract<Logged["entry"]
           ? { cls: "grey", text: "Held", icon: false }
           : { cls: "coral", text: "Not sent", icon: false };
   const title = d.action === "hold" ? "Range held" : record.outcome === "handed-over" ? "Range moved" : "Move range";
+  const notSent = notSentReason(record);
   return (
     <div className="card ocard" data-card="outcome">
       <div className="hd">
@@ -230,6 +293,12 @@ export function OutcomeCard({ logged }: { logged: Logged<Extract<Logged["entry"]
             <span className="v">{b.reason}</span>
           </div>
         ))}
+        {notSent && (
+          <div className="kv why">
+            <span className="k">Why it was not sent</span>
+            <span className="v">{notSent}</span>
+          </div>
+        )}
       </div>
       <div className="links">
         <HcsLink label={`${hcsLabel(logged.sequenceNumbers)} · decision`} url={hashscanTxUrl(logged.transactionId)} />
@@ -270,20 +339,44 @@ export function MeetingBlock({
   const kit = by("kit");
   const split = record.nyx.verdict === "oppose";
   const outcome = sign ?? <OutcomeCard logged={logged} />;
-  const steps: { agent: AgentName; text: string; node: ReactNode }[] = [
-    { agent: "lumen", text: lumen.text, node: <Statement statement={lumen} card={<ScoreCard record={record} />} /> },
+  const guard = meetingGuard(record);
+  const blocked = guard !== null && !guard.passed;
+  const hcs = { label: `${hcsLabel(logged.sequenceNumbers)} · decision`, url: hashscanTxUrl(logged.transactionId) };
+  const steps: { key: string; agent: AgentName; text: string; node: ReactNode }[] = [
+    {
+      key: "lumen",
+      agent: "lumen",
+      text: lumen.text,
+      node: <Statement statement={lumen} card={<ScoreCard record={record} />} />,
+    },
     ...(nyx
       ? [
           {
+            key: "nyx",
             agent: "nyx" as const,
             text: nyx.text,
             node: <Statement statement={nyx} card={<ChecksCard record={record} />} />,
           },
         ]
       : []),
+    ...(blocked
+      ? [
+          {
+            key: "guard",
+            agent: "nyx" as const,
+            text: GUARD_LINE,
+            node: (
+              <AgentMessage agent="nyx" mood="alert" card={<GuardCard guard={guard} hcs={hcs} />}>
+                {GUARD_LINE}
+              </AgentMessage>
+            ),
+          },
+        ]
+      : []),
     kit
-      ? { agent: "kit", text: kit.text, node: <Statement statement={kit} card={outcome} /> }
+      ? { key: "kit", agent: "kit", text: kit.text, node: <Statement statement={kit} card={outcome} /> }
       : {
+          key: "kit",
           agent: "kit",
           text: record.decision.reasons.kit,
           // An entry without Kit's line still shows what happened, with the reason from the decision.
@@ -332,7 +425,11 @@ export function MeetingBlock({
           <Icon.eye />
           {wakeLabel(record.wake)}
         </span>
-        {split && <span className="pill coral">Nyx objects</span>}
+        {blocked ? (
+          <span className="pill coral">Blocked</span>
+        ) : (
+          split && <span className="pill coral">Nyx objects</span>
+        )}
         <button
           type="button"
           className="replay"
@@ -356,7 +453,7 @@ export function MeetingBlock({
         // Kit's card stays mounted through a replay, only hidden: it can be the live signature card mid-signing.
         if (!visible && !last) return null;
         return (
-          <div key={step.agent} className="step" hidden={!visible}>
+          <div key={step.key} className="step" hidden={!visible}>
             {step.node}
           </div>
         );
@@ -378,6 +475,9 @@ export function HeldBlock({
   index: number;
 }) {
   const h = logged.entry.hold;
+  const guard = holdGuard(h);
+  const blocked = guard !== null && !guard.passed;
+  const hcs = { label: `${hcsLabel(logged.sequenceNumbers)} · hold`, url: hashscanTxUrl(logged.transactionId) };
   return (
     <div className="meeting" data-meeting={logged.entry.id} data-held="summary">
       <div className="council in">
@@ -393,8 +493,17 @@ export function HeldBlock({
           <Icon.eye />
           {wakeLabel(h.wake)}
         </span>
-        {h.nyx === "oppose" && <span className="pill coral">Nyx objects</span>}
+        {blocked ? (
+          <span className="pill coral">Blocked</span>
+        ) : (
+          h.nyx === "oppose" && <span className="pill coral">Nyx objects</span>
+        )}
       </div>
+      {blocked && (
+        <AgentMessage agent="nyx" mood="alert" card={<GuardCard guard={guard} hcs={hcs} />}>
+          {GUARD_LINE}
+        </AgentMessage>
+      )}
       <AgentMessage
         agent="kit"
         card={
@@ -417,7 +526,7 @@ export function HeldBlock({
               </div>
             </div>
             <div className="links">
-              <HcsLink label={`${hcsLabel(logged.sequenceNumbers)} · hold`} url={hashscanTxUrl(logged.transactionId)} />
+              <HcsLink label={hcs.label} url={hcs.url} />
             </div>
           </div>
         }
@@ -482,7 +591,8 @@ export function ScoringBlock({ event, cap, value }: { event: TierEvent; cap: Tie
         </span>
       </AgentMessage>
       <AgentMessage agent="nyx" card={<TierChangeCard event={event} cap={cap} />}>
-        {down ? "No vote on this one. " : ""}Tier {event.to} now: alone {aloneLimit(event.to, value)}.
+        {down ? "No vote on this one. " : ""}Tier {event.to} now:{" "}
+        {tierPolicy(event.to).share === 0 ? "you sign every move" : `alone ${aloneLimit(event.to, value)}`}.
       </AgentMessage>
       <AgentMessage agent="kit" mood={down ? undefined : "happy"}>
         {down

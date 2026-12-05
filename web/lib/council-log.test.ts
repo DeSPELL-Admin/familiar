@@ -6,9 +6,11 @@ import {
   currentTier,
   filterRows,
   hcsLabel,
+  holdGuard,
   type LocalTierChange,
   ledgerCounts,
   ledgerRows,
+  meetingGuard,
   meetingItems,
   parseTierCommand,
   readVaultLog,
@@ -383,4 +385,58 @@ test("readVaultLog reads the hold summaries in `holds`: one served in full stays
   assert.equal(read.skipped, 2, "the two broken summaries; the one served in full is not skipped");
   // A server from before hold summaries sends no `holds`.
   assert.deepEqual(readVaultLog({ decisions: [], tierChanges: [] })?.log.holds, []);
+});
+
+test("the price check card reads a failed check from a full meeting or a hold summary, and nothing it cannot print", () => {
+  const fact = (id: string, label: string, value: number, unit: string, tool: string) => ({
+    id,
+    label,
+    value,
+    unit,
+    tool,
+    call: "c1",
+  });
+  const gate = (passed: boolean, facts: unknown) => ({
+    id: "reference-deviation",
+    candidate: null,
+    passed,
+    effect: "hold",
+    reason: "Pool price deviates",
+    facts,
+  });
+  const record = (g: unknown) =>
+    ({
+      nyx: { verdict: "oppose", gates: [g] },
+      reference: { source: "mainnet-replay", price: null, deviation: null, age: null },
+      facts: [
+        fact("F1", "pool price vs reference", 0.08, "ratio", "reference_price"),
+        fact("F2", "largest gap allowed", 0.02, "ratio", "reference_price"),
+        fact("F3", "reference price (mainnet-replay)", 3000, "price", "reference_price"),
+        fact("A1", "pool price", 3240, "price", "pool_state"),
+      ],
+    }) as unknown as MeetingRecord;
+  const expected = {
+    source: "mainnet-replay",
+    pool: 3240,
+    reference: 3000,
+    deviation: 0.08,
+    limit: 0.02,
+    passed: false,
+  };
+  assert.deepEqual(meetingGuard(record(gate(false, ["F1", "F2", "F3", "A1"]))), expected);
+  // A gate the log check let through without its fact ids, or missing a number: no card.
+  assert.equal(meetingGuard(record(gate(false, undefined))), null);
+  assert.equal(meetingGuard(record(gate(false, ["F1", "F2", "F3"]))), null);
+
+  const summary = holdSummary("h1", "2026-12-04T06:00:00Z", 2).hold;
+  assert.equal(holdGuard(summary), null, "a hold without a failed price check");
+  assert.deepEqual(holdGuard({ ...summary, reference: expected } as typeof summary), expected);
+  for (const broken of [
+    { ...expected, source: "coingecko" },
+    { ...expected, pool: Number.NaN },
+    { ...expected, limit: "2%" },
+    "8%",
+  ]) {
+    assert.equal(holdGuard({ ...summary, reference: broken } as unknown as typeof summary), null);
+  }
 });

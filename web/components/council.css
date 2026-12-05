@@ -285,6 +285,21 @@ span.tierchip,
   text-align: right;
   max-width: 70%;
 }
+/* A card for something that went wrong (DES-615): coral edge and wash, as the design's exception cards. */
+.excard.fail {
+  border-color: #4a1f26;
+  background: linear-gradient(180deg, var(--coral-soft), var(--panel) 70%);
+}
+.excard .hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  font-size: 14px;
+}
+.excard .kv .bad {
+  color: var(--coral);
+}
 .ocard .links {
   display: flex;
   gap: 16px;
