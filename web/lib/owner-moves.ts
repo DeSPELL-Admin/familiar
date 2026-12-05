@@ -1,4 +1,5 @@
 import { type ChainKey, type Hex, OWNER_SESSION_HEADER, type TickRange } from "@familiar/shared";
+import type { TickGrid } from "./onchain.ts";
 import {
   type Answer,
   call,
@@ -28,6 +29,8 @@ export interface OwnerMovePlan {
   /** "Shrink to fit": the largest move toward it the agent may send alone, when over the tier's limits. */
   fit: FitPlan | null;
   fitReason: string | null;
+  /** The vault's own pool, to turn the owner's prices into its ticks (not the web's deploy record). */
+  pool: TickGrid;
 }
 
 /** What became of the move: sent by the agent wallet alone, or a signature request for the owner. */
@@ -39,6 +42,14 @@ const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "obj
 const isStr = (x: unknown): x is string => typeof x === "string";
 const isRange = (x: unknown): x is TickRange =>
   isObject(x) && Number.isInteger(x.tickLower) && Number.isInteger(x.tickUpper);
+const isDecimals = (x: unknown) => Number.isInteger(x) && (x as number) >= 0 && (x as number) <= 36;
+const isGrid = (x: unknown): x is TickGrid =>
+  isObject(x) &&
+  typeof x.baseIsToken0 === "boolean" &&
+  isDecimals(x.baseDecimals) &&
+  isDecimals(x.quoteDecimals) &&
+  Number.isInteger(x.tickSpacing) &&
+  (x.tickSpacing as number) > 0;
 
 export function readOwnerMovePlan(x: unknown): OwnerMovePlan | null {
   const ok =
@@ -50,7 +61,8 @@ export function readOwnerMovePlan(x: unknown): OwnerMovePlan | null {
     typeof x.alone === "boolean" &&
     (x.reason === null || isStr(x.reason)) &&
     (x.fit === null || isFitPlan(x.fit)) &&
-    (x.fitReason === null || isStr(x.fitReason));
+    (x.fitReason === null || isStr(x.fitReason)) &&
+    isGrid(x.pool);
   return ok ? (x as unknown as OwnerMovePlan) : null;
 }
 
@@ -138,6 +150,37 @@ export const sameTicks = (a: TickRange, b: TickRange) => a.tickLower === b.tickL
 export function adjustBadge(plan: Pick<OwnerMovePlan, "same" | "alone"> | null): "none" | "alone" | "sign" {
   if (!plan || plan.same) return "none";
   return plan.alone ? "alone" : "sign";
+}
+
+export type AgentLine = { agent: "kit" | "nyx"; text: string };
+
+type Prices = { min: number; max: number };
+
+/**
+ * What Kit and Nyx say once a request the Adjust card handed over ends: signed and moved, shrunk and moved alone,
+ * failed on chain, or rejected or expired (the range stays at `kept`). Nothing while it is still open.
+ */
+export function handedLines(
+  r: Pick<SignatureRequest, "status" | "via" | "fit" | "move">,
+  kept: Prices,
+  tier: number,
+  label: (r: Prices) => string,
+): AgentLine[] {
+  if (r.status === "confirmed" && r.via === "alone" && r.fit) {
+    return [{ agent: "kit", text: `Moved to ${label(r.fit.view.to)}. Inside Tier ${tier}, so no signature.` }];
+  }
+  if (r.status === "confirmed") {
+    const to = r.move?.view?.to;
+    return [
+      { agent: "kit", text: to ? `Signed. Moved to ${label(to)}.` : "Signed. The range moved." },
+      { agent: "nyx", text: "Your call, not ours." },
+    ];
+  }
+  if (r.status === "reverted") {
+    return [{ agent: "kit", text: "The move failed on chain, so the range stays where it was." }];
+  }
+  if (r.status === "rejected" || r.status === "expired") return [{ agent: "kit", text: `Kept ${label(kept)}.` }];
+  return [];
 }
 
 /** A signature request the owner made by picking a range (the server's reason starts so). */

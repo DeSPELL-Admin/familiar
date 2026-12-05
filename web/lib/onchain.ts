@@ -96,11 +96,32 @@ export const MIN_TICK = -887272;
 export const MAX_TICK = 887272;
 const LOG_BASE = Math.log(1.0001);
 
+/**
+ * What turns screen prices into one pool's ticks: whether the base token is currency0, both decimals, the tick spacing.
+ * A deploy record has it; so does the server's plan for a vault (the vault's own pool).
+ */
+export interface TickGrid {
+  baseIsToken0: boolean;
+  baseDecimals: number;
+  quoteDecimals: number;
+  tickSpacing: number;
+}
+
+const gridOf = (d: PoolDeployment | TickGrid): TickGrid =>
+  "baseToken" in d
+    ? {
+        baseIsToken0: baseIsToken0(d),
+        baseDecimals: d.baseDecimals,
+        quoteDecimals: d.quoteDecimals,
+        tickSpacing: d.tickSpacing,
+      }
+    : d;
+
 /** The pool's raw price (token1 units per token0 unit) for a screen price (quote per base). */
-function rawPoolPrice(d: PoolDeployment, quotePerBase: number): number {
-  return baseIsToken0(d)
-    ? quotePerBase * 10 ** (d.quoteDecimals - d.baseDecimals)
-    : (1 / quotePerBase) * 10 ** (d.baseDecimals - d.quoteDecimals);
+function rawPoolPrice(g: TickGrid, quotePerBase: number): number {
+  return g.baseIsToken0
+    ? quotePerBase * 10 ** (g.quoteDecimals - g.baseDecimals)
+    : (1 / quotePerBase) * 10 ** (g.baseDecimals - g.quoteDecimals);
 }
 
 /** Screen price (quote per base) from the pool's human price (token1 per token0, PoolSnapshot.price). */
@@ -112,11 +133,12 @@ export function quotePerBase(d: PoolDeployment, token1PerToken0: number): number
  * Ticks for a screen range, rounded outwards to the tick spacing so the position covers at least the range the user
  * chose. On a pool where the base token is currency1 the price runs the other way, so the edges swap.
  */
-export function rangeTicks(d: PoolDeployment, range: PriceRange): { tickLower: number; tickUpper: number } {
+export function rangeTicks(d: PoolDeployment | TickGrid, range: PriceRange): { tickLower: number; tickUpper: number } {
   if (!(range.lo > 0 && range.hi > range.lo)) throw new Error("the range needs 0 < min < max");
-  const a = Math.log(rawPoolPrice(d, range.lo)) / LOG_BASE;
-  const b = Math.log(rawPoolPrice(d, range.hi)) / LOG_BASE;
-  const s = d.tickSpacing;
+  const g = gridOf(d);
+  const a = Math.log(rawPoolPrice(g, range.lo)) / LOG_BASE;
+  const b = Math.log(rawPoolPrice(g, range.hi)) / LOG_BASE;
+  const s = g.tickSpacing;
   const minUsable = Math.ceil(MIN_TICK / s) * s;
   const maxUsable = Math.floor(MAX_TICK / s) * s;
   let tickLower = Math.max(minUsable, Math.floor(Math.min(a, b) / s) * s);

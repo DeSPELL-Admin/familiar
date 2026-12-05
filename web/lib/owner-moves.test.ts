@@ -3,6 +3,7 @@ import { mock, test } from "node:test";
 import { OWNER_SESSION_HEADER } from "@familiar/shared";
 import {
   adjustBadge,
+  handedLines,
   keepWidth,
   type OwnerMovePlan,
   ownerPicked,
@@ -40,6 +41,7 @@ const PLAN: OwnerMovePlan = {
   reason: null,
   fit: null,
   fitReason: null,
+  pool: { baseIsToken0: false, baseDecimals: 18, quoteDecimals: 18, tickSpacing: 10 },
 };
 
 test("a sideways pick keeps the vault's width; a real change of width stays as picked", () => {
@@ -77,6 +79,10 @@ test("the server's plan and result are read only in the shape the card uses", ()
   });
   assert.equal(readOwnerMovePlan({ ...PLAN, view: { ...VIEW, price: "0.05" } }), null);
   assert.equal(readOwnerMovePlan({ ...PLAN, alone: "yes" }), null);
+  const { pool: _pool, ...noPool } = PLAN;
+  assert.equal(readOwnerMovePlan(noPool), null, "without the vault's pool the card cannot turn prices into ticks");
+  assert.equal(readOwnerMovePlan({ ...PLAN, pool: { ...PLAN.pool, tickSpacing: 0 } }), null);
+  assert.equal(readOwnerMovePlan({ ...PLAN, pool: { ...PLAN.pool, baseIsToken0: 1 } }), null);
   assert.equal(readOwnerMovePlan({ ...PLAN, to: { tickLower: 1.5, tickUpper: 2 } }), null);
   const hash = `0x${"ab".repeat(32)}`;
   assert.deepEqual(
@@ -131,4 +137,25 @@ test("plan and move carry the owner's session; the plan names the ticks only whe
   } finally {
     fetched.mock.restore();
   }
+});
+
+test("once a handed request ends, Kit says how; nothing while it is open", () => {
+  const label = (r: { min: number; max: number }) => `${r.min} – ${r.max}`;
+  const kept = { min: 0.05, max: 0.0553 };
+  const move = { from: PLAN.from, to: PLAN.to, typedData: {} as never, overLimit: true, view: VIEW };
+  const open = { status: "pending" as const, via: null, fit: null, move };
+  assert.deepEqual(handedLines(open, kept, 2, label), []);
+  assert.deepEqual(handedLines({ ...open, status: "sent", via: "signature" }, kept, 2, label), []);
+  assert.deepEqual(handedLines({ ...open, status: "confirmed", via: "signature" }, kept, 2, label), [
+    { agent: "kit", text: "Signed. Moved to 0.0505 – 0.0558." },
+    { agent: "nyx", text: "Your call, not ours." },
+  ]);
+  const fit = { to: PLAN.to, view: { ...VIEW, to: { min: 0.0502, max: 0.0555 } } };
+  assert.deepEqual(handedLines({ ...open, status: "confirmed", via: "alone", fit }, kept, 2, label), [
+    { agent: "kit", text: "Moved to 0.0502 – 0.0555. Inside Tier 2, so no signature." },
+  ]);
+  assert.match(handedLines({ ...open, status: "reverted", via: "signature" }, kept, 2, label)[0]?.text ?? "", /failed/);
+  assert.deepEqual(handedLines({ ...open, status: "rejected" }, kept, 2, label), [
+    { agent: "kit", text: "Kept 0.05 – 0.0553." },
+  ]);
 });

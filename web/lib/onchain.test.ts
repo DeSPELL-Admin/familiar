@@ -54,6 +54,18 @@ test("range ticks: outward to the spacing, and flipped where the base token is c
   assert.ok(Math.abs(quotePerBase(hbar, 1 / 0.0522) - 0.0522) < 1e-12);
 });
 
+test("range ticks from a vault's own pool: the same prices in a pool whose tokens sort the other way", () => {
+  const eth = DEPLOYMENTS["eth-usdc"];
+  const range = { lo: 1900, hi: 2100 };
+  const grid = { baseIsToken0: true, baseDecimals: 18, quoteDecimals: 18, tickSpacing: 10 };
+  assert.deepEqual(rangeTicks(grid, range), rangeTicks(eth, range), "the deploy record's own order");
+  // A local chain's tETH sorting after tUSD: the price runs the other way, so the ticks mirror.
+  const flipped = rangeTicks({ ...grid, baseIsToken0: false }, range);
+  assert.ok(flipped.tickLower < 0 && flipped.tickUpper < 0, JSON.stringify(flipped));
+  assert.ok(1.0001 ** flipped.tickLower <= 1 / 2100 && 1.0001 ** flipped.tickUpper >= 1 / 1900);
+  assert.equal(rangeTicks({ ...grid, tickSpacing: 60 }, range).tickLower % 60, 0);
+});
+
 test("createVault: amounts go in pool order and the preset is the tier ceiling", () => {
   const hbar = DEPLOYMENTS["hbar-usdc"];
   const call = createVaultCall(hbar, {

@@ -964,6 +964,14 @@ test("the owner's own range: within the tier the agent sends it at once; a new w
     assert.deepEqual(now.to, v.range);
     assert.equal(now.same, true);
     assert.equal(now.alone, false);
+    // The card turns the owner's prices into this vault's ticks with its own pool, not the web's deploy record.
+    const tokens = await poolTokens(v);
+    assert.deepEqual(now.pool, {
+      baseIsToken0: tokens.quote === "token1",
+      baseDecimals: tokens.quote === "token1" ? tokens.token0.decimals : tokens.token1.decimals,
+      quoteDecimals: tokens.quote === "token1" ? tokens.token1.decimals : tokens.token0.decimals,
+      tickSpacing: spacing,
+    });
     assert.equal((await move(v.range, await asOwner())).status, 409, "nothing to move");
 
     // One tick spacing up, same width: within Tier 2, so the agent sends it alone, at once.

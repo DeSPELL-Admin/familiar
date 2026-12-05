@@ -3,9 +3,11 @@
 import type { Hex, TickRange, Tier } from "@familiar/shared";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { usd } from "../lib/format.ts";
-import { DEPLOYMENTS, rangeTicks } from "../lib/onchain.ts";
+import { rangeTicks } from "../lib/onchain.ts";
 import {
+  type AgentLine,
   adjustBadge,
+  handedLines,
   keepWidth,
   type OwnerMovePlan,
   type OwnerMoveResult,
@@ -37,9 +39,11 @@ type Phase =
   | { at: "cancelled" };
 
 type Note = { text: string; dim?: boolean | undefined };
-type Line = { agent: "kit" | "nyx"; text: string };
+type Line = AgentLine;
 
 const PLAN_DELAY_MS = 400;
+
+const rangeLabel = (r: { min: number; max: number }) => `${priceLabel(r.min)} – ${priceLabel(r.max)}`;
 
 /**
  * "Adjust the range" (design gap #5): the range card the owner moves, checked against the tier by the server as they
@@ -63,7 +67,6 @@ export function AdjustCard({
 }) {
   const wallet = useWallet();
   const owner = vref.stored?.owner as Hex | undefined;
-  const deployment = DEPLOYMENTS[vref.pool.id];
   const [phase, setPhase] = useState<Phase>({ at: "loading" });
   const [base, setBase] = useState<OwnerMovePlan | null>(null);
   const [range, setRange] = useState<PriceRange | null>(null);
@@ -74,7 +77,7 @@ export function AdjustCard({
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<Note | null>(null);
   const [prices, setPrices] = useState<number[] | null>(null);
-  const session = useRef<string | null>(null);
+  const session = useRef<Promise<string> | null>(null);
   const stop = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -83,16 +86,25 @@ export function AdjustCard({
     return () => c.abort();
   }, []);
 
-  /** The owner's session for this vault: the one kept, or one signed now (once, good for 24 hours). */
-  async function ownerHeader(): Promise<string> {
-    if (session.current) return session.current;
-    if (!owner) throw new Error("this vault is not on chain");
-    const header = await ownerSessionHeader(wallet, vref.chain, vref.vault as Hex, owner, () =>
+  /**
+   * The owner's session for this vault: the one kept, or one signed now (once, good for 24 hours). Calls made while
+   * the wallet is asking share that one prompt.
+   */
+  function ownerHeader(): Promise<string> {
+    if (!owner) return Promise.reject(new Error("this vault is not on chain"));
+    session.current ??= ownerSessionHeader(wallet, vref.chain, vref.vault as Hex, owner, () =>
       setNote({ text: "Sign in to this vault in MetaMask: once, good for 24 hours.", dim: true }),
+    ).then(
+      (header) => {
+        setNote(null);
+        return header;
+      },
+      (error: unknown) => {
+        session.current = null;
+        throw error;
+      },
     );
-    setNote(null);
-    session.current = header;
-    return header;
+    return session.current;
   }
   /** 401/403 is the session: forget it, so the next try signs a new one. */
   function refused(answer: { status: number; error: string }): Error {
@@ -161,6 +173,16 @@ export function AdjustCard({
   }, [base, target?.tickLower, target?.tickUpper, phase.at]);
 
   const handed = phase.at === "handed" ? (request?.id === phase.request.id ? request : phase.request) : null;
+  // Once the handed request ends, Kit says how (once).
+  const said = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the handed request's status is the key
+  useEffect(() => {
+    if (!handed || !base || said.current) return;
+    const lines = handedLines(handed, base.view.from, tier, rangeLabel);
+    if (lines.length === 0) return;
+    said.current = true;
+    onSay(lines);
+  }, [handed?.status, handed?.via]);
   if (handed) return <MoveSignCard request={handed} onUpdate={onRequest} />;
 
   if (phase.at === "loading" || !base || !range) {
@@ -175,7 +197,7 @@ export function AdjustCard({
 
   const dp = vref.pool.priceDecimals;
   const pool = { ...vref.pool, price: base.view.price };
-  const label = (r: { min: number; max: number }) => `${priceLabel(r.min)} – ${priceLabel(r.max)}`;
+  const label = rangeLabel;
   const editing = phase.at === "edit";
   const kind = adjustBadge(plan);
   const fresh = plan !== null && target !== null && sameTicks(plan.to, target) && !planning;
@@ -184,9 +206,10 @@ export function AdjustCard({
     setRange(r);
     setMode(m);
     if (!base) return;
-    const spacing = deployment.tickSpacing;
+    // The vault's own pool (from the server), so its token order and spacing are the chain's, not a copied record's.
+    const spacing = base.pool.tickSpacing;
     try {
-      setTarget(keepWidth(rangeTicks(deployment, r), base.from, spacing, roundingSlack(base.view.price, dp, spacing)));
+      setTarget(keepWidth(rangeTicks(base.pool, r), base.from, spacing, roundingSlack(base.view.price, dp, spacing)));
     } catch {
       // A range the pool cannot take (0 or below): the card keeps the last one.
     }
@@ -248,9 +271,16 @@ export function AdjustCard({
     setTarget(fit.to);
   }
 
+  /** Nothing is sent: the card goes back to the range the vault keeps. */
   function cancel() {
+    if (!base) return;
+    setRange({ lo: base.view.from.min, hi: base.view.from.max });
+    setMode("custom");
+    setTarget(base.from);
+    setPlan(base);
+    setNote(null);
     setPhase({ at: "cancelled" });
-    onSay([{ agent: "kit", text: `Kept ${label(base?.view.from ?? { min: range?.lo ?? 0, max: range?.hi ?? 0 })}.` }]);
+    onSay([{ agent: "kit", text: `Kept ${label(base.view.from)}.` }]);
   }
 
   const badge: ReactNode =

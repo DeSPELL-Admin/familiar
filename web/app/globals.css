@@ -1433,4 +1433,12 @@ code.tool {
   .wallet.off {
     padding: 6px;
   }
+  /* Two price boxes side by side with their steps: a six-character price (0.2792) fits at this size. */
+  .pricebox {
+    padding: 10px 12px;
+    column-gap: 8px;
+  }
+  .pricebox input {
+    font-size: 18px;
+  }
 }

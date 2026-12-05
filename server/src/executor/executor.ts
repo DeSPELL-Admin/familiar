@@ -196,7 +196,20 @@ export interface OwnerMovePlan {
   fit: FitPlan | null;
   /** Why there is no shrunk move, when over the limits. */
   fitReason: string | null;
+  /**
+   * The vault's pool as the card turns the owner's prices (quote per base) into its ticks: whether the base token is
+   * currency0, both tokens' decimals and the tick spacing. Read from the vault, so a pool whose tokens sort the other
+   * way than the web's deploy record still gets its own ticks.
+   */
+  pool: OwnerPoolGrid;
   blockNumber: string;
+}
+
+export interface OwnerPoolGrid {
+  baseIsToken0: boolean;
+  baseDecimals: number;
+  quoteDecimals: number;
+  tickSpacing: number;
 }
 
 /** What became of the owner's range: sent by the agent alone, or a signature request for the owner. */
@@ -1173,6 +1186,12 @@ export class Executor {
       reason,
       fit,
       fitReason,
+      pool: {
+        baseIsToken0: tokens.quote === "token1",
+        baseDecimals: tokens.quote === "token1" ? tokens.token0.decimals : tokens.token1.decimals,
+        quoteDecimals: tokens.quote === "token1" ? tokens.token1.decimals : tokens.token0.decimals,
+        tickSpacing: vault.pool.tickSpacing,
+      },
       blockNumber: vault.blockNumber.toString(),
     };
     return { plan, request, freshUntil };
