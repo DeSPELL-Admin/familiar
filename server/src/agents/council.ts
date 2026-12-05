@@ -397,7 +397,7 @@ export class Council {
             effect: "hold",
             reason: passed
               ? `Moving to ${c.id} gains ${fmt(gain)} over holding, above ${fmt(careful.bar)} the ${fmt(threshold)} threshold while an outside signal is on`
-              : `Moving to ${c.id} gains ${fmt(gain)} over holding, not above ${fmt(careful.bar)} the ${fmt(threshold)} threshold (an outside signal is on, so a move must clear a higher bar)`,
+              : `Moving to ${c.id} gains ${fmt(gain)} over holding, not above ${fmt(careful.bar)} the ${fmt(threshold)} threshold (an outside signal is on, so a move must clear a higher bar${multiple === 2 ? "" : `; the threshold is ${multiple} times the move cost by the owner's calm goal`})`,
             facts: [gain.id, threshold.id, careful.bar.id],
           }
         : {
