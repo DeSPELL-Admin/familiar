@@ -36,7 +36,7 @@ import { useFollowBottom } from "../lib/use-follow-bottom.ts";
 import { useSignatureRequests } from "../lib/use-signature-requests.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
 import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
-import { saveVault } from "../lib/vault-store.ts";
+import { patchVault, saveVault } from "../lib/vault-store.ts";
 import { shortAddress, useWallet } from "../lib/wallet.tsx";
 import { AdjustCard } from "./adjust-card.tsx";
 import { rangeLabel } from "./cards.tsx";
@@ -139,6 +139,11 @@ function Council({ vref }: { vref: VaultRef }) {
     (latest ? vaultValue(latest) : null) ??
     (vref.stored ? depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price) : null);
   const tier = currentTier(log, local, vref.startTier);
+  // The sidebar lists this browser's vaults with their kept tier: keep the one the log shows now.
+  const storedId = vref.stored?.id ?? null;
+  useEffect(() => {
+    if (storedId && log) patchVault(storedId, { tierSeen: tier });
+  }, [storedId, log, tier]);
   /** The executor and the scorer know vaults deployed on chain, not the demo vault or ones made in simulation. */
   const real = !vref.demo && vref.stored !== null && !vref.stored.simulated;
   const wallet = useWallet();
@@ -151,6 +156,10 @@ function Council({ vref }: { vref: VaultRef }) {
   const lastFive = meetings.slice(-5).reverse();
 
   const [session, setSession] = useState<SessionItem[]>([]);
+  /** Times a line was rewritten in place (Kit's "Thinking…" turning into the answer): growth the page follows too. */
+  const [rewrites, setRewrites] = useState(0);
+  /** The "Adjust the range" cards whose move within the tier landed on chain this visit. */
+  const [ownMoves, setOwnMoves] = useState<string[]>([]);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [sheet, setSheet] = useState(false);
   const [capSheet, setCapSheet] = useState(false);
@@ -182,7 +191,24 @@ function Council({ vref }: { vref: VaultRef }) {
   const onChain = real || vref.watch;
   /** The owner's last deposits and withdrawals: the card's history lines wait until the explorer shows them. */
   const [flowWait, setFlowWait] = useState<FlowWait | null>(null);
-  const position = usePositionOnChain(vref.pool, onChain ? vref.vault : null, holdingsVersion, flowWait);
+  // Range moves the screen knows: meetings that handed a move to the executor, and signed or shrunk moves the chain
+  // confirmed. A new one has the position card look for its range.
+  const moved = [
+    ...(log?.decisions ?? []).filter((d) => d.entry.record.outcome === "handed-over").map((d) => d.entry.record.id),
+    ...requests.filter((r) => r.kind === "move" && r.status === "confirmed").map((r) => r.id),
+    // The owner's own moves within the tier ("Adjust the range", Apply): neither a decision nor a signature request.
+    ...ownMoves,
+  ]
+    .sort()
+    .join(",");
+  const movesKnown = logState.state !== "loading" && signatures.state !== "loading";
+  const position = usePositionOnChain(
+    vref.pool,
+    onChain ? vref.vault : null,
+    holdingsVersion,
+    flowWait,
+    movesKnown ? moved : null,
+  );
   const closed = holdings !== null && isClosed(holdings);
   const empty = holdings !== null && holdings.amounts[0] === 0 && holdings.amounts[1] === 0;
   const floor = Math.max(
@@ -200,7 +226,8 @@ function Council({ vref }: { vref: VaultRef }) {
   const requestIds = useRef(new Set<string>());
   for (const r of requests) requestIds.current.add(r.id);
   // `meetings` counts held meetings (a hold summary) as well as full ones: both are new blocks in the thread.
-  const lines = session.length + local.length + meetings.length + requestIds.current.size;
+  // A rewrite counts as a line: an answer that replaces "Thinking…" can run many lines past the bottom it scrolled to.
+  const lines = session.length + local.length + meetings.length + requestIds.current.size + rewrites;
   const { follow } = useFollowBottom(lines, logState.state !== "loading" && signatures.state !== "loading");
 
   const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
@@ -493,8 +520,10 @@ function Council({ vref }: { vref: VaultRef }) {
   async function ask(said: string | null, lowerTo: Tier | null) {
     const signal = chatStop.current?.signal;
     const waiting = nextKey();
-    const kitSays = (text: ReactNode) =>
+    const kitSays = (text: ReactNode) => {
       setSession((xs) => xs.map((x) => (x.key === waiting && x.kind === "agent" ? { ...x, text } : x)));
+      setRewrites((n) => n + 1);
+    };
     add(...(said ? [{ key: nextKey(), at: stamp(), kind: "user" as const, text: said }] : []), {
       key: waiting,
       at: stamp(1),
@@ -791,6 +820,7 @@ function Council({ vref }: { vref: VaultRef }) {
                           xs.map((x) => (x.key === it.key && x.kind === "adjust" ? { ...x, requestId: record.id } : x)),
                         );
                       }}
+                      onMoved={() => setOwnMoves((xs) => [...xs, it.key])}
                       onSay={(lines) =>
                         add(
                           ...lines.map((l, i) => ({

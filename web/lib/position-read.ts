@@ -14,6 +14,7 @@ import {
   VAULT_OWNER_ABI,
   type VaultHoldings,
 } from "./owner-liquidity.ts";
+import type { PriceRange } from "./range.ts";
 
 /**
  * The position card read from the chain (DES-900), for the owner and for anyone watching the vault: what it holds and
@@ -387,4 +388,25 @@ export function summarize(p: PositionRead, now: number): PositionSummary {
     apr: elapsed >= APR_AFTER ? percent * (YEAR / elapsed) : null,
     aprWaiting: elapsed < APR_AFTER,
   };
+}
+
+/**
+ * A move the screen has seen (the council handed one over, a signed or shrunk move confirmed) that the card's range
+ * does not show yet: the range it showed then, and how long to keep looking.
+ */
+export interface MoveChase {
+  range: PriceRange;
+  until: number;
+}
+
+/** How long the card keeps looking for a seen move, and how often. */
+export const CHASE_MS = 120_000;
+export const CHASE_EVERY_MS = 5_000;
+
+/**
+ * Whether to read the range again soon: the move is seen but the chain (or a public RPC behind it) still answers the
+ * range from before it, and the look has not run out.
+ */
+export function keepChasing(chase: MoveChase | null, range: PriceRange, now: number): chase is MoveChase {
+  return chase !== null && now < chase.until && range.lo === chase.range.lo && range.hi === chase.range.hi;
 }
