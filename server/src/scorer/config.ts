@@ -9,10 +9,11 @@
  *   long after a move it is scored, in wall-clock minutes.
  */
 import type { ChainKey, Hex } from "@familiar/shared";
-import { getAddress, http, isAddress } from "viem";
+import { getAddress, isAddress } from "viem";
 import { type LocalAccount, privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import type { BaseCurrency } from "../replayer/pool-math.ts";
+import { rpcTransport } from "../rpc-transport.ts";
 import type { ScorerChainLink } from "./chain.ts";
 
 export const DEFAULT_MINUTES: Record<ChainKey, number> = { "unichain-sepolia": 8, "hedera-testnet": 30 };
@@ -89,7 +90,7 @@ export function loadScorerSettings(
       continue;
     }
     const rpc = env[spec.rpc]?.trim() || spec.chain.rpcUrls.default.http[0];
-    chains[chain] = { chain: spec.chain, transport: http(rpc), factory: getAddress(factory), base };
+    chains[chain] = { chain: spec.chain, transport: rpcTransport(rpc), factory: getAddress(factory), base };
     horizonMs[chain] = minutes * 60_000;
   }
   if (Object.keys(chains).length === 0) {

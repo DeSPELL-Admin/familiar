@@ -8,13 +8,14 @@
  * hackathon allow-list is exactly them.
  */
 import type { ChainKey, Hex, PoolSnapshot, ReferencePrice } from "@familiar/shared";
-import { type Address, type Chain, createPublicClient, defineChain, formatLog, http, isAddress, toHex } from "viem";
+import { type Address, type Chain, createPublicClient, defineChain, formatLog, isAddress, toHex } from "viem";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import type { HourlyBar } from "../agents/ports.ts";
 import { DEFAULT_SPEED, type ReplayClock } from "../replayer/clock.ts";
 import { runEvery, shortError } from "../replayer/followers.ts";
 import { type PoolSpec, parsePoolSpec } from "../replayer/index.ts";
 import { erc20Abi, poolIdOf } from "../replayer/v4.ts";
+import { rpcTransport } from "../rpc-transport.ts";
 import {
   ChainCollector,
   type CollectorStatus,
@@ -310,7 +311,10 @@ export class CollectorService implements CollectorView {
     });
     for (const c of options.settings.chains) {
       const viemChain = c.chain === "unichain-sepolia" ? unichainSepolia : hederaTestnet;
-      this.#clients.set(c.chain, createPublicClient({ chain: plainChain(viemChain), transport: http(c.rpcUrl) }));
+      this.#clients.set(
+        c.chain,
+        createPublicClient({ chain: plainChain(viemChain), transport: rpcTransport(c.rpcUrl) }),
+      );
     }
     wake = new WakeLoop({
       chains: this.#watched,
