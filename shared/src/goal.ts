@@ -24,7 +24,11 @@ export type GoalLossLimit = (typeof GOAL_LOSS_LIMITS)[number];
 export const GOAL_PACES = ["normal", "calm"] as const;
 export type GoalPace = (typeof GOAL_PACES)[number];
 
-/** The token the owner wants to end with: no preference, more of token0 (HBAR, ETH), or more of token1 (USDC). */
+/**
+ * The token the owner wants to end with: no preference, more of token0 or more of token1, the pool's currency0 and
+ * currency1 (lower address first). Which is which depends on the pool: Hedera's token0 is USDC and token1 HBAR;
+ * Unichain's token0 is ETH and token1 USDC.
+ */
 export const GOAL_END_TOKENS = ["any", "token0", "token1"] as const;
 export type GoalEndToken = (typeof GOAL_END_TOKENS)[number];
 

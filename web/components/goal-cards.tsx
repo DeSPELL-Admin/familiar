@@ -256,7 +256,7 @@ export function GoalSheet({
         <div className="goal-note">
           <Icon.shield />
           <span>
-            Tighter goals apply now, no signature. A looser goal isn’t offered yet: it would let us take more risk.
+            Tighter goals apply now, no transaction. A looser goal isn’t offered yet: it would let us take more risk.
           </span>
         </div>
         {state === "signing" && (

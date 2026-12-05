@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { GoalRecord } from "@familiar/shared";
 import type { MeetingItem } from "./council-log.ts";
-import { goalHcsLink, goalQuery, goalRefusalText, goalWiden, readGoalApplied, readGoalView } from "./goals.ts";
+import {
+  applyGoal,
+  goalHcsLink,
+  goalQuery,
+  goalRefusalText,
+  goalWiden,
+  readGoalApplied,
+  readGoalView,
+} from "./goals.ts";
 
 const record: GoalRecord = {
   chain: "hedera-testnet",
@@ -80,6 +88,35 @@ test("goals: what the card says for each refusal, and the HCS link", () => {
   });
   assert.equal(goalHcsLink(null), null);
   assert.equal(goalHcsLink("javascript:alert(1)"), null);
+});
+
+test("goals: a 409 is told apart by the server's own body (reason next to the message)", async () => {
+  // The bodies `GoalRefused` sends (server/src/goals/book.ts), as the route writes them.
+  const bodies = [
+    { error: "a goal can only be tightened for now", reason: "loosens", fields: ["lossLimit"] },
+    { error: "the vault holds nothing yet; set a goal after the deposit", reason: "empty" },
+  ];
+  const real = globalThis.fetch;
+  const texts: string[] = [];
+  try {
+    for (const body of bodies) {
+      globalThis.fetch = async () => new Response(JSON.stringify(body), { status: 409 });
+      const answer = await applyGoal(
+        "hedera-testnet",
+        "0x00000000000000000000000000000000000000aa",
+        { lossLimit: 0.05, pace: "normal", endToken: "any" },
+        "session",
+      );
+      assert.equal(answer.ok, false);
+      if (!answer.ok) texts.push(goalRefusalText(answer));
+    }
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.deepEqual(texts, [
+    "That loosens your goal — not available yet.",
+    "The vault holds nothing yet. Set a goal after the deposit.",
+  ]);
 });
 
 test("goals: the widen offer comes from the last meeting only when it held for the goal", () => {
