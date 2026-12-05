@@ -318,6 +318,7 @@ span.tierchip,
 }
 .acts2 {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 10px;
   padding-top: 4px;
@@ -354,6 +355,31 @@ span.tierchip,
 }
 .tierc .note {
   text-align: center;
+}
+.acts2 .capopen {
+  margin-right: auto;
+}
+.tierc .v .capbtn {
+  margin-left: 8px;
+  height: 24px;
+  padding: 0 6px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--sunk);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  vertical-align: middle;
+  cursor: pointer;
+}
+.tierc .v .capbtn:hover {
+  color: var(--text);
+}
+.tiersheet .opt:disabled {
+  cursor: default;
 }
 .agentc {
   padding: 12px 16px;

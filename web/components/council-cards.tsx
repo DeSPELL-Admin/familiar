@@ -11,6 +11,7 @@ import {
   tierPolicy,
 } from "@familiar/shared";
 import { type ReactNode, useEffect, useState } from "react";
+import { tierAfterCap } from "../lib/ceiling-call.ts";
 import {
   aloneLimit,
   CANDIDATE_LABELS,
@@ -397,12 +398,15 @@ export function TierSheet({
   value,
   onClose,
   onApply,
+  onCap,
 }: {
   current: Tier;
   cap: Tier;
   value: number | null;
   onClose(): void;
   onApply(to: Tier): void;
+  /** Opens the Cap sheet (the right column, where the cap button sits, is hidden on a phone). */
+  onCap?: () => void;
 }) {
   const [pick, setPick] = useState<Tier>(current);
   const move = tierMove(current, pick);
@@ -457,6 +461,12 @@ export function TierSheet({
           </button>
         ))}
         <div className="acts2">
+          {onCap && (
+            <button type="button" className="btn ghost sm capopen" onClick={onCap}>
+              Cap · Tier {cap}
+              <Icon.chev />
+            </button>
+          )}
           <button type="button" className="btn ghost sm" onClick={onClose}>
             Close
           </button>
@@ -475,6 +485,130 @@ export function TierSheet({
               "Lower now"
             ) : (
               "No change"
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** What each cap lets the agents reach by results (the design's names). */
+const CAP_NAMES = ["Ask me every time", "Small moves", "Medium moves", "Big moves"] as const;
+
+/**
+ * Where the cap change is: `signing` while MetaMask is open, `sending` once it left and the chain has not answered.
+ * `target` is the cap being set (kept so the sheet shows it again when reopened meanwhile).
+ */
+export type CapStep = {
+  state: "idle" | "signing" | "sending";
+  target: Tier | null;
+  note: string | null;
+  txUrl: string | null;
+};
+
+export const CAP_IDLE: CapStep = { state: "idle", target: null, note: null, txUrl: null };
+
+/**
+ * The cap picker: the highest tier the agents climb to by results. For a vault on chain the owner's MetaMask sends
+ * `setTierCeiling` either way (the contract takes it from the owner only); a demo vault changes it on this screen.
+ */
+export function CapSheet({
+  cap,
+  tier,
+  wallet,
+  step,
+  onClose,
+  onApply,
+}: {
+  cap: Tier;
+  tier: Tier;
+  /** True when the owner's MetaMask sends it. */
+  wallet: boolean;
+  step: CapStep;
+  onClose(): void;
+  onApply(to: Tier): void;
+}) {
+  const [pick, setPick] = useState<Tier>(step.target ?? cap);
+  const busy = step.state !== "idle";
+  useEffect(() => {
+    const close = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && step.state !== "signing") onClose();
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [onClose, step.state]);
+  const same = pick === cap;
+  return (
+    <div className="sheet-bg">
+      <div className="sheet tiersheet" role="dialog" aria-label="Cap">
+        <div className="hd">
+          <Avatar agent="nyx" size={36} />
+          <span className="title">Cap</span>
+          <span className="pill grey num" style={{ marginLeft: "auto" }}>
+            Now Tier {cap}
+          </span>
+        </div>
+        <div className="rtitle">CLIMBS BY RESULTS UP TO</div>
+        {TIERS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            className={`opt${pick === t.id ? " on" : ""}`}
+            aria-pressed={pick === t.id}
+            disabled={busy}
+            onClick={() => setPick(t.id)}
+          >
+            <Pips n={t.id} cap={3} />
+            <span className="lb">
+              <b className="num">Tier {t.id}</b>
+              <span className="sm">{CAP_NAMES[t.id]}</span>
+            </span>
+            <span className="sm">
+              {t.id === cap ? "Current" : tierAfterCap(tier, cap, t.id) !== tier ? `Tier ${tier} drops to ${t.id}` : ""}
+            </span>
+          </button>
+        ))}
+        <div className="note">
+          Results move the tier up one step at a time, never past the cap. You can still set any tier yourself.
+        </div>
+        {(step.note || step.txUrl) && (
+          <div className="note" role="status">
+            {step.note}
+            {step.txUrl && (
+              <>
+                {step.note ? " " : ""}
+                <a className="link" href={step.txUrl} target="_blank" rel="noreferrer">
+                  Transaction
+                  <Icon.ext />
+                </a>
+              </>
+            )}
+          </div>
+        )}
+        <div className="acts2">
+          <button type="button" className="btn ghost sm" onClick={onClose} disabled={step.state === "signing"}>
+            Close
+          </button>
+          <button
+            type="button"
+            className={`btn sm${same && !busy ? "" : " primary"}`}
+            disabled={same || busy}
+            onClick={() => onApply(pick)}
+          >
+            {step.state === "signing" ? (
+              "Confirm in MetaMask…"
+            ) : step.state === "sending" ? (
+              "Waiting for the chain…"
+            ) : same ? (
+              "No change"
+            ) : wallet ? (
+              <>
+                <Icon.lock />
+                Set cap · confirm in MetaMask
+              </>
+            ) : (
+              "Set cap"
             )}
           </button>
         </div>

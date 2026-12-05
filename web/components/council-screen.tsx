@@ -2,6 +2,8 @@
 
 import { type Hex, type Tier, tierPolicy } from "@familiar/shared";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { tierAfterCap } from "../lib/ceiling-call.ts";
+import { setCapWithWallet } from "../lib/ceiling-signer.ts";
 import { ownerChatSession } from "../lib/chat-session.ts";
 import { type ChatAnswer, MAX_CHAT_TEXT, sendChat } from "../lib/council-chat.ts";
 import {
@@ -29,11 +31,15 @@ import { useFollowBottom } from "../lib/use-follow-bottom.ts";
 import { useSignatureRequests } from "../lib/use-signature-requests.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
 import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
+import { saveVault } from "../lib/vault-store.ts";
 import { shortAddress, useWallet } from "../lib/wallet.tsx";
 import { rangeLabel } from "./cards.tsx";
 import { Avatar } from "./characters.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
 import {
+  CAP_IDLE,
+  CapSheet,
+  type CapStep,
   Erc8004Link,
   HeldBlock,
   MeetingBlock,
@@ -106,7 +112,9 @@ function Council({ vref }: { vref: VaultRef }) {
   /** Every meeting, full and hold summaries, oldest first: the council numbers and the last calls count them all. */
   const meetings = useMemo(() => meetingItems(log), [log]);
   const latest = decisions.at(-1)?.entry.record ?? null;
-  const cap: Tier = vref.cap ?? latest?.decision.preset ?? 3;
+  /** A cap set on this visit, until the stored vault (or, for the demo, nothing else) carries it. */
+  const [capSet, setCapSet] = useState<Tier | null>(null);
+  const cap: Tier = capSet ?? vref.cap ?? latest?.decision.preset ?? 3;
   const value =
     (latest ? vaultValue(latest) : null) ??
     (vref.stored ? depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price) : null);
@@ -125,6 +133,8 @@ function Council({ vref }: { vref: VaultRef }) {
   const [session, setSession] = useState<SessionItem[]>([]);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [sheet, setSheet] = useState(false);
+  const [capSheet, setCapSheet] = useState(false);
+  const [capStep, setCapStep] = useState<CapStep>(CAP_IDLE);
   const [signing, setSigning] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [menu, setMenu] = useState(false);
@@ -285,6 +295,67 @@ function Council({ vref }: { vref: VaultRef }) {
     if (out.status === "waiting") setRaise(key, "waiting", { note: { text: out.note, dim: out.closed } });
     else if (out.status === "failed") setRaise(key, "waiting", { note: { text: out.note }, txUrl: out.txUrl });
     else setRaise(key, out.status, { note: out.note ? { text: out.note } : null, txUrl: out.txUrl });
+  }
+
+  /**
+   * The owner sets the cap from the Cap sheet. A vault on chain: their MetaMask sends `setTierCeiling` and the vault
+   * in this browser keeps the new cap; a cap below the tier drops the tier on chain, and the log shows it once the
+   * scorer has it. The demo and simulated vaults change it on this screen.
+   */
+  async function setCap(to: Tier) {
+    const from = cap;
+    const drops = tierAfterCap(tier, from, to) !== tier;
+    const done = (note: string | null) => {
+      setCapSet(to);
+      if (vref.stored) saveVault({ ...vref.stored, preset: to });
+      setCapSheet(false);
+      setCapStep(CAP_IDLE);
+      add({
+        key: nextKey(),
+        at: stamp(),
+        kind: "agent",
+        agent: "kit",
+        text:
+          `Cap Tier ${from} → ${to}. We climb by results up to Tier ${to}` +
+          (drops ? `, so the tier drops from ${tier} to ${to}.` : ". You can still set the tier yourself anytime.") +
+          (note ? ` ${note}` : ""),
+      });
+    };
+    if (!real || !vref.stored) {
+      if (drops)
+        await localTierPort.apply({ chain: vref.chain, vault: vref.vault, from: tier, to, signed: false, at: stamp() });
+      done(null);
+      return;
+    }
+    setCapStep({ state: "signing", target: to, note: null, txUrl: null });
+    const signal = chatStop.current?.signal;
+    const out = await setCapWithWallet(
+      wallet,
+      vref.chain,
+      vref.vault as Hex,
+      vref.stored.owner as Hex,
+      to,
+      drops,
+      (hash) => setCapStep({ state: "sending", target: to, note: null, txUrl: explorerTxUrl(vref.chain, hash) }),
+      signal,
+    );
+    if (signal?.aborted) return;
+    if (out.status === "set") done(out.note);
+    else if (out.status === "waiting") setCapStep({ state: "idle", target: to, note: out.note, txUrl: null });
+    else {
+      setCapStep({ state: "idle", target: to, note: out.note, txUrl: out.txUrl });
+      // The sheet may have been closed while the chain answered: the chat keeps what happened to the transaction.
+      add({
+        key: nextKey(),
+        at: stamp(),
+        kind: "agent",
+        agent: "kit",
+        text:
+          out.status === "failed"
+            ? `The cap change to Tier ${to} reverted; the cap stays Tier ${from}. The Cap sheet links the transaction.`
+            : `The cap change to Tier ${to} was sent, but the chain did not show it yet: ${out.note} The Cap sheet links the transaction.`,
+      });
+    }
   }
 
   function openLiquidity(op: LiquidityDone["op"]) {
@@ -796,7 +867,22 @@ function Council({ vref }: { vref: VaultRef }) {
           </div>
           <div className="kv">
             <span className="k">Climbs by results up to</span>
-            <span className="v num">Tier {cap}</span>
+            <span className="v num">
+              Tier {cap}
+              {!vref.watch && (
+                <button
+                  type="button"
+                  className="capbtn"
+                  onClick={() => {
+                    setCapSheet(true);
+                  }}
+                  aria-label={`Cap Tier ${cap}. Change cap`}
+                >
+                  Cap
+                  <Icon.chev />
+                </button>
+              )}
+            </span>
           </div>
           {vref.watch ? (
             <div className="note" data-read-only>
@@ -875,6 +961,24 @@ function Council({ vref }: { vref: VaultRef }) {
             setSheet(false);
             void changeTier(to, null);
           }}
+          onCap={() => {
+            setSheet(false);
+            setCapSheet(true);
+          }}
+        />
+      )}
+      {capSheet && (
+        <CapSheet
+          cap={cap}
+          tier={tier}
+          wallet={real && vref.stored !== null}
+          step={capStep}
+          onClose={() => {
+            setCapSheet(false);
+            // A refusal or a failure shown in the sheet is read; a change still on its way keeps its state.
+            if (capStep.state === "idle") setCapStep(CAP_IDLE);
+          }}
+          onApply={(to) => void setCap(to)}
         />
       )}
       {raising && raising.kind === "raise" && (
