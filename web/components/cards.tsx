@@ -204,7 +204,7 @@ export function DepositCard({
   );
 }
 
-function AmountInput({
+export function AmountInput({
   symbol,
   amount,
   decimals,
