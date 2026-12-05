@@ -1405,7 +1405,8 @@ export class Executor {
           if (receipt.status !== "success") record.detail = "the transaction reverted on chain";
           if ("settledAt" in record) record.settledAt = iso(this.#now());
           this.#log(`${record.status} ${txUrl(chain, hash)}`);
-          if (receipt.status !== "success") await this.#reportReverted(chain, receipt, vault, tried);
+          // Reading why takes two more RPC calls: the vault is free for its next move meanwhile.
+          if (receipt.status !== "success") void this.#reportReverted(chain, receipt, vault, tried);
           return;
         } catch (error) {
           record.detail = `no receipt yet: ${errorText(error)}`;
@@ -1417,7 +1418,7 @@ export class Executor {
     }
   }
 
-  /** Tells the `watchReverted` listeners of a sent move the chain reverted. Never throws: the vault is freed after. */
+  /** Tells the `watchReverted` listeners of a sent move the chain reverted. Never throws (`#settle` does not wait). */
   async #reportReverted(chain: ChainKey, receipt: TransactionReceipt, vault: VaultSnapshot, tried: Tried) {
     if (this.#revertWatchers.size === 0) return;
     const hash = receipt.transactionHash;

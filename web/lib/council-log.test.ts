@@ -558,4 +558,8 @@ test("readVaultLog reads reverted moves; the card finds a meeting's latest one a
   assert.deepEqual(revertedRanges(noRanges, m, atTicks).tried, [77500, 79500], "a candidate without ticks");
   assert.equal(feeText("hedera-testnet", "2500000000000000000"), "2.5 HBAR");
   assert.equal(feeText("hedera-testnet", "0"), "0 HBAR");
+  assert.equal(feeText("unichain-sepolia", "300000000000"), "0.0000003 ETH", "a tiny L2 fee, not 3e-7");
+  assert.equal(feeText("unichain-sepolia", "31234"), "0.0000000000000312 ETH");
+  assert.equal(feeText("unichain-sepolia", "1"), "0.000000000000000001 ETH");
+  assert.equal(feeText("hedera-testnet", "12000000000000000000"), "12 HBAR");
 });

@@ -636,7 +636,9 @@ export function revertWhy(move: RevertedMove): string | null {
 /** "0.000111 ETH": the network fee a reverted move spent, in the chain's coin (the fee is in its smallest unit). */
 export function feeText(chain: ChainKey, fee: string): string {
   const coin = Number(BigInt(fee)) / 1e18;
-  const text = String(Number(coin >= 1 ? coin.toFixed(4) : coin.toPrecision(3)));
+  // Three significant digits below 1, written out (an L2 fee of 3e-7 ETH reads 0.0000003, not "3e-7").
+  const places = coin >= 1 ? 4 : coin > 0 ? Math.min(18, 2 - Math.floor(Math.log10(coin))) : 0;
+  const text = coin.toFixed(places).replace(/\.?0+$/, "") || "0";
   return `${text} ${CHAINS[chain].nativeSymbol}`;
 }
 
