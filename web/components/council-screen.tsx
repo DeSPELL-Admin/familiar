@@ -917,6 +917,7 @@ function Council({ vref }: { vref: VaultRef }) {
           <PositionCard
             pool={vref.pool}
             read={position}
+            beat={scored.beat}
             actions={
               target && (
                 <div className="posbtns">

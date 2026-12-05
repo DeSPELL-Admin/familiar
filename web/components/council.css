@@ -1018,4 +1018,20 @@ span.tierchip,
 .pos .kv {
   padding: 0;
   border-bottom: 0;
+  gap: 12px;
+}
+/* A long name wraps; the value beside it keeps its width. */
+.pos .kv .k {
+  flex: 1;
+  min-width: 0;
+}
+.pos .kv .k small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.pos .kv .v.wait {
+  font-weight: 500;
+  color: var(--muted);
 }
