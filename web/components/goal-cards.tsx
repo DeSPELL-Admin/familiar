@@ -243,7 +243,7 @@ export function GoalSheet({
   }
 
   return (
-    <div className="sheet-bg">
+    <div className="sheet-bg goal-bg">
       <div className="sheet goalsheet" role="dialog" aria-label="Change goal">
         <div className="hd">
           <Avatar agent="kit" size={36} />
@@ -398,14 +398,14 @@ export function GoalStatusCard({
                   style={{ color: end.change >= 0 ? "var(--mint)" : "var(--coral)", fontWeight: 700 }}
                 >
                   {end.change >= 0 ? "+" : "−"}
-                  {pct(Math.abs(end.change))} {end.symbol}
+                  {pct(Math.abs(end.change))} {symbols[end.token]}
                 </span>
               )}
             </div>
             {end && (
               <div className="goal-gl" style={{ fontSize: 13, color: "var(--text)" }}>
                 <span className="num">
-                  {tokens(end.from)} → {tokens(end.to)} {end.symbol}
+                  {tokens(end.from)} → {tokens(end.to)} {symbols[end.token]}
                 </span>
                 <span className="num" style={{ color: "var(--muted)" }}>
                   since {shortDate(record.baseline.at)}

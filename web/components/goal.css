@@ -213,9 +213,28 @@
   border-color: var(--ember);
   color: var(--ember);
 }
+/* Change goal sits in the middle of the page (design scene 3), not by the wallet like the confirmation sheet. */
+.sheet-bg.goal-bg {
+  justify-content: center;
+  align-items: center;
+  padding: 16px;
+}
 .sheet.goalsheet {
   width: 520px;
-  max-width: calc(100vw - 32px);
+  max-width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
+}
+/* A range before and after: the two prices side by side, not spread to the card's edges. */
+.goal-to {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.goal-to .ar {
+  color: var(--muted);
 }
 /* As in the design: "Not now", "Skip" and "Close" keep a border. */
 :is(.goal-card, .goalsheet) .btn.ghost {

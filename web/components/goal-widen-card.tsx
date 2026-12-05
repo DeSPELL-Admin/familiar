@@ -94,9 +94,9 @@ export function GoalWidenCard({
           Needs your signature
         </span>
       </div>
-      <div className="goal-gl" style={{ fontSize: 13, color: "var(--text)" }}>
+      <div className="goal-to">
         <span className="num">{label(from)}</span>
-        <span>→</span>
+        <span className="ar">→</span>
         <span className="num">{label(widen)}</span>
       </div>
       <div className="goal-note">
