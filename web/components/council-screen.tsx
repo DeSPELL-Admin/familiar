@@ -23,6 +23,7 @@ import { DEPLOYMENTS } from "../lib/onchain.ts";
 import { isClosed, publicRead, readHoldings, type VaultHoldings } from "../lib/owner-liquidity.ts";
 import { clearOwnerSession } from "../lib/owner-session.ts";
 import { WalletStep } from "../lib/owner-wallet.ts";
+import type { FlowWait } from "../lib/position-read.ts";
 import { explorerTxUrl, finishRaise, type RaiseOutcome, raiseWithWallet } from "../lib/raise-signer.ts";
 import { requestForMeeting, type SignatureRequest, unplaced, whySign } from "../lib/signatures.ts";
 import { localTierPort, useLocalTierChanges } from "../lib/tier-port.ts";
@@ -152,7 +153,9 @@ function Council({ vref }: { vref: VaultRef }) {
   const [holdings, refreshHoldings, holdingsVersion] = useHoldingsOnChain(target);
   /** Vaults on chain show the position read from it (DES-900); the demo vault and simulated ones keep what was stored. */
   const onChain = real || vref.watch;
-  const position = usePositionOnChain(vref.pool, onChain ? vref.vault : null, holdingsVersion);
+  /** The owner's last deposits and withdrawals: the card's history lines wait until the explorer shows them. */
+  const [flowWait, setFlowWait] = useState<FlowWait | null>(null);
+  const position = usePositionOnChain(vref.pool, onChain ? vref.vault : null, holdingsVersion, flowWait);
   const closed = holdings !== null && isClosed(holdings);
   const empty = holdings !== null && holdings.amounts[0] === 0 && holdings.amounts[1] === 0;
   const floor = Math.max(
@@ -311,6 +314,7 @@ function Council({ vref }: { vref: VaultRef }) {
   }
 
   function liquidityDone(d: LiquidityDone) {
+    setFlowWait({ txs: d.flowTxs, at: Date.now() });
     refreshHoldings();
     const [base, quote] = d.amounts;
     const tokens = `${amount(base, vref.pool.amountDecimals)} ${vref.pool.token0} and ${amount(quote, 2)} ${vref.pool.token1}`;

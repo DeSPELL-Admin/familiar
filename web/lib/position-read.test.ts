@@ -2,15 +2,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { encodeAbiParameters, type Hex, parseUnits } from "viem";
 import { DEPLOYMENTS } from "./onchain.ts";
-import type { ReadCall } from "./owner-liquidity.ts";
+import { depositCall, isFlowCall, type ReadCall, revokeAgentCall, withdrawCall } from "./owner-liquidity.ts";
 import {
   DEPOSITED_TOPIC,
   type Flow,
   flowsFrom,
+  MAX_WAIT_MS,
+  missingTxs,
   type PositionRead,
   rangeStatus,
   readHistory,
   readVaultLogs,
+  shouldWait,
   summarize,
   WITHDRAWN_TOPIC,
 } from "./position-read.ts";
@@ -38,15 +41,28 @@ test("Blockscout pages are followed and only the vault's two events are kept, ol
           topics: [WITHDRAWN_TOPIC, null],
           data: three(2500n, 1n, 2n),
           block_number: 30,
+          transaction_hash: "0xab",
           block_timestamp: "2026-12-04T03:00:00Z",
         },
-        { topics: ["0xc201", null], data: "0x", block_number: 20, block_timestamp: "2026-12-04T02:00:00Z" },
+        {
+          topics: ["0xc201", null],
+          data: "0x",
+          block_number: 20,
+          transaction_hash: "0xab",
+          block_timestamp: "2026-12-04T02:00:00Z",
+        },
       ],
       next_page_params: { block_number: 20, index: 5 },
     },
     {
       items: [
-        { topics: [DEPOSITED_TOPIC], data: two(3n, 4n), block_number: 10, block_timestamp: "2026-12-04T01:00:00Z" },
+        {
+          topics: [DEPOSITED_TOPIC],
+          data: two(3n, 4n),
+          block_number: 10,
+          transaction_hash: "0xab",
+          block_timestamp: "2026-12-04T01:00:00Z",
+        },
       ],
       next_page_params: null,
     },
@@ -71,7 +87,15 @@ test("the Hedera mirror's next link is followed and its consensus time read", as
   const urls: string[] = [];
   const pages = [
     {
-      logs: [{ topics: [DEPOSITED_TOPIC], data: two(1n, 2n), block_number: 5, timestamp: "1796350416.667193104" }],
+      logs: [
+        {
+          topics: [DEPOSITED_TOPIC],
+          data: two(1n, 2n),
+          block_number: 5,
+          transaction_hash: "0xab",
+          timestamp: "1796350416.667193104",
+        },
+      ],
       links: { next: `/api/v1/contracts/${VAULT}/results/logs?order=asc&limit=100&timestamp=gte:1796350416.6` },
     },
     { logs: [], links: { next: null } },
@@ -93,8 +117,14 @@ test("a failed explorer answer is an error, not an empty history", async () => {
 });
 
 test("events turn into [base, quote] on both token orders", () => {
-  const dep = { topic0: DEPOSITED_TOPIC, data: two(e18("0.1"), e18("250")), block: 1n, at: 0 };
-  const wd = { topic0: WITHDRAWN_TOPIC, data: three(2500n, e18("0.025"), e18("60")), block: 2n, at: 0 };
+  const dep = { topic0: DEPOSITED_TOPIC, data: two(e18("0.1"), e18("250")), block: 1n, at: 0, tx: "0x01" as Hex };
+  const wd = {
+    topic0: WITHDRAWN_TOPIC,
+    data: three(2500n, e18("0.025"), e18("60")),
+    block: 2n,
+    at: 0,
+    tx: "0x02" as Hex,
+  };
   assert.deepEqual(
     flowsFrom(eth, [dep, wd]).map((f) => [f.kind, f.amounts]),
     [
@@ -156,33 +186,85 @@ test("APR waits an hour", () => {
   assert.equal(s.apr, null);
 });
 
-const mirrorPage = (n: number) =>
-  JSON.stringify({
-    logs: Array.from({ length: n }, (_, i) => ({
-      topics: [DEPOSITED_TOPIC],
-      data: two(1n, 2n),
-      block_number: i + 1,
-      timestamp: `${1796350416 + i}.0`,
-    })),
-    links: { next: null },
-  });
 const noPrice: ReadCall = async () => {
   throw new Error("no archive");
 };
 
-test("right after the owner acts, the history waits until the explorer shows the new event", async () => {
+const TX_A: Hex = "0x00000000000000000000000000000000000000000000000000000000000000a1";
+const TX_B: Hex = "0x00000000000000000000000000000000000000000000000000000000000000b2";
+const mirrorWith = (txs: Hex[]) =>
+  JSON.stringify({
+    logs: txs.map((tx, i) => ({
+      topics: [i % 2 ? WITHDRAWN_TOPIC : DEPOSITED_TOPIC],
+      data: i % 2 ? three(2500n, 1n, 2n) : two(1n, 2n),
+      block_number: i + 1,
+      timestamp: `${1796350416 + i}.0`,
+      transaction_hash: tx.toUpperCase().replace("0X", "0x"),
+    })),
+    links: { next: null },
+  });
+
+test("right after the owner acts, the history waits until the explorer shows the sent transaction", async () => {
   let calls = 0;
-  const fetcher = (async () => new Response(mirrorPage(++calls < 3 ? 1 : 2))) as typeof fetch;
-  const h = await readHistory(hbar, VAULT, noPrice, fetcher, { minFlows: 2, tries: 5, waitMs: 1 });
+  const fetcher = (async () => new Response(mirrorWith(++calls < 3 ? [TX_A] : [TX_A, TX_B]))) as typeof fetch;
+  const h = await readHistory(hbar, VAULT, noPrice, fetcher, { awaitTxs: [TX_B], tries: 5, waitMs: 1 });
   assert.equal(calls, 3);
   assert.equal(h.catchingUp, false);
   assert.equal(h.flows?.length, 2);
 });
 
-test("an explorer that never catches up leaves the history out, marked as catching up", async () => {
-  const fetcher = (async () => new Response(mirrorPage(1))) as typeof fetch;
-  const h = await readHistory(hbar, VAULT, noPrice, fetcher, { minFlows: 2, tries: 3, waitMs: 1 });
+test("an explorer that never shows it leaves the history out, marked as catching up, and errors do not end the wait", async () => {
+  let calls = 0;
+  const fetcher = (async () =>
+    ++calls === 2 ? new Response("busy", { status: 503 }) : new Response(mirrorWith([TX_A]))) as typeof fetch;
+  const h = await readHistory(hbar, VAULT, noPrice, fetcher, { awaitTxs: [TX_B], tries: 3, waitMs: 1 });
   assert.deepEqual(h, { flows: null, catchingUp: true });
+  assert.equal(calls, 3);
+});
+
+test("a stopped read stops waiting", async () => {
+  const ctl = new AbortController();
+  let calls = 0;
+  const fetcher = (async () => {
+    if (++calls === 2) ctl.abort();
+    return new Response(mirrorWith([TX_A]));
+  }) as typeof fetch;
+  await readHistory(hbar, VAULT, noPrice, fetcher, { awaitTxs: [TX_B], tries: 10, waitMs: 1, signal: ctl.signal });
+  assert.equal(calls, 2);
+});
+
+test("without transactions to wait for, the history is read once", async () => {
+  let calls = 0;
+  const fetcher = (async () => {
+    calls++;
+    return new Response(mirrorWith([TX_A]));
+  }) as typeof fetch;
+  const h = await readHistory(hbar, VAULT, noPrice, fetcher, { awaitTxs: [], tries: 10, waitMs: 1 });
+  assert.equal(calls, 1);
+  assert.equal(h.flows?.length, 1);
+});
+
+test("missing transactions are matched whatever the hex case", () => {
+  const logs = [{ topic0: DEPOSITED_TOPIC, data: "0x" as Hex, block: 1n, at: 0, tx: TX_A }];
+  assert.deepEqual(missingTxs(logs, [TX_A.toUpperCase().replace("0X", "0x") as Hex, TX_B]), [TX_B]);
+});
+
+test("when to wait: a Close that sent no withdrawal waits for nothing; a seen or old action neither", () => {
+  const now = 1_000_000;
+  // Close after Remove Max: only setAgent(0) went out, so there is no deposit or withdrawal to wait for.
+  assert.equal(shouldWait({ txs: [], at: now }, null, now), false);
+  // Close of a vault with money: its withdraw is awaited, even if a minute's read ran between its two sends.
+  const close = { txs: [TX_A], at: now };
+  assert.equal(shouldWait(close, null, now + 1000), true);
+  assert.equal(shouldWait(close, close, now + 1000), false);
+  assert.equal(shouldWait(close, null, now + MAX_WAIT_MS), false);
+});
+
+test("only deposit and withdraw calls are awaited", () => {
+  assert.equal(isFlowCall(depositCall(eth, VAULT, [0.01, 20])), true);
+  assert.equal(isFlowCall(withdrawCall(VAULT, 2500)), true);
+  assert.equal(isFlowCall(revokeAgentCall(VAULT)), false);
+  assert.equal(isFlowCall({ data: "0x095ea7b3" }), false); // approve
 });
 
 test("a history cut off at the page limit is an error, not a shorter history", async () => {

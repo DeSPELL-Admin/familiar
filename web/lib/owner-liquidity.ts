@@ -7,6 +7,7 @@ import {
   keccak256,
   parseAbi,
   parseUnits,
+  toFunctionSelector,
   zeroAddress,
 } from "viem";
 import { CHAIN_PARAMS } from "./chain-params.ts";
@@ -47,6 +48,16 @@ const POOL_READ_ABI = parseAbi([
 const POOLS_SLOT = 6n;
 
 export const BPS = 10_000;
+
+const FLOW_SELECTORS = new Set([
+  toFunctionSelector("deposit(uint256,uint256)"),
+  toFunctionSelector("withdraw(uint256)"),
+]);
+
+/** A call that leaves a Deposited or Withdrawn event on the vault (not an approval, not `setAgent`). */
+export function isFlowCall(call: { data: Hex }): boolean {
+  return FLOW_SELECTORS.has(call.data.slice(0, 10).toLowerCase() as Hex);
+}
 
 /**
  * One `eth_call` on the vault's chain; `from` matters for owner-only functions simulated before they are sent, and

@@ -7,10 +7,13 @@ import { DEPLOYMENTS } from "../lib/onchain.ts";
 import { publicRead, readHead } from "../lib/owner-liquidity.ts";
 import type { PoolOption } from "../lib/pools.ts";
 import {
+  type FlowWait,
   type PositionRead,
   type PositionSummary,
   type RangeStatus,
-  readPosition,
+  readHistory,
+  readNow,
+  shouldWait,
   summarize,
 } from "../lib/position-read.ts";
 import { TokenIcon } from "./tokens.tsx";
@@ -19,6 +22,9 @@ import { TokenIcon } from "./tokens.tsx";
 const REFRESH_MS = 60_000;
 /** A first read that failed is tried again this soon. */
 const RETRY_MS = 5_000;
+/** While the explorer catches up: a look this often, at most this many per read (`shouldWait` sets the limit). */
+const WAIT_MS = 3_000;
+const WAIT_TRIES = 10;
 
 type Read =
   | { state: "loading" }
@@ -27,14 +33,21 @@ type Read =
 
 /**
  * The vault's position read from the chain, again every minute and whenever `version` changes (after the owner acts).
- * A null vault (the demo one, a simulated one) reads nothing.
+ * After an action that sent deposits or withdrawals (`wait`), the holdings show at once and the history lines wait
+ * until the explorer shows those transactions. A null vault (the demo one, a simulated one) reads nothing.
  */
-export function usePositionOnChain(pool: PoolOption, vault: string | null, version: number): Read {
+export function usePositionOnChain(
+  pool: PoolOption,
+  vault: string | null,
+  version: number,
+  wait: FlowWait | null,
+): Read {
   const [read, setRead] = useState<{ key: string; r: Read } | null>(null);
   const [tick, setTick] = useState(0);
   const key = `${pool.id}:${vault}`;
-  /** What the last read saw: the explorer must show one more deposit or withdrawal after the owner acts. */
-  const last = useRef<{ key: string; version: number; flows: number | null; need: number } | null>(null);
+  /** The vault the card has read well at least once, and the action whose transactions the explorer has shown. */
+  const good = useRef<string | null>(null);
+  const seen = useRef<FlowWait | null>(null);
   useEffect(() => {
     if (!vault) return;
     const id = setInterval(() => setTick((n) => n + 1), REFRESH_MS);
@@ -42,46 +55,40 @@ export function usePositionOnChain(pool: PoolOption, vault: string | null, versi
   }, [vault]);
   useEffect(() => {
     if (!vault) return;
-    let stop = false;
+    const ctl = new AbortController();
+    let retry: ReturnType<typeof setTimeout> | undefined;
     void tick;
     void version;
     const d = DEPLOYMENTS[pool.id];
-    const seen = last.current?.key === key ? last.current : null;
-    const minFlows = seen && version !== seen.version && seen.flows !== null ? seen.flows + 1 : (seen?.need ?? 0);
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    readHead(d)
-      .catch(() => undefined)
-      .then((block) =>
-        readPosition(
-          d,
-          vault as Hex,
-          publicRead(d),
-          undefined,
-          block === undefined ? { minFlows } : { block, minFlows },
-        ),
-      )
-      .then((r) => {
-        if (stop) return;
-        last.current = {
-          key,
-          version,
-          flows: r.flows?.length ?? (r.catchingUp ? (seen?.flows ?? null) : null),
-          need: r.catchingUp ? minFlows : 0,
-        };
-        setRead({ key, r: { state: "ready", read: r, at: Date.now() } });
-      })
-      .catch((e: unknown) => {
-        if (stop) return;
-        // Keep the last good read on a failed refresh; a first read that fails shows the reason and tries again soon.
-        if (last.current?.key === key) return;
-        retry = setTimeout(() => setTick((n) => n + 1), RETRY_MS);
-        setRead({ key, r: { state: "off", reason: message(e) } });
-      });
+    const active = shouldWait(wait, seen.current, Date.now()) ? wait : null;
+    const ready = (r: PositionRead) => setRead({ key, r: { state: "ready", read: r, at: Date.now() } });
+    (async () => {
+      const block = await readHead(d).catch(() => undefined);
+      const now = await readNow(d, vault as Hex, publicRead(d), block);
+      if (ctl.signal.aborted) return;
+      if (active) ready({ ...now, flows: null, catchingUp: true });
+      const history = await readHistory(
+        d,
+        vault as Hex,
+        publicRead(d),
+        (input, init) => fetch(input, init),
+        active ? { awaitTxs: active.txs, tries: WAIT_TRIES, waitMs: WAIT_MS, signal: ctl.signal } : {},
+      );
+      if (ctl.signal.aborted) return;
+      if (active && !history.catchingUp) seen.current = active;
+      good.current = key;
+      ready({ ...now, ...history });
+    })().catch((e: unknown) => {
+      // Keep the last good read on a failed refresh; a first read that fails shows the reason and tries again soon.
+      if (ctl.signal.aborted || good.current === key) return;
+      retry = setTimeout(() => setTick((n) => n + 1), RETRY_MS);
+      setRead({ key, r: { state: "off", reason: message(e) } });
+    });
     return () => {
-      stop = true;
+      ctl.abort();
       clearTimeout(retry);
     };
-  }, [key, pool.id, vault, tick, version]);
+  }, [key, pool.id, vault, tick, version, wait]);
   return read && read.key === key ? read.r : { state: "loading" };
 }
 

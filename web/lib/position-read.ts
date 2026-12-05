@@ -23,12 +23,13 @@ import {
 export const DEPOSITED_TOPIC = toEventSelector("event Deposited(uint256 amount0, uint256 amount1)");
 export const WITHDRAWN_TOPIC = toEventSelector("event Withdrawn(uint256 shareBps, uint256 amount0, uint256 amount1)");
 
-/** One vault event: its first topic, data, block and time (ms). */
+/** One vault event: its first topic, data, block, time (ms) and transaction hash (lower case). */
 export interface RawLog {
   topic0: Hex;
   data: Hex;
   block: bigint;
   at: number;
+  tx: Hex;
 }
 
 /** A deposit or withdrawal, with the pool price (quote per base) at its block when it could be read. */
@@ -69,10 +70,20 @@ function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null;
 }
 
-function rawLog(topic0: unknown, data: unknown, block: unknown, at: number): RawLog | null {
-  if (typeof topic0 !== "string" || typeof data !== "string" || !Number.isFinite(at)) return null;
+function rawLog(it: Record<string, unknown>, at: number): RawLog | null {
+  const topic0 = Array.isArray(it.topics) ? it.topics[0] : null;
+  const { data, block_number: block, transaction_hash: tx } = it;
+  if (typeof topic0 !== "string" || typeof data !== "string" || typeof tx !== "string" || !Number.isFinite(at)) {
+    return null;
+  }
   if (typeof block !== "number" && typeof block !== "string") return null;
-  return { topic0: topic0.toLowerCase() as Hex, data: data as Hex, block: BigInt(block), at };
+  return {
+    topic0: topic0.toLowerCase() as Hex,
+    data: data as Hex,
+    block: BigInt(block),
+    at,
+    tx: tx.toLowerCase() as Hex,
+  };
 }
 
 async function blockscoutLogs(vault: Hex, fetcher: Fetcher): Promise<RawLog[]> {
@@ -84,8 +95,8 @@ async function blockscoutLogs(vault: Hex, fetcher: Fetcher): Promise<RawLog[]> {
     const body = await getJson(fetcher, base + query);
     if (!isRecord(body) || !Array.isArray(body.items)) throw new Error("the explorer answered in another shape");
     for (const it of body.items) {
-      if (!isRecord(it) || !Array.isArray(it.topics)) continue;
-      const log = rawLog(it.topics[0], it.data, it.block_number, Date.parse(String(it.block_timestamp)));
+      if (!isRecord(it)) continue;
+      const log = rawLog(it, Date.parse(String(it.block_timestamp)));
       if (log) out.push(log);
     }
     next = isRecord(body.next_page_params) ? body.next_page_params : null;
@@ -104,8 +115,8 @@ async function mirrorLogs(vault: Hex, fetcher: Fetcher): Promise<RawLog[]> {
     const body = await getJson(fetcher, host + path);
     if (!isRecord(body) || !Array.isArray(body.logs)) throw new Error("the explorer answered in another shape");
     for (const it of body.logs) {
-      if (!isRecord(it) || !Array.isArray(it.topics)) continue;
-      const log = rawLog(it.topics[0], it.data, it.block_number, Number(it.timestamp) * 1000);
+      if (!isRecord(it)) continue;
+      const log = rawLog(it, Number(it.timestamp) * 1000);
       if (log) out.push(log);
     }
     const links: unknown = body.links;
@@ -135,64 +146,94 @@ export function flowsFrom(d: PoolDeployment, logs: RawLog[]): Flow[] {
   });
 }
 
-export interface ReadOptions {
-  /** The block every chain read is pinned to, so holdings and the withdraw simulation see the same state. */
-  block?: bigint;
+/** What the vault holds, its range and its fees now. */
+export type PositionNow = Omit<PositionRead, "flows" | "catchingUp">;
+
+/**
+ * Holdings, range and the withdraw simulation, all pinned to `block` so they see the same state (a price move between
+ * them would read as fees). A node that does not know the block yet answers again unpinned.
+ */
+export async function readNow(d: PoolDeployment, vault: Hex, read: ReadCall, block?: bigint): Promise<PositionNow> {
+  const once = async (at: ReadCall): Promise<PositionNow> => {
+    const [holdings, pool, owner] = await Promise.all([
+      readHoldings(d, vault, at),
+      readPoolRange(d, vault, at),
+      at({ to: vault, data: encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: "owner" }) }).then((r) =>
+        decodeFunctionResult({ abi: VAULT_OWNER_ABI, functionName: "owner", data: r }),
+      ),
+    ]);
+    const preview = await previewWithdraw(d, vault, owner, BPS, holdings.amounts, at);
+    return { holdings, pool, fees: preview.fees };
+  };
+  if (block === undefined) return once(read);
+  try {
+    return await once((call) => read({ ...call, block }));
+  } catch {
+    return once(read);
+  }
+}
+
+/** The owner's deposit and withdrawal transactions from their last action, and when it finished. */
+export interface FlowWait {
+  txs: Hex[];
+  at: number;
+}
+
+/** After this long the card stops waiting for the explorer and reads the history as it is. */
+export const MAX_WAIT_MS = 120_000;
+
+/** Whether a read should wait for the explorer to show `wait`'s transactions: not when none, once seen, nor too late. */
+export function shouldWait(wait: FlowWait | null, seen: FlowWait | null, now: number): wait is FlowWait {
+  return wait !== null && wait.txs.length > 0 && wait !== seen && now - wait.at < MAX_WAIT_MS;
+}
+
+/** The owner's deposit and withdrawal transactions the explorer does not show yet. */
+export function missingTxs(logs: readonly RawLog[], txs: readonly Hex[]): Hex[] {
+  const seen = new Set(logs.map((l) => l.tx));
+  return txs.filter((t) => !seen.has(t.toLowerCase() as Hex));
+}
+
+export interface HistoryOptions {
   /**
-   * Right after the owner added or removed, the explorer must show at least this many deposits and withdrawals (one
-   * more than before); until it does the history stays out (`flows: null`, `catchingUp`), not counted without it.
+   * Deposit and withdrawal transactions the owner just sent: the history waits until the explorer shows each of them
+   * (an action that sent none, like a Close of an empty vault, waits for nothing).
    */
-  minFlows?: number;
+  awaitTxs?: readonly Hex[];
   /** Tries and the wait between them while the explorer catches up. */
   tries?: number;
   waitMs?: number;
+  /** Stops waiting (the card moved on to another read). */
+  signal?: AbortSignal;
 }
 
-/** Everything the card shows, read through the public RPC and the explorer. */
-export async function readPosition(
-  d: PoolDeployment,
-  vault: Hex,
-  read: ReadCall,
-  fetcher: Fetcher = (input, init) => fetch(input, init),
-  o: ReadOptions = {},
-): Promise<PositionRead> {
-  const block = o.block;
-  const at: ReadCall = block === undefined ? read : (call) => read({ ...call, block });
-  const [holdings, pool, owner] = await Promise.all([
-    readHoldings(d, vault, at),
-    readPoolRange(d, vault, at),
-    at({ to: vault, data: encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: "owner" }) }).then((r) =>
-      decodeFunctionResult({ abi: VAULT_OWNER_ABI, functionName: "owner", data: r }),
-    ),
-  ]);
-  const [preview, history] = await Promise.all([
-    previewWithdraw(d, vault, owner, BPS, holdings.amounts, at),
-    readHistory(d, vault, read, fetcher, o),
-  ]);
-  return { holdings, pool, fees: preview.fees, flows: history.flows, catchingUp: history.catchingUp };
-}
-
-/** The deposits and withdrawals with their prices, waiting for the explorer when `minFlows` asks for it. */
+/**
+ * The deposits and withdrawals with their prices. `catchingUp` when the explorer did not show the awaited transactions
+ * within the tries (an explorer error while waiting counts as not yet); `flows: null` without it when the explorer
+ * could not be read.
+ */
 export async function readHistory(
   d: PoolDeployment,
   vault: Hex,
   read: ReadCall,
   fetcher: Fetcher,
-  o: ReadOptions,
+  o: HistoryOptions = {},
 ): Promise<{ flows: Flow[] | null; catchingUp: boolean }> {
-  const tries = o.tries ?? 10;
+  const waiting = (o.awaitTxs?.length ?? 0) > 0;
+  const tries = waiting ? (o.tries ?? 10) : 1;
   let logs: RawLog[] | null = null;
-  for (let i = 0; i < tries; i++) {
+  for (let i = 0; i < tries && !o.signal?.aborted; i++) {
+    if (i > 0) await new Promise((r) => setTimeout(r, o.waitMs ?? 3000));
     try {
-      logs = await readVaultLogs(d.chain, vault, fetcher);
+      const got = await readVaultLogs(d.chain, vault, fetcher);
+      if (missingTxs(got, o.awaitTxs ?? []).length === 0) {
+        logs = got;
+        break;
+      }
     } catch {
-      return { flows: null, catchingUp: false };
+      if (!waiting) return { flows: null, catchingUp: false };
     }
-    if (logs.length >= (o.minFlows ?? 0)) break;
-    logs = null;
-    if (i < tries - 1) await new Promise((r) => setTimeout(r, o.waitMs ?? 3000));
   }
-  if (!logs) return { flows: null, catchingUp: true };
+  if (!logs) return { flows: null, catchingUp: waiting };
   const flows = await Promise.all(
     flowsFrom(d, logs).map(async (f) => ({
       ...f,
