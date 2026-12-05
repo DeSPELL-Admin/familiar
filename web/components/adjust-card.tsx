@@ -58,6 +58,7 @@ export function AdjustCard({
   request,
   onRequest,
   onSay,
+  onMoved,
 }: {
   vref: VaultRef;
   tier: Tier;
@@ -65,6 +66,8 @@ export function AdjustCard({
   request: SignatureRequest | undefined;
   onRequest(record: SignatureRequest): void;
   onSay(lines: Line[]): void;
+  /** The agent's move within the tier landed on chain: the position card reads the new range. */
+  onMoved(): void;
 }) {
   const wallet = useWallet();
   const owner = vref.stored?.owner as Hex | undefined;
@@ -249,6 +252,7 @@ export function AdjustCard({
     try {
       const ok = await receiptOk(hash, vref.chain, { signal: stop.current?.signal });
       setPhase({ at: ok ? "done" : "reverted", url });
+      if (ok) onMoved();
       onSay(
         ok
           ? [

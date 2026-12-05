@@ -158,6 +158,8 @@ function Council({ vref }: { vref: VaultRef }) {
   const [session, setSession] = useState<SessionItem[]>([]);
   /** Times a line was rewritten in place (Kit's "Thinking…" turning into the answer): growth the page follows too. */
   const [rewrites, setRewrites] = useState(0);
+  /** The "Adjust the range" cards whose move within the tier landed on chain this visit. */
+  const [ownMoves, setOwnMoves] = useState<string[]>([]);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [sheet, setSheet] = useState(false);
   const [capSheet, setCapSheet] = useState(false);
@@ -194,6 +196,8 @@ function Council({ vref }: { vref: VaultRef }) {
   const moved = [
     ...(log?.decisions ?? []).filter((d) => d.entry.record.outcome === "handed-over").map((d) => d.entry.record.id),
     ...requests.filter((r) => r.kind === "move" && r.status === "confirmed").map((r) => r.id),
+    // The owner's own moves within the tier ("Adjust the range", Apply): neither a decision nor a signature request.
+    ...ownMoves,
   ]
     .sort()
     .join(",");
@@ -816,6 +820,7 @@ function Council({ vref }: { vref: VaultRef }) {
                           xs.map((x) => (x.key === it.key && x.kind === "adjust" ? { ...x, requestId: record.id } : x)),
                         );
                       }}
+                      onMoved={() => setOwnMoves((xs) => [...xs, it.key])}
                       onSay={(lines) =>
                         add(
                           ...lines.map((l, i) => ({
