@@ -118,7 +118,7 @@ export interface ChatRequest {
 
 export type ChatResult =
   | { kind: "action"; meeting: MeetingRecord }
-  | { kind: "question" | "lower-tier" | "raise-tier"; reply: AgentStatement; toolCalls: ToolCallRecord[] };
+  | { kind: "question" | "lower-tier" | "raise-tier" | "goal"; reply: AgentStatement; toolCalls: ToolCallRecord[] };
 
 type MoveId = Exclude<CandidateId, "hold">;
 
@@ -795,6 +795,15 @@ export class Council {
       });
       await reply(kit, this.#ports, chain, vault, statement.text);
       return { kind: "question", reply: statement, toolCalls: session.calls };
+    }
+
+    if (route.kind === "goal") {
+      // A goal is set only from the owner's card (POST /goal); the chat route offers the card itself. Here, nothing changes.
+      return {
+        kind: "goal",
+        reply: await say("A goal changes only from the goal card, so nothing changed from this message."),
+        toolCalls: session.calls,
+      };
     }
 
     const state = await this.#ports.vaults.read(chain, vault);

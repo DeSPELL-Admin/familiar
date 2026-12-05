@@ -12,6 +12,10 @@
  *               the same vault waits, and so does this one), scored like a woken vault's. With Claude and the HCS log
  *               it takes minutes, so the route answers before it ends and the screen asks again by the turn's id.
  *
+ *   goal        "Be careful this week", "Stack HBAR": no model, nothing sent. The turn carries a goal one step more
+ *               careful than the vault's current one (`goal.proposal`), which the owner applies from the card with
+ *               POST /goal (DES-932). A proposal never loosens the current goal (`goalLoosens` is empty).
+ *
  * Turns live in memory (the latest `keep`); the owner's words are not kept in them or logged.
  */
 import { randomUUID } from "node:crypto";
@@ -21,13 +25,19 @@ import {
   type ChainKey,
   type DecisionAction,
   type DecisionRoute,
+  GOAL_LOSS_LIMITS,
+  type GoalLossLimit,
+  type GoalRecord,
+  goalLoosens,
   type Hex,
   isTier,
   type MeetingOutcome,
   type MeetingRecord,
   type PoolSnapshot,
+  sameGoal,
   type Tier,
   type ToolCallRecord,
+  type VaultGoal,
 } from "@familiar/shared";
 import { councilPaused, PAUSED_REPLY } from "../collector/chain.ts";
 import { errorText } from "../executor/executor.ts";
@@ -64,6 +74,11 @@ export interface ChatTurn {
   tier: { from: Tier; to: Tier } | null;
   /** raise-tier: the raise the owner signs from the card. null when the target is not above the tier. */
   raise: { from: Tier; to: Tier } | null;
+  /**
+   * goal: the goal the line asked for, for the owner to apply from the card, and the one it replaces. null when there is
+   * nothing to propose (already that careful, or goals are off on this server).
+   */
+  goal: { proposal: VaultGoal; previous: VaultGoal | null } | null;
   /** action: the meeting this turn opened. null when it did not meet (no position, no snapshot yet). */
   meeting: ChatMeeting | null;
   /** failed: why, first line, URLs cut to their origin. */
@@ -96,6 +111,8 @@ export interface ChatTurnsOptions {
   chains: readonly ChainKey[];
   /** True for a vault the collector watches: only those meet, so only those chat. */
   watches(chain: ChainKey, vault: Hex): boolean;
+  /** The vault's current goal (DES-932 `GoalBook.current`), for a goal line's proposal. Without it, goals are off. */
+  goal?(chain: ChainKey, vault: Hex): GoalRecord | null;
   /** The pool's latest snapshot (the collector's). */
   snapshot(chain: ChainKey, poolId: Hex): PoolSnapshot | null;
   /**
@@ -169,6 +186,7 @@ export class ChatTurns {
       reply: null,
       tier: null,
       raise: null,
+      goal: null,
       meeting: null,
       error: null,
     };
@@ -216,6 +234,10 @@ export class ChatTurns {
 
   async #answer(turn: ChatTurn, route: ChatRoute, text: string): Promise<void> {
     const { chain, vault } = turn;
+    if (route.kind === "goal") {
+      this.#proposeGoal(turn, route);
+      return;
+    }
     if (route.kind === "raise-tier") {
       const from = (await this.#o.vault(chain, vault)).tier;
       if (!isTier(from)) throw new Error(`the vault reports tier ${from}`);
@@ -276,6 +298,26 @@ export class ChatTurns {
     });
   }
 
+  /** A goal line: the goal it asks for, one step more careful than the current one, for the owner's card. */
+  #proposeGoal(turn: ChatTurn, route: Extract<ChatRoute, { kind: "goal" }>): void {
+    if (!this.#o.goal) {
+      turn.reply = kit("Goals are not on for this vault yet, so there is nothing to change.");
+      return;
+    }
+    const previous = this.#o.goal(turn.chain, turn.vault)?.goal ?? null;
+    const proposal = goalFor(previous, route);
+    if (sameGoal(previous, proposal)) {
+      turn.reply = kit("Your goal is already that careful, so there is nothing to change.");
+      return;
+    }
+    // By construction a proposal only tightens; checked again so a later change to `goalFor` cannot loosen a goal.
+    if (goalLoosens(previous, proposal).length > 0) throw new Error("a chat goal proposal must not loosen the goal");
+    turn.goal = { proposal, previous };
+    turn.reply = kit(
+      "Here is what that changes. It only makes us more careful, so no signature. A goal has no end date: it stays until you change it.",
+    );
+  }
+
   #take(turn: ChatTurn, result: Awaited<ReturnType<LiveCouncil["chat"]>>): void {
     if (result.kind !== "action") {
       turn.reply = { agent: result.reply.agent, text: result.reply.text };
@@ -329,4 +371,24 @@ function meetingReply(meeting: MeetingRecord): string | null {
     if (typeof text === "string") return text;
   }
   return meeting.statements.findLast((s) => s.agent === "kit")?.text ?? null;
+}
+
+/** One step tighter than `limit` (the tightest stays); no limit yet is the middle one, "careful". */
+function tighter(limit: GoalLossLimit | undefined): GoalLossLimit {
+  if (limit === undefined) return GOAL_LOSS_LIMITS[1];
+  const i = GOAL_LOSS_LIMITS.indexOf(limit);
+  return GOAL_LOSS_LIMITS[Math.max(0, i - 1)] ?? limit;
+}
+
+/**
+ * The goal a goal line asks for: "careful" tightens the loss limit one step and makes the pace calm; an end token
+ * replaces the current one. The rest stays as it is (or the defaults, without a goal yet).
+ */
+export function goalFor(previous: VaultGoal | null, wish: { careful: boolean; endToken: "token0" | "token1" | null }) {
+  const proposal: VaultGoal = {
+    lossLimit: wish.careful ? tighter(previous?.lossLimit) : (previous?.lossLimit ?? GOAL_LOSS_LIMITS[1]),
+    pace: wish.careful ? "calm" : (previous?.pace ?? "normal"),
+    endToken: wish.endToken ?? previous?.endToken ?? "any",
+  };
+  return proposal;
 }

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ChainKey, Hex, MeetingRecord, PoolSnapshot, Tier } from "@familiar/shared";
+import type { ChainKey, GoalRecord, Hex, MeetingRecord, PoolSnapshot, Tier, VaultGoal } from "@familiar/shared";
 import type { VaultView } from "../collector/chain.ts";
-import { ChatRefused, type ChatTurn, ChatTurns, type ChatTurnsOptions } from "./chat-turns.ts";
+import { ChatRefused, type ChatTurn, ChatTurns, type ChatTurnsOptions, goalFor } from "./chat-turns.ts";
 import { type ChatRequest, Council } from "./council.ts";
 import { demoModel } from "./fake.ts";
 import { chatHandler, decisionRef, liveActuators, oneMeetingPerVault } from "./live.ts";
@@ -121,6 +121,69 @@ test("chat turns: while paused, an addressed question gets the paused reply from
   const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Why?", to: "lumen" });
   assert.equal(turn.reply?.agent, "lumen");
   assert.equal(requests.length, 0);
+});
+
+const goalRecord = (goal: VaultGoal): GoalRecord => ({
+  chain: CHAIN,
+  vault: VAULT,
+  goal,
+  previous: null,
+  baseline: { amount0: "1", amount1: "1", price: 1, at: "2026-12-06T00:00:00.000Z" },
+  at: "2026-12-06T00:00:00.000Z",
+});
+
+test("chat turns: a goal line proposes a goal one step more careful for the card; nothing reaches the council", async () => {
+  let current: GoalRecord | null = null;
+  const { turns, requests, lines } = setup({ goal: () => current });
+  const first = await turns.send({ chain: CHAIN, vault: VAULT, text: "Be careful this week" });
+  assert.equal(first.status, "done", first.error ?? "");
+  assert.equal(first.kind, "goal");
+  assert.deepEqual(first.goal, { proposal: { lossLimit: 0.03, pace: "calm", endToken: "any" }, previous: null });
+  assert.equal(first.reply?.agent, "kit");
+  assert.match(first.reply?.text ?? "", /no signature.*no end date/);
+  assert.equal(requests.length, 0, "no model, no council");
+  assert.ok(!lines.join("\n").includes("week"), "the owner's words are not logged");
+
+  current = goalRecord({ lossLimit: 0.03, pace: "calm", endToken: "token0" });
+  const tighter = await turns.send({ chain: CHAIN, vault: VAULT, text: "be careful", to: "nyx" });
+  assert.deepEqual(tighter.goal, {
+    proposal: { lossLimit: 0.01, pace: "calm", endToken: "token0" },
+    previous: { lossLimit: 0.03, pace: "calm", endToken: "token0" },
+  });
+  assert.equal(tighter.reply?.agent, "kit", "a goal line is Kit's whoever it names");
+
+  const dollars = await turns.send({ chain: CHAIN, vault: VAULT, text: "Keep dollars" });
+  assert.deepEqual(dollars.goal?.proposal, { lossLimit: 0.03, pace: "calm", endToken: "token1" });
+
+  // Already as careful as it gets: no card.
+  current = goalRecord({ lossLimit: 0.01, pace: "calm", endToken: "any" });
+  const same = await turns.send({ chain: CHAIN, vault: VAULT, text: "Play it safe" });
+  assert.equal(same.goal, null);
+  assert.match(same.reply?.text ?? "", /already that careful/);
+});
+
+test("chat turns: without the goal book a goal line changes nothing and says so", async () => {
+  const { turns } = setup();
+  const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Stack HBAR" });
+  assert.deepEqual([turn.kind, turn.status, turn.goal], ["goal", "done", null]);
+  assert.match(turn.reply?.text ?? "", /Goals are not on/);
+});
+
+test("goalFor only tightens: careful steps the limit down and calms the pace; an end token replaces the old one", () => {
+  for (const limit of [0.01, 0.03, 0.05] as const) {
+    for (const pace of ["normal", "calm"] as const) {
+      const previous: VaultGoal = { lossLimit: limit, pace, endToken: "token1" };
+      const careful = goalFor(previous, { careful: true, endToken: null });
+      assert.ok(careful.lossLimit <= limit && careful.pace === "calm" && careful.endToken === "token1");
+      const token = goalFor(previous, { careful: false, endToken: "token0" });
+      assert.deepEqual(token, { ...previous, endToken: "token0" });
+    }
+  }
+  assert.deepEqual(goalFor(null, { careful: false, endToken: "token0" }), {
+    lossLimit: 0.03,
+    pace: "normal",
+    endToken: "token0",
+  });
 });
 
 test("chat turns: the tier sheet's lowerTo goes to the council as 'Lower my tier to N.'; the turn carries the scorer's change", async () => {

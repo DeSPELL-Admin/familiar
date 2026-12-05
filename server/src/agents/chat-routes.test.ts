@@ -33,6 +33,7 @@ const turn = (over: Partial<ChatTurn>): ChatTurn => ({
   reply: { agent: "kit", text: "No meeting has run for this vault yet." },
   tier: null,
   raise: null,
+  goal: null,
   meeting: null,
   error: null,
   ...over,

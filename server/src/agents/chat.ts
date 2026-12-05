@@ -1,6 +1,8 @@
 /**
  * Sorting the owner's chat messages. Questions go to Kit alone; a request to act ("move now") opens a meeting;
  * tier changes never open a meeting: lowering goes straight to the scorer, raising becomes a signature request.
+ * A wish about the vault's goal ("Be careful this week", "Stack HBAR") becomes a goal the owner confirms on a card
+ * (DES-931); it is never applied from the line.
  *
  * Only a whole message that is a plain instruction acts. "Move now." acts; "I might move now.", "Don't move now.",
  * "We should move now" or a sentence quoting "move now" are answered by Kit and change nothing.
@@ -11,7 +13,9 @@ export type ChatRoute =
   | { kind: "question" }
   | { kind: "action" }
   | { kind: "lower-tier"; toTier: Tier | null }
-  | { kind: "raise-tier"; toTier: Tier | null };
+  | { kind: "raise-tier"; toTier: Tier | null }
+  /** A wish to be more careful (a tighter loss limit, calm pace) and/or to end with one token. */
+  | { kind: "goal"; careful: boolean; endToken: "token0" | "token1" | null };
 
 /**
  * Questions are recognised first, so asking about the tier ("Why did my tier go down?", "티어를 낮추면 어떻게 돼") or
@@ -61,6 +65,23 @@ function tierPatterns(en: string, enDirection: string, ko: string): RegExp[] {
 const LOWER = tierPatterns("lower|reduce|decrease|drop", "down", "내려|낮춰");
 const RAISE = tierPatterns("raise|increase|bump", "up", "올려|높여");
 
+/**
+ * Goal wishes, anywhere in a line that is not a question or a negation. Only the careful direction is read: nothing
+ * here loosens a goal, so "be bolder" is a question Kit answers.
+ */
+const CAREFUL = [
+  /\b(?:careful|cautious|carefully|cautiously|safer|safe side|play it safe|calm(?:er)?|slow(?:er)? down|move less|fewer moves|less risk|lower risk|less risky|conservative)\b/i,
+  /(조심|신중|안전하게|천천히|덜\s*움직|보수적)/,
+];
+const END_TOKEN0 = [
+  /\b(?:stack|keep|accumulate|hold|end (?:up )?(?:with|in)|more)\s+(?:my\s+|the\s+)?(?:hbar|eth)\b/i,
+  /(?:hbar|eth|HBAR|ETH)\s*(?:을|를)?\s*(?:모아|쌓아|늘려|남겨)/i,
+];
+const END_TOKEN1 = [
+  /\b(?:keep|stay in|end (?:up )?(?:with|in)|more|hold)\s+(?:my\s+|the\s+)?(?:dollars?|usdc|usd|stables?|stablecoins?)\b/i,
+  /(?:달러|usdc|USDC)\s*(?:로|을|를)?\s*(?:모아|쌓아|남겨|지켜|유지)/i,
+];
+
 const WORDS: Record<string, Tier> = { "0": 0, "1": 1, "2": 2, "3": 3, zero: 0, one: 1, two: 2, three: 3 };
 
 /** Full-width forms and curly apostrophes as plain text, so "Don’t" and "？" read like "Don't" and "?". */
@@ -90,5 +111,11 @@ export function routeMessage(raw: string): ChatRoute {
   const raise = matchTier(text, RAISE);
   if (raise) return { kind: "raise-tier", ...raise };
   if (ACT.some((re) => re.test(text))) return { kind: "action" };
+  const careful = CAREFUL.some((re) => re.test(text));
+  const token0 = END_TOKEN0.some((re) => re.test(text));
+  const token1 = END_TOKEN1.some((re) => re.test(text));
+  // Both tokens at once is no clear wish: the end token stays as it is.
+  const endToken = token0 === token1 ? null : token0 ? "token0" : "token1";
+  if (careful || endToken) return { kind: "goal", careful, endToken };
   return { kind: "question" };
 }

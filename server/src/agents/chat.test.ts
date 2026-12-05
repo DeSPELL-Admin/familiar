@@ -74,3 +74,28 @@ test("tier changes are routed without a meeting, with the target tier when given
   assert.deepEqual(routeMessage("단계를 1로 낮춰 주세요"), { kind: "lower-tier", toTier: 1 });
   assert.deepEqual(routeMessage("Lower my tier."), { kind: "lower-tier", toTier: null });
 });
+
+test("a wish about the goal becomes a goal card, only in the careful direction; a question or negation stays one", () => {
+  const goal = (careful: boolean, endToken: "token0" | "token1" | null) => ({ kind: "goal", careful, endToken });
+  assert.deepEqual(routeMessage("Be careful this week"), goal(true, null));
+  assert.deepEqual(routeMessage("play it safe for a while."), goal(true, null));
+  assert.deepEqual(routeMessage("Move less, I'm traveling"), goal(true, null));
+  assert.deepEqual(routeMessage("이번 주는 조심해 줘"), goal(true, null));
+  assert.deepEqual(routeMessage("Stack HBAR"), goal(false, "token0"));
+  assert.deepEqual(routeMessage("I'd rather keep dollars"), goal(false, "token1"));
+  assert.deepEqual(routeMessage("Be careful and keep USDC"), goal(true, "token1"));
+  assert.deepEqual(routeMessage("USDC로 남겨 줘"), goal(false, "token1"));
+  // Both tokens is no clear wish about the end token.
+  assert.deepEqual(routeMessage("be careful, keep HBAR and keep USDC"), goal(true, null));
+  for (const text of [
+    "Should we be careful this week?",
+    "Don't be so careful",
+    "be bolder",
+    "take more risk",
+    "왜 조심해?",
+    "Can you stack HBAR?",
+    'She said "be careful"',
+  ]) {
+    assert.deepEqual(routeMessage(text), { kind: "question" }, text);
+  }
+});
