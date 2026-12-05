@@ -87,9 +87,9 @@ const CAREFUL = [
 ];
 /** A wish the other way ("less careful", "be bolder"): never read as careful, so the line is a question Kit answers. */
 const LOOSER = [
-  /\b(?:less|not so|not as|too|over-?)\s*(?:careful|cautious|conservative|calm|safe)\b/i,
+  /\b(?:less|not so|not as|too|over-?)\s*(?:[a-z]+ly\s+)?(?:careful|cautious|conservative|calm|safe|slow)/i,
   /\b(?:aggressive|bolder|braver|riskier|more risk|faster|loosen)\b/i,
-  /(?:덜\s*(?:조심|신중|보수)|공격적|과감)/,
+  /(?:덜\s*(?:조심|신중|보수|안전|천천)|공격적|과감)/,
 ];
 const END_STACK = [
   /\b(?:stack|keep|accumulate|hold|end (?:up )?(?:with|in)|more)\s+(?:my\s+|the\s+)?(?<t>hbar|eth)\b/i,

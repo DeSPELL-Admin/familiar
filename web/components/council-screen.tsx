@@ -836,7 +836,12 @@ function Council({ vref }: { vref: VaultRef }) {
                       symbols={goalSymbols}
                       onApplied={() =>
                         setSession((xs) =>
-                          xs.map((x) => (x.key === it.key && x.kind === "goal" ? { ...x, status: "applied" } : x)),
+                          // Only a waiting card: one a newer card replaced while its Apply was on the way stays replaced.
+                          xs.map((x) =>
+                            x.key === it.key && x.kind === "goal" && x.status === "waiting"
+                              ? { ...x, status: "applied" }
+                              : x,
+                          ),
                         )
                       }
                     />

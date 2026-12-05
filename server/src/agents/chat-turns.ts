@@ -347,8 +347,11 @@ export class ChatTurns {
     // By construction a proposal only tightens; checked again so a later change to `goalFor` cannot loosen a goal.
     if (goalLoosens(previous, proposal).length > 0) throw new Error("a chat goal proposal must not loosen the goal");
     turn.goal = { proposal, previous };
+    const unread = route.unread
+      ? " That token is not one this vault's pool holds, so the end token stays as it is."
+      : "";
     turn.reply = kit(
-      "Here is what that changes. Apply it from the card when it looks right. A goal has no end date: it stays until you change it.",
+      `Here is what that changes.${unread} Apply it from the card when it looks right. A goal has no end date: it stays until you change it.`,
     );
   }
 

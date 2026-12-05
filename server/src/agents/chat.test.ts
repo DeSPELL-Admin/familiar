@@ -109,6 +109,10 @@ test("a wish about the goal becomes a goal card, only in the careful direction; 
     "Be more aggressive, less calm",
     "Don't be so careful, be bolder",
     "Play it safe? No, be braver",
+    "덜 안전하게 해",
+    "덜 천천히 해 줘",
+    "Be less overly careful",
+    "Move less carefully",
   ]) {
     assert.deepEqual(routeMessage(text), { kind: "question" }, text);
   }

@@ -190,6 +190,7 @@ test("chat turns: 'stack' ends in the chain's own token and 'keep dollars' in th
   assert.match(eth.reply?.text ?? "", /not one this vault's pool holds/);
   const carefulEth = await turns.send({ ...at, text: "Be careful and stack ETH" });
   assert.deepEqual(carefulEth.goal?.proposal, { lossLimit: 0.03, pace: "calm", endToken: "any" });
+  assert.match(carefulEth.reply?.text ?? "", /not one this vault's pool holds, so the end token stays/);
 
   // A chain whose token sides are unknown reads only "careful".
   const blind = setup({ goal: () => null });
