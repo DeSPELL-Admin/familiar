@@ -31,3 +31,23 @@ test("group chat: a new goal card retires the waiting ones and leaves an applied
     ],
   );
 });
+
+test("group chat: a goal applied from Change goal (kind goal-set) is not a chat goal card and stays as it is", () => {
+  type Item =
+    | { key: string; kind: "goal"; status: GoalCardStatus }
+    | { key: string; kind: "goal-set"; status?: GoalCardStatus };
+  // A goal-set item has no status of its own; one with "waiting" here would still be left alone, by its kind.
+  const items: Item[] = [
+    { key: "s", kind: "goal-set", status: "waiting" },
+    { key: "b", kind: "goal", status: "waiting" },
+  ];
+  const next = withGoalCard<Item>(items, { key: "c", kind: "goal", status: "waiting" });
+  assert.deepEqual(
+    next.map((x) => [x.key, x.kind, x.status ?? null]),
+    [
+      ["s", "goal-set", "waiting"],
+      ["b", "goal", "replaced"],
+      ["c", "goal", "waiting"],
+    ],
+  );
+});
