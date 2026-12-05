@@ -35,6 +35,7 @@ export const VAULT_OWNER_ABI = parseAbi([
   "function totalValue() view returns (uint256 amount0, uint256 amount1, uint256 valueInToken1)",
   "function tickLower() view returns (int24)",
   "function tickUpper() view returns (int24)",
+  "function owner() view returns (address)",
 ]);
 
 const POOL_READ_ABI = parseAbi([
@@ -47,17 +48,25 @@ const POOLS_SLOT = 6n;
 
 export const BPS = 10_000;
 
-/** One `eth_call` on the vault's chain; `from` matters for owner-only functions simulated before they are sent. */
-export type ReadCall = (call: { to: Hex; data: Hex; from?: Hex }) => Promise<Hex>;
+/**
+ * One `eth_call` on the vault's chain; `from` matters for owner-only functions simulated before they are sent, and
+ * `block` reads the state at that block (the latest when left out).
+ */
+export type ReadCall = (call: { to: Hex; data: Hex; from?: Hex; block?: bigint }) => Promise<Hex>;
 
 /** `eth_call` through the chain's public RPC, so reads work whichever network MetaMask is on. */
 export function publicRead(d: PoolDeployment, fetcher: typeof fetch = (input, init) => fetch(input, init)): ReadCall {
-  return async (call) => {
+  return async ({ block, ...call }) => {
     const res = await fetcher(CHAIN_PARAMS[d.chain].rpcUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       cache: "no-store",
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_call", params: [call, "latest"] }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_call",
+        params: [call, block === undefined ? "latest" : `0x${block.toString(16)}`],
+      }),
     });
     if (!res.ok) throw new Error(`the RPC answered ${res.status}`);
     const body = (await res.json()) as { result?: unknown; error?: { message?: unknown } };
@@ -67,7 +76,7 @@ export function publicRead(d: PoolDeployment, fetcher: typeof fetch = (input, in
 }
 
 /** Pool order [token0, token1] in token units → screen order [base, quote] in screen units. */
-function toScreen(d: PoolDeployment, pool: readonly [bigint, bigint]): Amounts {
+export function toScreen(d: PoolDeployment, pool: readonly [bigint, bigint]): Amounts {
   const [base, quote] = baseIsToken0(d) ? [pool[0], pool[1]] : [pool[1], pool[0]];
   return [Number(formatUnits(base, d.baseDecimals)), Number(formatUnits(quote, d.quoteDecimals))];
 }

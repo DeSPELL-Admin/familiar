@@ -29,6 +29,11 @@ export const Icon = {
       <path d="M4.5 2.5h5v5M9.5 2.5 3 9" {...stroke} strokeWidth="1.4" />
     </svg>
   ),
+  down: () => (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden>
+      <path d="M6 1.5v6.5M3 5.5 6 8.5l3-3M2 10.5h8" {...stroke} strokeWidth="1.4" />
+    </svg>
+  ),
   chev: () => (
     <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
       <path d="M3.5 5.5 7 9l3.5-3.5" {...stroke} strokeWidth="1.6" />
