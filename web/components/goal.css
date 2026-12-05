@@ -1,0 +1,225 @@
+/* The owner's goal (DES-932): the goal card, the goal step, Change goal, "vs. your goal" and the 80% alert. */
+.goal-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.goal-hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+}
+.goal-hd .r {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--dim);
+  font-weight: 600;
+}
+.goal-note {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.goal-note svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 1px;
+}
+.goal-note.bad {
+  color: var(--coral);
+}
+.goal-acts {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.goal-links {
+  display: flex;
+  gap: 14px;
+  font-size: 12px;
+}
+
+/* The three questions */
+.goal-q {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+}
+.goal-q span {
+  color: var(--dim);
+  font-weight: 500;
+  margin-left: 6px;
+}
+.goal-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.goal-seg.two {
+  grid-template-columns: repeat(2, 1fr);
+}
+.goal-seg button {
+  min-height: 56px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--sunk);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px;
+  text-align: center;
+}
+.goal-seg button b {
+  color: var(--text);
+  font-size: 14px;
+}
+.goal-seg button.on {
+  border-color: var(--ember);
+  background: var(--ember-soft);
+}
+.goal-seg button.cur::after {
+  content: "Now";
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--dim);
+}
+.goal-seg button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* The goal card: one line per agent */
+.goal-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.goal-chip {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--raised);
+  border: 1px solid var(--line2);
+  font-size: 12px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.goal-rule {
+  display: grid;
+  grid-template-columns: 32px 1fr;
+  gap: 12px;
+  align-items: start;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.goal-rule:last-of-type {
+  border-bottom: 0;
+}
+.goal-rule .nm {
+  font-size: 12px;
+  color: var(--muted);
+}
+.goal-rule .nm b {
+  margin-right: 6px;
+}
+.goal-rule .now {
+  font-size: 14px;
+  color: #e2e0ec;
+}
+.goal-rule .was {
+  font-size: 12px;
+  color: var(--dim);
+  text-decoration: line-through;
+}
+
+/* "vs. your goal" */
+.goal-bar {
+  position: relative;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--line);
+}
+.goal-bar i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 4px;
+}
+.goal-bar .mk {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 2px;
+  background: var(--line2);
+  border-radius: 1px;
+}
+.goal-gl {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.goal-big {
+  font-size: 22px;
+  font-weight: 750;
+}
+.goal-card.warn {
+  border-color: #4a2530;
+}
+.goal-card.alert {
+  border-color: #4a2530;
+  background: linear-gradient(180deg, #1d1015, var(--panel));
+  max-width: 720px;
+  align-self: stretch;
+}
+.goal-sep {
+  height: 1px;
+  background: var(--line);
+}
+.rtitle.goal-rt {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.rtitle.goal-rt button {
+  border: 0;
+  background: transparent;
+  color: var(--ember);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+.qr button.goal-qr {
+  border-color: var(--ember);
+  color: var(--ember);
+}
+.sheet.goalsheet {
+  width: 520px;
+  max-width: calc(100vw - 32px);
+}
+/* As in the design: "Not now", "Skip" and "Close" keep a border. */
+:is(.goal-card, .goalsheet) .btn.ghost {
+  background: transparent;
+  border: 1px solid var(--line2);
+  color: var(--text);
+}
