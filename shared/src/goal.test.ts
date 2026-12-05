@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   BASE_RULES,
   describeGoal,
+  endTokenLabel,
   type GoalRecord,
   goalChips,
   goalLoosens,
@@ -83,6 +84,14 @@ test("goal card lines: one per agent, the old rule only where it changed", () =>
     "Normal",
     "Keep USDC",
   ]);
+  // By what the token is, not where it sits: Hedera's pool has USDC as token0 and HBAR as token1.
+  const hedera = { token0: "USDC", token1: "HBAR" };
+  const stackHbar: VaultGoal = { ...careful, endToken: "token1" };
+  assert.deepEqual(goalChips(stackHbar, hedera), ["−3% vs. holding", "Calm", "Stack HBAR"]);
+  assert.equal(describeGoal(null, stackHbar, hedera)[2]?.now, "When gains tie, prefer ranges that stack HBAR");
+  assert.equal(goalChips({ ...careful, endToken: "token0" }, hedera)[2], "Keep USDC");
+  assert.equal(endTokenLabel("tUSDC"), "Keep tUSDC");
+  assert.equal(endTokenLabel("WETH"), "Stack WETH");
 });
 
 test("goal entry: goes to HCS and reads back; a malformed one is skipped", () => {

@@ -190,11 +190,24 @@ function kitLine(goal: VaultGoal | null): string {
   return `Meet at most ${every}; move only if gain ≥ ${rules.thresholdMultiple}× cost`;
 }
 
+/** A dollar token (USDC, USDT, DAI…): the owner keeps it rather than stacks it. */
+export function isDollarSymbol(symbol: string): boolean {
+  return /^(t?usd|dai)/i.test(symbol);
+}
+
+/**
+ * "Stack HBAR" or "Keep USDC" for the end token, by what the token is rather than where it sits in the pool: on Hedera
+ * the pool's token0 is USDC (its address sorts first), on Unichain it is ETH.
+ */
+export function endTokenLabel(symbol: string): string {
+  return isDollarSymbol(symbol) ? `Keep ${symbol}` : `Stack ${symbol}`;
+}
+
 function lumenLine(goal: VaultGoal | null, symbols: GoalSymbols): string {
   const prefer = goalRules(goal).prefer;
-  if (prefer === "token0") return `When gains tie, prefer ranges that stack ${symbols.token0}`;
-  if (prefer === "token1") return `When gains tie, prefer ranges that keep ${symbols.token1}`;
-  return "Pick the best score";
+  if (prefer === null) return "Pick the best score";
+  const symbol = symbols[prefer];
+  return `When gains tie, prefer ranges that ${isDollarSymbol(symbol) ? "keep" : "stack"} ${symbol}`;
 }
 
 /**
@@ -213,7 +226,6 @@ export function describeGoal(previous: VaultGoal | null, next: VaultGoal | null,
 /** Short chips for a goal: "−3% vs. holding", "Calm", "Stack HBAR". */
 export function goalChips(goal: VaultGoal, symbols: GoalSymbols): string[] {
   const chips = [`${formatLoss(goal.lossLimit)} vs. holding`, goal.pace === "calm" ? "Calm" : "Normal"];
-  if (goal.endToken === "token0") chips.push(`Stack ${symbols.token0}`);
-  if (goal.endToken === "token1") chips.push(`Keep ${symbols.token1}`);
+  if (goal.endToken !== "any") chips.push(endTokenLabel(symbols[goal.endToken]));
   return chips;
 }
