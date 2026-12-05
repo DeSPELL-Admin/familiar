@@ -38,9 +38,37 @@ test("readChatTurn keeps the fields the screen reads and refuses other bodies", 
   assert.equal(readChatTurn({ error: "council_off" }), null);
 });
 
+test("readChatTurn and readChatAnswer keep who answered: the named agent, Kit when the reply names none", () => {
+  const nyx = readChatAnswer(200, turn({ to: "nyx", reply: { agent: "nyx", text: "The swap was too big." } }));
+  assert.deepEqual(nyx, { kind: "said", agent: "nyx", text: "The swap was too big.", raise: null });
+  assert.equal(readChatTurn(turn({ reply: { agent: "someone", text: "hi" } }))?.replyAgent, "kit");
+  assert.equal(readChatTurn(turn({ reply: null }))?.replyAgent, "kit");
+});
+
+test("a goal turn carries its proposal to the card; a malformed goal shows no card", () => {
+  const proposal = { lossLimit: 0.01, pace: "calm", endToken: "any" };
+  const previous = { lossLimit: 0.03, pace: "calm", endToken: "any" };
+  const out = readChatAnswer(
+    200,
+    turn({ kind: "goal", goal: { proposal, previous }, reply: { agent: "kit", text: "Here." } }),
+  );
+  assert.deepEqual(out, { kind: "said", agent: "kit", text: "Here.", raise: null, goal: { proposal, previous } });
+  const first = readChatTurn(turn({ kind: "goal", goal: { proposal, previous: null } }));
+  assert.deepEqual(first?.goal, { proposal, previous: null });
+  for (const goal of [
+    { proposal: { ...proposal, lossLimit: 0.5 }, previous: null },
+    { proposal, previous: "x" },
+    null,
+  ]) {
+    const said = readChatAnswer(200, turn({ kind: "goal", goal }));
+    assert.equal(said.kind === "said" && said.goal, undefined);
+  }
+});
+
 test("readChatAnswer: a turn, a running turn, a refusal Kit explains, or off", () => {
   assert.deepEqual(readChatAnswer(200, turn({})), {
     kind: "said",
+    agent: "kit",
     text: "We moved because the price left the range.",
     raise: null,
   });
@@ -84,7 +112,7 @@ test("sendChat asks again by id while the turn runs", async () => {
     { chain: "unichain-sepolia", vault: "0x1", text: "move now" },
     { fetchImpl, sleep: async () => {}, onRunning: () => running++ },
   );
-  assert.deepEqual(out, { kind: "said", text: "Moved.", raise: null });
+  assert.deepEqual(out, { kind: "said", agent: "kit", text: "Moved.", raise: null });
   assert.equal(running, 1);
   assert.deepEqual(calls, ["/api/chat", `/api/chat/${ID}`, `/api/chat/${ID}`, `/api/chat/${ID}`]);
 });
@@ -125,6 +153,21 @@ test("chatBody passes on only the checked fields", () => {
     lowerTo: 0,
   });
   assert.equal(chatBody({ chain: "mainnet", vault, text: "hi" }), null);
+  // The group chat's "@": a known agent goes on with the line; anything else is not a body.
+  assert.deepEqual(chatBody({ chain: "hedera-testnet", vault, text: "why?", to: "nyx" }), {
+    chain: "hedera-testnet",
+    vault,
+    text: "why?",
+    to: "nyx",
+  });
+  assert.deepEqual(chatBody({ chain: "hedera-testnet", vault, text: "why?", to: null }), {
+    chain: "hedera-testnet",
+    vault,
+    text: "why?",
+  });
+  assert.equal(chatBody({ chain: "hedera-testnet", vault, text: "why?", to: "Nyx" }), null);
+  assert.equal(chatBody({ chain: "hedera-testnet", vault, text: "why?", to: "owner" }), null);
+  assert.equal(chatBody({ chain: "hedera-testnet", vault, lowerTo: 1, to: "kit" }), null);
   assert.equal(chatBody({ chain: "unichain-sepolia", vault: "0x1", text: "hi" }), null);
   assert.equal(chatBody({ chain: "unichain-sepolia", vault, text: "hi", lowerTo: 1 }), null);
   assert.equal(chatBody({ chain: "unichain-sepolia", vault, lowerTo: 4 }), null);
@@ -171,7 +214,7 @@ test("sendChat sends the owner's session on the line, not on the reads by id", a
     { chain: "hedera-testnet", vault: "0x1", text: "Move now." },
     { fetchImpl, sleep: async () => {}, session: "eyJvd25lciI6IjB4In0" },
   );
-  assert.deepEqual(out, { kind: "said", text: "Held.", raise: null });
+  assert.deepEqual(out, { kind: "said", agent: "kit", text: "Held.", raise: null });
   assert.deepEqual(seen, [
     ["/api/chat", "eyJvd25lciI6IjB4In0"],
     [`/api/chat/${ID}`, null],

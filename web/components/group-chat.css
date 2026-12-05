@@ -1,0 +1,138 @@
+/* The group chat's "@" (DES-931): quick replies stay one row that scrolls sideways; the picker takes their place. */
+.composer .qr {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.composer .qr::-webkit-scrollbar {
+  display: none;
+}
+.composer .qr button {
+  flex: none;
+}
+.mention {
+  max-width: 860px;
+  margin: 0 auto 10px;
+  border: 1px solid var(--line2);
+  background: var(--panel);
+  border-radius: 16px;
+  padding: 8px 6px;
+  display: flex;
+  flex-direction: column;
+}
+.mention-h {
+  font: 600 11px / 1 var(--sans, inherit);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 8px 10px 10px;
+}
+.mrow {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  text-align: left;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.mrow.on {
+  background: var(--raised);
+}
+.mention-n {
+  display: block;
+  font-size: 13px;
+  color: var(--muted);
+}
+.mention-n b {
+  font-size: 14px;
+  color: var(--text);
+}
+.mention-d {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.mention kbd {
+  font: 600 11px / 1 var(--mono);
+  color: var(--muted);
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  padding: 3px 6px;
+}
+.mention-all {
+  display: inline-flex;
+}
+.mention-all .ava + .ava {
+  margin-left: -8px;
+}
+.mchip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px 0 6px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--raised);
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+}
+.mchip.kit {
+  color: var(--ember);
+  background: var(--ember-soft);
+}
+.mchip.lumen {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+.mchip.nyx {
+  color: var(--lilac);
+  background: var(--lilac-soft);
+}
+.msg-u .at {
+  font-weight: 600;
+  margin-right: 4px;
+}
+.msg-a .who .ans {
+  color: var(--lilac);
+  font-weight: 600;
+}
+.msg-a .who .ans.kit {
+  color: var(--ember);
+}
+.msg-a .who .ans.lumen {
+  color: var(--amber);
+}
+.quiet {
+  font-size: 12px;
+  color: var(--muted);
+  padding-left: 48px;
+  margin-top: -6px;
+}
+.goalcard {
+  margin-top: 8px;
+  border: 1px solid var(--line2);
+  background: var(--panel);
+  border-radius: 14px;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.goalline b {
+  text-transform: capitalize;
+  margin-right: 6px;
+}
+.goalline s {
+  display: block;
+  font-size: 12px;
+  color: var(--dim);
+}
