@@ -6,7 +6,7 @@ import {
   handedLines,
   keepWidth,
   type OwnerMovePlan,
-  ownerPicked,
+  pickTicks,
   planOwnerMove,
   readOwnerMovePlan,
   readOwnerMoveResult,
@@ -64,6 +64,35 @@ test("a sideways pick keeps the vault's width; a real change of width stays as p
   assert.deepEqual(keepWidth(wider, now, 10, slack), wider, "one 0.5% step on each edge is a new width");
 });
 
+test("an edge the owner did not touch keeps the vault's tick; moving both edges alike keeps the width", () => {
+  // HBAR (8 decimals) is currency1 over USDC (6): the low price is the upper tick. The vault holds 58420..59140,
+  // 0.27022 to 0.29039 on screen.
+  const grid = { baseIsToken0: false, baseDecimals: 8, quoteDecimals: 6, tickSpacing: 10 };
+  const ticks = { tickLower: 58420, tickUpper: 59140 };
+  const price = (t: number) => 100 / 1.0001 ** t;
+  const range = { lo: price(ticks.tickUpper), hi: price(ticks.tickLower) };
+  const now = { range, ticks };
+  const slack = roundingSlack(0.28, 4, 10);
+  const pick = (lo: number, hi: number) => pickTicks(grid, now, { lo, hi }, 4, slack);
+  // Min up 0.0006: only the min edge moves. Max re-rounds to 0.2904 in its box, and rounding that outwards alone
+  // would have lowered the lower tick to 58410 (max up, a range the owner never asked for).
+  assert.deepEqual(pick(0.2708, 0.2904), { tickLower: 58420, tickUpper: 59120 });
+  assert.deepEqual(pick(0.2702, 0.2904), ticks, "both boxes only re-rounded: nothing moves");
+  // Both edges up 0.001 (typed one after the other, or the range dragged): the same 720 ticks, where the owner put it.
+  assert.deepEqual(pick(0.2712, 0.2914), { tickLower: 58390, tickUpper: 59110 });
+  // A real change of both edges stays as picked.
+  assert.deepEqual(pick(0.2689, 0.2919), { tickLower: 58360, tickUpper: 59190 });
+
+  // Base as currency0: the min edge is the lower tick.
+  const grid0 = { ...grid, baseIsToken0: true };
+  const ticks0 = { tickLower: -59140, tickUpper: -58420 };
+  const range0 = { lo: 100 * 1.0001 ** ticks0.tickLower, hi: 100 * 1.0001 ** ticks0.tickUpper };
+  assert.deepEqual(pickTicks(grid0, { range: range0, ticks: ticks0 }, { lo: 0.2708, hi: 0.2904 }, 4, slack), {
+    tickLower: -59120,
+    tickUpper: -58420,
+  });
+});
+
 test("the badge: nothing moved, within the tier, or the owner's signature", () => {
   assert.equal(adjustBadge(null), "none");
   assert.equal(adjustBadge({ same: true, alone: false }), "none");
@@ -95,15 +124,6 @@ test("the server's plan and result are read only in the shape the card uses", ()
   assert.equal(readOwnerMoveResult({ via: "alone", execution: { meetingId: "owner_1", status: "sent" } }), null);
   assert.equal(readOwnerMoveResult({ via: "signature", request: { id: "sig_1" } }), null, "not a whole request");
   assert.equal(readOwnerMoveResult({ via: "other" }), null);
-});
-
-test("a request the owner made by picking a range is told apart from the council's", () => {
-  assert.equal(
-    ownerPicked({ meetingId: null, reasons: ["You picked this range, and the agents may not move there alone"] }),
-    true,
-  );
-  assert.equal(ownerPicked({ meetingId: "m1", reasons: ["You picked this range"] }), false);
-  assert.equal(ownerPicked({ meetingId: null, reasons: ["At Tier 1 the agents may move at most 10%"] }), false);
 });
 
 test("plan and move carry the owner's session; the plan names the ticks only when given", async () => {

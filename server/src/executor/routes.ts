@@ -310,10 +310,12 @@ async function route(
     const vault = vaultParam(params.get("vault"));
     const lower = params.get("tickLower");
     const upper = params.get("tickUpper");
+    // Both edges or neither (the range now); each a whole number as written, so a missing or empty one is not 0.
+    const tick = (v: string | null) => (v !== null && /^-?\d{1,7}$/.test(v) ? Number(v) : Number.NaN);
     const to =
       lower === null && upper === null
         ? null
-        : rangeParam({ tickLower: Number(lower), tickUpper: Number(upper) }, "tickLower and tickUpper");
+        : rangeParam({ tickLower: tick(lower), tickUpper: tick(upper) }, "tickLower and tickUpper");
     await vaultOwner(view, req, chain, vault);
     send(res, 200, await conflict(() => view.ownerMovePlan(chain, vault, to)));
     return;

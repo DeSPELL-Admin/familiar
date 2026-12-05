@@ -321,6 +321,10 @@ test("the owner's own range: plan and move only with the owner's session for tha
   assert.equal((await plan(`${q}&tickLower=60&tickUpper=60`, mine)).status, 400, "lower not below upper");
   assert.equal((await plan(`${q}&tickLower=1.5&tickUpper=60`, mine)).status, 400, "not whole ticks");
   assert.equal((await plan(`${q}&tickLower=60`, mine)).status, 400, "one edge only");
+  assert.equal((await plan(`${q}&tickLower=-60`, mine)).status, 400, "one edge only, below 0");
+  assert.equal((await plan(`${q}&tickUpper=60`, mine)).status, 400, "the other edge only");
+  assert.equal((await plan(`${q}&tickLower=&tickUpper=60`, mine)).status, 400, "an empty edge is not 0");
+  assert.equal((await plan(`${q}&tickLower=-6e1&tickUpper=60`, mine)).status, 400, "whole numbers as written");
   assert.equal((await plan(`chain=base&vault=${VAULT}`, mine)).status, 400);
   assert.ok(!calls.some((c) => c.startsWith("plan")), "nothing planned for a refused request");
 

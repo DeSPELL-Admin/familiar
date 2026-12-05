@@ -3,14 +3,13 @@
 import type { Hex, TickRange, Tier } from "@familiar/shared";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { usd } from "../lib/format.ts";
-import { rangeTicks } from "../lib/onchain.ts";
 import {
   type AgentLine,
   adjustBadge,
   handedLines,
-  keepWidth,
   type OwnerMovePlan,
   type OwnerMoveResult,
+  pickTicks,
   planOwnerMove,
   roundingSlack,
   sameTicks,
@@ -146,6 +145,7 @@ export function AdjustCard({
     if (!base || !target || phase.at !== "edit") return;
     if (sameTicks(target, base.from)) {
       setPlan(base);
+      setRange({ lo: base.view.from.min, hi: base.view.from.max });
       setPlanning(false);
       return;
     }
@@ -157,6 +157,8 @@ export function AdjustCard({
         if (gone) return;
         if (!answer.ok) throw refused(answer);
         setPlan(answer.value);
+        // The boxes show what would be sent: the edges on the ticks the plan moves to.
+        setRange({ lo: answer.value.view.to.min, hi: answer.value.view.to.max });
         setNote(null);
       } catch (e) {
         if (gone) return;
@@ -203,16 +205,21 @@ export function AdjustCard({
   const fresh = plan !== null && target !== null && sameTicks(plan.to, target) && !planning;
 
   function pick(r: PriceRange, m: RangeMode) {
-    setRange(r);
     setMode(m);
     if (!base) return;
     // The vault's own pool (from the server), so its token order and spacing are the chain's, not a copied record's.
     const spacing = base.pool.tickSpacing;
+    const now = { range: { lo: base.view.from.min, hi: base.view.from.max }, ticks: base.from };
+    let next: TickRange;
     try {
-      setTarget(keepWidth(rangeTicks(base.pool, r), base.from, spacing, roundingSlack(base.view.price, dp, spacing)));
+      next = pickTicks(base.pool, now, r, dp, roundingSlack(base.view.price, dp, spacing));
     } catch {
       // A range the pool cannot take (0 or below): the card keeps the last one.
+      return;
     }
+    setTarget(next);
+    // No edge crossed a tick: the boxes stay on the range the plan already has.
+    setRange(plan && sameTicks(next, plan.to) ? { lo: plan.view.to.min, hi: plan.view.to.max } : r);
   }
 
   async function landed(result: Extract<OwnerMoveResult, { via: "alone" }>, to: { min: number; max: number }) {
@@ -232,7 +239,8 @@ export function AdjustCard({
       );
     } catch (e) {
       if (stop.current?.signal.aborted) return;
-      setNote({ text: e instanceof WalletStep ? e.message : "Could not check the transaction." });
+      // It was sent: the badge says so, and the owner opens the transaction to see how it ended.
+      setNote({ text: e instanceof WalletStep ? e.message : "Could not check the transaction: open it below." });
     }
   }
 
@@ -245,6 +253,10 @@ export function AdjustCard({
     setPhase({ at: "sending" });
     try {
       const answer = await sendOwnerMove(vref.chain, vref.vault, plan.to, await ownerHeader());
+      // No answer is not a refusal: the server may have sent it before the page stopped waiting.
+      if (!answer.ok && (answer.status === 0 || answer.status === 502)) {
+        throw new Error(`${answer.error}. The move may still have gone through: look at the range before trying again`);
+      }
       if (!answer.ok) throw refused(answer);
       const result = answer.value;
       if (result.via === "alone") {
@@ -289,7 +301,9 @@ export function AdjustCard({
         <Icon.check />
         Done · no signature
       </span>
-    ) : phase.at === "sent" || phase.at === "sending" ? (
+    ) : phase.at === "sent" ? (
+      <span className="pill amber">Sent · no signature</span>
+    ) : phase.at === "sending" ? (
       <span className="pill amber">Sending · no signature</span>
     ) : phase.at === "reverted" ? (
       <span className="pill coral">Failed on chain</span>

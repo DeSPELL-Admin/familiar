@@ -1,5 +1,6 @@
 import { type ChainKey, type Hex, OWNER_SESSION_HEADER, type TickRange } from "@familiar/shared";
-import type { TickGrid } from "./onchain.ts";
+import { rangeTicks, type TickGrid } from "./onchain.ts";
+import { type PriceRange, roundTo } from "./range.ts";
 import {
   type Answer,
   call,
@@ -144,6 +145,33 @@ export function roundingSlack(price: number, decimals: number, spacing: number):
   return spacing + 2 * perEdge;
 }
 
+/**
+ * Ticks for the owner's pick, against the vault's range now. An edge whose shown price is still the vault's keeps the
+ * vault's tick: its box only re-rounds it to the pool's price decimals, and turning that back into a tick could move an
+ * edge the owner never touched. An edge the owner moved rounds outwards to the spacing. When both moved (one box after
+ * the other, the whole range dragged, or a preset), a width within `slack` of the vault's is a shift (`keepWidth`).
+ */
+export function pickTicks(
+  grid: TickGrid,
+  now: { range: PriceRange; ticks: TickRange },
+  picked: PriceRange,
+  decimals: number,
+  slack: number,
+): TickRange {
+  const same = (a: number, b: number) => roundTo(a, decimals) === roundTo(b, decimals);
+  const loSame = same(picked.lo, now.range.lo);
+  const hiSame = same(picked.hi, now.range.hi);
+  if (loSame && hiSame) return now.ticks;
+  const ticks = rangeTicks(grid, picked);
+  if (!loSame && !hiSame) return keepWidth(ticks, now.ticks, grid.tickSpacing, slack);
+  // Quote per base rises with the tick when the base is currency0; otherwise the low price is the upper tick.
+  const keptLower = grid.baseIsToken0 ? loSame : hiSame;
+  const next = keptLower
+    ? { tickLower: now.ticks.tickLower, tickUpper: ticks.tickUpper }
+    : { tickLower: ticks.tickLower, tickUpper: now.ticks.tickUpper };
+  return next.tickLower < next.tickUpper ? next : ticks;
+}
+
 export const sameTicks = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;
 
 /** The card's badge: nothing moved yet, the agents may do it alone, or it needs the owner's signature. */
@@ -182,7 +210,3 @@ export function handedLines(
   if (r.status === "rejected" || r.status === "expired") return [{ agent: "kit", text: `Kept ${label(kept)}.` }];
   return [];
 }
-
-/** A signature request the owner made by picking a range (the server's reason starts so). */
-export const ownerPicked = (r: Pick<SignatureRequest, "meetingId" | "reasons">) =>
-  r.meetingId === null && (r.reasons[0] ?? "").startsWith("You picked this range");
