@@ -1,103 +1,164 @@
-# Demo video script (target 3:00)
+# Demo video script v2 (target 3:30)
 
-Recorded by a person, in English, in their own voice. Voice only: no music, no text-to-speech or AI voice (ElevenLabs
-included). No video speed-up, 720p or higher, 2–4 minutes. Waiting can be cut; mark each cut with a short "· cut ·"
-title. Upload the video on ETHGlobal.com with the project submission.
+A person records the English narration in their own voice; the screen recording and the edit are done separately and
+the voice is laid over them. Voice only: no music, no text-to-speech or AI voice (ElevenLabs included). No video
+speed-up, 720p or higher (recorded at 1920×1080), 2–4 minutes (Hedera asks for 5 or less). Waiting can be cut; mark
+each cut with a short "· cut ·" title. Zooming into small text (a crop) is fine; it is not a speed-up. Upload the video
+on ETHGlobal.com with the project submission.
 
-Scene order follows the plan's demo script: start → choose the range → the agents act alone → over-limit signature →
-scorecard and Tier up → the owner lowers the Tier.
+There are two versions. They share the opening, the signature, the scorecard and the close.
 
-**Narration only** is what the person reads. *On screen* is what to show. Lines marked **Caption** are text overlays.
+- **Version A** — goals, the group chat with @agent, and outside signals are live by the code freeze (2026-12-06 17:00
+  KST). Mock-ups of these screens: DES-928.
+- **Version B** — they are not live. The same time slots use the screens that are live today (v1).
+
+**Narration** is what the person reads. *On screen* is what the recording shows. **Caption** lines are text overlays.
+*Proof* is the link or code line the scene must show, so every claim can be checked.
 
 ---
 
-## 0:00 — Intro (≈20 s)
+## 0:00 — Hook (≈20 s)
 
-*On screen:* Familiar home page.
+*On screen:* The Hedera demo vault's activity: a "moved alone" row. Click its HashScan link; the transaction opens.
 
-**Narration:**
-Providing liquidity on Uniswap pays, but only while the price stays in your range. Someone has to watch it all day and
-decide when to move. Familiar is an agent that tends your position within limits you set. As its results build up, it
-is trusted with more, and you can set that back at any time.
-
-## 0:20 — Create a vault and choose the range (≈30 s)
-
-*On screen:* New vault: pick the ETH/USDC pool on Unichain Sepolia. The chat shows the range card over the 7-day
-price histogram; type "a bit narrower". Enter the deposit, pick the **Medium moves** preset, and sign with MetaMask.
-
-**Caption:** Testnet pools have no outside traders. Prices are replayed from Unichain mainnet history (Unichain) and
-follow the live Chainlink HBAR/USD feed (Hedera). All fees come from replayed trades.
+*Proof:* HashScan transaction of the agent wallet's move.
 
 **Narration:**
-I pick a pool, and choose the range in chat: the card shows how often each width would have stayed in range last
-week, and I can just say "a bit narrower". I deposit and pick a preset. Medium moves lets the agents reach Tier 2, a
-quarter of the vault on their own. The vault starts at Tier 0, so every move needs my signature.
+On Uniswap you earn fees only while the price stays in your range. When it leaves, the fees stop. Someone has to watch
+all day and decide when to move. Here, an agent did it alone, on Hedera.
 
-## 0:50 — The agents act alone (≈35 s)
+## 0:20 — What Familiar is (≈20 s)
 
-*On screen:* A vault already at Tier 1 (show its Tier chip). The price nears the range edge. Expand the meeting:
-Lumen's candidate table with scores, Nyx's gates all passing, Kit's decision. Then the activity line "moved alone" with
-the transaction link, and the HCS record link.
-
-**Caption:** The replayer runs the market at 30× (1 minute every 2 seconds). This is the market's clock, not video
-speed-up.
+*On screen:* Start screen with the three characters. Then the Tier ladder (the vault's Autonomy card, or the README
+table zoomed in).
 
 **Narration:**
-This vault has earned Tier 1. The price nears the edge, so the agents wake up. Lumen proposes ranges, and every number
-comes from a tool: expected fees minus expected loss minus the cost of moving. Nyx checks the limits, the reference
-price, and simulates the exact transaction. Kit moves the range. It fits the Tier, so the agent wallet sends it alone
-and the Uniswap hook checks the same limit inside the pool. The whole meeting is on Hedera Consensus Service.
+Familiar is a council of three agents that tends your position. Lumen reads the pool. Nyx checks the risk. Kit decides.
+How much they may move alone is their Tier. It rises only with results, and you can drop it at any time.
 
-## 1:25 — Over the limit: the owner signs (≈40 s)
+## 0:40 — Create a vault and set a goal (≈30 s)
 
-*On screen:* A bigger move. Nyx's simulation reverts; the signature card shows the decoded reason and the deadline.
-Sign in MetaMask. The move executes and the hook passes it. Then the same flow on the Hedera vault, with HashScan.
+### Version A
 
-**Narration:**
-Now volatility jumps and the agents want a bigger move. Nyx simulates it, and the hook would revert: the swap is over
-this Tier's share. So it becomes a signature card, with the reason and a deadline. I sign in MetaMask, and the hook
-lets my signed move through. Without my signature, nothing happens. The same contracts run on Hedera, where the agent
-acts on a pool that follows live Chainlink prices.
+*On screen:* New vault on Hedera: pool → range card → deposit → **Goal** step: loss limit −3% against holding, Stack
+HBAR. The confirm card shows one changed rule per agent; press **Apply**. Then the HCS line for the change.
 
-## 2:05 — Scorecard and Tier up (≈30 s)
-
-*On screen:* The ledger: Tier step chart, the filters All / Alone / Signature / Tier change, each row's
-score against holding, HashScan links. The Tier rises 1 → 2 with its reason.
+*Proof:* HCS message for the goal (topic 0.0.11718992).
 
 **Narration:**
-Every executed move is scored against simply holding. Four of the last five since the last change beat holding, so the scorer raises the
-Tier, never past the preset's ceiling. One move more than one percent worse would drop it at once. Each change and its
-reason are on Hedera, and each score goes to the agent's ERC-8004 reputation.
+I pick a pool, a range, and deposit. Then I set a goal: never fall more than three percent behind just holding, and end
+with more HBAR. Each agent shows the rule it changes. A goal can only make them more careful, so it needs no signature.
+I apply it, and it goes on Hedera.
 
-## 2:35 — The owner lowers the Tier (≈20 s)
+### Version B
 
-*On screen:* Type "Lower my tier to 0." (or use the Tier chip) → Tier 0. The vault and the HCS log show the change
-"by owner".
+*On screen:* New vault: pool → range card over the 7-day histogram → deposit → preset **Medium moves** → signature card.
 
-**Narration:**
-And I stay in charge. One line in chat drops the agents to Tier 0, at once. Raising it again needs my signature. The
-agents can never raise their own Tier.
-
-## 2:55 — Close (≈10 s)
-
-*On screen:* Architecture diagram from the README, then the repository link.
+**Caption:** Testnet pools have no outside traders. Unichain replays mainnet trades; the Hedera pool follows the live
+Chainlink HBAR/USD feed.
 
 **Narration:**
-Familiar: agents earn autonomy by results, and the chain enforces the limits.
+I pick a pool, and the range card shows how often each width stayed in range last week. I deposit, and pick a preset:
+the highest Tier the agents can ever earn. The vault starts at Tier zero, so every move needs my signature.
+
+## 1:10 — A meeting, and why it woke (≈45 s)
+
+### Version A
+
+*On screen:* A meeting divider with its **Woke on: funding spike** chip. The meeting plays as chat bubbles: Lumen's
+"What Lumen saw outside the pool" box with sources; Nyx objects with the −3% goal; Kit holds and checks earlier. Open
+the HCS link.
+
+*Proof:* the HCS record of that meeting; the signal sources named in the box.
+
+**Narration:**
+The council wakes for a reason, and says which. This time it is outside the pool: HBAR funding is spiking, and a CPI
+release is due. Lumen brings it, with sources. Nyx objects: a swing now would break my three percent goal. Kit agrees
+and holds. Outside signals can only wake them and make them more careful. Every word of the meeting is on Hedera.
+
+### Version B
+
+*On screen:* A meeting divider with its wake reason (near the range edge). Expand the meeting: Lumen's candidate table
+with scores, Nyx's checks, Kit's decision and the tool tags on each number. Open the HCS link.
+
+*Proof:* the HCS record of that meeting.
+
+**Narration:**
+The council only wakes on a number: here, the price near the edge. Lumen proposes ranges, and every number comes from
+a tool: expected fees, minus expected loss, minus the cost of moving. Nyx checks the limits and the reference price,
+and simulates the exact transaction. Kit decides. The whole meeting is on Hedera.
+
+## 1:55 — Talk to the council (≈25 s)
+
+### Version A
+
+*On screen:* Type "@" — the agent picker. Send "@Nyx why did you oppose?". Only Nyx answers, with tool numbers. Then
+"Be careful this week" → a goal card with an end date → Apply.
+
+**Narration:**
+I can ask one agent directly. Nyx answers with the numbers behind the no. And I can just say: be careful this week. It
+becomes a goal card, until Sunday.
+
+### Version B
+
+*On screen:* Quick button **Why this range?** → Kit's answer. Then **How are we doing today?** → Kit's answer from the
+track record.
+
+**Narration:**
+I can ask the council anything. Why this range? Kit answers from the meeting. How are we doing today? Kit answers from
+the track record, against simply holding.
+
+## 2:20 — Over the limit: I sign (≈30 s)
+
+*On screen:* **Adjust the range** to a width outside the Tier's limit. Nyx's simulation says the hook would revert; the
+signature card shows the reason and the deadline. Sign. The result card, the Uniscan transaction, then the hook code
+line on GitHub (zoomed).
+
+*Proof:* Uniscan transaction; [`FamiliarHook.sol#L109-L145`](../../contracts/src/FamiliarHook.sol#L109-L145).
+
+**Narration:**
+Now I want a wider range than this Tier allows. Nyx simulates it: the hook in the pool would refuse. So it becomes a
+signature card, with the reason. I sign, and the hook lets my move through. Without my signature, it cannot happen.
+
+## 2:50 — Results set the Tier (≈25 s)
+
+*On screen:* Track record: each move scored against holding, the Tier step chart, HashScan links. The agent's ERC-8004
+identity. Then the terminal: the scorer test on a local chain drops Tier 2 to Tier 1 after one bad move.
+
+**Caption** (over the terminal): Test environment: real contracts on a local anvil chain.
+
+*Proof:* ERC-8004 identity on HashScan; `server/src/scorer/anvil.e2e.ts` test "one move more than 1% worse than holding
+drops Tier 2 to Tier 1 at once".
+
+**Narration:**
+Every move is scored against simply holding. Four wins out of five raise the Tier. One move more than one percent worse
+drops it at once. Each score also goes to the agents' ERC-8004 reputation.
+
+## 3:15 — Close (≈15 s)
+
+*On screen:* The architecture diagram from the README. Then the live app address: familiar.despell.io.
+
+**Narration:**
+Agents earn autonomy by results. The chain enforces the limit. You stay in charge. Try it at familiar dot despell dot
+io.
 
 ---
 
 ## Reading time
 
-Narration: about 380 words, 2:30 at 150 words per minute; with pauses for the on-screen actions, about 3:00. Count
-again after edits:
-`awk '/^\*\*Narration:\*\*/{f=1;next} /^(##|---|\*On screen|\*\*Caption)/{f=0} f' docs/submission/video-script.md | wc -w`
+At about 140 words a minute, with pauses for what is on screen. Count each version after edits:
+
+| Version | Narration words | Reading | With pauses |
+|---|---|---|---|
+| A | 332 | ~2:20 | ~3:30 |
+| B | 308 | ~2:10 | ~3:20 |
 
 ## Before recording
 
-- Check every on-screen claim against the live app on the day: Tier numbers, which vault is at which Tier, the
-  transaction and HashScan links.
-- Show the 30× caption whenever replayed prices are on screen.
-- The chat lowers the Tier only on a plain instruction such as "Lower my tier to 0."; a negation or a question is
-  answered without changing anything.
-- Never describe a Tier change as the agents getting smarter or growing. The agents stay the same; only the delegated scope changes.
+- Check every on-screen claim against the live app on the day: which vault is at which Tier, the links, the goal and
+  signal wording.
+- Show the testnet caption whenever replayed prices are on screen.
+- Never describe a Tier change as the agents getting smarter. The agents stay the same; only what they may do alone
+  changes.
+- The shot list (vault, screen, state to prepare, clicks, transactions, fallback) is kept with the recordings, outside
+  the repository.
