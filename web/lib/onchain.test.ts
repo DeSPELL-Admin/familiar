@@ -9,6 +9,7 @@ import {
   FACTORY_ABI,
   poolKey,
   quotePerBase,
+  rangeAtTicks,
   rangeTicks,
   toUnits,
 } from "./onchain.ts";
@@ -52,6 +53,18 @@ test("range ticks: outward to the spacing, and flipped where the base token is c
   const r = record(296);
   assert.ok(h.tickLower > Number(r.backgroundTickLower) && h.tickUpper < Number(r.backgroundTickUpper));
   assert.ok(Math.abs(quotePerBase(hbar, 1 / 0.0522) - 0.0522) < 1e-12);
+});
+
+test("a range read back from its ticks covers the range the ticks were made for, on both pool orders", () => {
+  for (const [id, range] of [
+    ["eth-usdc", { lo: 1900, hi: 2100 }],
+    ["hbar-usdc", { lo: 0.05, hi: 0.055 }],
+  ] as const) {
+    const d = DEPLOYMENTS[id];
+    const [lo, hi] = rangeAtTicks(d, rangeTicks(d, range));
+    assert.ok(lo <= range.lo && lo > range.lo * 0.998, `${id} lower ${lo}`);
+    assert.ok(hi >= range.hi && hi < range.hi * 1.002, `${id} upper ${hi}`);
+  }
 });
 
 test("createVault: amounts go in pool order and the preset is the tier ceiling", () => {

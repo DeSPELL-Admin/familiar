@@ -4,6 +4,7 @@ import {
   type AgentName,
   type AgentStatement,
   type ChainKey,
+  type HcsEntry,
   type MeetingRecord,
   type ReferenceGuard,
   type ReferencePriceSource,
@@ -18,17 +19,23 @@ import {
   aloneLimit,
   CANDIDATE_LABELS,
   decisionRanges,
+  feeText,
   hashscanTxUrl,
   hcsLabel,
   holdGuard,
   type Logged,
   meetingGuard,
   notSentReason,
+  REVERTED_AFTER,
+  revertLabel,
+  revertLine,
+  revertWhy,
   type TierEvent,
   tierMove,
   wakeLabel,
 } from "../lib/council-log.ts";
 import { fmt, pct, usd } from "../lib/format.ts";
+import { explorerTxUrl } from "../lib/raise-signer.ts";
 import { Avatar } from "./characters.tsx";
 import { AgentMessage, Typing } from "./chat.tsx";
 import { Icon, Pips } from "./icons.tsx";
@@ -301,6 +308,63 @@ export function OutcomeCard({ logged }: { logged: Logged<Extract<Logged["entry"]
   );
 }
 
+/** A move the chain reverted, with the ranges it read from the move's ticks (`tried`, and `kept`: the range it left). */
+export interface FailedMove {
+  logged: Logged<Extract<HcsEntry, { kind: "reverted" }>>;
+  tried: [number, number];
+  kept: [number, number];
+}
+
+/**
+ * A move the council sent that the chain reverted (DES-615, the design's exception card): who stopped it, the range it
+ * tried, why, that the funds and the range did not change, the fee it spent, and the reverted transaction.
+ */
+export function FailCard({ failed }: { failed: FailedMove }) {
+  const { logged, tried, kept } = failed;
+  const move = logged.entry.move;
+  const explorer = move.chain === "hedera-testnet" ? "HashScan" : "Uniscan";
+  return (
+    <div className="card ocard excard fail" data-card="failed">
+      <div className="hd">
+        <span className="pill coral">
+          {Icon.x()}
+          {revertLabel(move)}
+        </span>
+        <b>Move range</b>
+        <span className="num when">{timeText(move.at)}</span>
+      </div>
+      <div>
+        <div className="kv">
+          <span className="k">Tried</span>
+          <span className="v num">{rangeText(tried)}</span>
+        </div>
+        <div className="kv">
+          <span className="k">Why it failed</span>
+          <span className="v long">{revertWhy(move) ?? "The chain did not give a reason"}</span>
+        </div>
+        <div className="kv">
+          <span className="k">Your funds</span>
+          <span className="v num good">
+            <Icon.check />
+            Unchanged · still {rangeText(kept)}
+          </span>
+        </div>
+        <div className="kv">
+          <span className="k">Network fee spent</span>
+          <span className="v num">{feeText(move.chain, move.fee)}</span>
+        </div>
+      </div>
+      <div className="links">
+        <a className="link" href={explorerTxUrl(move.chain, move.txHash)} target="_blank" rel="noreferrer">
+          {explorer} tx (reverted)
+          <Icon.ext />
+        </a>
+        <HcsLink label={`${hcsLabel(logged.sequenceNumbers)} · reverted`} url={hashscanTxUrl(logged.transactionId)} />
+      </div>
+    </div>
+  );
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** How long a replayed line types before it shows (longer lines a little longer), and the pause after it. */
@@ -310,8 +374,9 @@ const REPLAY_GAP_MS = 260;
 /**
  * One council meeting from the HCS log. Folded, it shows Kit's call and what happened; unfolded, the whole meeting:
  * Lumen's read, the candidate scores, Nyx's checks and Kit's reasons. `sign` is the live signature card of a meeting
- * that asked for the owner's signature (DES-829); it takes the logged outcome's place. Replay plays the meeting again,
- * one agent at a time with the typing dots, and leaves it unfolded.
+ * that asked for the owner's signature (DES-829); it takes the logged outcome's place. `failed` is the meeting's move
+ * the chain reverted: its card takes the place of both, and Nyx or Kit say why and that nothing changed. Replay plays
+ * the meeting again, one agent at a time with the typing dots, and leaves it unfolded.
  */
 export function MeetingBlock({
   logged,
@@ -319,12 +384,14 @@ export function MeetingBlock({
   open,
   onToggle,
   sign,
+  failed,
 }: {
   logged: Logged<Extract<Logged["entry"], { kind: "decision" }>>;
   index: number;
   open: boolean;
   onToggle(): void;
   sign?: ReactNode;
+  failed?: FailedMove | null;
 }) {
   const record = logged.entry.record;
   const by = (agent: AgentName) => record.statements.find((s) => s.agent === agent);
@@ -332,11 +399,13 @@ export function MeetingBlock({
   const nyx = by("nyx");
   const kit = by("kit");
   const split = record.nyx.verdict === "oppose";
-  const outcome = sign ?? <OutcomeCard logged={logged} />;
+  const outcome = failed ? <FailCard failed={failed} /> : (sign ?? <OutcomeCard logged={logged} />);
   const guard = meetingGuard(record);
   const blocked = guard !== null && !guard.passed;
   const hcs = { label: `${hcsLabel(logged.sequenceNumbers)} · decision`, url: hashscanTxUrl(logged.transactionId) };
-  const steps: { key: string; agent: AgentName; text: string; node: ReactNode }[] = [
+  const why = failed ? revertLine(failed.logged.entry.move) : null;
+  // `folded`: still shown when the meeting is folded (Kit's call and what came of it).
+  const steps: { key: string; agent: AgentName; text: string; node: ReactNode; folded?: boolean }[] = [
     {
       key: "lumen",
       agent: "lumen",
@@ -368,7 +437,7 @@ export function MeetingBlock({
         ]
       : []),
     kit
-      ? { key: "kit", agent: "kit", text: kit.text, node: <Statement statement={kit} card={outcome} /> }
+      ? { key: "kit", agent: "kit", text: kit.text, node: <Statement statement={kit} card={outcome} />, folded: true }
       : {
           key: "kit",
           agent: "kit",
@@ -379,7 +448,29 @@ export function MeetingBlock({
               {record.decision.reasons.kit || "What the council did:"}
             </AgentMessage>
           ),
+          folded: true,
         },
+    ...(why
+      ? [
+          {
+            key: "why-failed",
+            agent: why.agent,
+            text: why.text,
+            node: (
+              <AgentMessage agent={why.agent} mood={why.agent === "nyx" ? "alert" : "think"}>
+                {why.text}
+              </AgentMessage>
+            ),
+          },
+          {
+            key: "after-failed",
+            agent: "kit" as const,
+            text: REVERTED_AFTER,
+            node: <AgentMessage agent="kit">{REVERTED_AFTER}</AgentMessage>,
+            folded: true,
+          },
+        ]
+      : []),
   ];
   // While replaying: how many lines are back and who is typing the next one. A newer replay (or leaving) stops the old.
   const [replay, setReplay] = useState<{ shown: number; typing: AgentName | null } | null>(null);
@@ -419,7 +510,9 @@ export function MeetingBlock({
           <Icon.eye />
           {wakeLabel(record.wake)}
         </span>
-        {blocked ? (
+        {failed ? (
+          <span className="pill coral">Failed</span>
+        ) : blocked ? (
           <span className="pill coral">Blocked</span>
         ) : (
           split && <span className="pill coral">Nyx objects</span>
@@ -442,10 +535,9 @@ export function MeetingBlock({
         </button>
       </div>
       {steps.map((step, i) => {
-        const last = i === steps.length - 1;
-        const visible = replay ? i < replay.shown : open || last;
+        const visible = replay ? i < replay.shown : open || step.folded === true;
         // Kit's card stays mounted through a replay, only hidden: it can be the live signature card mid-signing.
-        if (!visible && !last) return null;
+        if (!visible && step.key !== "kit") return null;
         return (
           <div key={step.key} className="step" hidden={!visible}>
             {step.node}

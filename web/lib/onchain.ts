@@ -128,6 +128,19 @@ export function rangeTicks(d: PoolDeployment, range: PriceRange): { tickLower: n
   return { tickLower, tickUpper };
 }
 
+/** A position's screen range (quote per base, low to high) from its ticks: `rangeTicks` the other way round. */
+export function rangeAtTicks(d: PoolDeployment, ticks: { tickLower: number; tickUpper: number }): [number, number] {
+  const screen = (tick: number) => {
+    const raw = 1.0001 ** tick;
+    return baseIsToken0(d)
+      ? raw * 10 ** (d.baseDecimals - d.quoteDecimals)
+      : 10 ** (d.baseDecimals - d.quoteDecimals) / raw;
+  };
+  const a = screen(ticks.tickLower);
+  const b = screen(ticks.tickUpper);
+  return [Math.min(a, b), Math.max(a, b)];
+}
+
 /** A screen amount in token units; at most `decimals` places, never negative. */
 export function toUnits(amount: number, decimals: number): bigint {
   if (!(amount > 0) || !Number.isFinite(amount)) return 0n;

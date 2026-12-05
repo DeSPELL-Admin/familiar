@@ -292,13 +292,42 @@ span.tierchip,
 }
 .excard .hd {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 4px 10px;
   font-weight: 700;
   font-size: 14px;
 }
 .excard .kv .bad {
   color: var(--coral);
+}
+.excard .kv .good {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--mint);
+}
+.excard .kv .good svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+/* On a phone the time drops under the pill and the title, and the two links stack, each on one line. */
+.excard .hd > * {
+  white-space: nowrap;
+}
+.excard .links {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+.excard .links .link {
+  white-space: nowrap;
+}
+/* A reason that wraps stays to the right, under its first line. */
+.excard .kv .v.long {
+  max-width: 70%;
+  justify-content: flex-end;
+  text-align: right;
 }
 .ocard .links {
   display: flex;
