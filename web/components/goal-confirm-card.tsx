@@ -125,7 +125,7 @@ export function GoalConfirmCard(props: GoalConfirmCardProps) {
       </div>
       <div className="goal-note">
         <Icon.shield />
-        <span>Only makes us more careful, so no signature. Tier limits stay the same.</span>
+        <span>Only makes us more careful, so no transaction. Tier limits stay the same.</span>
       </div>
       {loosens && !applied && (
         <div className="goal-note bad" role="status">

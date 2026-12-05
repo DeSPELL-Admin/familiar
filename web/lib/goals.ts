@@ -114,11 +114,16 @@ export function applyGoal(
   return call("/api/goal", readGoalApplied, { chain, vault, goal }, { [OWNER_SESSION_HEADER]: session });
 }
 
-/** What the card says when the server did not set the goal. */
+/**
+ * What the card says when the server did not set the goal. A 409 carries `reason` ("loosens", "empty") next to its
+ * message, and `call` passes the reason on as the error when there is one.
+ */
 export function goalRefusalText(answer: { status: number; error: string }): string {
   const { status, error } = answer;
-  if (status === 409 && error.includes("tightened")) return "That loosens your goal — not available yet.";
-  if (status === 409) return "The vault holds nothing yet. Set a goal after the deposit.";
+  if (status === 409 && (error === "loosens" || error.includes("tightened")))
+    return "That loosens your goal — not available yet.";
+  if (status === 409 && (error === "empty" || error.includes("holds nothing")))
+    return "The vault holds nothing yet. Set a goal after the deposit.";
   if (status === 401 || status === 403) return `The server did not take your session (${error}). Try again to sign in.`;
   if (status === 503 && error.includes("still being read"))
     return "The goal log is still being read. Try again in a minute.";
