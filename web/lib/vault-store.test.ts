@@ -26,27 +26,29 @@ const vault = (id: string, tier: number): StoredVault => ({
   createdAt: "2026-12-05T00:00:00.000Z",
 });
 
-const stored = () => (JSON.parse(items.get("familiar.vaults.v1") ?? "[]") as StoredVault[]).map((v) => [v.id, v.tier]);
+const stored = () =>
+  (JSON.parse(items.get("familiar.vaults.v1") ?? "[]") as StoredVault[]).map((v) => [v.id, v.tier, v.tierSeen]);
 
 test("a tier change is kept for the vault without moving it in the list", () => {
   items.clear();
   saveVault(vault("b", 1));
   saveVault(vault("a", 3));
   assert.deepEqual(stored(), [
-    ["a", 3],
-    ["b", 1],
+    ["a", 3, undefined],
+    ["b", 1, undefined],
   ]);
-  // Dropped to Tier 0 on the vault page: the sidebar keeps its order and shows 0.
-  assert.equal(patchVault("b", { tier: 0 }), true);
+  // Dropped to Tier 0 on the vault page: the list keeps its order, and the tier it was made with stays for "we start
+  // at Tier 1".
+  assert.equal(patchVault("b", { tierSeen: 0 }), true);
   assert.deepEqual(stored(), [
-    ["a", 3],
-    ["b", 0],
+    ["a", 3, undefined],
+    ["b", 1, 0],
   ]);
 });
 
 test("a vault this browser does not keep is left alone", () => {
   items.clear();
   saveVault(vault("a", 3));
-  assert.equal(patchVault("zz", { tier: 0 }), false);
-  assert.deepEqual(stored(), [["a", 3]]);
+  assert.equal(patchVault("zz", { tierSeen: 0 }), false);
+  assert.deepEqual(stored(), [["a", 3, undefined]]);
 });

@@ -18,7 +18,10 @@ export interface StoredVault extends CreatedVault {
   /** Quote per base when the vault opened (the live price may differ from the pool's sample one). */
   price?: number;
   preset: PresetId;
+  /** The tier the vault was made with (the vault page's "we start at Tier n"). */
   tier: number;
+  /** The tier the vault page last saw in the council's log (the owner and the scorer change it), when it has seen one. */
+  tierSeen?: number;
   simulated: boolean;
   createdAt: string;
 }
@@ -107,13 +110,13 @@ export function saveVault(v: StoredVault): boolean {
  * Changes fields of a vault already remembered, keeping its place in the list (saveVault puts it first). Returns false
  * when the vault is not remembered or storage is blocked.
  */
-export function patchVault(id: string, patch: Partial<Pick<StoredVault, "tier" | "preset">>): boolean {
+export function patchVault(id: string, patch: Partial<Pick<StoredVault, "tierSeen" | "preset">>): boolean {
   const list = read();
   const at = list.findIndex((x) => x.id === id);
   const old = list[at];
   if (!old) return false;
   const next = { ...old, ...patch };
-  if (next.tier === old.tier && next.preset === old.preset) return true;
+  if (next.tierSeen === old.tierSeen && next.preset === old.preset) return true;
   try {
     window.localStorage.setItem(KEY, JSON.stringify(list.map((x, i) => (i === at ? next : x))));
   } catch {

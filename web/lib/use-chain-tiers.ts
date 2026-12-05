@@ -21,12 +21,13 @@ export function useChainTiers(vaults: readonly StoredVault[]): Record<string, nu
   // The list is a new array on every render: the reads follow what is in it, not its identity.
   const key = vaults
     .filter((v) => !v.simulated)
-    .map((v) => [v.id, v.vault, v.poolId, v.tier].join("|"))
+    .map((v) => [v.id, v.vault, v.poolId, v.tierSeen ?? v.tier].join("|"))
     .join(",");
   useEffect(() => {
+    if (!key) return;
     const id = setInterval(() => setTick((n) => n + 1), REFRESH_MS);
     return () => clearInterval(id);
-  }, []);
+  }, [key]);
   useEffect(() => {
     let live = true;
     void tick;

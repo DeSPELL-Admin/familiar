@@ -16,7 +16,7 @@ export async function readVaultTier(vault: Hex, read: ReadCall): Promise<number>
   return tier;
 }
 
-/** The tier to show: the chain's when it has been read, else the one the browser kept. */
-export function shownTier(kept: number, onChain: number | undefined): number {
-  return onChain ?? kept;
+/** The tier to show: the chain's when it has been read, else the last one the vault page saw, else the first one. */
+export function shownTier(v: { tier: number; tierSeen?: number }, onChain: number | undefined): number {
+  return onChain ?? v.tierSeen ?? v.tier;
 }

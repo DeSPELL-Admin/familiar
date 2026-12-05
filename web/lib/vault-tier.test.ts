@@ -20,8 +20,11 @@ test("a tier outside 0-3 is not shown", async () => {
   await assert.rejects(readVaultTier(VAULT, async () => encodeAbiParameters([{ type: "uint8" }], [7])));
 });
 
-test("the list shows the chain's tier once read, the kept one before", () => {
+test("the list shows the chain's tier once read, else the last one the vault page saw, else the first", () => {
   // Made at Tier 1, dropped to Tier 0 since: the chain's 0 wins.
-  assert.equal(shownTier(1, 0), 0);
-  assert.equal(shownTier(1, undefined), 1);
+  assert.equal(shownTier({ tier: 1 }, 0), 0);
+  assert.equal(shownTier({ tier: 1, tierSeen: 2 }, 0), 0);
+  // Before the chain answers: what the vault page saw last, then the tier it was made with.
+  assert.equal(shownTier({ tier: 1, tierSeen: 0 }, undefined), 0);
+  assert.equal(shownTier({ tier: 1 }, undefined), 1);
 });

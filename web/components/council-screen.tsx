@@ -142,7 +142,7 @@ function Council({ vref }: { vref: VaultRef }) {
   // The sidebar lists this browser's vaults with their kept tier: keep the one the log shows now.
   const storedId = vref.stored?.id ?? null;
   useEffect(() => {
-    if (storedId && log) patchVault(storedId, { tier });
+    if (storedId && log) patchVault(storedId, { tierSeen: tier });
   }, [storedId, log, tier]);
   /** The executor and the scorer know vaults deployed on chain, not the demo vault or ones made in simulation. */
   const real = !vref.demo && vref.stored !== null && !vref.stored.simulated;
