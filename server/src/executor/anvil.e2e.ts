@@ -1120,10 +1120,36 @@ test("the owner picks another range while a request waits: the old one is supers
     );
     const unsent = await agentNonce();
     await assert.rejects(executor.submitSignature(first.id, oldSignature), /the request is superseded/);
+    await assert.rejects(executor.fitPreview(first.id), /the request is superseded/);
+    await assert.rejects(executor.sendFit(first.id, await widerBy(1)), /the request is superseded/);
+    await assert.rejects(executor.rejectSignature(first.id), /the request is superseded/);
     assert.equal(await agentNonce(), unsent, "the old approval sent nothing");
     say(
       `owner picked again: ${first.id} superseded (${executor.signatureRequest(first.id)?.detail}), ${second.id} waits`,
     );
+  } finally {
+    await clearOwnerPending();
+  }
+});
+
+test("the same range once the chain's clock has used half the owner's time: a fresh request replaces the old one", async () => {
+  try {
+    const wider = await widerBy(1);
+    const first = await ownerAsks(wider);
+    // The vault checks the deadline against block time: a chain ahead of this server's clock has used the time.
+    await rpc("evm_increaseTime", [8 * 60]);
+    await rpc("evm_mine", []);
+    const again = await ownerAsks(wider);
+    assert.notEqual(again.id, first.id, "not the old approval with under half its time left on chain");
+    assert.equal(executor.signatureRequest(first.id)?.status, "superseded");
+    assert.match(executor.signatureRequest(first.id)?.detail ?? "", /a fresh request for this range replaced it/);
+    assert.deepEqual(
+      ownerPending().map((r) => r.id),
+      [again.id],
+      "one card for the owner",
+    );
+    // The fresh one counts its time from the chain's clock: the same range again gets it back.
+    assert.equal((await ownerAsks(wider)).id, again.id);
   } finally {
     await clearOwnerPending();
   }
