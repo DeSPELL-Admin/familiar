@@ -292,9 +292,10 @@ const shortDate = (iso: string) =>
 
 const pct = (x: number, digits = 1) => `${(Math.round(x * 10 ** (digits + 2)) / 10 ** digits).toFixed(digits)}%`;
 
-/** "−0.8%" behind holding, "+0.4%" ahead of it. */
+/** "−0.8%" behind holding, "+0.4%" ahead of it, "0.0%" when it rounds to neither (DES-877's neutral zero). */
 function vsHoldText(vsHold: number): string {
   const r = Math.round(vsHold * 1000) / 10;
+  if (r === 0) return "0.0%";
   return r < 0 ? `−${Math.abs(r).toFixed(1)}%` : `+${r.toFixed(1)}%`;
 }
 
