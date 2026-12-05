@@ -54,6 +54,21 @@ test("range ticks: outward to the spacing, and flipped where the base token is c
   assert.ok(Math.abs(quotePerBase(hbar, 1 / 0.0522) - 0.0522) < 1e-12);
 });
 
+test("a tick's own price lands on that tick, either way round", () => {
+  for (const baseIsToken0 of [true, false]) {
+    const grid = { baseIsToken0, baseDecimals: 8, quoteDecimals: 6, tickSpacing: 10 };
+    for (let lower = -60000; lower < 60000; lower += 1230) {
+      const t = { tickLower: lower, tickUpper: lower + 720 };
+      // The server's way: the price from the tick, read back as quote per base.
+      const p = (tick: number) => (baseIsToken0 ? 1.0001 ** tick * 100 : 100 / 1.0001 ** tick);
+      const range = baseIsToken0
+        ? { lo: p(t.tickLower), hi: p(t.tickUpper) }
+        : { lo: p(t.tickUpper), hi: p(t.tickLower) };
+      assert.deepEqual(rangeTicks(grid, range), t);
+    }
+  }
+});
+
 test("range ticks from a vault's own pool: the same prices in a pool whose tokens sort the other way", () => {
   const eth = DEPLOYMENTS["eth-usdc"];
   const range = { lo: 1900, hi: 2100 };

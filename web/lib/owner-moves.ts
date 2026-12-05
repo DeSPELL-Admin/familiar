@@ -145,31 +145,44 @@ export function roundingSlack(price: number, decimals: number, spacing: number):
   return spacing + 2 * perEdge;
 }
 
+/** A range as prices on screen (quote per base) and as the ticks they stand for. */
+export type RangeEdges = { range: PriceRange; ticks: TickRange };
+
 /**
- * Ticks for the owner's pick, against the vault's range now. An edge whose shown price is still the vault's keeps the
- * vault's tick: its box only re-rounds it to the pool's price decimals, and turning that back into a tick could move an
- * edge the owner never touched. An edge the owner moved rounds outwards to the spacing. When both moved (one box after
- * the other, the whole range dragged, or a preset), a width within `slack` of the vault's is a shift (`keepWidth`).
+ * Ticks for the owner's own prices (`owner`: what they typed or dragged, edge by edge). An edge still at the vault's
+ * price keeps the vault's tick: its box only re-rounds it to the pool's price decimals, and turning that back into a
+ * tick could move an edge the owner never touched. An edge the owner moved rounds outwards to the spacing. When both
+ * moved (one box after the other, the whole range dragged, a preset), the same width on screen as the vault's or as
+ * the card shows (`shown`: a range dragged again) keeps that width in ticks; moved by one price, the edges move by
+ * different numbers of ticks. Otherwise a width within `slack` ticks of the vault's is a shift of the vault's width.
  */
 export function pickTicks(
   grid: TickGrid,
-  now: { range: PriceRange; ticks: TickRange },
-  picked: PriceRange,
+  now: RangeEdges,
+  shown: RangeEdges,
+  owner: PriceRange,
   decimals: number,
   slack: number,
 ): TickRange {
   const same = (a: number, b: number) => roundTo(a, decimals) === roundTo(b, decimals);
-  const loSame = same(picked.lo, now.range.lo);
-  const hiSame = same(picked.hi, now.range.hi);
+  const loSame = same(owner.lo, now.range.lo);
+  const hiSame = same(owner.hi, now.range.hi);
   if (loSame && hiSame) return now.ticks;
-  const ticks = rangeTicks(grid, picked);
-  if (!loSame && !hiSame) return keepWidth(ticks, now.ticks, grid.tickSpacing, slack);
-  // Quote per base rises with the tick when the base is currency0; otherwise the low price is the upper tick.
-  const keptLower = grid.baseIsToken0 ? loSame : hiSame;
-  const next = keptLower
-    ? { tickLower: now.ticks.tickLower, tickUpper: ticks.tickUpper }
-    : { tickLower: ticks.tickLower, tickUpper: now.ticks.tickUpper };
-  return next.tickLower < next.tickUpper ? next : ticks;
+  const ticks = rangeTicks(grid, owner);
+  if (loSame || hiSame) {
+    // Quote per base rises with the tick when the base is currency0; otherwise the low price is the upper tick.
+    const keptLower = grid.baseIsToken0 ? loSame : hiSame;
+    const next = keptLower
+      ? { tickLower: now.ticks.tickLower, tickUpper: ticks.tickUpper }
+      : { tickLower: ticks.tickLower, tickUpper: now.ticks.tickUpper };
+    return next.tickLower < next.tickUpper ? next : ticks;
+  }
+  const width = (r: PriceRange) => roundTo(r.hi, decimals) - roundTo(r.lo, decimals);
+  const sameWidth = (r: PriceRange) => Math.abs(owner.hi - owner.lo - width(r)) <= 1.5 * 10 ** -decimals;
+  const all = Number.POSITIVE_INFINITY;
+  if (sameWidth(now.range)) return keepWidth(ticks, now.ticks, grid.tickSpacing, all);
+  if (sameWidth(shown.range)) return keepWidth(ticks, shown.ticks, grid.tickSpacing, all);
+  return keepWidth(ticks, now.ticks, grid.tickSpacing, slack);
 }
 
 export const sameTicks = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;

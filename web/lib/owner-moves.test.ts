@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { OWNER_SESSION_HEADER } from "@familiar/shared";
+import { OWNER_SESSION_HEADER, type TickRange } from "@familiar/shared";
 import {
   adjustBadge,
   handedLines,
@@ -13,6 +13,7 @@ import {
   roundingSlack,
   sendOwnerMove,
 } from "./owner-moves.ts";
+import { roundTo } from "./range.ts";
 import type { MoveView } from "./signatures.ts";
 
 const VIEW: MoveView = {
@@ -64,33 +65,110 @@ test("a sideways pick keeps the vault's width; a real change of width stays as p
   assert.deepEqual(keepWidth(wider, now, 10, slack), wider, "one 0.5% step on each edge is a new width");
 });
 
-test("an edge the owner did not touch keeps the vault's tick; moving both edges alike keeps the width", () => {
-  // HBAR (8 decimals) is currency1 over USDC (6): the low price is the upper tick. The vault holds 58420..59140,
-  // 0.27022 to 0.29039 on screen.
-  const grid = { baseIsToken0: false, baseDecimals: 8, quoteDecimals: 6, tickSpacing: 10 };
+// HBAR (8 decimals) over USDC (6), spacing 10, prices shown to 4 decimals. As currency1 the low price is the upper tick.
+const HBAR = { baseIsToken0: false, baseDecimals: 8, quoteDecimals: 6, tickSpacing: 10 };
+const priceAt = (grid: typeof HBAR, tick: number) => (grid.baseIsToken0 ? 1.0001 ** tick * 100 : 100 / 1.0001 ** tick);
+const rangeOf = (grid: typeof HBAR, t: TickRange) =>
+  grid.baseIsToken0
+    ? { lo: priceAt(grid, t.tickLower), hi: priceAt(grid, t.tickUpper) }
+    : { lo: priceAt(grid, t.tickUpper), hi: priceAt(grid, t.tickLower) };
+
+/**
+ * The Adjust card's picks as the page makes them: a box or a drag rounds both edges to the price decimals (RangeCard),
+ * an edge whose box did not change keeps the owner's own price, and the plan's range replaces the boxes before the next
+ * pick (`planned`) or not yet.
+ */
+function cardOn(grid: typeof HBAR, vault: TickRange, planned = true) {
+  const dp = 4;
+  const now = { range: rangeOf(grid, vault), ticks: vault };
+  const slack = roundingSlack(now.range.lo, dp, grid.tickSpacing);
+  let shown = now;
+  let intent = now.range;
+  const moved = (a: number, b: number) => roundTo(a, dp) !== roundTo(b, dp);
+  const pick = (lo: number, hi: number) => {
+    const r = { lo: roundTo(lo, dp), hi: roundTo(hi, dp) };
+    const owner = {
+      lo: moved(r.lo, shown.range.lo) ? r.lo : intent.lo,
+      hi: moved(r.hi, shown.range.hi) ? r.hi : intent.hi,
+    };
+    const next = pickTicks(grid, now, shown, owner, dp, slack);
+    intent = owner;
+    shown = { range: planned ? rangeOf(grid, next) : r, ticks: next };
+    return next;
+  };
+  return {
+    vault: { lo: roundTo(now.range.lo, dp), hi: roundTo(now.range.hi, dp) },
+    min: (v: number) => pick(v, shown.range.hi),
+    max: (v: number) => pick(shown.range.lo, v),
+    drag: (d: number) => pick(shown.range.lo + d, shown.range.hi + d),
+  };
+}
+
+const widthOf = (t: TickRange) => t.tickUpper - t.tickLower;
+
+test("an edge the owner did not touch keeps the vault's tick", () => {
   const ticks = { tickLower: 58420, tickUpper: 59140 };
-  const price = (t: number) => 100 / 1.0001 ** t;
-  const range = { lo: price(ticks.tickUpper), hi: price(ticks.tickLower) };
-  const now = { range, ticks };
+  const now = { range: rangeOf(HBAR, ticks), ticks };
   const slack = roundingSlack(0.28, 4, 10);
-  const pick = (lo: number, hi: number) => pickTicks(grid, now, { lo, hi }, 4, slack);
-  // Min up 0.0006: only the min edge moves. Max re-rounds to 0.2904 in its box, and rounding that outwards alone
-  // would have lowered the lower tick to 58410 (max up, a range the owner never asked for).
+  const pick = (lo: number, hi: number) => pickTicks(HBAR, now, now, { lo, hi }, 4, slack);
+  // Min up 0.0006 with max at its shown 0.2904 (the vault's is 0.29039): only the min edge moves. Rounding 0.2904
+  // outwards would have lowered the lower tick to 58410: max up, a range the owner never asked for.
   assert.deepEqual(pick(0.2708, 0.2904), { tickLower: 58420, tickUpper: 59120 });
   assert.deepEqual(pick(0.2702, 0.2904), ticks, "both boxes only re-rounded: nothing moves");
-  // Both edges up 0.001 (typed one after the other, or the range dragged): the same 720 ticks, where the owner put it.
+  // Both edges up 0.001: the same 720 ticks, where the owner put it. A real change of both stays as picked.
   assert.deepEqual(pick(0.2712, 0.2914), { tickLower: 58390, tickUpper: 59110 });
-  // A real change of both edges stays as picked.
   assert.deepEqual(pick(0.2689, 0.2919), { tickLower: 58360, tickUpper: 59190 });
 
   // Base as currency0: the min edge is the lower tick.
-  const grid0 = { ...grid, baseIsToken0: true };
+  const grid0 = { ...HBAR, baseIsToken0: true };
   const ticks0 = { tickLower: -59140, tickUpper: -58420 };
-  const range0 = { lo: 100 * 1.0001 ** ticks0.tickLower, hi: 100 * 1.0001 ** ticks0.tickUpper };
-  assert.deepEqual(pickTicks(grid0, { range: range0, ticks: ticks0 }, { lo: 0.2708, hi: 0.2904 }, 4, slack), {
+  const now0 = { range: rangeOf(grid0, ticks0), ticks: ticks0 };
+  assert.deepEqual(pickTicks(grid0, now0, now0, { lo: 0.2708, hi: 0.2904 }, 4, slack), {
     tickLower: -59120,
     tickUpper: -58420,
   });
+});
+
+test("one box after the other, or a drag, moves the range at the vault's width", () => {
+  for (const grid of [HBAR, { ...HBAR, baseIsToken0: true }]) {
+    for (const planned of [true, false]) {
+      for (let lower = 58000; lower < 59000; lower += 10) {
+        const vault = grid.baseIsToken0
+          ? { tickLower: -lower - 720, tickUpper: -lower }
+          : { tickLower: lower, tickUpper: lower + 720 };
+        for (let i = 1; i <= 30; i++) {
+          const d = i * 0.0001;
+          const at = `${grid.baseIsToken0 ? "base0" : "base1"} ${planned ? "planned" : "unplanned"} ${lower} d=${d}`;
+          // Up: Max first so the range stays a range; the plan for Max comes back before Min is typed.
+          const up = cardOn(grid, vault, planned);
+          up.max(up.vault.hi + d);
+          const shifted = up.min(up.vault.lo + d);
+          assert.equal(widthOf(shifted), 720, `up ${at}`);
+          // Under a spacing (0.00028 here) it may round back to where it is; from two spacings on it moves.
+          if (d >= 0.0006) assert.notDeepEqual(shifted, vault, `up ${at}`);
+          // Down: Min first.
+          const down = cardOn(grid, vault, planned);
+          down.min(down.vault.lo - d);
+          assert.equal(widthOf(down.max(down.vault.hi - d)), 720, `down ${at}`);
+        }
+        // Dragged 1%, then again from where the plan put it.
+        const dragged = cardOn(grid, vault, planned);
+        assert.equal(widthOf(dragged.drag(0.0028)), 720);
+        assert.equal(widthOf(dragged.drag(-0.0011)), 720);
+      }
+    }
+  }
+});
+
+test("a new width stays a new width", () => {
+  const vault = { tickLower: 58420, tickUpper: 59140 };
+  const card = cardOn(HBAR, vault);
+  // One 0.5% step on Max: wider by that step, the min edge where it was.
+  const wider = card.max(card.vault.hi + 0.0015);
+  assert.equal(wider.tickUpper, vault.tickUpper);
+  assert.ok(widthOf(wider) >= 770, `${widthOf(wider)}`);
+  // Then Min down the same: wider again, not a shift.
+  assert.ok(widthOf(card.min(card.vault.lo - 0.0014)) >= 820);
 });
 
 test("the badge: nothing moved, within the tier, or the owner's signature", () => {

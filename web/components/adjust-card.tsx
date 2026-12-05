@@ -18,7 +18,7 @@ import {
 import { clearOwnerSession, ownerSessionHeader } from "../lib/owner-session.ts";
 import { receiptOk, WalletStep } from "../lib/owner-wallet.ts";
 import { sampleHistory } from "../lib/price-history.ts";
-import type { PriceRange, RangeMode } from "../lib/range.ts";
+import { type PriceRange, type RangeMode, roundTo } from "../lib/range.ts";
 import type { SignatureRequest } from "../lib/signatures.ts";
 import type { VaultRef } from "../lib/vault-ref.ts";
 import { useWallet } from "../lib/wallet.tsx";
@@ -69,6 +69,8 @@ export function AdjustCard({
   const [phase, setPhase] = useState<Phase>({ at: "loading" });
   const [base, setBase] = useState<OwnerMovePlan | null>(null);
   const [range, setRange] = useState<PriceRange | null>(null);
+  // The owner's own prices, edge by edge: the boxes show the plan's range instead once it is in.
+  const [intent, setIntent] = useState<PriceRange | null>(null);
   const [mode, setMode] = useState<RangeMode>("custom");
   const [target, setTarget] = useState<TickRange | null>(null);
   const [plan, setPlan] = useState<OwnerMovePlan | null>(null);
@@ -127,6 +129,7 @@ export function AdjustCard({
         setPlan(now);
         setTarget(now.from);
         setRange({ lo: now.view.from.min, hi: now.view.from.max });
+        setIntent({ lo: now.view.from.min, hi: now.view.from.max });
         setPrices(sampleHistory(now.view.price, `${vref.chain}:${vref.vault}`));
         setPhase({ at: "edit" });
       } catch (e) {
@@ -206,17 +209,31 @@ export function AdjustCard({
 
   function pick(r: PriceRange, m: RangeMode) {
     setMode(m);
-    if (!base) return;
+    if (!base || !range || !target) return;
     // The vault's own pool (from the server), so its token order and spacing are the chain's, not a copied record's.
     const spacing = base.pool.tickSpacing;
     const now = { range: { lo: base.view.from.min, hi: base.view.from.max }, ticks: base.from };
+    // An edge whose box did not change keeps the owner's own price for it, not the plan's price the box shows.
+    const moved = (a: number, b: number) => roundTo(a, dp) !== roundTo(b, dp);
+    const owner = {
+      lo: moved(r.lo, range.lo) || !intent ? r.lo : intent.lo,
+      hi: moved(r.hi, range.hi) || !intent ? r.hi : intent.hi,
+    };
     let next: TickRange;
     try {
-      next = pickTicks(base.pool, now, r, dp, roundingSlack(base.view.price, dp, spacing));
+      next = pickTicks(
+        base.pool,
+        now,
+        { range, ticks: target },
+        owner,
+        dp,
+        roundingSlack(base.view.price, dp, spacing),
+      );
     } catch {
       // A range the pool cannot take (0 or below): the card keeps the last one.
       return;
     }
+    setIntent(owner);
     setTarget(next);
     // No edge crossed a tick: the boxes stay on the range the plan already has.
     setRange(plan && sameTicks(next, plan.to) ? { lo: plan.view.to.min, hi: plan.view.to.max } : r);
@@ -279,6 +296,7 @@ export function AdjustCard({
     const fit = plan?.fit;
     if (!fit) return;
     setRange({ lo: fit.view.to.min, hi: fit.view.to.max });
+    setIntent({ lo: fit.view.to.min, hi: fit.view.to.max });
     setMode("custom");
     setTarget(fit.to);
   }
@@ -287,6 +305,7 @@ export function AdjustCard({
   function cancel() {
     if (!base) return;
     setRange({ lo: base.view.from.min, hi: base.view.from.max });
+    setIntent({ lo: base.view.from.min, hi: base.view.from.max });
     setMode("custom");
     setTarget(base.from);
     setPlan(base);

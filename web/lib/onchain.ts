@@ -141,8 +141,10 @@ export function rangeTicks(d: PoolDeployment | TickGrid, range: PriceRange): { t
   const s = g.tickSpacing;
   const minUsable = Math.ceil(MIN_TICK / s) * s;
   const maxUsable = Math.floor(MAX_TICK / s) * s;
-  let tickLower = Math.max(minUsable, Math.floor(Math.min(a, b) / s) * s);
-  let tickUpper = Math.min(maxUsable, Math.ceil(Math.max(a, b) / s) * s);
+  // A price that is a tick's own (the server's range, read back) lands on that tick, not a spacing out from it.
+  const EDGE = 1e-6;
+  let tickLower = Math.max(minUsable, Math.floor(Math.min(a, b) / s + EDGE) * s);
+  let tickUpper = Math.min(maxUsable, Math.ceil(Math.max(a, b) / s - EDGE) * s);
   if (tickUpper <= tickLower) {
     if (tickUpper + s <= maxUsable) tickUpper += s;
     else tickLower -= s;
