@@ -1068,6 +1068,11 @@ export class Executor {
       const { plan, request, freshUntil } = await this.#ownerPlan(client, snapshot, to);
       if (plan.same) throw new Refusal("other", "that is the vault's range now; nothing to move");
       if (!plan.alone) {
+        // The owner's earlier picks still waiting for a signature (the wallet closed unsigned, a second tab): the same
+        // range gets the same request back while its approval still holds, so the owner sees one card, not two.
+        const waiting = this.#ownerPending(chain, vault);
+        const same = waiting.find((r) => this.#stillAsks(r, snapshot, to));
+        if (same) return { via: "signature", request: same };
         const { requestId } = await this.#requestSignature(
           {
             kind: "move",
@@ -1093,6 +1098,8 @@ export class Executor {
         );
         const record = this.#signatures.get(requestId);
         if (!record) throw new Error(`signature request ${requestId} was not kept`);
+        // Another range (or one whose approval went stale) replaces them: one pick waits at a time.
+        await this.#supersedeOwnerPicks(waiting, snapshot);
         return { via: "signature", request: record };
       }
       const record: ExecutionRecord = {
@@ -1713,6 +1720,50 @@ export class Executor {
       if (!data || data === "0x") return null;
       const { error: name, origin, reason } = decodeRevert(data);
       return { error: name, origin, reason };
+    }
+  }
+
+  /** The vault's move requests the owner made outside a meeting ("Adjust the range") that still take an answer. */
+  #ownerPending(chain: ChainKey, vault: Hex): SignatureRequestRecord[] {
+    return [...this.#signatures.values()].filter((r) => {
+      if (r.kind !== "move" || r.meetingId !== null || r.chain !== chain || !isAddressEqual(r.vault, vault))
+        return false;
+      this.#expire(r);
+      return r.status === "pending";
+    });
+  }
+
+  /**
+   * Whether a waiting owner request is the same ask, still good to sign: the same range, made at the vault's nonce and
+   * range now (else the vault rejects the approval), the pool price inside the window the owner would sign (else the
+   * move reverts), and at least half of the owner's time left (else a fresh request gives them the full time).
+   */
+  #stillAsks(r: SignatureRequestRecord, vault: VaultSnapshot, to: TickRange): boolean {
+    if (!r.move || !sameRange(r.move.to, to)) return false;
+    if (r.move.nonce !== vault.nonce.toString() || !sameRange(r.move.from, vault.range)) return false;
+    const { minSqrtPriceX96, maxSqrtPriceX96 } = r.move.typedData.message;
+    const price = vault.pool.sqrtPriceX96;
+    if (price < BigInt(minSqrtPriceX96) || price > BigInt(maxSqrtPriceX96)) return false;
+    return Date.parse(r.deadline) - this.#now() >= (Number(this.#ttl) * 1000) / 2;
+  }
+
+  /**
+   * Marks the owner's earlier waiting requests superseded once a new one replaced them. Each waits for an answer on its
+   * way (a signature being checked or sent holds the request's lock): one that left meanwhile stands, and the vault's
+   * move then outdates the new request instead (`#supersedeStale`).
+   */
+  async #supersedeOwnerPicks(waiting: SignatureRequestRecord[], vault: VaultSnapshot): Promise<void> {
+    for (const r of waiting) {
+      await this.#serial(`signature:${r.id}`, async () => {
+        this.#expire(r);
+        if (r.status !== "pending" || !r.move) return;
+        const stale = r.move.nonce !== vault.nonce.toString() || !sameRange(r.move.from, vault.range);
+        r.status = "superseded";
+        r.detail = stale
+          ? "the vault moved after the request, so this approval no longer holds"
+          : "you picked another range since; the newer request is the one to sign";
+        this.#log(`superseded ${r.id} (move) for ${r.chain}:${r.vault}: ${r.detail}`);
+      });
     }
   }
 

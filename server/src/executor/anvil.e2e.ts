@@ -1055,6 +1055,127 @@ test("the owner's own range: within the tier the agent sends it at once; a new w
   }
 });
 
+/** The owner's "Adjust the range" over the tier: POST /moves, answered with a signature request. */
+async function ownerAsks(to: { tickLower: number; tickUpper: number }): Promise<SignatureRequestRecord> {
+  const res = await fetch(`${api}/moves`, {
+    method: "POST",
+    headers: await asOwner(),
+    body: JSON.stringify({ chain: CHAIN, vault, to }),
+  });
+  assert.equal(res.status, 200, await res.clone().text());
+  const answer = (await res.json()) as OwnerMoveResult;
+  assert.equal(answer.via, "signature");
+  return (answer as { request: SignatureRequestRecord }).request;
+}
+
+/** The vault's pending requests the owner made outside a meeting. */
+const ownerPending = () =>
+  executor.signatureRequests({ chain: CHAIN, vault }).filter((r) => r.meetingId === null && r.status === "pending");
+
+/** Rejects whatever the owner left pending, so the next test starts with no card. */
+async function clearOwnerPending(): Promise<void> {
+  for (const r of ownerPending()) await executor.rejectSignature(r.id);
+}
+
+/** A width the agents may not pick alone, `extra` tick spacings wider on each side of the vault's range now. */
+async function widerBy(extra: number): Promise<{ tickLower: number; tickUpper: number }> {
+  const v = await read();
+  const s = v.pool.tickSpacing;
+  return { tickLower: v.range.tickLower - extra * s, tickUpper: v.range.tickUpper + extra * s };
+}
+
+test("the owner asks for the same range twice (the wallet closed, a second tab): the same request comes back", async () => {
+  try {
+    const wider = await widerBy(1);
+    const first = await ownerAsks(wider);
+    const again = await ownerAsks(wider);
+    assert.equal(again.id, first.id, "one request for one range");
+    assert.equal(again.status, "pending");
+    assert.deepEqual(
+      ownerPending().map((r) => r.id),
+      [first.id],
+      "one card for the owner",
+    );
+    // The approval still holds: the owner can sign the request that came back.
+    assert.equal(again.move?.nonce, (await read()).nonce.toString());
+  } finally {
+    await clearOwnerPending();
+  }
+});
+
+test("the owner picks another range while a request waits: the old one is superseded, only the new one takes a signature", async () => {
+  try {
+    const first = await ownerAsks(await widerBy(1));
+    const typed = first.move?.typedData;
+    assert.ok(typed);
+    const oldSignature = await signApproval(typed);
+    const second = await ownerAsks(await widerBy(2));
+    assert.notEqual(second.id, first.id);
+    assert.equal(executor.signatureRequest(first.id)?.status, "superseded");
+    assert.match(executor.signatureRequest(first.id)?.detail ?? "", /you picked another range since/);
+    assert.deepEqual(
+      ownerPending().map((r) => r.id),
+      [second.id],
+      "one card for the owner",
+    );
+    const unsent = await agentNonce();
+    await assert.rejects(executor.submitSignature(first.id, oldSignature), /the request is superseded/);
+    assert.equal(await agentNonce(), unsent, "the old approval sent nothing");
+    say(
+      `owner picked again: ${first.id} superseded (${executor.signatureRequest(first.id)?.detail}), ${second.id} waits`,
+    );
+  } finally {
+    await clearOwnerPending();
+  }
+});
+
+test("a signature on its way when the owner picks another range is not pushed aside: one of the two stands, one move at most", async () => {
+  const firstWidth = (await read()).range.tickUpper - (await read()).range.tickLower;
+  try {
+    const first = await ownerAsks(await widerBy(1));
+    const typed = first.move?.typedData;
+    assert.ok(typed);
+    const signature = await signApproval(typed);
+    const unsent = await agentNonce();
+    // No block until mined by hand: the signed move is sent but not in a block while the owner picks again.
+    await rpc("evm_setAutomine", [false]);
+    let signed: { status: number; body: { status?: string; error?: string } };
+    let second: SignatureRequestRecord;
+    try {
+      [signed, second] = await Promise.all([
+        fetch(`${api}/signatures/${first.id}`, { method: "POST", body: JSON.stringify({ signature }) }).then(
+          async (res) => ({ status: res.status, body: (await res.json()) as { status?: string; error?: string } }),
+        ),
+        widerBy(2).then(ownerAsks),
+      ]);
+    } finally {
+      await rpc("evm_mine", []);
+      await rpc("evm_setAutomine", [true]);
+    }
+    if (signed.status === 200) {
+      // The signature was sent first: it stands (not marked superseded under its transaction), and the new request
+      // the vault's move then outdates is superseded once the move confirms.
+      assert.equal(signed.body.status, "sent");
+      await until("the signed move is confirmed", () => executor.signatureRequest(first.id)?.status === "confirmed");
+      await until("the new request is outdated", () => executor.signatureRequest(second.id)?.status === "superseded");
+      assert.equal(await agentNonce(), unsent + 1, "one move");
+    } else {
+      // The new pick came first: the old approval is refused and nothing was sent.
+      assert.equal(signed.status, 409, JSON.stringify(signed.body));
+      assert.match(signed.body.error ?? "", /the request is superseded/);
+      assert.equal(executor.signatureRequest(first.id)?.status, "superseded");
+      assert.equal(executor.signatureRequest(second.id)?.status, "pending");
+      assert.equal(await agentNonce(), unsent, "nothing sent");
+    }
+    say(
+      `signature vs a new pick: answer ${signed.status} ${signed.body.status ?? signed.body.error}; old ${executor.signatureRequest(first.id)?.status}, new ${executor.signatureRequest(second.id)?.status}`,
+    );
+  } finally {
+    await clearOwnerPending();
+    await recentre(firstWidth);
+  }
+});
+
 test("a request within the tier came for another reason (no fresh reference): it is only signed or rejected, never shrunk", async () => {
   await recentre();
   await passCooldown();
