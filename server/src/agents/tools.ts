@@ -18,6 +18,9 @@ import {
   type Fact,
   type FactUnit,
   type Gate,
+  GOAL_WIDEN_TO,
+  type GoalRecord,
+  type GoalStatus,
   type Hex,
   type Json,
   type MeetingRecord,
@@ -30,6 +33,8 @@ import {
   type ToolCallRecord,
   type ToolName,
 } from "@familiar/shared";
+import { measureGoal } from "../goals/book.ts";
+import { goalReading } from "../goals/reading.ts";
 import { type BaseCurrency, poolToReferencePrice } from "../replayer/pool-math.ts";
 import { FactBook, formatValue } from "./facts.ts";
 import {
@@ -373,7 +378,7 @@ export function priceCandidate(
   const isHold = id === "hold";
   const raw = scoreCandidate(input);
   const gain = hold ? raw.score - hold.raw.score : 0;
-  const threshold = isHold ? 0 : moveThreshold(raw.moveCost, raw.vaultValue);
+  const threshold = isHold ? 0 : moveThreshold(raw.moveCost, raw.vaultValue, input.thresholdMultiple);
   const soldDecimals = raw.swap.zeroForOne ? info.decimals0 : info.decimals1;
   const amountIn = raw.swap.amountIn * 10 ** soldDecimals;
   const note = pinned ? ` (${pinned.note})` : "";
@@ -449,12 +454,14 @@ export function moveEconomics(
   backtest: RangeBacktest,
   horizonHours: number,
   hold: CandidateEconomics | null,
+  thresholdMultiple = 2,
 ): Promise<CandidateEconomics> {
   const { id } = candidate;
   const isHold = id === "hold";
   return hand.use(
     "move_economics",
-    { candidate: id, horizonHours },
+    // The multiple is in the record only when the owner's goal raised it.
+    thresholdMultiple === 2 ? { candidate: id, horizonHours } : { candidate: id, horizonHours, thresholdMultiple },
     async (fact) => {
       const input: EconomicsInput = {
         quote: quoteToken(pool.info),
@@ -477,6 +484,7 @@ export function moveEconomics(
         hourlyVol: market.hourlyVol.value,
         horizonHours,
         gasUsd: isHold ? 0 : await ports.costs.moveGasUsd(pool.chain),
+        ...(thresholdMultiple === 2 ? {} : { thresholdMultiple }),
       };
       return priceCandidate(fact, id, input, pool.info, hold);
     },
@@ -633,6 +641,91 @@ export function trackRecord(
       count: fact("recent decisions scored", results.length, "count"),
       averageVsHold: average === null ? null : fact("average result vs holding", average, "ratio"),
       worseThanHold: fact("recent decisions worse than holding", results.filter((r) => r.vsHold < 0).length, "count"),
+    };
+  });
+}
+
+export interface GoalCheck {
+  status: GoalStatus | null;
+  /** How far behind just holding the vault is (0 when ahead), the goal's limit, and the share of it used. */
+  loss: Fact | null;
+  limit: Fact;
+  used: Fact | null;
+  /** `goal-loss`: fails from 80% of the limit, for the whole vault, and forces a hold. */
+  gate: Gate;
+  /** The range offered to the owner when the gate fails (`widenRange`), or null. */
+  widen: TickRange | null;
+}
+
+/**
+ * The same center at ±`GOAL_WIDEN_TO` in price, snapped outward to the tick spacing; null when the range is that wide
+ * already. A price ratio is the same number of ticks at any price, so the width does not depend on the pool.
+ */
+export function widenRange(range: TickRange, tickSpacing: number): TickRange | null {
+  const half = Math.ceil(Math.log(1 + GOAL_WIDEN_TO) / Math.log(1.0001));
+  const center = (range.tickLower + range.tickUpper) / 2;
+  const tickLower = Math.floor((center - half) / tickSpacing) * tickSpacing;
+  const tickUpper = Math.ceil((center + half) / tickSpacing) * tickSpacing;
+  return tickUpper - tickLower > range.tickUpper - range.tickLower ? { tickLower, tickUpper } : null;
+}
+
+/**
+ * Where the vault stands against the owner's goal (DES-932), measured from this meeting's vault state at the pool price
+ * against the goal's baseline: the vault's tokens now against holding the baseline's. From 80% of the loss limit the
+ * agents hold and the owner is offered a wider range to sign (the agents may not change the width alone); at the limit
+ * every move stops until the owner acts.
+ */
+export function goalCheck(
+  hand: Hand<"nyx">,
+  record: GoalRecord,
+  vault: VaultState,
+  pool: PoolState,
+  snapshotHash: Hex,
+  now: () => number,
+): Promise<GoalCheck> {
+  const { goal } = record;
+  return hand.use("goal_status", { goal: { ...goal }, baselineAt: record.baseline.at }, async (fact) => {
+    const status = measureGoal(
+      record,
+      goalReading(vault, pool.info, { price: pool.poolPrice, hash: snapshotHash }),
+      new Date(now()).toISOString(),
+    );
+    const limit = fact("goal loss limit vs holding", goal.lossLimit, "ratio");
+    if (!status) {
+      return {
+        status: null,
+        loss: null,
+        limit,
+        used: null,
+        gate: {
+          id: "goal-loss",
+          candidate: null,
+          passed: true,
+          effect: "hold",
+          reason: "The goal's baseline is worth nothing at this price, so the loss limit cannot be measured",
+          facts: [limit.id],
+        },
+        widen: null,
+      };
+    }
+    const loss = fact("loss vs holding", Math.max(0, -status.vsHold), "ratio");
+    const used = fact("share of the goal loss limit used", status.used, "ratio");
+    const passed = status.state === "ok";
+    const widen = passed ? null : widenRange(vault.range, pool.info.tickSpacing);
+    const ask = widen ? "the agents hold and offer you a wider range to sign" : "the agents hold";
+    const reason =
+      status.state === "ok"
+        ? `The vault is ${formatFact(loss)} behind holding, ${formatFact(used)} of the goal's ${formatFact(limit)} limit`
+        : status.state === "near"
+          ? `The vault is ${formatFact(loss)} behind holding, ${formatFact(used)} of the goal's ${formatFact(limit)} limit: ${ask}`
+          : `The vault is ${formatFact(loss)} behind holding, at the goal's ${formatFact(limit)} limit: every move stops and you are asked first`;
+    return {
+      status,
+      loss,
+      limit,
+      used,
+      gate: { id: "goal-loss", candidate: null, passed, effect: "hold", reason, facts: [loss.id, limit.id, used.id] },
+      widen,
     };
   });
 }
@@ -948,7 +1041,11 @@ export function quoteSlippage(
         economics.gainOverHold.value - (quoted - raw.slippageUsd),
         "usd",
       ),
-      threshold: fact(`${id}: move threshold with quoted slippage`, moveThreshold(moveCost, raw.vaultValue), "usd"),
+      threshold: fact(
+        `${id}: move threshold with quoted slippage`,
+        moveThreshold(moveCost, raw.vaultValue, economics.input.thresholdMultiple),
+        "usd",
+      ),
     };
   });
 }

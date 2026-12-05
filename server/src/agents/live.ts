@@ -15,6 +15,7 @@
 import type {
   ChainKey,
   CouncilDecision,
+  GoalRecord,
   Hex,
   MeetingRecord,
   PoolSnapshot,
@@ -276,8 +277,13 @@ export interface MeetingRunnerOptions {
   clients: Partial<Record<ChainKey, InfoClient & { getBlockNumber(): Promise<bigint> }>>;
   /** Null when the scorer is off: decisions are then not scored. */
   scorer: { observe(meeting: MeetingRecord, hcsRef: string | null): Promise<unknown> } | null;
+  /** The owner's goal for the vault (DES-932 `GoalBook.current`); none when absent. */
+  goal?: GoalOf;
   log?: (line: string) => void;
 }
+
+/** A vault's goal now, or null. */
+export type GoalOf = (chain: ChainKey, vault: Hex) => GoalRecord | null;
 
 type DecisionTaker = MeetingRunnerOptions["scorer"];
 
@@ -342,6 +348,7 @@ export function meetingRunner(
       wake,
       preset: isTier(view.tierCeiling) ? view.tierCeiling : 0,
       widthTicks: view.tickUpper - view.tickLower,
+      goal: options.goal?.(job.chain, job.vault) ?? null,
     });
     await handOver(meeting, label, options.scorer, log);
     return meeting;
@@ -355,10 +362,14 @@ export function meetingRunner(
 export function chatHandler(options: {
   council: Pick<Council, "handleMessage">;
   scorer: DecisionTaker;
+  goal?: GoalOf;
   log?: (line: string) => void;
 }): (request: ChatRequest) => Promise<ChatResult> {
   const log = options.log ?? ((line: string) => console.log(line));
-  return async (request) => {
+  return async (asked) => {
+    // A meeting the chat opens judges by the owner's goal too.
+    const goal = options.goal?.(asked.chain, asked.vault) ?? null;
+    const request = asked.context ? { ...asked, context: { ...asked.context, goal } } : asked;
     const result = await options.council.handleMessage(request);
     if (result.kind === "action") {
       await handOver(result.meeting, `${request.chain} ${request.vault} (user-request)`, options.scorer, log);
@@ -386,6 +397,8 @@ export interface LiveCouncilOptions {
     | null;
   now?: () => number;
   moveGas?: number;
+  /** The owners' goals (DES-932); meetings without it judge as before goals. */
+  goal?: GoalOf;
   log?: (line: string) => void;
 }
 
@@ -474,9 +487,10 @@ export function liveCouncil(options: LiveCouncilOptions): LiveCouncil {
   };
   const council = new Council({ ports, model: options.model, ...(options.now ? { now: options.now } : {}) });
   const exclusive = oneMeetingPerVault();
-  const runner = meetingRunner({ council, clients, scorer: options.scorer, log });
+  const goal = options.goal ? { goal: options.goal } : {};
+  const runner = meetingRunner({ council, clients, scorer: options.scorer, log, ...goal });
   const run = inVaultTurn(exclusive, runner);
-  const chat = chatHandler({ council, scorer: options.scorer, log });
+  const chat = chatHandler({ council, scorer: options.scorer, log, ...goal });
   const vault: LiveCouncil["vault"] = (chain, address) => {
     const client = clients[chain];
     if (!client) return Promise.reject(new Error(`the council is not on for ${chain}`));

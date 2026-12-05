@@ -5,7 +5,11 @@ import type { PoolInfo, VaultState } from "../agents/ports.ts";
 import type { GoalReading } from "./book.ts";
 
 /** The position's tokens at the snapshot's price plus what the vault holds outside it, in token units. */
-export function goalReading(vault: VaultState, info: PoolInfo, snapshot: PoolSnapshot): GoalReading {
+export function goalReading(
+  vault: Pick<VaultState, "liquidity" | "range" | "idle">,
+  info: PoolInfo,
+  snapshot: Pick<PoolSnapshot, "price" | "hash">,
+): GoalReading {
   const d = { decimals0: info.decimals0, decimals1: info.decimals1 };
   const p = snapshot.price;
   const position = positionAmounts(

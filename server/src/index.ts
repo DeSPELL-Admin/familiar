@@ -150,6 +150,7 @@ let chatView: ChatView | null = null;
 // The owners' goals (DES-932), on with the council: set over POST /goal, written to HCS first and read back from it
 // after a restart; each vault with a goal is measured once a minute.
 let goalsView: GoalView | null = null;
+let goalBook: GoalBook | null = null;
 const goalsStop = new AbortController();
 let goalsLoop: Promise<void> | null = null;
 const chatOff = councilSettings.state === "off" ? councilSettings.reason : "the executor is off";
@@ -165,6 +166,8 @@ else {
     executor,
     hcs: hcsLog,
     scorer,
+    // Set just below: meetings start only after the server is up.
+    goal: (c, v) => goalBook?.current(c, v) ?? null,
   });
   meet = live.run;
   const book = new GoalBook({
@@ -180,6 +183,7 @@ else {
       },
     },
   });
+  goalBook = book;
   goalsView = {
     get ready() {
       return book.ready;
