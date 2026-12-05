@@ -13,6 +13,10 @@ export interface MeetingJob {
   poolId: Hex;
   /** Highest priority first. */
   reasons: WakeReason[];
+  /** The "Woke on" text of the first reason, when its wake gave one (`MeetingRecord.wakeOn`). */
+  wakeOn?: string;
+  /** Extra signal ids on when it was woken (`MeetingRecord.signals`). */
+  signals?: string[];
   /** Wall ms of the first wake that put this job in the queue. */
   enqueuedAt: number;
 }
@@ -145,10 +149,17 @@ export class MeetingQueue {
 
 function merge(existing: MeetingJob | undefined, incoming: MeetingJob): MeetingJob {
   if (!existing) return incoming;
+  const reasons = sortReasons([...existing.reasons, ...incoming.reasons]);
+  // The text goes with the first reason: the newer wake's when it has that reason, else the older one's.
+  const top = incoming.reasons[0] === reasons[0] ? incoming : existing;
+  const signals = [...new Set([...(existing.signals ?? []), ...(incoming.signals ?? [])])];
+  const { wakeOn: _, signals: __, ...rest } = existing;
   return {
-    ...existing,
+    ...rest,
     poolId: incoming.poolId,
-    reasons: sortReasons([...existing.reasons, ...incoming.reasons]),
+    reasons,
+    ...(top.wakeOn !== undefined ? { wakeOn: top.wakeOn } : {}),
+    ...(signals.length ? { signals } : {}),
     enqueuedAt: Math.min(existing.enqueuedAt, incoming.enqueuedAt),
   };
 }

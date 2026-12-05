@@ -10,6 +10,11 @@
  * Numbers come only from tools (see tools.ts); the models interpret and choose. Failed checks ("gates") are binding:
  * a "hold" gate keeps the range whatever the agents say, a "signature" gate sends the move to the owner instead of
  * the agent wallet.
+ *
+ * Outside the pool (DES-933): on Hedera Lumen also reads market signals outside the pool (`outside_signals`: perp
+ * funding and open interest, the exchange price, scheduled releases). They are third-party data, so they reach the
+ * models as facts only. While one is past its alert line the meeting is more careful, never less: the reference gap
+ * allowed is halved, a move must gain `OUTSIDE_GAIN_BAR` times its threshold, and Kit always has hold to choose.
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -57,6 +62,8 @@ import {
   type MarketStats,
   marketStats,
   moveEconomics,
+  type OutsideCheck,
+  outsideSignals,
   type PoolState,
   type PriceHistory,
   poolState,
@@ -101,6 +108,10 @@ export interface MeetingRequest {
   /** Range width the owner chose, in ticks (a multiple of the pool's tick spacing). Every move keeps it. */
   widthTicks: number;
   userMessage?: string | null;
+  /** `MeetingRecord.wakeOn`: what woke it, in a few server-written words. */
+  wakeOn?: string | null;
+  /** `MeetingRecord.signals`: the extra wake signals on when it was called. */
+  signals?: string[];
 }
 
 export interface ChatRequest {
@@ -128,6 +139,8 @@ interface SharedAnalysis {
   pool: PoolState;
   history: PriceHistory;
   market: MarketStats;
+  /** What Lumen read outside the pool; null where the chain has none or the read failed. */
+  outside: OutsideCheck | null;
   read: MarketRead;
   proposed: MoveId[];
   statement: AgentStatement;
@@ -187,6 +200,8 @@ export class Council {
     const pool = await poolState(lumen, this.#ports, snapshot);
     const history = await priceHistory(lumen, this.#ports, snapshot, pool.info.base, this.#historyHours);
     const market = await marketStats(lumen, snapshot, history);
+    // A failed read is in the record as a failed call; the analysis goes on without it.
+    const outside = await outsideSignals(lumen, this.#ports, pool).catch(() => null);
     const facts = session.book.facts;
     const centers = [
       `spot = {${pool.price.id}}`,
@@ -198,14 +213,17 @@ export class Council {
     const prompt = [
       `Pool ${base}/${quote} on ${snapshot.chain}, snapshot taken ${snapshot.observedAt}. Prices are ${quote} per ${base}.`,
       `Possible range centers: ${centers.join(", ")}.`,
+      outside ? outsideLine(outside) : "",
       factsTable(facts),
-    ].join("\n\n");
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     const { answer, statement } = await this.#ask("lumen", "analysis", SYSTEM.lumen, prompt, SCHEMA.lumen, facts, {
       parse: parseLumen,
       fallback: () => lumenFallback(pool, history, market),
     });
     const proposed = answer.proposed.filter((id) => id !== "twap" || history.twap24h !== null);
-    return { key, session, pool, history, market, read: answer.read, proposed, statement };
+    return { key, session, pool, history, market, outside, read: answer.read, proposed, statement };
   }
 
   /** One meeting for one vault. Returns the full record (also saved and written to the HCS log). */
@@ -222,6 +240,15 @@ export class Council {
     const shared = this.#analysis(snapshot);
     const analysis = await shared.analysis;
     const { pool, history, market } = analysis;
+    // An outside signal past its alert line makes this meeting more careful (see the header); it never loosens a limit.
+    const careful = analysis.outside?.bar ? { bar: analysis.outside.bar, alerts: analysis.outside.alerts } : null;
+    const referenceLimits: ReferenceLimits = careful
+      ? {
+          ...this.#referenceLimits,
+          maxDeviation: this.#referenceLimits.maxDeviation / 2,
+          note: "halved while an outside signal is on",
+        }
+      : this.#referenceLimits;
     const vault = await ports.vaults.read(chain, vaultAddress);
     if (vault.poolId.toLowerCase() !== poolId.toLowerCase()) {
       throw new Error(`vault ${vaultAddress} is on pool ${vault.poolId}, not on the snapshot's pool ${poolId}`);
@@ -275,7 +302,7 @@ export class Council {
 
     // Nyx checks.
     const gates: Gate[] = [];
-    const reference = await referencePrice(nyx, ports, pool, this.#now, this.#referenceLimits);
+    const reference = await referencePrice(nyx, ports, pool, this.#now, referenceLimits);
     gates.push(...reference.gates);
     const past = await trackRecord(nyx, ports, chain, vaultAddress);
     const limits = new Map<CandidateId, LimitCheck>();
@@ -341,17 +368,29 @@ export class Council {
           });
         }
       }
-      const passed = gain.value > threshold.value;
-      const gate: Gate = {
-        id: "economics",
-        candidate: c.id,
-        passed,
-        effect: "hold",
-        reason: passed
-          ? `Moving to ${c.id} gains ${fmt(gain)} over holding, above the ${fmt(threshold)} threshold`
-          : `Moving to ${c.id} gains ${fmt(gain)} over holding, not above the ${fmt(threshold)} threshold (the larger of twice the move cost and 0.1% of the vault)`,
-        facts: [gain.id, threshold.id],
-      };
+      const bar = careful ? careful.bar.value : 1;
+      const passed = gain.value > bar * threshold.value;
+      const gate: Gate = careful
+        ? {
+            id: "economics",
+            candidate: c.id,
+            passed,
+            effect: "hold",
+            reason: passed
+              ? `Moving to ${c.id} gains ${fmt(gain)} over holding, above ${fmt(careful.bar)} the ${fmt(threshold)} threshold while an outside signal is on`
+              : `Moving to ${c.id} gains ${fmt(gain)} over holding, not above ${fmt(careful.bar)} the ${fmt(threshold)} threshold (an outside signal is on, so a move must clear a higher bar)`,
+            facts: [gain.id, threshold.id, careful.bar.id],
+          }
+        : {
+            id: "economics",
+            candidate: c.id,
+            passed,
+            effect: "hold",
+            reason: passed
+              ? `Moving to ${c.id} gains ${fmt(gain)} over holding, above the ${fmt(threshold)} threshold`
+              : `Moving to ${c.id} gains ${fmt(gain)} over holding, not above the ${fmt(threshold)} threshold (the larger of twice the move cost and 0.1% of the vault)`,
+            facts: [gain.id, threshold.id],
+          };
       economicsGates.set(c.id, gate);
       gates.push(gate);
       gates.push(need(limits, c.id).gate);
@@ -429,6 +468,9 @@ export class Council {
       `Vault ${vaultAddress} on ${chain}, Tier ${vault.tier}, woken by: ${wake}.`,
       request.userMessage ? `The owner wrote: "${request.userMessage}"` : "",
       `Lumen (${analysis.read}): ${analysis.statement.text}`,
+      careful
+        ? `Outside signals on: ${careful.alerts.map((a) => `${a.id} {${a.fact}}`).join(", ")}. While one is on the council is more careful: the reference gap allowed is halved and a move must gain {${careful.bar.id}} its threshold.`
+        : "",
       `Track record: {${past.count.id}} recent decisions scored${past.averageVsHold ? `, averaging {${past.averageVsHold.id}} vs holding` : ""}, {${past.worseThanHold.id}} worse than holding.`,
       `Candidates:\n${candidateLines.join("\n")}`,
       `Checks:\n${gateLines.join("\n")}`,
@@ -458,12 +500,17 @@ export class Council {
       const margin = thresholdOf(best.id).value;
       options = ranked.filter((c) => gainOf(c.id).value >= bestGain - margin).map((c) => c.id);
       if (verdict === "oppose" && bestGain <= 2 * margin) options.push("hold");
+      // An outside signal on: holding is always an option.
+      if (careful && !options.includes("hold")) options.push("hold");
     }
     const kitPrompt = [
       context,
       `Nyx (${verdict}): ${nyxAnswer.statement.text}`,
       `Your options: ${options.join(", ")}.`,
-    ].join("\n\n");
+      careful ? "An outside signal is on: lean to hold unless a move clearly pays." : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     const kitAnswer = await this.#ask(
       "kit",
       "decision",
@@ -506,7 +553,7 @@ export class Council {
           facts: [],
         });
       }
-      const again = await referencePrice(nyx, ports, pool, this.#now, this.#referenceLimits);
+      const again = await referencePrice(nyx, ports, pool, this.#now, referenceLimits);
       finalReference = again;
       for (const g of again.gates) {
         if (!g.passed) gates.push({ ...g, reason: `Checked again before sending: ${g.reason}` });
@@ -676,6 +723,8 @@ export class Council {
       vault: vaultAddress,
       snapshotHash: snapshot.hash,
       wake,
+      ...(request.wakeOn ? { wakeOn: request.wakeOn } : {}),
+      ...(request.signals?.length ? { signals: request.signals } : {}),
       startedAt,
       userMessage: request.userMessage ?? null,
       analysis: {
@@ -695,6 +744,7 @@ export class Council {
         deviation: finalReference.deviation ? sourced(finalReference.deviation) : null,
         age: finalReference.ageSec ? sourced(finalReference.ageSec) : null,
       },
+      outside: analysis.outside?.read ?? null,
       toolCalls: [...analysis.session.calls, ...session.calls],
       facts: sessionFacts(),
       superseded: [...superseded],
@@ -737,7 +787,13 @@ export class Council {
       if (context.snapshot.chain !== chain) {
         throw new Error(`the chat is on ${chain} but the meeting context is a ${context.snapshot.chain} snapshot`);
       }
-      const meeting = await this.meet({ ...context, vault, wake: "user-request", userMessage: text });
+      const meeting = await this.meet({
+        ...context,
+        vault,
+        wake: "user-request",
+        wakeOn: "you asked",
+        userMessage: text,
+      });
       return { kind: "action", meeting };
     }
     const session = new ToolSession("Q", "q");
@@ -1061,6 +1117,16 @@ function nyxPublicStatement(verdict: "pass" | "oppose", forced: NyxForced): stri
           ? "I oppose."
           : "I have no objection.";
   return `${stance} My own words stay private because I read the owner's message.`;
+}
+
+/**
+ * Lumen's line on the outside signals: which ones are past their alert line, cited by fact. The values are in the
+ * facts table; outside data never reaches a prompt as text.
+ */
+function outsideLine(outside: OutsideCheck): string {
+  const on = outside.alerts.map((a) => `${a.id} {${a.fact}}`);
+  const failed = outside.read.failed.length ? ` Not read this time: ${outside.read.failed.join(", ")}.` : "";
+  return `Outside the pool (third-party market data, as facts only): ${on.length ? `past the alert line: ${on.join(", ")}.` : "nothing past its alert line."}${failed}`;
 }
 
 /** Kit's output schema with the choice limited to this meeting's options. */

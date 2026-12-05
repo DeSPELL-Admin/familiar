@@ -12,6 +12,7 @@ import {
   type Tier,
   type ToolName,
   tierPolicy,
+  type WakeReason,
 } from "@familiar/shared";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { tierAfterCap } from "../lib/ceiling-call.ts";
@@ -23,16 +24,19 @@ import {
   hashscanTxUrl,
   hcsLabel,
   holdGuard,
+  holdOutside,
   type Logged,
   meetingGuard,
+  meetingOutside,
   notSentReason,
+  type OutsideRow,
   REVERTED_AFTER,
   revertLabel,
   revertLine,
   revertWhy,
   type TierEvent,
   tierMove,
-  wakeLabel,
+  wakeChip,
 } from "../lib/council-log.ts";
 import { fmt, pct, usd } from "../lib/format.ts";
 import { explorerTxUrl } from "../lib/raise-signer.ts";
@@ -42,6 +46,7 @@ import { Icon, Pips } from "./icons.tsx";
 import { MoveChart } from "./move-chart.tsx";
 import { SignFrame } from "./sign-card.tsx";
 import "./council.css";
+import "./outside.css";
 
 /** Price text that reads at any price level: 2,940 for ETH, 0.2814 for HBAR. */
 export function priceText(n: number): string {
@@ -376,6 +381,56 @@ export function FailCard({ failed }: { failed: FailedMove }) {
   );
 }
 
+/** Why a meeting woke, colored by kind: price amber, goal coral, outside sky, chat lilac. */
+function WakeChip({ wake, wakeOn }: { wake: WakeReason; wakeOn?: unknown }) {
+  const chip = wakeChip(wake, wakeOn);
+  return (
+    <span className={`pill wake k-${chip.kind}`} data-wake={chip.kind} title={chip.text}>
+      <Icon.eye />
+      <span className="wt">{chip.text}</span>
+    </span>
+  );
+}
+
+/**
+ * What Lumen read outside the pool (`outside_signals`): one line per signal with its source, and what such signals
+ * may do. A line past its alert line is in coral.
+ */
+export function OutsideCard({ rows }: { rows: readonly OutsideRow[] }) {
+  return (
+    <div className="outside" data-card="outside">
+      <div className="ttl">
+        <Icon.eye />
+        What Lumen saw outside the pool
+      </div>
+      {rows.map((r) => (
+        <div key={r.key} className="sig" data-signal={r.key} data-alert={r.alert ? "on" : undefined}>
+          <span>{r.name}</span>
+          <span className={`v num${r.alert ? " alert" : ""}`}>{r.value}</span>
+          <span className="src">{r.source}</span>
+        </div>
+      ))}
+      <div className="onote">
+        <Icon.shield />
+        <span>Outside signals can wake us and make us more careful. They never raise what we may move.</span>
+      </div>
+    </div>
+  );
+}
+
+/** In the outside box's place on a chain that reads no outside signals: the Unichain pool replays past trades. */
+function OutsideOff() {
+  return (
+    <div className="outside-off" data-card="outside-off">
+      <Icon.replay />
+      <span>
+        <b>Replaying past trades — outside signals off.</b> This pool replays a day of mainnet trades, so live market
+        data wouldn’t match it.
+      </span>
+    </div>
+  );
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** How long a replayed line types before it shows (longer lines a little longer), and the pause after it. */
@@ -415,13 +470,24 @@ export function MeetingBlock({
   const blocked = guard !== null && !guard.passed;
   const hcs = { label: `${hcsLabel(logged.sequenceNumbers)} · decision`, url: hashscanTxUrl(logged.transactionId) };
   const why = failed ? revertLine(failed.logged.entry.move) : null;
+  const outside = meetingOutside(record);
   // `folded`: still shown when the meeting is folded (Kit's call and what came of it).
   const steps: { key: string; agent: AgentName; text: string; node: ReactNode; folded?: boolean }[] = [
     {
       key: "lumen",
       agent: "lumen",
       text: lumen.text,
-      node: <Statement statement={lumen} card={<ScoreCard record={record} />} />,
+      node: (
+        <Statement
+          statement={lumen}
+          card={
+            <>
+              {outside?.kind === "off" ? <OutsideOff /> : outside && <OutsideCard rows={outside.rows} />}
+              <ScoreCard record={record} />
+            </>
+          }
+        />
+      ),
     },
     ...(nyx
       ? [
@@ -517,10 +583,7 @@ export function MeetingBlock({
         <b>
           Council #{index} · {timeText(record.startedAt)}
         </b>
-        <span className="pill amber wake">
-          <Icon.eye />
-          {wakeLabel(record.wake)}
-        </span>
+        <WakeChip wake={record.wake} wakeOn={record.wakeOn} />
         {failed ? (
           <span className="pill coral">Failed</span>
         ) : blocked ? (
@@ -573,6 +636,7 @@ export function HeldBlock({
 }) {
   const h = logged.entry.hold;
   const guard = holdGuard(h);
+  const outside = holdOutside(h);
   const blocked = guard !== null && !guard.passed;
   const hcs = { label: `${hcsLabel(logged.sequenceNumbers)} · hold`, url: hashscanTxUrl(logged.transactionId) };
   return (
@@ -586,16 +650,14 @@ export function HeldBlock({
         <b>
           Council #{index} · {timeText(h.startedAt)}
         </b>
-        <span className="pill amber wake">
-          <Icon.eye />
-          {wakeLabel(h.wake)}
-        </span>
+        <WakeChip wake={h.wake} wakeOn={h.wakeOn} />
         {blocked ? (
           <span className="pill coral">Blocked</span>
         ) : (
           h.nyx === "oppose" && <span className="pill coral">Nyx objects</span>
         )}
       </div>
+      {outside.length > 0 && <AgentMessage agent="lumen" mood="think" card={<OutsideCard rows={outside} />} />}
       {blocked && (
         <AgentMessage agent="nyx" mood="alert" card={<GuardCard guard={guard} hcs={hcs} />}>
           {GUARD_LINE}

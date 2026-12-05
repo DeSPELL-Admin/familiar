@@ -7,10 +7,16 @@ import {
   type CandidateId,
   CHAINS,
   type ChainKey,
+  clampWakeOn,
   type HcsEntry,
   type HoldSummary,
+  isOutsideRead,
+  isOutsideSignal,
   isTier,
   type MeetingRecord,
+  OUTSIDE_CHAINS,
+  type OutsideSignal,
+  type OutsideSource,
   type ReferenceGuard,
   type RevertedMove,
   referenceGuard,
@@ -19,8 +25,11 @@ import {
   type TierChange,
   type TierChangeBy,
   tierPolicy,
+  type WakeKind,
   type WakeReason,
+  wakeKind,
 } from "@familiar/shared";
+import { compactUsd, fmt } from "./format.ts";
 
 type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
 type HoldEntry = Extract<HcsEntry, { kind: "hold" }>;
@@ -107,18 +116,117 @@ export const CANDIDATE_LABELS: Record<CandidateId, string> = {
   reference: "Center on reference",
 };
 
+/** What a wake reason reads as after "Woke on:" when the meeting has no `wakeOn` text (meetings from before it). */
 const WAKE_LABELS: Record<WakeReason, string> = {
-  "near-edge": "Woke: near the range edge",
-  "out-of-range": "Woke: out of range",
-  "market-shift": "Woke: market moved",
-  "new-vault": "First meeting",
-  routine: "Scheduled check",
-  "user-request": "You asked",
-  "signature-result": "Your signature came back",
+  "near-edge": "near the range edge",
+  "out-of-range": "out of range",
+  "market-shift": "market moved",
+  "new-vault": "first meeting",
+  routine: "scheduled check",
+  "user-request": "you asked",
+  "signature-result": "your signature came back",
+  goal: "goal at risk",
+  outside: "outside signal",
 };
 
-export function wakeLabel(wake: WakeReason): string {
-  return WAKE_LABELS[wake];
+/**
+ * A meeting's "Woke on" chip: the server's `wakeOn` text, or the wake reason's name when there is none, and its color
+ * kind (price amber, goal coral, outside sky, chat lilac).
+ */
+export function wakeChip(wake: WakeReason, wakeOn?: unknown): { kind: WakeKind; text: string } {
+  const on = typeof wakeOn === "string" && wakeOn.trim() !== "" ? clampWakeOn(wakeOn) : WAKE_LABELS[wake];
+  return { kind: wakeKind(wake), text: `Woke on: ${on}` };
+}
+
+/** One line of the "What Lumen saw outside the pool" box. */
+export interface OutsideRow {
+  key: string;
+  name: string;
+  value: string;
+  /** Where the number came from, small under it. */
+  source: string;
+  /** Past its alert line: the meeting was more careful for it. */
+  alert: boolean;
+}
+
+/** "+0.024%", "−1.7%", "0.0%": a signed percent with a real minus sign. */
+function signedPct(fraction: number, decimals: number): string {
+  const text = (Math.abs(fraction) * 100).toFixed(decimals);
+  if (Number(text) === 0) return `${text}%`;
+  return `${fraction < 0 ? "−" : "+"}${text}%`;
+}
+
+/** "in 5h", "in 40 min", "in 3 days", "out 15 min ago". */
+function eventWhen(hours: number): string {
+  if (hours < 0) return `out ${Math.max(1, Math.round(-hours * 60))} min ago`;
+  if (hours < 1) return `in ${Math.max(1, Math.round(hours * 60))} min`;
+  return hours >= 48 ? `in ${Math.round(hours / 24)} days` : `in ${Math.round(hours)}h`;
+}
+
+export function outsideRow(s: OutsideSignal): OutsideRow {
+  const row = { key: s.id, alert: s.alert };
+  switch (s.id) {
+    case "funding": {
+      const times = s.baseline ? ` · ${(Math.abs(s.value) / Math.abs(s.baseline)).toFixed(1)}× its 7-day average` : "";
+      return {
+        ...row,
+        name: "HBAR perp funding",
+        value: `${signedPct(s.value * 8, 3)} / 8h${s.alert ? " · spiking" : ""}`,
+        source: `Hyperliquid${times}`,
+      };
+    }
+    case "open-interest":
+      return {
+        ...row,
+        name: "HBAR perp open interest",
+        value: `${signedPct(s.value, 0)} in 1h`,
+        source: s.baseline === null ? "Hyperliquid" : `Hyperliquid · ${compactUsd(s.baseline)} open`,
+      };
+    case "spot-gap":
+      return {
+        ...row,
+        name: "Pool vs. Coinbase",
+        value: signedPct(s.value, 1),
+        source: s.baseline === null ? "Coinbase HBAR-USD" : `Coinbase HBAR-USD · ${fmt(s.baseline, 4)}`,
+      };
+    case "event":
+      return { ...row, name: s.name ?? "Next US release", value: eventWhen(s.value), source: "Economic calendar" };
+  }
+}
+
+/** A source that did not answer, as a line: the meeting went on without its signals. */
+const FAILED_ROWS: Record<OutsideSource, Omit<OutsideRow, "key" | "alert">> = {
+  hyperliquid: { name: "HBAR perp market", value: "Not read", source: "Hyperliquid did not answer · left out" },
+  coinbase: { name: "Pool vs. Coinbase", value: "Not read", source: "Coinbase did not answer · left out" },
+  calendar: { name: "US releases", value: "Not read", source: "Economic calendar · left out" },
+};
+
+/**
+ * What a full meeting shows of the outside: "off" on a chain that reads none (the Unichain replay), its rows, or null
+ * (a meeting from before outside signals, or one whose read the card cannot print).
+ */
+export function meetingOutside(record: MeetingRecord): { kind: "off" } | { kind: "read"; rows: OutsideRow[] } | null {
+  if (!Object.hasOwn(CHAINS, record.chain)) return null;
+  if (!OUTSIDE_CHAINS.includes(record.chain)) return { kind: "off" };
+  const read: unknown = record.outside;
+  if (!isOutsideRead(read)) return null;
+  const failed = [...new Set(read.failed)].filter((f): f is OutsideSource => Object.hasOwn(FAILED_ROWS, f));
+  const rows = [
+    ...firstOfEach(read.signals).map(outsideRow),
+    ...failed.map((f) => ({ key: `failed-${f}`, alert: false, ...FAILED_ROWS[f] })),
+  ];
+  return rows.length > 0 ? { kind: "read", rows } : null;
+}
+
+/** The outside signals a hold summary carries (`HoldSummary.outside`), as rows; the ones the card cannot print are left out. */
+export function holdOutside(hold: HoldSummary): OutsideRow[] {
+  const list: unknown = hold.outside;
+  return Array.isArray(list) ? firstOfEach(list.filter(isOutsideSignal)).map(outsideRow) : [];
+}
+
+/** One row per signal id (the first), so a repeated id cannot print twice. */
+function firstOfEach(signals: readonly OutsideSignal[]): OutsideSignal[] {
+  return signals.filter((s, i) => signals.findIndex((o) => o.id === s.id) === i);
 }
 
 /**
@@ -431,7 +539,7 @@ const OUTCOMES = new Set([
 
 function isMeetingRecord(r: unknown): r is MeetingRecord {
   if (!isObj(r) || typeof r.id !== "string" || !isTime(r.startedAt)) return false;
-  if (typeof r.wake !== "string" || !(r.wake in WAKE_LABELS)) return false;
+  if (typeof r.wake !== "string" || !Object.hasOwn(WAKE_LABELS, r.wake)) return false;
   if (typeof r.outcome !== "string" || !OUTCOMES.has(r.outcome)) return false;
   if (!Array.isArray(r.statements) || !r.statements.every(isStatement)) return false;
   if (!isObj(r.analysis) || !isStatement(r.analysis.statement)) return false;
@@ -495,7 +603,7 @@ function isHoldLogged(x: unknown): x is Logged<HoldEntry> {
   return (
     isObj(h) &&
     typeof h.wake === "string" &&
-    h.wake in WAKE_LABELS &&
+    Object.hasOwn(WAKE_LABELS, h.wake) &&
     isTime(h.startedAt) &&
     isTime(h.decidedAt) &&
     isTier(h.tier) &&

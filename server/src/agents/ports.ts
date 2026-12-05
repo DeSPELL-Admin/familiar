@@ -16,6 +16,7 @@ import type {
   Tier,
   TierChange,
 } from "@familiar/shared";
+import type { OutsidePort } from "../outside/feed.ts";
 
 export interface PoolInfo {
   decimals0: number;
@@ -219,6 +220,8 @@ export interface MeetingStore {
 }
 
 export interface CouncilPorts {
+  /** Market signals outside the pool (DES-933); absent or null: none on any chain. */
+  outside?: OutsidePort | null;
   pools: PoolData;
   vaults: VaultReader;
   reference: ReferencePrices;

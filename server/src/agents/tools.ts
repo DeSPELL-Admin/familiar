@@ -21,6 +21,8 @@ import {
   type Hex,
   type Json,
   type MeetingRecord,
+  type OutsideRead,
+  type OutsideSignal,
   type PoolSnapshot,
   REFERENCE_SOURCE_LABEL,
   referenceFreshness,
@@ -484,12 +486,78 @@ export function moveEconomics(
   );
 }
 
+export interface OutsideCheck {
+  /** The read, each signal with the fact it is cited by. */
+  read: OutsideRead;
+  /** The signals past their alert line: while any is on, the meeting is more careful. */
+  alerts: OutsideSignal[];
+  /** With alerts: how many times its threshold a move must gain while they are on (`OUTSIDE_GAIN_BAR`). */
+  bar: Fact | null;
+}
+
+/** While an outside signal is on, a move must gain this many times its usual threshold over holding. */
+export const OUTSIDE_GAIN_BAR = 2;
+
+/** The labels of the facts `outside_signals` gives, per signal: its value, then its baseline when it has one. */
+function outsideLabels(s: OutsideSignal): [value: string, unit: FactUnit, baseline: string | null, unit: FactUnit] {
+  switch (s.id) {
+    case "funding":
+      return [
+        "HBAR perp funding per hour (Hyperliquid)",
+        "ratio",
+        "HBAR perp funding, 7-day average per hour",
+        "ratio",
+      ];
+    case "open-interest":
+      return [
+        "HBAR perp open interest, change in the last hour (Hyperliquid)",
+        "ratio",
+        "HBAR perp open interest",
+        "usd",
+      ];
+    case "spot-gap":
+      return ["pool price vs HBAR-USD on Coinbase", "ratio", "HBAR-USD on Coinbase", "price"];
+    case "event":
+      return [`hours until ${s.name ?? "the next scheduled release"} (calendar)`, "hours", null, "hours"];
+  }
+}
+
+/**
+ * What Lumen reads outside the pool (DES-933): numbers only, as facts. Null where the chain has no outside signals
+ * (the Unichain replay), with no call recorded. A source that failed is listed in `read.failed`; its signals are not.
+ */
+export async function outsideSignals(
+  hand: Hand<"lumen">,
+  ports: CouncilPorts,
+  pool: PoolState,
+): Promise<OutsideCheck | null> {
+  const port = ports.outside;
+  if (!port?.covers(pool.chain)) return null;
+  return hand.use("outside_signals", { chain: pool.chain, poolPrice: pool.price.value }, async (fact) => {
+    const raw = await port.read(pool.chain, pool.price.value);
+    const signals = raw.signals.map((s) => {
+      const [label, unit, baseLabel, baseUnit] = outsideLabels(s);
+      const value = fact(label, s.value, unit);
+      if (baseLabel && s.baseline !== null) fact(baseLabel, s.baseline, baseUnit);
+      return { ...s, fact: value.id };
+    });
+    const alerts = signals.filter((s) => s.alert);
+    return {
+      read: { ...raw, signals },
+      alerts,
+      bar: alerts.length ? fact("gain bar while an outside signal is on", OUTSIDE_GAIN_BAR, "multiple") : null,
+    };
+  });
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Nyx (risk): read and simulate only.
 
 export interface ReferenceLimits {
   /** Largest pool-vs-reference gap before Nyx suspects manipulation (0.02 = 2%, REFERENCE_MAX_DEVIATION). */
   maxDeviation: number;
+  /** Why the gap allowed is not the usual one (an outside signal is on), added to the gate's reason. */
+  note?: string;
   /**
    * Oldest reference Nyx accepts, in seconds. Unset: the shared rule's limit for the source (REFERENCE_MAX_AGE_SEC:
    * Chainlink 90 000 s; the Unichain replay price is historic by design and never stale).
@@ -601,8 +669,8 @@ export function referencePrice(
           passed: !deviates,
           effect: "hold",
           reason: deviates
-            ? `Pool price (${formatFact(pool.price)}) deviates ${formatFact(deviation)} from the reference (${formatFact(price)}), more than ${formatFact(maxDeviation)}; possible manipulation, so the agents hold`
-            : `Pool price is within ${formatFact(deviation)} of the reference`,
+            ? `Pool price (${formatFact(pool.price)}) deviates ${formatFact(deviation)} from the reference (${formatFact(price)}), more than ${formatFact(maxDeviation)}${limits.note ? ` (${limits.note})` : ""}; possible manipulation, so the agents hold`
+            : `Pool price is within ${formatFact(deviation)} of the reference${limits.note ? ` (at most ${formatFact(maxDeviation)}, ${limits.note})` : ""}`,
           facts: [deviation.id, maxDeviation.id, price.id, pool.price.id],
         },
       ],

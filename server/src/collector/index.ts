@@ -273,6 +273,8 @@ export interface CollectorServiceOptions {
   runMeeting: (job: MeetingJob, latest: () => PoolSnapshot | null) => Promise<void>;
   /** A vault's last meeting on the decision log, for the wake loop after a restart (`WakeLoopOptions.lastMeeting`). */
   lastMeeting?: WakeLoopOptions["lastMeeting"];
+  /** Extra wake signal sources (`WakeLoopOptions.signals`). */
+  signals?: WakeLoopOptions["signals"];
   log?: (scope: string, message: string) => void;
 }
 
@@ -326,6 +328,7 @@ export class CollectorService implements CollectorView {
       queue: this.#queue,
       log: (m) => this.#log("wake", m),
       ...(options.lastMeeting ? { lastMeeting: options.lastMeeting } : {}),
+      ...(options.signals ? { signals: options.signals } : {}),
     });
     this.#wake = wake;
   }

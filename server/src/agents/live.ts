@@ -28,6 +28,7 @@ import { councilPaused, readVault as readVaultView, type VaultView } from "../co
 import type { ReferenceSource } from "../collector/collector.ts";
 import type { MeetingJob } from "../collector/queue.ts";
 import { chainVaultReader } from "../executor/vault.ts";
+import type { OutsidePort } from "../outside/feed.ts";
 import type { BaseCurrency } from "../replayer/pool-math.ts";
 import { erc20Abi, type PoolKey, poolIdOf } from "../replayer/v4.ts";
 import { type ChatRequest, type ChatResult, Council } from "./council.ts";
@@ -340,6 +341,8 @@ export function meetingRunner(
       snapshot,
       vault: job.vault,
       wake,
+      ...(job.wakeOn !== undefined ? { wakeOn: job.wakeOn } : {}),
+      ...(job.signals?.length ? { signals: job.signals } : {}),
       preset: isTier(view.tierCeiling) ? view.tierCeiling : 0,
       widthTicks: view.tickUpper - view.tickLower,
     });
@@ -378,6 +381,8 @@ export interface LiveCouncilOptions {
   reference: ChainReference;
   executor: CouncilExecutor & { encodeMove: Parameters<typeof chainSimulator>[0]["encodeMove"] };
   hcs: { logDecision(record: MeetingRecord): Promise<{ ref: string }> } | null;
+  /** Market signals outside the pool (DES-933), for the chains that have them. */
+  outside?: OutsidePort | null;
   /** The scorer (T10): takes each decision, lowers the tier on the owner's request, and is the vault's track record. */
   scorer:
     | (NonNullable<MeetingRunnerOptions["scorer"]> &
@@ -454,6 +459,7 @@ export function liveCouncil(options: LiveCouncilOptions): LiveCouncil {
   }
   const meetings = new MemoryMeetingStore();
   const ports: CouncilPorts = {
+    outside: options.outside ?? null,
     pools: livePoolData({ clients, pools: options.pools, history: options.history }),
     vaults: chainVaultReader(clients),
     reference: liveReference(options.pools, options.reference),

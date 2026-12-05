@@ -11,15 +11,17 @@
  * A joined entry is plain JSON, or a move's compressed record behind its header line (`codec.ts`); both read back as
  * the same `HcsEntry`.
  */
-import type {
-  ChainKey,
-  DecisionEntry,
-  HcsEntry,
-  HoldEntry,
-  RevertedEntry,
-  TierChange,
-  TierChangeEntry,
-  WakeReason,
+import {
+  type ChainKey,
+  type DecisionEntry,
+  type HcsEntry,
+  type HoldEntry,
+  isOutsideSignal,
+  outsideSignalKey,
+  type RevertedEntry,
+  type TierChange,
+  type TierChangeEntry,
+  type WakeReason,
 } from "@familiar/shared";
 import { decodeFromTopic } from "./codec.ts";
 
@@ -97,15 +99,37 @@ export function servedVaultLog(log: VaultLog, heldRecord: (meetingId: string) =>
   return { ...log, decisions: [...log.decisions, ...held].sort((a, b) => first(a) - first(b)), holds: summaries };
 }
 
-/** The vault's newest meeting on the topic, a decision or a hold summary: when it started and what woke it. */
-export function lastMeetingOn(log: VaultLog): { at: number; wake: WakeReason } | null {
-  let last: { at: number; wake: WakeReason } | null = null;
-  const see = (startedAt: string, wake: WakeReason) => {
+export interface LastMeetingOnTopic {
+  at: number;
+  wake: WakeReason;
+  /**
+   * The extra wake signals it had in hand, when there were any: the ones on when it was called
+   * (`MeetingRecord.signals`) and the outside signals Lumen read as alerting in it. A meeting the owner asked for
+   * records no wake signals, but the council still saw those alerts.
+   */
+  signals?: string[];
+}
+
+/**
+ * The vault's newest meeting on the topic, a decision or a hold summary: when it started, what woke it and the extra
+ * signals it had in hand.
+ */
+export function lastMeetingOn(log: VaultLog): LastMeetingOnTopic | null {
+  let last: LastMeetingOnTopic | null = null;
+  const see = (startedAt: string, wake: WakeReason, signals: unknown, outside: unknown) => {
     const at = Date.parse(startedAt);
-    if (!Number.isNaN(at) && (!last || at > last.at)) last = { at, wake };
+    if (Number.isNaN(at) || (last && at <= last.at)) return;
+    const ids = new Set(Array.isArray(signals) ? signals.filter((s): s is string => typeof s === "string") : []);
+    if (Array.isArray(outside)) {
+      for (const s of outside) if (isOutsideSignal(s) && s.alert) ids.add(outsideSignalKey(s.id));
+    }
+    last = { at, wake, ...(ids.size ? { signals: [...ids] } : {}) };
   };
-  for (const d of log.decisions) see(d.entry.record.startedAt, d.entry.record.wake);
-  for (const h of log.holds) see(h.entry.hold.startedAt, h.entry.hold.wake);
+  for (const d of log.decisions) {
+    const { record } = d.entry;
+    see(record.startedAt, record.wake, record.signals, record.outside?.signals);
+  }
+  for (const h of log.holds) see(h.entry.hold.startedAt, h.entry.hold.wake, h.entry.hold.signals, h.entry.hold.outside);
   return last;
 }
 
