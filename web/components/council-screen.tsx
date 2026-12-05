@@ -489,10 +489,11 @@ function Council({ vref }: { vref: VaultRef }) {
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    // The chip, or a line typed as "@Nyx why…": the agent it is for. Only a question is that agent's to answer.
+    // A line typed as "@Nyx why…", or the chip: the agent it is for (the typed name wins, as the owner wrote it last).
+    // Only a question is that agent's to answer.
     const typed = splitMention(text);
     const said = typed.text;
-    const addressee = to ?? typed.to;
+    const addressee = typed.to ?? to;
     if (!said) return;
     setText("");
     setTo(null);
@@ -552,18 +553,22 @@ function Council({ vref }: { vref: VaultRef }) {
         session = await ownerChatSession(wallet, vref.chain, vref.vault as Hex, vref.stored.owner as Hex, () =>
           kitSays(
             <span className="dim">Sign in with MetaMask first: one signature for this vault, good for 24 hours…</span>,
+            "kit",
           ),
         );
       } catch (e) {
         if (signal?.aborted) return;
-        kitSays(`Nothing was sent. ${e instanceof WalletStep ? e.message : "MetaMask did not sign the session."}`);
+        kitSays(
+          `Nothing was sent. ${e instanceof WalletStep ? e.message : "MetaMask did not sign the session."}`,
+          "kit",
+        );
         return;
       }
       if (signal?.aborted) return;
-      kitSays(<span className="dim">Thinking…</span>);
+      kitSays(<span className="dim">Thinking…</span>, addressee ?? "kit");
       answer = await sendChat(input, {
         session,
-        onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>),
+        onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>, "kit"),
         // As the signature card does: forget the session the server refused, so the next line signs a new one.
         onSessionRefused: () => clearOwnerSession(vref.chain, vref.vault as Hex),
         signal,
@@ -591,6 +596,7 @@ function Council({ vref }: { vref: VaultRef }) {
     }
     kitSays(
       "From here I can change your tier: try “Drop to Tier 1” or “Raise to Tier 3”. Questions to the whole council need the council running on the server.",
+      "kit",
     );
   }
 
