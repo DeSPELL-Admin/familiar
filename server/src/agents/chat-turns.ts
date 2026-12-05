@@ -312,7 +312,7 @@ export class ChatTurns {
     if (goalLoosens(previous, proposal).length > 0) throw new Error("a chat goal proposal must not loosen the goal");
     turn.goal = { proposal, previous };
     turn.reply = kit(
-      "Here is what that changes. It only makes us more careful, so no signature: apply it from the card. A goal has no end date: it stays until you change it.",
+      "Here is what that changes. Apply it from the card when it looks right. A goal has no end date: it stays until you change it.",
     );
   }
 

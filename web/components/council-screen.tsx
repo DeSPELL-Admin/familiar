@@ -67,7 +67,7 @@ import {
   TierSheet,
   timeText,
 } from "./council-cards.tsx";
-import { GoalChatCard } from "./goal-chat-card.tsx";
+import { GoalConfirmCard } from "./goal-confirm-card.tsx";
 import { GroupComposer } from "./group-composer.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { AddCard, CloseCard, type LiquidityDone, type LiquidityTarget, RemoveCard } from "./liquidity-cards.tsx";
@@ -798,12 +798,23 @@ function Council({ vref }: { vref: VaultRef }) {
               );
             }
             if (it.kind === "goal") {
+              // Goal cards come from the server's council, so only for a vault on chain with its owner stored.
+              if (!vref.stored) return null;
               return (
-                <GoalChatCard
+                <AgentMessage
                   key={it.key}
-                  proposal={it.proposal}
-                  previous={it.previous}
-                  symbols={{ token0: vref.pool.token0, token1: vref.pool.token1 }}
+                  agent="kit"
+                  card={
+                    <GoalConfirmCard
+                      chain={vref.chain}
+                      vault={vref.vault as Hex}
+                      owner={vref.stored.owner as Hex}
+                      wallet={wallet}
+                      proposal={it.proposal}
+                      previous={it.previous}
+                      symbols={{ token0: vref.pool.token0, token1: vref.pool.token1 }}
+                    />
+                  }
                 />
               );
             }

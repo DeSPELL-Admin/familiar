@@ -117,22 +117,3 @@
   padding-left: 48px;
   margin-top: -6px;
 }
-.goalcard {
-  margin-top: 8px;
-  border: 1px solid var(--line2);
-  background: var(--panel);
-  border-radius: 14px;
-  padding: 12px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.goalline b {
-  text-transform: capitalize;
-  margin-right: 6px;
-}
-.goalline s {
-  display: block;
-  font-size: 12px;
-  color: var(--dim);
-}

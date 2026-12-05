@@ -140,7 +140,7 @@ test("chat turns: a goal line proposes a goal one step more careful for the card
   assert.equal(first.kind, "goal");
   assert.deepEqual(first.goal, { proposal: { lossLimit: 0.03, pace: "calm", endToken: "any" }, previous: null });
   assert.equal(first.reply?.agent, "kit");
-  assert.match(first.reply?.text ?? "", /no signature.*no end date/);
+  assert.match(first.reply?.text ?? "", /Apply it from the card.*no end date/);
   assert.equal(requests.length, 0, "no model, no council");
   assert.ok(!lines.join("\n").includes("week"), "the owner's words are not logged");
 
