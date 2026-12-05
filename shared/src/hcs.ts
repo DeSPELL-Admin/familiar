@@ -226,11 +226,15 @@ function compactSignal({ fact: _, ...signal }: OutsideSignal): OutsideSignal {
   return { ...signal, value: round(signal.value), baseline: signal.baseline === null ? null : round(signal.baseline) };
 }
 
+/** How much of Kit's reason a hold summary keeps before it leaves out the quiet outside signals. */
+export const HOLD_WHY_MIN = 160;
+
 /**
  * The one-message summary of a hold (`record.decision.action === "hold"`). Kit's reason is cut, at a character
- * boundary, until the whole entry fits one HCS message; when even an empty reason does not fit with every outside
- * signal, only the alerting ones are kept, then none. Throws when even that does not fit (ids far longer than the
- * UUIDs meetings use), so a hold is always one message.
+ * boundary, until the whole entry fits one HCS message. Before it is cut under `HOLD_WHY_MIN` characters, the quiet
+ * outside signals are left out (the alerting ones stay); when even an empty reason does not fit with those, none are
+ * kept. Throws when even that does not fit (ids far longer than the UUIDs meetings use), so a hold is always one
+ * message.
  */
 export function holdEntry(record: MeetingRecord): HoldEntry {
   const d = record.decision;
@@ -265,7 +269,9 @@ export function holdEntry(record: MeetingRecord): HoldEntry {
   if (fits(whole)) return whole;
   const chars = Array.from(d.reasons.kit);
   const cut = (n: number) => entry(`${chars.slice(0, n).join("").trimEnd()}…`);
-  if (!fits(cut(0))) outside = signals.filter((s) => s.alert);
+  // Kit's reason keeps HOLD_WHY_MIN characters before the quiet outside signals go; the alerting ones go only when not
+  // even the bare header fits with them.
+  if (!fits(cut(Math.min(chars.length, HOLD_WHY_MIN)))) outside = signals.filter((s) => s.alert);
   if (!fits(cut(0))) outside = [];
   if (!fits(cut(0))) {
     throw new Error(`hold ${record.id}: the summary is over ${HCS_CHUNK_BYTES} bytes even without Kit's reason`);

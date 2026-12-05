@@ -114,7 +114,8 @@ export interface VaultMemory {
   /**
    * Until the vault's first check: the signals on at that check that count as handled by `lastMeeting`, all of them
    * (a meeting this process saw start) or, read back from the topic after a restart, the market signal it woke for and
-   * the extra signals it recorded as on.
+   * the extra signals it recorded as on. An extra signal its source did not report at that check stays here until the
+   * source reports it, so a source that fails across a restart does not wake the council again for the same signal.
    */
   handledAtFirstCheck?: readonly string[] | "all";
   /** The decision log was read and has no meeting of this vault: it meets once (`new-vault`) unless a signal wakes it. */
@@ -249,13 +250,13 @@ export function checkWake(input: WakeInput): WakeResult {
       "out-of-range",
       outOfRange,
       `tick ${snapshot.tick} outside [${vault.tickLower}, ${vault.tickUpper})`,
-      `price ${pct(-edge)} outside the range`,
+      `${pct(-edge)} out of range`,
     ),
     market(
       "near-edge",
       !outOfRange && edge <= preset.wakeDistance,
       `${pct(edge)} to the edge <= ${pct(preset.wakeDistance)} (${preset.name})`,
-      `${pct(edge)} from the range edge`,
+      `${pct(edge)} from range edge`,
     ),
     market(
       "market-shift",
@@ -291,7 +292,9 @@ export function checkWake(input: WakeInput): WakeResult {
   // The vault's first check: a signal the last meeting handled dates from that meeting, unless it is a range signal and
   // the range has moved since. Anything else on now dates from now.
   const handledFirst = memory.handledAtFirstCheck;
-  delete memory.handledAtFirstCheck;
+  const unreported = Array.isArray(handledFirst) ? handledFirst.filter((key) => !seen.has(key)) : [];
+  if (unreported.length) memory.handledAtFirstCheck = unreported;
+  else delete memory.handledAtFirstCheck;
   const handled = (x: Signal) =>
     (handledFirst === "all" || (handledFirst?.includes(x.key) ?? false)) &&
     !(x.range && vault.lastMoveAt * 1000 > lastAt);

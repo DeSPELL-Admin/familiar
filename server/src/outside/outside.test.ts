@@ -21,11 +21,12 @@ const T0 = Date.parse("2026-12-06T03:00:00Z");
 const MINUTE = 60_000;
 
 interface Market {
-  funding: number;
-  oi: number;
+  /** null: the field comes back as JSON null. */
+  funding: number | null;
+  oi: number | null;
   mark: number;
   history: number[];
-  spot: number;
+  spot: number | null;
   down: Set<"ctx" | "history" | "spot">;
 }
 
@@ -43,7 +44,11 @@ function fakeMarket(market: Market, calls: string[]): typeof fetch {
           { universe: [{ name: "BTC" }, { name: "HBAR" }] },
           [
             { funding: "0.0000125", openInterest: "100", markPx: "90000" },
-            { funding: String(market.funding), openInterest: String(market.oi), markPx: String(market.mark) },
+            {
+              funding: market.funding === null ? null : String(market.funding),
+              openInterest: market.oi === null ? null : String(market.oi),
+              markPx: String(market.mark),
+            },
           ],
         ]);
       }
@@ -64,7 +69,7 @@ function fakeMarket(market: Market, calls: string[]): typeof fetch {
     if (u === COINBASE_TICKER_URL) {
       calls.push("ticker");
       if (market.down.has("spot")) return new Response("{}", { status: 503 });
-      return json({ price: String(market.spot), time: new Date().toISOString() });
+      return json({ price: market.spot === null ? null : String(market.spot), time: new Date().toISOString() });
     }
     throw new Error(`unexpected ${u}`);
   }) as typeof fetch;
@@ -169,6 +174,20 @@ test("outside: a source that fails drops only its own signals, is logged once, a
   );
 });
 
+test("outside: a null where a number should be is a failed source, never a zero", async () => {
+  for (const [o, failed] of [
+    [{ oi: null }, "hyperliquid"],
+    [{ funding: null }, "hyperliquid"],
+    [{ spot: null }, "coinbase"],
+  ] as const) {
+    const { feed } = setup(o);
+    await feed.refresh();
+    const read = feed.read(0.0449);
+    assert.deepEqual(read.failed, [failed], JSON.stringify(o));
+    assert.ok(!read.signals.some((x) => x.id === (failed === "coinbase" ? "spot-gap" : "funding")));
+  }
+});
+
 test("outside: a value older than 10 minutes counts as missing, and the source as failed", async () => {
   const { feed, market, now } = setup();
   await feed.refresh();
@@ -257,12 +276,7 @@ test("outside: wake signals carry ids, alerts as on, and short chip text with nu
   );
   assert.deepEqual(
     signals.map((s) => s.wakeOn),
-    [
-      "HBAR funding −0.048%/8h, 9.7× its 7-day average",
-      "HBAR open interest +22% in 1h",
-      "pool 1.7% below Coinbase HBAR-USD",
-      "US CPI release in 5h",
-    ],
+    ["funding 9.7× its 7-day average", "open interest +22% in 1h", "pool 1.7% below Coinbase", "US CPI release in 5h"],
   );
   for (const s of signals) assert.ok(Array.from(s.wakeOn).length <= WAKE_ON_MAX, s.wakeOn);
   assert.equal(
@@ -284,7 +298,7 @@ test("outside: Hedera vaults only; the wake source reads the pool price as USD p
   assert.deepEqual(await source("unichain-sepolia", view, snapshot), []);
   const signals = await source("hedera-testnet", view, snapshot);
   const gap = signals.find((s) => s.id === "outside:spot-gap");
-  assert.ok(gap && !gap.on && /0\.0% above Coinbase/.test(gap.wakeOn), gap?.wakeOn);
+  assert.ok(gap && !gap.on && /^pool 0\.0% above Coinbase$/.test(gap.wakeOn), gap?.wakeOn);
   const port = outsidePort(feed, ["hedera-testnet"]);
   assert.equal(port.covers("unichain-sepolia"), false);
   assert.equal(port.covers("hedera-testnet"), true);

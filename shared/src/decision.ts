@@ -324,7 +324,7 @@ export interface MeetingRecord {
   snapshotHash: Hex;
   wake: WakeReason;
   /**
-   * What woke the meeting in a few words, for the screen's "Woke on" chip ("0.8% from the range edge"). Written by
+   * What woke the meeting in a few words, for the screen's "Woke on" chip ("0.80% from range edge"). Written by
    * server code from numbers, at most `WAKE_ON_MAX` characters, never third-party text. Absent or null: the screen
    * names the wake reason.
    */

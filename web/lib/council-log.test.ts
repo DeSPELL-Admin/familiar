@@ -568,13 +568,13 @@ test("readVaultLog reads reverted moves; the card finds a meeting's latest one a
 });
 
 test("the Woke on chip: the server's text or the reason's name, colored by kind", () => {
-  assert.deepEqual(wakeChip("outside", "HBAR funding −0.048%/8h, 9.7× its 7-day average"), {
+  assert.deepEqual(wakeChip("outside", "funding 15× its 7-day average"), {
     kind: "outside",
-    text: "Woke on: HBAR funding −0.048%/8h, 9.7× its 7-day average",
+    text: "Woke on: funding 15× its 7-day average",
   });
-  assert.deepEqual(wakeChip("near-edge", "0.80% from the range edge"), {
+  assert.deepEqual(wakeChip("near-edge", "0.80% from range edge"), {
     kind: "price",
-    text: "Woke on: 0.80% from the range edge",
+    text: "Woke on: 0.80% from range edge",
   });
   assert.deepEqual(wakeChip("goal", null), { kind: "goal", text: "Woke on: goal at risk" });
   assert.deepEqual(wakeChip("user-request", "you asked"), { kind: "chat", text: "Woke on: you asked" });

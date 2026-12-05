@@ -6,6 +6,7 @@ import {
   encodeEntry,
   type Fact,
   HCS_CHUNK_BYTES,
+  HOLD_WHY_MIN,
   holdEntry,
   type MeetingRecord,
   type OutsideRead,
@@ -1249,10 +1250,10 @@ test("a model citing a replaced fact is asked again, then the code statement fro
 // --- outside the pool (DES-933) ----------------------------------------------------------------------------------
 
 /** A Hedera vault whose move goes out alone (a fresh Chainlink price, Tier 3). */
-function hederaMove() {
+function hederaMove(center = 2870) {
   return buildWorld(
     { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 600 } },
-    { tier: 3, center: 2870 },
+    { tier: 3, center },
   );
 }
 
@@ -1338,8 +1339,19 @@ test("outside: a signal past its alert line halves the reference gap, doubles th
     ["funding"],
   );
 
-  // The same meeting with a big enough gain still moves: careful, not frozen. Without the alert, the same world's
-  // gates pass at the usual bar.
+  assert.equal(record.decision.route, "none", "these gains clear the usual bar but not the doubled one");
+
+  // Careful, not frozen: a range further from the price gains more, clears the doubled bar and still moves.
+  const far = hederaMove(2800);
+  const moved = await councilWith(far, outsideOn(outsideRead(true))).meet(request(far.world, far.poolId));
+  const farGates = moved.nyx.gates.filter((g) => g.id === "economics");
+  assert.ok(
+    farGates.some((g) => g.passed),
+    farGates.map((g) => g.reason).join("; "),
+  );
+  assert.equal(moved.decision.route, "execute");
+  assert.ok(moved.kit.options.includes("hold"));
+  // Without the alert, the same world's gates are judged at the usual bar.
   const quiet = hederaMove();
   const usual = await councilWith(quiet, outsideOn(outsideRead(false))).meet(request(quiet.world, quiet.poolId));
   for (const g of usual.nyx.gates.filter((x) => x.id === "economics")) assert.equal(g.facts.length, 2);
@@ -1364,11 +1376,11 @@ test("outside: the wake text and signals go into the record and the one-message 
   const c = councilWith(s, outsideOn(outsideRead(true)));
   const record = await c.meet({
     ...request(s.world, s.poolId, { wake: "outside" }),
-    wakeOn: "HBAR funding −0.072%/8h, 15.0× its 7-day average",
+    wakeOn: "funding 15× its 7-day average",
     signals: ["outside:funding"],
   });
   assert.equal(record.wake, "outside");
-  assert.equal(record.wakeOn, "HBAR funding −0.072%/8h, 15.0× its 7-day average");
+  assert.equal(record.wakeOn, "funding 15× its 7-day average");
   assert.deepEqual(record.signals, ["outside:funding"]);
   const held: MeetingRecord = {
     ...record,
@@ -1404,6 +1416,9 @@ test("outside: the wake text and signals go into the record and the one-message 
     assert.ok(encodeEntry(crowded).length <= HCS_CHUNK_BYTES);
     const ids = (crowded.hold.outside ?? []).map((x) => x.id);
     kept.add(ids.join(","));
+    const why = Array.from(crowded.hold.why).length;
+    if (ids.length === 3)
+      assert.ok(why > HOLD_WHY_MIN, `${n}: Kit's reason keeps ${HOLD_WHY_MIN} characters before a signal goes`);
     if (ids.length < 3)
       assert.ok(
         (crowded.hold.outside ?? []).every((x) => x.alert),

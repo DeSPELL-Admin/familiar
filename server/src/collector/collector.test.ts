@@ -1825,6 +1825,17 @@ test("wake: after a restart the extra signals the last meeting recorded as on co
     ["deferred", "outside:funding"],
     ["deferred", "goal:80"],
   ]);
+  // The outside source cannot be read at the first check: funding stays handled until the source reports it.
+  const late = restoredMemory(T0 + 10 * MINUTE_MS, { at: T0, wake: "outside", signals: ["outside:funding"] });
+  assert.deepEqual(checkAt(late, view, 10, []).reasons, []);
+  assert.deepEqual(
+    checkAt(late, view, 40, [extraSignal("outside:funding", true)]).reasons,
+    [],
+    "still on from the meeting before the restart",
+  );
+  // Once reported, it is an ordinary signal again: off and back on wakes.
+  assert.deepEqual(checkAt(late, view, 41, [extraSignal("outside:funding", false)]).reasons, []);
+  assert.deepEqual(checkAt(late, view, 42, [extraSignal("outside:funding", true)]).reasons, ["outside"]);
 });
 
 test("wake: priority puts goal above near-edge and outside below it; the chip text follows the first reason", () => {
@@ -1851,7 +1862,7 @@ test("wake: priority puts goal above near-edge and outside below it; the chip te
     extra: [extraSignal("outside:funding", true)],
   });
   assert.deepEqual(nearOnly.reasons, ["near-edge", "outside"]);
-  assert.match(nearOnly.wakeOn ?? "", /^0\.2\d% from the range edge$/);
+  assert.match(nearOnly.wakeOn ?? "", /^0\.2\d% from range edge$/);
   assert.equal(Array.from(clampWakeOn("x".repeat(80))).length, 60);
   assert.ok(clampWakeOn("x".repeat(80)).endsWith("…"));
 });
@@ -1861,12 +1872,46 @@ test("queue: a merged job keeps the chip text of its first reason and every extr
   queue.hold();
   const job = { chain: "hedera-testnet" as const, vault: VAULT_A, poolId: POOL_ID };
   queue.enqueue({ ...job, reasons: ["outside"], wakeOn: "HBAR funding +0.040%/8h", signals: ["outside:funding"] });
-  queue.enqueue({ ...job, reasons: ["near-edge"], wakeOn: "0.80% from the range edge", signals: ["goal:80"] });
+  queue.enqueue({ ...job, reasons: ["near-edge"], wakeOn: "0.80% from range edge", signals: ["goal:80"] });
   queue.enqueue({ ...job, reasons: ["market-shift"], wakeOn: "volume 2.1× usual" });
   const merged = queue.pending("hedera-testnet", VAULT_A);
   assert.deepEqual(merged?.reasons, ["near-edge", "outside", "market-shift"]);
-  assert.equal(merged?.wakeOn, "0.80% from the range edge");
+  assert.equal(merged?.wakeOn, "0.80% from range edge");
   assert.deepEqual(merged?.signals, ["outside:funding", "goal:80"]);
+});
+
+test("wake loop: a signal id that turns on while its vault waits in the queue joins the queued job", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 };
+  const { collector, client } = makeCollector(source, now, { price: 2000, block: 100 });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  const queue = new MeetingQueue({ concurrency: 1, log: () => {}, now: () => now.t, run: async () => {} });
+  queue.hold();
+  const on = new Set(["outside:funding"]);
+  const wake = new WakeLoop({
+    chains: [{ collector, client }],
+    queue,
+    now: () => now.t,
+    log: () => {},
+    readVault: async () => vaultView({ cooldownSec: 0 }),
+    signals: [() => ["outside:funding", "outside:spot-gap"].map((id) => extraSignal(id, on.has(id)))],
+  });
+  await wake.tick();
+  assert.deepEqual(queue.pending("unichain-sepolia", VAULT_A)?.signals, ["outside:funding"]);
+  now.t = T0 + MINUTE_MS;
+  await wake.tick();
+  assert.deepEqual(
+    queue.pending("unichain-sepolia", VAULT_A)?.signals,
+    ["outside:funding"],
+    "nothing new: no re-queue",
+  );
+  on.add("outside:spot-gap");
+  now.t = T0 + 2 * MINUTE_MS;
+  await wake.tick();
+  const job = queue.pending("unichain-sepolia", VAULT_A);
+  assert.deepEqual(job?.reasons, ["outside"]);
+  assert.deepEqual(job?.signals, ["outside:funding", "outside:spot-gap"]);
 });
 
 test("wake loop: a signal source that fails drops only its own signals, logged once until it reports again", async () => {
@@ -1896,7 +1941,7 @@ test("wake loop: a signal source that fails drops only its own signals, logged o
     assert.equal(chain, "unichain-sepolia");
     assert.equal(vault.vault, VAULT_A);
     assert.ok(Math.abs(snapshot.price - 2000) < 1);
-    return [extraSignal("outside:spot-gap", true, { wakeOn: "pool 1.6% below Coinbase HBAR-USD" })];
+    return [extraSignal("outside:spot-gap", true, { wakeOn: "pool 1.6% below Coinbase" })];
   };
   const wake = new WakeLoop({
     chains: [{ collector, client }],
@@ -1914,7 +1959,7 @@ test("wake loop: a signal source that fails drops only its own signals, logged o
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(
     jobs.map((j) => [j.reasons, j.wakeOn, j.signals]),
-    [[["outside"], "pool 1.6% below Coinbase HBAR-USD", ["outside:spot-gap"]]],
+    [[["outside"], "pool 1.6% below Coinbase", ["outside:spot-gap"]]],
   );
   assert.equal(logs.filter((l) => l.includes("signal source 1 failed")).length, 1);
   failing = false;

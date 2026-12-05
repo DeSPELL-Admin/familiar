@@ -197,9 +197,16 @@ export class WakeLoop {
         snapshotHash: snapshot.hash,
       };
       if (entry.kind === "wake") {
-        // Already lined up for these reasons: the signal stays fresh until the meeting starts, so say it only once.
+        // Already lined up for these reasons and signals: they stay fresh until the meeting starts, so say it only once.
+        // A signal id that turned on since joins the queued job, so the meeting records it.
         const pending = this.#o.queue.pending(collector.chain, vault);
-        if (pending && result.reasons.every((r) => pending.reasons.includes(r))) continue;
+        if (
+          pending &&
+          result.reasons.every((r) => pending.reasons.includes(r)) &&
+          (result.signals ?? []).every((id) => pending.signals?.includes(id))
+        ) {
+          continue;
+        }
         record.queued = this.#o.queue.enqueue({
           chain: collector.chain,
           vault,

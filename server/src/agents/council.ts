@@ -465,7 +465,7 @@ export class Council {
         `${g.passed ? "passed" : "FAILED"} ${g.id}${g.candidate ? ` (${g.candidate})` : ""}: ${g.reason}${g.passed ? "" : ` -> forces ${g.effect}`}`,
     );
     const context = [
-      `Vault ${vaultAddress} on ${chain}, Tier ${vault.tier}, woken by: ${wake}${request.wakeOn ? ` (${request.wakeOn})` : ""}.`,
+      `Vault ${vaultAddress} on ${chain}, Tier ${vault.tier}, woken by: ${wake}.`,
       request.userMessage ? `The owner wrote: "${request.userMessage}"` : "",
       `Lumen (${analysis.read}): ${analysis.statement.text}`,
       careful

@@ -679,6 +679,11 @@ span.tierchip,
   white-space: nowrap;
 }
 
+/* The meeting's title keeps one line; a long "Woke on" chip gives way and ends in "…" (its full text on hover). */
+.meeting .council b {
+  flex: none;
+  white-space: nowrap;
+}
 .meeting .council .wake {
   height: 24px;
   max-width: 100%;

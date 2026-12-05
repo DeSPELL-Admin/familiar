@@ -160,9 +160,9 @@ export class OutsideFeed {
     const index = universe.findIndex((u) => (u as { name?: unknown })?.name === COIN);
     const ctx = ctxs[index] as Record<string, unknown> | undefined;
     if (index < 0 || !ctx) throw new Error(`no ${COIN} perp`);
-    const funding = Number(ctx.funding);
-    const coins = Number(ctx.openInterest);
-    const mark = Number(ctx.markPx);
+    const funding = numberOf(ctx.funding);
+    const coins = numberOf(ctx.openInterest);
+    const mark = numberOf(ctx.markPx);
     if (!Number.isFinite(funding) || !(coins >= 0) || !(mark > 0) || Math.abs(funding) > 0.05) {
       throw new Error(`unusable ${COIN} numbers`);
     }
@@ -175,8 +175,8 @@ export class OutsideFeed {
     const raw = await this.#post({ type: "fundingHistory", coin: COIN, startTime });
     if (!Array.isArray(raw)) throw new Error("unexpected fundingHistory answer");
     const rates = raw
-      .filter((r) => Number((r as { time?: unknown })?.time) >= startTime)
-      .map((r) => Number((r as { fundingRate?: unknown })?.fundingRate))
+      .filter((r) => numberOf((r as { time?: unknown })?.time) >= startTime)
+      .map((r) => numberOf((r as { fundingRate?: unknown })?.fundingRate))
       .filter((x) => Number.isFinite(x) && Math.abs(x) <= 0.05);
     if (rates.length < MIN_HISTORY_ROWS) throw new Error(`only ${rates.length} funding rows`);
     this.#history = { rate: rates.reduce((s, x) => s + x, 0) / rates.length, at: now };
@@ -188,7 +188,7 @@ export class OutsideFeed {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const price = Number(((await res.json()) as { price?: unknown })?.price);
+    const price = numberOf(((await res.json()) as { price?: unknown })?.price);
     if (!(price > 0) || !Number.isFinite(price)) throw new Error("no price");
     this.#spot = { price, at: now };
   }
@@ -204,7 +204,10 @@ export class OutsideFeed {
     if (!spot) failed.push("coinbase");
     let change1h: number | null = null;
     if (ctx) {
-      const back = this.#oi.find((s) => ctx.at - s.at >= OI_BACK_MIN_MS && ctx.at - s.at <= OI_BACK_MAX_MS);
+      const hourOff = (s: { at: number }) => Math.abs(ctx.at - s.at - 3_600_000);
+      const back = this.#oi
+        .filter((s) => ctx.at - s.at >= OI_BACK_MIN_MS && ctx.at - s.at <= OI_BACK_MAX_MS)
+        .sort((a, b) => hourOff(a) - hourOff(b))[0];
       if (back && back.coins > 0) change1h = ctx.coins / back.coins - 1;
     }
     return {
@@ -304,6 +307,12 @@ export function outsideRead(
   return { at: new Date(times.length ? Math.min(...times) : now).toISOString(), signals, failed: values.failed };
 }
 
+/** A number from a JSON string or number; anything else (null, "", an array) is NaN, not 0. */
+function numberOf(x: unknown): number {
+  if (typeof x === "number") return x;
+  return typeof x === "string" && x.trim() !== "" ? Number(x) : Number.NaN;
+}
+
 const pct = (x: number, digits: number) => `${(x * 100).toFixed(digits)}%`;
 const signed = (x: number, digits: number) => `${x >= 0 ? "+" : "−"}${pct(Math.abs(x), digits)}`;
 
@@ -317,16 +326,14 @@ function inHours(hours: number): string {
 export function outsideWakeOn(s: OutsideSignal): string {
   switch (s.id) {
     case "funding": {
-      const times =
-        s.baseline !== null && s.baseline !== 0
-          ? `, ${(Math.abs(s.value) / Math.abs(s.baseline)).toFixed(1)}× its 7-day average`
-          : "";
-      return `HBAR funding ${signed(s.value * 8, 3)}/8h${times}`;
+      if (s.baseline === null || s.baseline === 0) return `funding ${signed(s.value * 8, 3)} per 8h`;
+      const times = Math.abs(s.value) / Math.abs(s.baseline);
+      return `funding ${times.toFixed(times >= 10 ? 0 : 1)}× its 7-day average`;
     }
     case "open-interest":
-      return `HBAR open interest ${signed(s.value, 0)} in 1h`;
+      return `open interest ${signed(s.value, 0)} in 1h`;
     case "spot-gap":
-      return `pool ${pct(Math.abs(s.value), 1)} ${s.value < 0 ? "below" : "above"} Coinbase HBAR-USD`;
+      return `pool ${pct(Math.abs(s.value), 1)} ${s.value < 0 ? "below" : "above"} Coinbase`;
     case "event":
       return `${s.name ?? "scheduled release"} ${inHours(s.value)}`;
   }
