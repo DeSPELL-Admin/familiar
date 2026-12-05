@@ -681,10 +681,34 @@ span.tierchip,
 
 .meeting .council .wake {
   height: 24px;
+  max-width: 100%;
+  min-width: 0;
 }
 .meeting .council .wake svg {
+  flex: none;
   width: 13px;
   height: 13px;
+}
+.wake .wt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Why a meeting woke (DES-933): price amber, goal coral, outside sky, chat lilac. */
+.wake.k-price {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.wake.k-goal {
+  background: var(--coral-soft);
+  color: var(--coral);
+}
+.wake.k-outside {
+  background: var(--sky-soft);
+  color: var(--sky);
+}
+.wake.k-chat {
+  background: var(--lilac-soft);
+  color: var(--lilac);
 }
 
 @media (max-width: 900px) {

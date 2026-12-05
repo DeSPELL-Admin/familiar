@@ -8,11 +8,13 @@ import {
   filterRows,
   hcsLabel,
   holdGuard,
+  holdOutside,
   type LocalTierChange,
   ledgerCounts,
   ledgerRows,
   meetingGuard,
   meetingItems,
+  meetingOutside,
   notSentReason,
   parseTierCommand,
   readVaultLog,
@@ -25,6 +27,7 @@ import {
   tierEventText,
   tierMove,
   type VaultLog,
+  wakeChip,
 } from "./council-log.ts";
 
 type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
@@ -562,4 +565,154 @@ test("readVaultLog reads reverted moves; the card finds a meeting's latest one a
   assert.equal(feeText("unichain-sepolia", "31234"), "0.0000000000000312 ETH");
   assert.equal(feeText("unichain-sepolia", "1"), "0.000000000000000001 ETH");
   assert.equal(feeText("hedera-testnet", "12000000000000000000"), "12 HBAR");
+});
+
+test("the Woke on chip: the server's text or the reason's name, colored by kind", () => {
+  assert.deepEqual(wakeChip("outside", "HBAR funding −0.048%/8h, 9.7× its 7-day average"), {
+    kind: "outside",
+    text: "Woke on: HBAR funding −0.048%/8h, 9.7× its 7-day average",
+  });
+  assert.deepEqual(wakeChip("near-edge", "0.80% from the range edge"), {
+    kind: "price",
+    text: "Woke on: 0.80% from the range edge",
+  });
+  assert.deepEqual(wakeChip("goal", null), { kind: "goal", text: "Woke on: goal at risk" });
+  assert.deepEqual(wakeChip("user-request", "you asked"), { kind: "chat", text: "Woke on: you asked" });
+  assert.deepEqual(wakeChip("signature-result"), { kind: "chat", text: "Woke on: your signature came back" });
+  // A meeting from before wakeOn, or an odd value: the reason's name.
+  assert.equal(wakeChip("out-of-range").text, "Woke on: out of range");
+  assert.equal(wakeChip("market-shift", 42).text, "Woke on: market moved");
+  assert.equal(wakeChip("routine", "  ").text, "Woke on: scheduled check");
+  assert.equal(wakeChip("new-vault").kind, "price");
+  // Never longer than the server may write.
+  const long = wakeChip("outside", "x".repeat(200)).text;
+  assert.equal(Array.from(long).length, "Woke on: ".length + 60);
+  assert.ok(long.endsWith("…"));
+});
+
+test("readVaultLog reads meetings and hold summaries that outside or goal signals woke", () => {
+  const out = logged(meeting("o1", "2026-12-04T06:00:00Z", "none", 2), [40]);
+  (out.entry.record as { wake: string }).wake = "outside";
+  const goal = logged(meeting("g1", "2026-12-04T07:00:00Z", "none", 2), [41]);
+  (goal.entry.record as { wake: string }).wake = "goal";
+  const odd = logged(meeting("x1", "2026-12-04T08:00:00Z", "none", 2), [42]);
+  (odd.entry.record as { wake: string }).wake = "constructor";
+  const hold = logged(holdSummary("h1", "2026-12-04T09:00:00Z", 2), [43]);
+  (hold.entry.hold as { wake: string }).wake = "outside";
+  const read = readVaultLog({ decisions: [out, goal, odd], holds: [hold], tierChanges: [] });
+  assert.ok(read);
+  assert.deepEqual(
+    read.log.decisions.map((d) => d.entry.record.wake),
+    ["outside", "goal"],
+  );
+  assert.equal(read.log.holds.length, 1);
+  assert.equal(read.skipped, 1, "a wake that is not a reason, even one every object has");
+});
+
+/** A full meeting on a chain, with an outside read as the record keeps it. */
+function onChain(chain: string, outside?: unknown): MeetingRecord {
+  const record = meeting("m", "2026-12-06T03:00:00Z", "none", 2).record;
+  return { ...record, chain, ...(outside === undefined ? {} : { outside }) } as MeetingRecord;
+}
+
+const READ = {
+  at: "2026-12-06T02:59:00Z",
+  signals: [
+    { id: "funding", value: -0.00006, baseline: 0.0000062, alert: true, fact: "F1" },
+    { id: "open-interest", value: 0.04, baseline: 1_234_000, alert: false, fact: "F2" },
+    { id: "spot-gap", value: -0.0042, baseline: 0.04537, alert: false, fact: "F3" },
+    { id: "event", value: 14.2, baseline: null, alert: false, name: "US CPI release", fact: "F4" },
+  ],
+  failed: [],
+};
+
+test("the outside box: one line per signal with its source; Unichain says the signals are off", () => {
+  const read = meetingOutside(onChain("hedera-testnet", READ));
+  assert.ok(read && read.kind === "read");
+  assert.deepEqual(
+    read.rows.map((r) => [r.name, r.value, r.source, r.alert]),
+    [
+      ["HBAR perp funding", "−0.048% / 8h · spiking", "Hyperliquid · 9.7× its 7-day average", true],
+      ["HBAR perp open interest", "+4% in 1h", "Hyperliquid · $1.23M open", false],
+      ["Pool vs. Coinbase", "−0.4%", "Coinbase HBAR-USD · 0.0454", false],
+      ["US CPI release", "in 14h", "Economic calendar", false],
+    ],
+  );
+  assert.deepEqual(meetingOutside(onChain("unichain-sepolia")), { kind: "off" });
+  assert.deepEqual(meetingOutside(onChain("unichain-sepolia", READ)), { kind: "off" }, "never shown for the replay");
+  assert.equal(meetingOutside(onChain("hedera-testnet")), null, "a meeting from before outside signals");
+  assert.equal(meetingOutside(onChain("hedera-testnet", null)), null, "the read failed as a whole");
+  assert.equal(meetingOutside(onChain("toString", READ)), null, "not a chain");
+  const bad = { ...READ, signals: [{ ...READ.signals[0], value: "0.1" }] };
+  assert.equal(meetingOutside(onChain("hedera-testnet", bad)), null, "a read the card cannot print");
+});
+
+test("the outside box names a source that did not answer, and prints each signal once", () => {
+  const read = meetingOutside(
+    onChain("hedera-testnet", {
+      at: READ.at,
+      signals: [READ.signals[3], READ.signals[3], { id: "event", value: -0.25, baseline: null, alert: true }],
+      failed: ["hyperliquid", "coinbase", "hyperliquid", "toString"],
+    }),
+  );
+  assert.ok(read && read.kind === "read");
+  assert.deepEqual(
+    read.rows.map((r) => [r.key, r.name, r.value, r.source]),
+    [
+      ["event", "US CPI release", "in 14h", "Economic calendar"],
+      ["failed-hyperliquid", "HBAR perp market", "Not read", "Hyperliquid did not answer · left out"],
+      ["failed-coinbase", "Pool vs. Coinbase", "Not read", "Coinbase did not answer · left out"],
+    ],
+  );
+  const after = meetingOutside(
+    onChain("hedera-testnet", {
+      at: READ.at,
+      signals: [{ id: "event", value: -0.25, baseline: null, alert: true }],
+      failed: [],
+    }),
+  );
+  assert.ok(after && after.kind === "read");
+  assert.deepEqual(
+    after.rows.map((r) => [r.name, r.value, r.alert]),
+    [["Next US release", "out 15 min ago", true]],
+  );
+  // Quiet funding with no average: no ratio, no "spiking"; a flat gap has no sign.
+  const quiet = meetingOutside(
+    onChain("hedera-testnet", {
+      at: READ.at,
+      signals: [
+        { id: "funding", value: 0.0000125, baseline: null, alert: false },
+        { id: "spot-gap", value: 0.00001, baseline: null, alert: false },
+        { id: "event", value: 80, baseline: null, alert: false, name: "FOMC rate decision" },
+      ],
+      failed: [],
+    }),
+  );
+  assert.ok(quiet && quiet.kind === "read");
+  assert.deepEqual(
+    quiet.rows.map((r) => [r.value, r.source]),
+    [
+      ["+0.010% / 8h", "Hyperliquid"],
+      ["0.0%", "Coinbase HBAR-USD"],
+      ["in 3 days", "Economic calendar"],
+    ],
+  );
+});
+
+test("a hold summary's outside signals print as the same lines; ones the card cannot print are left out", () => {
+  const h = holdSummary("h1", "2026-12-06T03:00:00Z", 2).hold;
+  assert.deepEqual(holdOutside(h), [], "a summary from before outside signals");
+  const withOutside = {
+    ...h,
+    outside: [
+      { id: "funding", value: -0.00006, baseline: 0.0000062, alert: true },
+      { id: "spot-gap", value: "x", baseline: null, alert: true },
+      { id: "news", value: 1, baseline: null, alert: true },
+    ],
+  } as typeof h;
+  assert.deepEqual(
+    holdOutside(withOutside).map((r) => [r.key, r.value]),
+    [["funding", "−0.048% / 8h · spiking"]],
+  );
+  assert.deepEqual(holdOutside({ ...h, outside: "x" } as unknown as typeof h), []);
 });
