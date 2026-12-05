@@ -20,6 +20,8 @@ import {
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
+import { DEPLOYMENTS } from "../lib/onchain.ts";
+import { isClosed, publicRead, readHoldings, type VaultHoldings } from "../lib/owner-liquidity.ts";
 import { clearOwnerSession } from "../lib/owner-session.ts";
 import { WalletStep } from "../lib/owner-wallet.ts";
 import { explorerTxUrl, finishRaise, type RaiseOutcome, raiseWithWallet } from "../lib/raise-signer.ts";
@@ -49,6 +51,7 @@ import {
   timeText,
 } from "./council-cards.tsx";
 import { Icon, Pips } from "./icons.tsx";
+import { AddCard, CloseCard, type LiquidityDone, type LiquidityTarget, RemoveCard } from "./liquidity-cards.tsx";
 import { CallResult, scoredCount, useScoredCalls } from "./scored-calls.tsx";
 import { Side } from "./side.tsx";
 import { MoveSignCard, TxLink } from "./sign-card.tsx";
@@ -72,7 +75,9 @@ type SessionItem =
       note?: { text: string; dim?: boolean } | null;
       txUrl?: string | null;
       hash?: Hex | null;
-    };
+    }
+  /** The owner's Add liquidity, Remove liquidity or Close vault card (DES-890). */
+  | { key: string; at: string; kind: "liquidity"; op: LiquidityDone["op"] };
 type RaiseItem = Extract<SessionItem, { kind: "raise" }>;
 
 type TimelineItem =
@@ -132,6 +137,29 @@ function Council({ vref }: { vref: VaultRef }) {
   const [capStep, setCapStep] = useState<CapStep>(CAP_IDLE);
   const [signing, setSigning] = useState<string | null>(null);
   const [text, setText] = useState("");
+  const [menu, setMenu] = useState(false);
+  /** The owner's vault on chain: the Add, Remove and Close cards act on it (DES-890). */
+  // `vref` is built afresh each render: the card's target keeps its identity while the vault stays the same.
+  const ownerAddress = real ? (vref.stored?.owner ?? null) : null;
+  const rangeText = vref.stored ? rangeLabel(vref.stored.range, vref.pool) : "";
+  const { chain, vault, pool } = vref;
+  const target = useMemo<LiquidityTarget | null>(
+    () =>
+      ownerAddress
+        ? {
+            chain,
+            vault: vault as Hex,
+            owner: ownerAddress as Hex,
+            pool,
+            deployment: DEPLOYMENTS[pool.id],
+            range: rangeText,
+          }
+        : null,
+    [ownerAddress, chain, vault, pool, rangeText],
+  );
+  const [holdings, refreshHoldings] = useHoldingsOnChain(target);
+  const closed = holdings !== null && isClosed(holdings);
+  const empty = holdings !== null && holdings.amounts[0] === 0 && holdings.amounts[1] === 0;
   const floor = Math.max(
     0,
     ...meetings.map((m) => Date.parse(m.decidedAt)),
@@ -330,6 +358,52 @@ function Council({ vref }: { vref: VaultRef }) {
     }
   }
 
+  function openLiquidity(op: LiquidityDone["op"]) {
+    setMenu(false);
+    const said = op === "add" ? "Add liquidity" : op === "remove" ? "Remove liquidity" : "Close vault";
+    const intro =
+      op === "add"
+        ? empty
+          ? "The vault is empty, so the split follows its range at today's price. Type either token."
+          : "Same range as the vault, so the split follows what it holds now. Type either token."
+        : op === "remove"
+          ? "How much comes out? It goes straight to your wallet, with the fees earned so far."
+          : "Closing takes everything out and takes our permission away. The log stays on Hedera.";
+    add(
+      { key: nextKey(), at: stamp(), kind: "user", text: said },
+      { key: nextKey(), at: stamp(1), kind: "agent", agent: op === "close" ? "nyx" : "kit", text: intro },
+      { key: nextKey(), at: stamp(2), kind: "liquidity", op },
+    );
+  }
+
+  function liquidityDone(d: LiquidityDone) {
+    refreshHoldings();
+    const [base, quote] = d.amounts;
+    const tokens = `${amount(base, vref.pool.amountDecimals)} ${vref.pool.token0} and ${amount(quote, 2)} ${vref.pool.token1}`;
+    // No fees line when the preview did not know them or there were none to speak of.
+    const fees = d.fees === null || d.fees < 0.005 ? "" : `, plus ${usd(d.fees)} in fees`;
+    const say = (agent: "kit" | "nyx" | "lumen", text: string, offset: number) =>
+      ({ key: nextKey(), at: stamp(offset), kind: "agent", agent, text }) as const;
+    if (d.op === "add") {
+      add(say("kit", `Added ${usd(d.value)}: ${tokens}. Same range.`, 0));
+      return;
+    }
+    if (d.op === "remove") {
+      add(
+        say("kit", `Sent ${tokens} to your wallet${fees}.`, 0),
+        d.shareBps === 10_000
+          ? say("nyx", "The vault is empty now. Add liquidity to put it back to work.", 1)
+          : say("nyx", "Limits follow the smaller vault from the next council.", 1),
+      );
+      return;
+    }
+    add(
+      say("kit", `Vault closed. ${tokens}${fees} are in your wallet.`, 0),
+      say("nyx", "Our permission is revoked. We can’t touch anything now.", 1),
+      say("lumen", "It was a good run. The full log stays on Hedera.", 2),
+    );
+  }
+
   function whyThisRange() {
     const at = stamp();
     add({ key: nextKey(), at, kind: "user", text: "Why this range?" });
@@ -483,10 +557,38 @@ function Council({ vref }: { vref: VaultRef }) {
                 <span className="num">Tier {tier}</span>
               </span>
             ) : (
-              <button type="button" className="tierchip" onClick={() => setSheet(true)} aria-label="Change tier">
-                <Pips n={tier} cap={cap} />
-                <span className="num">Tier {tier}</span>
-              </button>
+              <>
+                <button type="button" className="tierchip" onClick={() => setSheet(true)} aria-label="Change tier">
+                  <Pips n={tier} cap={cap} />
+                  <span className="num">Tier {tier}</span>
+                </button>
+                {target && (
+                  <div className="menuw">
+                    <button
+                      type="button"
+                      className="menubtn"
+                      aria-label="Vault menu"
+                      aria-expanded={menu}
+                      onClick={() => setMenu((m) => !m)}
+                    >
+                      ⋯
+                    </button>
+                    {menu && (
+                      <div className="menu" role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="danger"
+                          disabled={closed}
+                          onClick={() => openLiquidity("close")}
+                        >
+                          {closed ? "Vault closed" : "Close vault"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             )
           }
         />
@@ -553,6 +655,38 @@ function Council({ vref }: { vref: VaultRef }) {
                 </AgentMessage>
               );
             }
+            if (it.kind === "liquidity") {
+              if (!target) return null;
+              const props = {
+                target,
+                wallet,
+                fallbackPrice: vref.stored?.price ?? vref.pool.price,
+                onDone: liquidityDone,
+              };
+              return (
+                <div key={it.key} className="liqcard">
+                  {it.op === "add" ? (
+                    <AddCard {...props} />
+                  ) : it.op === "remove" ? (
+                    <RemoveCard {...props} />
+                  ) : (
+                    <CloseCard
+                      {...props}
+                      logLink={
+                        logState.state === "ready" && logState.topicUrl ? (
+                          <a className="link" href={logState.topicUrl} target="_blank" rel="noreferrer">
+                            HCS topic {logState.topicId}
+                            <Icon.ext />
+                          </a>
+                        ) : (
+                          "Stays on Hedera"
+                        )
+                      }
+                    />
+                  )}
+                </div>
+              );
+            }
             return (
               <AgentMessage
                 key={it.key}
@@ -617,6 +751,16 @@ function Council({ vref }: { vref: VaultRef }) {
               <button type="button" onClick={whyThisRange}>
                 Why this range?
               </button>
+              {target && !closed && (
+                <button type="button" onClick={() => openLiquidity("add")}>
+                  Add liquidity
+                </button>
+              )}
+              {target && !empty && (
+                <button type="button" onClick={() => openLiquidity("remove")}>
+                  Remove liquidity
+                </button>
+              )}
             </div>
             <form onSubmit={submit}>
               <input
@@ -656,6 +800,28 @@ function Council({ vref }: { vref: VaultRef }) {
                 <span className="k">Range</span>
                 <span className="v num">{rangeLabel(vref.stored.range, vref.pool)}</span>
               </div>
+              {target && (
+                <>
+                  {closed && (
+                    <div className="kv">
+                      <span className="k">Status</span>
+                      <span className="v">
+                        <span className="pill grey">Closed · agent revoked</span>
+                      </span>
+                    </div>
+                  )}
+                  <div className="posbtns">
+                    <button type="button" className="btn sm" disabled={closed} onClick={() => openLiquidity("add")}>
+                      <Icon.plus />
+                      Add liquidity
+                    </button>
+                    <button type="button" className="btn sm" disabled={empty} onClick={() => openLiquidity("remove")}>
+                      <Icon.minus />
+                      Remove
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           </>
         )}
@@ -854,4 +1020,22 @@ function TierLine({ event, cap, value }: { event: TierEvent; cap: Tier; value: n
       {event.to > cap ? " That’s above your cap, so Nyx watches closer." : ""}
     </AgentMessage>
   );
+}
+
+/** The owner's vault on chain: what it holds and its agent, read again after the owner adds, removes or closes. */
+function useHoldingsOnChain(target: LiquidityTarget | null): [VaultHoldings | null, () => void] {
+  const [read, setRead] = useState<{ vault: string; h: VaultHoldings } | null>(null);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!target) return;
+    let stop = false;
+    void tick;
+    readHoldings(target.deployment, target.vault, publicRead(target.deployment))
+      .then((h) => !stop && setRead({ vault: target.vault, h }))
+      .catch(() => undefined);
+    return () => {
+      stop = true;
+    };
+  }, [target, tick]);
+  return [read && target && read.vault === target.vault ? read.h : null, () => setTick((n) => n + 1)];
 }
