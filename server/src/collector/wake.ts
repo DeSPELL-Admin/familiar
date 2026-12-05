@@ -23,6 +23,10 @@
  * owner's included. A signal that starts sooner waits, is logged once, and wakes when the gap ends if it is still on.
  * The owner's chat is never held back by it.
  *
+ * Failed meeting: a meeting that fails (it rejects, so nothing was decided) is not the vault's last meeting; the gap
+ * still runs from the one before. Its signals wake again, but no sooner than `FAILED_RETRY_MS` after the failure, so a
+ * meeting that keeps failing (an RPC or model outage) is tried every few minutes, not at every check.
+ *
  * Restart: the memory lives in the process. A restarted server starts a vault's memory from its last meeting on the
  * HCS topic (`restoredMemory`), so the gap still counts from it. A signal already on at the first check counts as
  * handled when that meeting woke for it (and, for a range signal, the range has not moved since); any other signal
@@ -62,12 +66,17 @@ export const MARKET_SHIFT_RATIO = 2;
 /** Least time between a vault's last meeting and an automatic wake. */
 export const MEETING_GAP_MS = 30 * 60_000;
 
+/** Least time between a failed meeting and the automatic wake that tries again. */
+export const FAILED_RETRY_MS = 5 * 60_000;
+
 /** What the wake check remembers per vault between ticks. In memory; a restart rebuilds it with `restoredMemory`. */
 export interface VaultMemory {
   /** When each market signal started being continuously on, wall ms. */
   signalSince: Partial<Record<MarketSignal, number>>;
   /** Wall ms the vault's last meeting started (any kind), or null. */
   lastMeeting: { at: number } | null;
+  /** Wall ms a meeting failed, since the last one that did not: automatic wakes wait `FAILED_RETRY_MS` from it. */
+  failedAt?: number;
   /** The rule-only hold is next noted `ruleCheckMin` after this: the last meeting, the last note, or when watching began. */
   quietFrom: number;
   /** `${signal}@${since}` already logged as ignored during a cooldown. */
@@ -223,11 +232,14 @@ export function checkWake(input: WakeInput): WakeResult {
   }
   memory.ignoredLogged.clear();
 
+  // A meeting that failed is tried again no sooner than FAILED_RETRY_MS after it (later still if the gap ends later).
+  const retryAtMs = (memory.failedAt ?? -Infinity) + FAILED_RETRY_MS;
   if (fresh.length > 0) {
-    const gapEndsMs = lastAt + gapMs;
+    const retrying = retryAtMs > lastAt + gapMs;
+    const gapEndsMs = Math.max(lastAt + gapMs, retryAtMs);
     if (now < gapEndsMs) {
       const readyAt = new Date(gapEndsMs).toISOString();
-      const gapMin = gapMs / 60_000;
+      const gapMin = (retrying ? FAILED_RETRY_MS : gapMs) / 60_000;
       for (const signal of fresh) {
         const key = `${signal}@${memory.signalSince[signal]}`;
         if (memory.deferredLogged.has(key)) continue;
@@ -237,7 +249,9 @@ export function checkWake(input: WakeInput): WakeResult {
           signal,
           readyAt,
           gapMin,
-          detail: `${why[signal]}; the last meeting started at ${new Date(lastAt).toISOString()}, so the agents meet from ${readyAt} if it is still on (${gapMin} min between meetings)`,
+          detail: retrying
+            ? `${why[signal]}; a meeting failed at ${new Date(memory.failedAt ?? 0).toISOString()}, so the agents try again from ${readyAt} if it is still on (${gapMin} min after a failure)`
+            : `${why[signal]}; the last meeting started at ${new Date(lastAt).toISOString()}, so the agents meet from ${readyAt} if it is still on (${gapMin} min between meetings)`,
         });
       }
       return { reasons: [], entries };
@@ -249,8 +263,9 @@ export function checkWake(input: WakeInput): WakeResult {
   }
   memory.deferredLogged.clear();
 
-  // A vault's first meeting: once, until a meeting starts (`WakeLoop.meetingStarted` sets `lastMeeting`).
-  if (memory.firstMeeting && memory.lastMeeting === null) {
+  // A vault's first meeting: once, until a meeting starts (`WakeLoop.meetingStarted` sets `lastMeeting`); after a
+  // failed first meeting, again once FAILED_RETRY_MS has passed.
+  if (memory.firstMeeting && memory.lastMeeting === null && now >= retryAtMs) {
     const reasons: WakeReason[] = ["new-vault"];
     entries.push({
       kind: "wake",

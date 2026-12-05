@@ -171,6 +171,7 @@ test("chat turns: a meeting waits for the vault's turn and is answered running; 
   const started: string[] = [];
   const meetingStarted = (chain: ChainKey, vault: Hex) => {
     started.push(`${chain}:${vault}`);
+    return () => started.push("failed");
   };
   const { turns, requests } = setup({ exclusive, waitMs: 20, meetingStarted });
   // A woken meeting for the same vault holds its turn.
@@ -201,6 +202,7 @@ test("chat turns: no position or no pool snapshot yet: Kit says so and no meetin
   let told = 0;
   const meetingStarted = () => {
     told++;
+    return undefined;
   };
   const empty = setup({ hasRange: false, meetingStarted });
   const a = await empty.turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
@@ -249,6 +251,23 @@ test("chat turns: refused for a chain the council is off on, an unwatched vault,
   );
   release();
   await busy.turns.idle();
+});
+
+test("chat turns: a chat meeting that fails tells the wake check, so it does not hold back automatic wakes", async () => {
+  const told: string[] = [];
+  const { turns } = setup({
+    meetingStarted: () => {
+      told.push("started");
+      return () => told.push("failed");
+    },
+    chat: async () => {
+      throw new Error("Requested resource not found. Details: block not found");
+    },
+  });
+  const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Move now." });
+  const done = turn.status === "running" ? await until(turns, turn.id) : turn;
+  assert.equal(done.status, "failed");
+  assert.deepEqual(told, ["started", "failed"]);
 });
 
 test("chat turns: a failed turn keeps the error's first line with URLs cut to their origin", async () => {

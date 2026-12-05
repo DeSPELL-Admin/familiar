@@ -9,9 +9,9 @@
  * - HEDERA_MIRROR_NODE_URL: the Mirror Node a score's feedbackURI points at (testnet's when unset).
  */
 import { CHAIN_KEYS, type ChainKey, type Hex } from "@familiar/shared";
-import { http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
+import { rpcTransport } from "../rpc-transport.ts";
 import { registriesFromEnv } from "./registries.ts";
 import { DEFAULT_MIRROR_NODE_URL, type ReputationChain, ReputationWriter } from "./reputation.ts";
 
@@ -45,7 +45,7 @@ export function reputationChainsFromEnv(env: NodeJS.ProcessEnv = process.env): {
       continue;
     }
     const rpc = env[spec.rpc]?.trim() || spec.chain.rpcUrls.default.http[0];
-    chains[key] = { chain: spec.chain, transport: http(rpc), registries };
+    chains[key] = { chain: spec.chain, transport: rpcTransport(rpc), registries };
   }
   return { chains, off };
 }

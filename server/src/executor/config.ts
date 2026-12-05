@@ -9,9 +9,10 @@
  * - UNICHAIN_SEPOLIA_RPC_URL / HEDERA_RPC_URL: the chains' RPC, as for the replayer (public RPC when unset).
  */
 import type { ChainKey, Hex } from "@familiar/shared";
-import { getAddress, http, isAddress } from "viem";
+import { getAddress, isAddress } from "viem";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
 import { identityRegistryFromEnv } from "../erc8004/registries.ts";
+import { rpcTransport } from "../rpc-transport.ts";
 import type { ExecutorChain } from "./executor.ts";
 import { type AgentWallets, agentWalletsFromEnv } from "./wallets.ts";
 
@@ -71,7 +72,7 @@ export function loadExecutorSettings(env: NodeJS.ProcessEnv = process.env): Exec
     const rpc = env[spec.rpc]?.trim() || spec.chain.rpcUrls.default.http[0];
     chains[key] = {
       chain: spec.chain,
-      transport: http(rpc),
+      transport: rpcTransport(rpc),
       factory,
       identityRegistry: identity,
     };

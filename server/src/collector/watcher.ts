@@ -189,16 +189,34 @@ export class WakeLoop {
   /**
    * Call when any meeting of the vault starts: a queued one (the queue's run) or the owner's chat (`ChatTurns`). From
    * then on the signals that are on count as handled, and the meeting gap for automatic wakes runs from now.
+   *
+   * Returns what to call if the meeting fails: it stops being the last meeting (the one before is again, and the gap
+   * runs from it), and the signals it handled wake again from `FAILED_RETRY_MS` after the failure. A meeting that
+   * started after it keeps its place.
    */
-  meetingStarted(job: Pick<MeetingJob, "chain" | "vault">): void {
+  meetingStarted(job: Pick<MeetingJob, "chain" | "vault">): () => void {
     const key = `${job.chain}:${job.vault.toLowerCase()}`;
     const now = this.#now();
     const memory = this.#memory.get(key) ?? newVaultMemory(now);
     this.#memory.set(key, memory);
-    memory.lastMeeting = { at: now };
+    const before = memory.lastMeeting;
+    const handledBefore = memory.handledAtFirstCheck;
+    const started = { at: now };
+    memory.lastMeeting = started;
+    delete memory.failedAt;
     memory.quietFrom = now;
     // Not checked yet (just restarted): the meeting read the pool, so what is on at the first check is handled.
     if (memory.range === undefined) memory.handledAtFirstCheck = "all";
+    return () => {
+      if (memory.lastMeeting !== started) return;
+      memory.lastMeeting = before;
+      memory.failedAt = this.#now();
+      memory.deferredLogged.clear();
+      if (memory.range === undefined) {
+        if (handledBefore === undefined) delete memory.handledAtFirstCheck;
+        else memory.handledAtFirstCheck = handledBefore;
+      }
+    };
   }
 
   /** Adds a wake that did not come from the check (chat, signature result) to the same queue and log. */

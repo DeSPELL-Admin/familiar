@@ -13,7 +13,6 @@ import {
   createWalletClient,
   defineChain,
   type Hex,
-  http,
   isAddress,
   isHex,
   type PublicClient,
@@ -21,6 +20,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { hederaTestnet, unichainSepolia } from "viem/chains";
+import { rpcTransport } from "../rpc-transport.ts";
 import { DEFAULT_SPEED, ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
 import { type PoolConfig, PoolDriver, type RefillOptions } from "./driver.ts";
 import { CHAINLINK_HBAR_USD_HEDERA_TESTNET, ChainlinkFeed } from "./feeds.ts";
@@ -329,7 +329,7 @@ export class Replayer {
     if (settings.unichain) {
       const { rpcUrl, spec, background } = settings.unichain;
       this.launch("unichain-sepolia", settings.unichainIntervalMs, async () => {
-        const transport = http(rpcUrl);
+        const transport = rpcTransport(rpcUrl);
         const publicClient = createPublicClient({ chain: plainChain(unichainSepolia), transport });
         const walletClient = createWalletClient({ chain: plainChain(unichainSepolia), transport, account });
         const { pool, maxInput } = await resolvePool(publicClient, spec);
@@ -350,7 +350,7 @@ export class Replayer {
     if (settings.hedera) {
       const { rpcUrl, spec, background } = settings.hedera;
       this.launch("hedera-testnet", settings.hederaIntervalMs, async () => {
-        const transport = http(rpcUrl);
+        const transport = rpcTransport(rpcUrl);
         const publicClient = createPublicClient({ chain: plainChain(hederaTestnet), transport });
         const walletClient = createWalletClient({ chain: plainChain(hederaTestnet), transport, account });
         const { pool, maxInput } = await resolvePool(publicClient, spec);
