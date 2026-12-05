@@ -93,11 +93,11 @@ and simulates the exact transaction. Kit decides. The whole meeting is on Hedera
 ### Version A
 
 *On screen:* Type "@" — the agent picker. Send "@Nyx why did you oppose?". Only Nyx answers, with tool numbers. Then
-"Be careful this week" → a goal card with an end date → Apply.
+"Be careful this week" → a goal card → Apply.
 
 **Narration:**
 I can ask one agent directly. Nyx answers with the numbers behind the no. And I can just say: be careful this week. It
-becomes a goal card, until Sunday.
+becomes a goal card.
 
 ### Version B
 
@@ -108,17 +108,20 @@ track record.
 I can ask the council anything. Why this range? Kit answers from the meeting. How are we doing today? Kit answers from
 the track record, against simply holding.
 
-## 2:20 — Over the limit: I sign (≈30 s)
+## 2:20 — A wider range: I sign (≈30 s)
 
-*On screen:* **Adjust the range** to a width outside the Tier's limit. Nyx's simulation says the hook would revert; the
-signature card shows the reason and the deadline. Sign. The result card, the Uniscan transaction, then the hook code
-line on GitHub (zoomed).
+*On screen:* **Adjust the range** to a wider width. Nyx's simulation shows the width check (`WidthChanged`); the
+signature card shows the reason and the deadline. Sign. The result card, the Uniscan transaction, then the width check
+and the hook line on GitHub (zoomed).
 
-*Proof:* Uniscan transaction; [`FamiliarHook.sol#L109-L145`](../../contracts/src/FamiliarHook.sol#L109-L145).
+*Proof:* Uniscan transaction; the width check
+[`FamiliarLimits.sol#L99-L119`](../../contracts/src/libraries/FamiliarLimits.sol#L99-L119), run on every agent move by
+[`FamiliarHook.sol#L109-L145`](../../contracts/src/FamiliarHook.sol#L109-L145).
 
 **Narration:**
-Now I want a wider range than this Tier allows. Nyx simulates it: the hook in the pool would refuse. So it becomes a
-signature card, with the reason. I sign, and the hook lets my move through. Without my signature, it cannot happen.
+Now I want a wider range. The agents may shift a range, but never change its width, at any Tier. So a wider range
+always needs my signature. The card shows why, and a deadline. I sign, and the hook lets my move through. Without my
+signature, it cannot happen.
 
 ## 2:50 — Results set the Tier (≈25 s)
 
@@ -150,8 +153,8 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 
 | Version | Narration words | Reading | With pauses |
 |---|---|---|---|
-| A | 332 | ~2:20 | ~3:30 |
-| B | 308 | ~2:10 | ~3:20 |
+| A | 336 | ~2:20 | ~3:30 |
+| B | 314 | ~2:10 | ~3:20 |
 
 ## Before recording
 
