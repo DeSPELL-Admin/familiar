@@ -1,13 +1,17 @@
 "use client";
 
 import type { Hex } from "@familiar/shared";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { amount, fmt, usd } from "../lib/format.ts";
 import { DEPLOYMENTS, type PoolDeployment } from "../lib/onchain.ts";
 import { publicRead, readHead, readReceiptBlock } from "../lib/owner-liquidity.ts";
 import type { PoolOption } from "../lib/pools.ts";
 import {
+  CHASE_EVERY_MS,
+  CHASE_MS,
   type FlowWait,
+  keepChasing,
+  type MoveChase,
   type PositionRead,
   type PositionSummary,
   type RangeStatus,
@@ -35,20 +39,70 @@ type Read =
 /**
  * The vault's position read from the chain, again every minute and whenever `version` changes (after the owner acts).
  * After an action that sent deposits or withdrawals (`wait`), the holdings show at once and the history lines wait
- * until the explorer shows those transactions. A null vault (the demo one, a simulated one) reads nothing.
+ * until the explorer shows those transactions. When `moved` changes (the screen saw a range move: the council handed
+ * one over, a signed or shrunk move confirmed), the card reads the range again at once and every few seconds until it
+ * is no longer the one it showed. A null vault (the demo one, a simulated one) reads nothing.
  */
 export function usePositionOnChain(
   pool: PoolOption,
   vault: string | null,
   version: number,
   wait: FlowWait | null,
+  /** Null until the screen has read the moves it starts from. */
+  moved: string | null = null,
 ): Read {
   const [read, setRead] = useState<{ key: string; r: Read } | null>(null);
   const [tick, setTick] = useState(0);
+  const [chaseTick, setChaseTick] = useState(0);
   const key = `${pool.id}:${vault}`;
   /** The vault the card has read well at least once, and the action whose transactions the explorer has shown. */
   const good = useRef<string | null>(null);
   const seen = useRef<FlowWait | null>(null);
+  /** The last good read (for this vault), the moves seen so far, and the move being looked for. */
+  const last = useRef<{ key: string; read: PositionRead } | null>(null);
+  const movedSeen = useRef<{ key: string; moved: string } | null>(null);
+  const chase = useRef<MoveChase | null>(null);
+  const show = useCallback(
+    (r: PositionRead) => {
+      last.current = { key, read: r };
+      setRead({ key, r: { state: "ready", read: r, at: Date.now() } });
+    },
+    [key],
+  );
+  useEffect(() => {
+    if (!vault || moved === null) return;
+    const before = movedSeen.current;
+    movedSeen.current = { key, moved };
+    // The first moves the screen knows are where it starts, not new ones.
+    if (!before || before.key !== key || before.moved === moved) return;
+    const shown = last.current?.key === key ? last.current.read.pool.range : null;
+    if (!shown) return;
+    chase.current = { range: shown, until: Date.now() + CHASE_MS };
+    setChaseTick((n) => n + 1);
+  }, [key, vault, moved]);
+  useEffect(() => {
+    if (!vault || chaseTick === 0) return;
+    const ctl = new AbortController();
+    let again: ReturnType<typeof setTimeout> | undefined;
+    const lookAgain = () => {
+      again = setTimeout(() => setChaseTick((n) => n + 1), CHASE_EVERY_MS);
+    };
+    (async () => {
+      // Only the holdings and the range: a move adds no deposit or withdrawal to the history the card already has.
+      const now = await readLatest(DEPLOYMENTS[pool.id], vault as Hex);
+      if (ctl.signal.aborted) return;
+      const prev = last.current?.key === key ? last.current.read : null;
+      if (prev) show({ ...prev, ...now });
+      if (keepChasing(chase.current, now.pool.range, Date.now())) lookAgain();
+      else chase.current = null;
+    })().catch(() => {
+      if (!ctl.signal.aborted && chase.current && Date.now() < chase.current.until) lookAgain();
+    });
+    return () => {
+      ctl.abort();
+      clearTimeout(again);
+    };
+  }, [chaseTick, key, pool.id, vault, show]);
   useEffect(() => {
     if (!vault) return;
     const id = setInterval(() => setTick((n) => n + 1), REFRESH_MS);
@@ -62,7 +116,7 @@ export function usePositionOnChain(
     void version;
     const d = DEPLOYMENTS[pool.id];
     const active = shouldWait(wait, seen.current, Date.now()) ? wait : null;
-    const ready = (r: PositionRead) => setRead({ key, r: { state: "ready", read: r, at: Date.now() } });
+    const ready = show;
     (async () => {
       const now = active ? await readAfter(d, vault as Hex, active.txs) : await readLatest(d, vault as Hex);
       if (ctl.signal.aborted) return;
@@ -88,7 +142,7 @@ export function usePositionOnChain(
       ctl.abort();
       clearTimeout(retry);
     };
-  }, [key, pool.id, vault, tick, version, wait]);
+  }, [key, pool.id, vault, tick, version, wait, show]);
   return read && read.key === key ? read.r : { state: "loading" };
 }
 

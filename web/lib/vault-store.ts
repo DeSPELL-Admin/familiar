@@ -103,6 +103,26 @@ export function saveVault(v: StoredVault): boolean {
   return true;
 }
 
+/**
+ * Changes fields of a vault already remembered, keeping its place in the list (saveVault puts it first). Returns false
+ * when the vault is not remembered or storage is blocked.
+ */
+export function patchVault(id: string, patch: Partial<Pick<StoredVault, "tier" | "preset">>): boolean {
+  const list = read();
+  const at = list.findIndex((x) => x.id === id);
+  const old = list[at];
+  if (!old) return false;
+  const next = { ...old, ...patch };
+  if (next.tier === old.tier && next.preset === old.preset) return true;
+  try {
+    window.localStorage.setItem(KEY, JSON.stringify(list.map((x, i) => (i === at ? next : x))));
+  } catch {
+    return false;
+  }
+  for (const l of listeners) l();
+  return true;
+}
+
 function subscribe(cb: () => void) {
   listeners.add(cb);
   const onStorage = (e: StorageEvent) => {
