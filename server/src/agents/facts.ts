@@ -87,11 +87,14 @@ export function renderStatement(
   if (problems.length > 0) throw new Error(`statement has problems: ${problems.join("; ")}`);
   const citations: SourcedNumber[] = [];
   const fill = (annotate: boolean) =>
-    template.replace(SIGNED_REF, (_, sign: string, id: string) => {
+    template.replace(SIGNED_REF, (_: string, sign: string, id: string, at: number) => {
       const fact = lookup(id) as Fact;
       if (!annotate) citations.push(sourced(fact));
-      // A negative value prints its own minus, so a sign written before it would show "--$61.90".
-      const shown = (fact.value < 0 ? "" : sign) + formatValue(fact.value, fact.unit);
+      // A negative value prints its own minus, so a sign written before it would show "--$61.90". A hyphen right after
+      // a word or another citation ("{F1}-{F2}") separates a range and stays.
+      const before = at > 0 ? template.charAt(at - 1) : "";
+      const isSign = sign !== "" && !/[\w}%)$]/.test(before);
+      const shown = (fact.value < 0 && isSign ? "" : sign) + formatValue(fact.value, fact.unit);
       return annotate ? `${shown} [${fact.tool}]` : shown;
     });
   const text = fill(false);

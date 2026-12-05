@@ -87,6 +87,18 @@ test("a wish about the goal becomes a goal card, only in the careful direction; 
   assert.deepEqual(routeMessage("USDC로 남겨 줘"), goal(false, "token1"));
   // Both tokens is no clear wish about the end token.
   assert.deepEqual(routeMessage("be careful, keep HBAR and keep USDC"), goal(true, null));
+  // A remark that only mentions the words is not a wish.
+  for (const text of [
+    "The market looks calm today.",
+    "I hold ETH.",
+    "Nice, more ETH for me",
+    "Good job being conservative.",
+    "You were careful last time",
+    "시장이 조용하고 천천히 움직이네",
+    "HBAR 많이 모았네",
+  ]) {
+    assert.deepEqual(routeMessage(text), { kind: "question" }, text);
+  }
   for (const text of [
     "Should we be careful this week?",
     "Don't be so careful",

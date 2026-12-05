@@ -173,7 +173,9 @@ export class ChatTurns {
     }
     const text = "lowerTo" in input ? `Lower my tier to ${input.lowerTo}.` : input.text;
     const to = "text" in input ? (input.to ?? null) : null;
-    const route = routeMessage(text);
+    const routed = routeMessage(text);
+    // Without a goal book there is no goal to change: the line is answered like any other question.
+    const route: ChatRoute = routed.kind === "goal" && !this.#o.goal ? { kind: "question" } : routed;
     const turn: ChatTurn = {
       id: this.#newId(),
       chain,
@@ -300,11 +302,7 @@ export class ChatTurns {
 
   /** A goal line: the goal it asks for, one step more careful than the current one, for the owner's card. */
   #proposeGoal(turn: ChatTurn, route: Extract<ChatRoute, { kind: "goal" }>): void {
-    if (!this.#o.goal) {
-      turn.reply = kit("Goals are not on for this vault yet, so there is nothing to change.");
-      return;
-    }
-    const previous = this.#o.goal(turn.chain, turn.vault)?.goal ?? null;
+    const previous = this.#o.goal?.(turn.chain, turn.vault)?.goal ?? null;
     const proposal = goalFor(previous, route);
     if (sameGoal(previous, proposal)) {
       turn.reply = kit("Your goal is already that careful, so there is nothing to change.");
@@ -314,7 +312,7 @@ export class ChatTurns {
     if (goalLoosens(previous, proposal).length > 0) throw new Error("a chat goal proposal must not loosen the goal");
     turn.goal = { proposal, previous };
     turn.reply = kit(
-      "Here is what that changes. It only makes us more careful, so no signature. A goal has no end date: it stays until you change it.",
+      "Here is what that changes. It only makes us more careful, so no signature: apply it from the card. A goal has no end date: it stays until you change it.",
     );
   }
 

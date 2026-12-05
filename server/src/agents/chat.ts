@@ -66,8 +66,17 @@ const LOWER = tierPatterns("lower|reduce|decrease|drop", "down", "내려|낮춰"
 const RAISE = tierPatterns("raise|increase|bump", "up", "올려|높여");
 
 /**
- * Goal wishes, anywhere in a line that is not a question or a negation. Only the careful direction is read: nothing
- * here loosens a goal, so "be bolder" is a question Kit answers.
+ * A goal wish is a line said as a wish or an instruction: it opens like one ("Be careful", "Stack HBAR", "I'd rather
+ * keep dollars") or, in Korean, ends like one ("조심해 줘", "HBAR 모아"). A remark that only mentions the words ("The
+ * market looks calm today.", "I hold ETH.") is a question Kit answers.
+ */
+const WISH = [
+  /^(?:(?:ok(?:ay)?|so|then|and),?\s+)?(?:please\s+)?(?:be|play|stay|go|move|make|keep|stack|accumulate|hold|end|slow|take|let'?s|i(?:'d| would) (?:rather|like|prefer)|i want|i prefer)\b/i,
+  /(?:해|해라|해요|줘|주세요|주라|하자|가자|모아|쌓아|남겨|지켜|늘려|유지)\s*[.!~]*\s*$/,
+];
+/**
+ * What a wish asks for, anywhere in the line. Only the careful direction is read: nothing here loosens a goal, so
+ * "be bolder" is a question Kit answers.
  */
 const CAREFUL = [
   /\b(?:careful|cautious|carefully|cautiously|safer|safe side|play it safe|calm(?:er)?|slow(?:er)? down|move less|fewer moves|less risk|lower risk|less risky|conservative)\b/i,
@@ -111,6 +120,7 @@ export function routeMessage(raw: string): ChatRoute {
   const raise = matchTier(text, RAISE);
   if (raise) return { kind: "raise-tier", ...raise };
   if (ACT.some((re) => re.test(text))) return { kind: "action" };
+  if (!WISH.some((re) => re.test(text))) return { kind: "question" };
   const careful = CAREFUL.some((re) => re.test(text));
   const token0 = END_TOKEN0.some((re) => re.test(text));
   const token1 = END_TOKEN1.some((re) => re.test(text));

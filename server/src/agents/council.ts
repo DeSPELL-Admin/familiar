@@ -744,7 +744,7 @@ export class Council {
     const kit = session.hand("kit");
     const say = async (template: string, agent: AgentName = "kit"): Promise<AgentStatement> => {
       const statement = renderStatement(agent, "code", template, () => undefined);
-      await reply(kit, this.#ports, chain, vault, statement.text);
+      await reply(kit, this.#ports, chain, vault, statement.text, agent);
       return statement;
     };
 
@@ -793,7 +793,7 @@ export class Council {
         parse: parseAnswer,
         fallback: () => ({ statement: `I could not answer that from the last meeting's numbers. ${outcome}` }),
       });
-      await reply(kit, this.#ports, chain, vault, statement.text);
+      await reply(kit, this.#ports, chain, vault, statement.text, to);
       return { kind: "question", reply: statement, toolCalls: session.calls };
     }
 

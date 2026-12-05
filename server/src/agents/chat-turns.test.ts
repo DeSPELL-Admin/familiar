@@ -162,11 +162,14 @@ test("chat turns: a goal line proposes a goal one step more careful for the card
   assert.match(same.reply?.text ?? "", /already that careful/);
 });
 
-test("chat turns: without the goal book a goal line changes nothing and says so", async () => {
-  const { turns } = setup();
-  const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Stack HBAR" });
-  assert.deepEqual([turn.kind, turn.status, turn.goal], ["goal", "done", null]);
-  assert.match(turn.reply?.text ?? "", /Goals are not on/);
+test("chat turns: without the goal book a goal line is answered like a question and changes nothing", async () => {
+  const { turns, requests } = setup();
+  const sent = await turns.send({ chain: CHAIN, vault: VAULT, text: "Stack HBAR" });
+  const turn = await until(turns, sent.id);
+  assert.deepEqual([turn.kind, turn.status, turn.goal], ["question", "done", null]);
+  assert.equal(requests.length, 1, "the council answers it");
+  assert.equal(requests[0]?.text, "Stack HBAR");
+  assert.equal(requests[0]?.context, undefined, "no meeting");
 });
 
 test("goalFor only tightens: careful steps the limit down and calms the pace; an end token replaces the old one", () => {

@@ -169,6 +169,11 @@ test("a question addressed with @ is answered by that agent alone, in its role, 
       to === "nyx" ? /Your verdict in that meeting: oppose\./ : /Your read of the market: [a-z-]+; you proposed /,
     );
     assert.equal(templateProblems(answer.reply.template, (id) => call.facts.find((f) => f.id === id)).length, 0);
+    // Kit relays the line, and the call says whose words they are.
+    assert.deepEqual(
+      answer.toolCalls.map((t) => [t.agent, t.tool, (t.input as { from?: string }).from]),
+      [["kit", "reply", to]],
+    );
   }
   assert.equal(s.world.meetings.length, meetingsBefore, "an addressed question opens no meeting");
 
