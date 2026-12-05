@@ -1,10 +1,10 @@
 "use client";
 
 import type { Hex } from "@familiar/shared";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { amount, fmt, usd } from "../lib/format.ts";
 import { DEPLOYMENTS } from "../lib/onchain.ts";
-import { publicRead } from "../lib/owner-liquidity.ts";
+import { publicRead, readHead } from "../lib/owner-liquidity.ts";
 import type { PoolOption } from "../lib/pools.ts";
 import {
   type PositionRead,
@@ -17,6 +17,8 @@ import { TokenIcon } from "./tokens.tsx";
 
 /** How often the card reads the chain again while open. */
 const REFRESH_MS = 60_000;
+/** A first read that failed is tried again this soon. */
+const RETRY_MS = 5_000;
 
 type Read =
   | { state: "loading" }
@@ -31,6 +33,8 @@ export function usePositionOnChain(pool: PoolOption, vault: string | null, versi
   const [read, setRead] = useState<{ key: string; r: Read } | null>(null);
   const [tick, setTick] = useState(0);
   const key = `${pool.id}:${vault}`;
+  /** What the last read saw: the explorer must show one more deposit or withdrawal after the owner acts. */
+  const last = useRef<{ key: string; version: number; flows: number | null; need: number } | null>(null);
   useEffect(() => {
     if (!vault) return;
     const id = setInterval(() => setTick((n) => n + 1), REFRESH_MS);
@@ -42,17 +46,40 @@ export function usePositionOnChain(pool: PoolOption, vault: string | null, versi
     void tick;
     void version;
     const d = DEPLOYMENTS[pool.id];
-    readPosition(d, vault as Hex, publicRead(d))
-      .then((r) => !stop && setRead({ key, r: { state: "ready", read: r, at: Date.now() } }))
+    const seen = last.current?.key === key ? last.current : null;
+    const minFlows = seen && version !== seen.version && seen.flows !== null ? seen.flows + 1 : (seen?.need ?? 0);
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    readHead(d)
+      .catch(() => undefined)
+      .then((block) =>
+        readPosition(
+          d,
+          vault as Hex,
+          publicRead(d),
+          undefined,
+          block === undefined ? { minFlows } : { block, minFlows },
+        ),
+      )
+      .then((r) => {
+        if (stop) return;
+        last.current = {
+          key,
+          version,
+          flows: r.flows?.length ?? (r.catchingUp ? (seen?.flows ?? null) : null),
+          need: r.catchingUp ? minFlows : 0,
+        };
+        setRead({ key, r: { state: "ready", read: r, at: Date.now() } });
+      })
       .catch((e: unknown) => {
-        // Keep the last good read on a failed refresh; only a first read that fails shows the reason.
-        if (!stop)
-          setRead((old) =>
-            old?.key === key && old.r.state === "ready" ? old : { key, r: { state: "off", reason: message(e) } },
-          );
+        if (stop) return;
+        // Keep the last good read on a failed refresh; a first read that fails shows the reason and tries again soon.
+        if (last.current?.key === key) return;
+        retry = setTimeout(() => setTick((n) => n + 1), RETRY_MS);
+        setRead({ key, r: { state: "off", reason: message(e) } });
       });
     return () => {
       stop = true;
+      clearTimeout(retry);
     };
   }, [key, pool.id, vault, tick, version]);
   return read && read.key === key ? read.r : { state: "loading" };
@@ -199,8 +226,16 @@ export function PositionCard({ pool, read, actions }: { pool: PoolOption; read: 
           <span className="k">APR since start</span>
           <span className="v num">{s.apr === null ? "—" : signedPercent(s.apr, 999)}</span>
         </div>
-        {read.read.flows === null && (
+        {read.read.catchingUp ? (
+          <div className="lognote">
+            The explorer has not shown your last deposit or withdrawal yet, so the history lines wait for it.
+          </div>
+        ) : read.read.flows === null ? (
           <div className="lognote">Deposit history not read from the explorer, so the history lines are left out.</div>
+        ) : (
+          read.read.flows.some((f) => f.price === null) && (
+            <div className="lognote">A past price could not be read, so since deposit and APR are left out.</div>
+          )
         )}
       </div>
     </>

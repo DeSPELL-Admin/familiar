@@ -75,6 +75,23 @@ export function publicRead(d: PoolDeployment, fetcher: typeof fetch = (input, in
   };
 }
 
+/** The chain's latest block number through its public RPC. */
+export async function readHead(
+  d: PoolDeployment,
+  fetcher: typeof fetch = (input, init) => fetch(input, init),
+): Promise<bigint> {
+  const res = await fetcher(CHAIN_PARAMS[d.chain].rpcUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    cache: "no-store",
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+  });
+  if (!res.ok) throw new Error(`the RPC answered ${res.status}`);
+  const body = (await res.json()) as { result?: unknown };
+  if (typeof body.result !== "string") throw new Error("the RPC did not give its block number");
+  return BigInt(body.result);
+}
+
 /** Pool order [token0, token1] in token units → screen order [base, quote] in screen units. */
 export function toScreen(d: PoolDeployment, pool: readonly [bigint, bigint]): Amounts {
   const [base, quote] = baseIsToken0(d) ? [pool[0], pool[1]] : [pool[1], pool[0]];

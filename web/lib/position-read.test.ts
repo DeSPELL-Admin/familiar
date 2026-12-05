@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { encodeAbiParameters, type Hex, parseUnits } from "viem";
 import { DEPLOYMENTS } from "./onchain.ts";
+import type { ReadCall } from "./owner-liquidity.ts";
 import {
   DEPOSITED_TOPIC,
   type Flow,
   flowsFrom,
   type PositionRead,
   rangeStatus,
+  readHistory,
   readVaultLogs,
   summarize,
   WITHDRAWN_TOPIC,
@@ -141,10 +143,52 @@ test("since deposit, vs. holding and APR from the deposits and withdrawals", () 
   assert.equal(Math.round(s.apr ?? 0), Math.round(47.25 * 36.5));
 });
 
-test("a flow whose price was not read is valued at today's price, and APR waits an hour", () => {
-  const s = summarize(position({ flows: [flow("deposit", [0.1, 200], null, 0)] }), 1000);
-  assert.equal(s.sinceDeposit?.value, 505 - 450);
+test("a flow whose price was not read leaves since deposit and APR out; vs. holding stays", () => {
+  const s = summarize(position({ flows: [flow("deposit", [0.1, 200], null, 0)] }), 86_400_000);
+  assert.equal(s.sinceDeposit, null);
   assert.equal(s.apr, null);
+  assert.equal(s.vsHold, 505 - 450);
+});
+
+test("APR waits an hour", () => {
+  const s = summarize(position({ flows: [flow("deposit", [0.1, 200], 2000, 0)] }), 1000);
+  assert.ok(s.sinceDeposit);
+  assert.equal(s.apr, null);
+});
+
+const mirrorPage = (n: number) =>
+  JSON.stringify({
+    logs: Array.from({ length: n }, (_, i) => ({
+      topics: [DEPOSITED_TOPIC],
+      data: two(1n, 2n),
+      block_number: i + 1,
+      timestamp: `${1796350416 + i}.0`,
+    })),
+    links: { next: null },
+  });
+const noPrice: ReadCall = async () => {
+  throw new Error("no archive");
+};
+
+test("right after the owner acts, the history waits until the explorer shows the new event", async () => {
+  let calls = 0;
+  const fetcher = (async () => new Response(mirrorPage(++calls < 3 ? 1 : 2))) as typeof fetch;
+  const h = await readHistory(hbar, VAULT, noPrice, fetcher, { minFlows: 2, tries: 5, waitMs: 1 });
+  assert.equal(calls, 3);
+  assert.equal(h.catchingUp, false);
+  assert.equal(h.flows?.length, 2);
+});
+
+test("an explorer that never catches up leaves the history out, marked as catching up", async () => {
+  const fetcher = (async () => new Response(mirrorPage(1))) as typeof fetch;
+  const h = await readHistory(hbar, VAULT, noPrice, fetcher, { minFlows: 2, tries: 3, waitMs: 1 });
+  assert.deepEqual(h, { flows: null, catchingUp: true });
+});
+
+test("a history cut off at the page limit is an error, not a shorter history", async () => {
+  const fetcher = (async () =>
+    new Response(JSON.stringify({ items: [], next_page_params: { block_number: 1 } }))) as typeof fetch;
+  await assert.rejects(readVaultLogs("unichain-sepolia", VAULT, fetcher), /pages of events/);
 });
 
 test("no explorer history leaves the history lines empty", () => {

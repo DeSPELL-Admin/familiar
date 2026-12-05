@@ -45,8 +45,10 @@ export interface PositionRead {
   pool: PoolRange;
   /** Uncollected fees, [base, quote]; null when the RPC could not simulate the withdrawal. */
   fees: Amounts | null;
-  /** Oldest first; null when the explorer could not be read. */
+  /** Oldest first; null when the explorer could not be read or has not caught up with the owner's last move. */
   flows: Flow[] | null;
+  /** The explorer did not show the owner's last deposit or withdrawal yet. */
+  catchingUp?: boolean;
 }
 
 /**
@@ -87,16 +89,18 @@ async function blockscoutLogs(vault: Hex, fetcher: Fetcher): Promise<RawLog[]> {
       if (log) out.push(log);
     }
     next = isRecord(body.next_page_params) ? body.next_page_params : null;
-    if (!next) break;
+    if (!next) return out;
   }
-  return out;
+  // Blockscout pages newest first: a cut-off history would miss the first deposit.
+  throw new Error(`the vault has more than ${MAX_PAGES} pages of events`);
 }
 
 async function mirrorLogs(vault: Hex, fetcher: Fetcher): Promise<RawLog[]> {
   const host = "https://testnet.mirrornode.hedera.com";
   const out: RawLog[] = [];
   let path: string | null = `/api/v1/contracts/${vault}/results/logs?order=asc&limit=100`;
-  for (let page = 0; page < MAX_PAGES && path; page++) {
+  for (let page = 0; page < MAX_PAGES; page++) {
+    if (!path) return out;
     const body = await getJson(fetcher, host + path);
     if (!isRecord(body) || !Array.isArray(body.logs)) throw new Error("the explorer answered in another shape");
     for (const it of body.logs) {
@@ -107,7 +111,8 @@ async function mirrorLogs(vault: Hex, fetcher: Fetcher): Promise<RawLog[]> {
     const links: unknown = body.links;
     path = isRecord(links) && typeof links.next === "string" && links.next.startsWith("/") ? links.next : null;
   }
-  return out;
+  if (!path) return out;
+  throw new Error(`the vault has more than ${MAX_PAGES} pages of events`);
 }
 
 /** The vault's Deposited and Withdrawn events, oldest first. */
@@ -130,37 +135,74 @@ export function flowsFrom(d: PoolDeployment, logs: RawLog[]): Flow[] {
   });
 }
 
+export interface ReadOptions {
+  /** The block every chain read is pinned to, so holdings and the withdraw simulation see the same state. */
+  block?: bigint;
+  /**
+   * Right after the owner added or removed, the explorer must show at least this many deposits and withdrawals (one
+   * more than before); until it does the history stays out (`flows: null`, `catchingUp`), not counted without it.
+   */
+  minFlows?: number;
+  /** Tries and the wait between them while the explorer catches up. */
+  tries?: number;
+  waitMs?: number;
+}
+
 /** Everything the card shows, read through the public RPC and the explorer. */
 export async function readPosition(
   d: PoolDeployment,
   vault: Hex,
   read: ReadCall,
   fetcher: Fetcher = (input, init) => fetch(input, init),
+  o: ReadOptions = {},
 ): Promise<PositionRead> {
+  const block = o.block;
+  const at: ReadCall = block === undefined ? read : (call) => read({ ...call, block });
   const [holdings, pool, owner] = await Promise.all([
-    readHoldings(d, vault, read),
-    readPoolRange(d, vault, read),
-    read({ to: vault, data: encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: "owner" }) }).then((r) =>
+    readHoldings(d, vault, at),
+    readPoolRange(d, vault, at),
+    at({ to: vault, data: encodeFunctionData({ abi: VAULT_OWNER_ABI, functionName: "owner" }) }).then((r) =>
       decodeFunctionResult({ abi: VAULT_OWNER_ABI, functionName: "owner", data: r }),
     ),
   ]);
-  const [preview, flows] = await Promise.all([
-    previewWithdraw(d, vault, owner, BPS, holdings.amounts, read),
-    readVaultLogs(d.chain, vault, fetcher)
-      .then((logs) =>
-        Promise.all(
-          flowsFrom(d, logs).map(async (f) => ({
-            ...f,
-            price: await readPoolRange(d, vault, (call) => read({ ...call, block: f.block })).then(
-              (r) => r.price,
-              () => null,
-            ),
-          })),
-        ),
-      )
-      .catch(() => null),
+  const [preview, history] = await Promise.all([
+    previewWithdraw(d, vault, owner, BPS, holdings.amounts, at),
+    readHistory(d, vault, read, fetcher, o),
   ]);
-  return { holdings, pool, fees: preview.fees, flows };
+  return { holdings, pool, fees: preview.fees, flows: history.flows, catchingUp: history.catchingUp };
+}
+
+/** The deposits and withdrawals with their prices, waiting for the explorer when `minFlows` asks for it. */
+export async function readHistory(
+  d: PoolDeployment,
+  vault: Hex,
+  read: ReadCall,
+  fetcher: Fetcher,
+  o: ReadOptions,
+): Promise<{ flows: Flow[] | null; catchingUp: boolean }> {
+  const tries = o.tries ?? 10;
+  let logs: RawLog[] | null = null;
+  for (let i = 0; i < tries; i++) {
+    try {
+      logs = await readVaultLogs(d.chain, vault, fetcher);
+    } catch {
+      return { flows: null, catchingUp: false };
+    }
+    if (logs.length >= (o.minFlows ?? 0)) break;
+    logs = null;
+    if (i < tries - 1) await new Promise((r) => setTimeout(r, o.waitMs ?? 3000));
+  }
+  if (!logs) return { flows: null, catchingUp: true };
+  const flows = await Promise.all(
+    flowsFrom(d, logs).map(async (f) => ({
+      ...f,
+      price: await readPoolRange(d, vault, (call) => read({ ...call, block: f.block })).then(
+        (r) => r.price,
+        () => null,
+      ),
+    })),
+  );
+  return { flows, catchingUp: false };
 }
 
 export type RangeStatus = "in" | "edge" | "out" | "closed";
@@ -221,7 +263,7 @@ export function summarize(p: PositionRead, now: number): PositionSummary {
   let inNow = 0;
   let outNow = 0;
   for (const f of p.flows) {
-    const then = worth(f.amounts, f.price ?? price);
+    const then = f.price === null ? 0 : worth(f.amounts, f.price);
     const today = worth(f.amounts);
     if (f.kind === "deposit") {
       inThen += then;
@@ -230,6 +272,12 @@ export function summarize(p: PositionRead, now: number): PositionSummary {
       outThen += then;
       outNow += today;
     }
+  }
+  // A flow whose price at its block could not be read would be valued at today's price without saying so: leave the
+  // lines that need it out instead. vs. holding values everything at today's price, so it stays.
+  const vsHold = value + outNow - inNow;
+  if (p.flows.some((f) => f.price === null)) {
+    return { value, tokens, fees, status: rangeStatus(p), sinceDeposit: null, vsHold, apr: null };
   }
   const made = value + outThen - inThen;
   const percent = inThen > 0 ? (made / inThen) * 100 : 0;
@@ -240,7 +288,7 @@ export function summarize(p: PositionRead, now: number): PositionSummary {
     fees,
     status: rangeStatus(p),
     sinceDeposit: { value: made, percent },
-    vsHold: value + outNow - inNow,
+    vsHold,
     apr: elapsed >= HOUR ? percent * (YEAR / elapsed) : null,
   };
 }
