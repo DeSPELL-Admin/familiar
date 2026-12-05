@@ -73,7 +73,9 @@ type Sent = { ok: true } | { ok: false; note: string; pending: Pending | null };
 interface SendHandlers {
   signal: AbortSignal;
   onStep(label: string, n: number, of: number): void;
-  onSent(url: string, hash: Hex, call: Call): void;
+  onSent(url: string): void;
+  /** A step whose receipt was seen going through. */
+  onConfirmed(hash: Hex, call: Call): void;
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -95,6 +97,8 @@ async function sendSteps(
   if (resume) {
     const out = await confirm(t, resume, h.signal);
     if (out) return out;
+    const step = resume.steps[resume.index];
+    if (step) h.onConfirmed(resume.hash, step.call);
     from = resume.index + 1;
   }
   for (let i = from; i < all.length; i++) {
@@ -109,9 +113,10 @@ async function sendSteps(
     } catch (e) {
       return { ok: false, note: e instanceof WalletStep ? e.message : message(e), pending: null };
     }
-    h.onSent(explorerTxUrl(t.chain, hash), hash, step.call);
+    h.onSent(explorerTxUrl(t.chain, hash));
     const out = await confirm(t, { hash, steps: all, index: i }, h.signal);
     if (out) return out;
+    h.onConfirmed(hash, step.call);
   }
   return { ok: true };
 }
@@ -155,7 +160,7 @@ function useSender(wallet: WalletState, t: LiquidityTarget) {
   const [pending, setPending] = useState<Pending | null>(null);
   const stop = useRef<AbortController | null>(null);
   const busy = useRef(false);
-  /** Deposit and withdrawal transactions this card sent, for `LiquidityDone.flowTxs`. */
+  /** Deposit and withdrawal transactions this card sent that went through, for `LiquidityDone.flowTxs`. */
   const flows = useRef<Hex[]>([]);
   useEffect(() => () => stop.current?.abort(), []);
 
@@ -193,8 +198,8 @@ function useSender(wallet: WalletState, t: LiquidityTarget) {
       {
         signal: ctl.signal,
         onStep: (label, n, of) => setStep({ label, n, of }),
-        onSent: (url, hash, call) => {
-          setLinks((xs) => [...xs, url]);
+        onSent: (url) => setLinks((xs) => [...xs, url]),
+        onConfirmed: (hash, call) => {
           if (isFlowCall(call)) flows.current = [...flows.current, hash];
         },
       },

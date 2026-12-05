@@ -153,7 +153,13 @@ export type PositionNow = Omit<PositionRead, "flows" | "catchingUp">;
  * Holdings, range and the withdraw simulation, all pinned to `block` so they see the same state (a price move between
  * them would read as fees). A node that does not know the block yet answers again unpinned.
  */
-export async function readNow(d: PoolDeployment, vault: Hex, read: ReadCall, block?: bigint): Promise<PositionNow> {
+export async function readNow(
+  d: PoolDeployment,
+  vault: Hex,
+  read: ReadCall,
+  block?: bigint,
+  strict = false,
+): Promise<PositionNow> {
   const once = async (at: ReadCall): Promise<PositionNow> => {
     const [holdings, pool, owner] = await Promise.all([
       readHoldings(d, vault, at),
@@ -168,9 +174,41 @@ export async function readNow(d: PoolDeployment, vault: Hex, read: ReadCall, blo
   if (block === undefined) return once(read);
   try {
     return await once((call) => read({ ...call, block }));
-  } catch {
+  } catch (e) {
+    if (strict) throw e;
     return once(read);
   }
+}
+
+export interface ChainHead {
+  head: () => Promise<bigint>;
+  wait: (ms: number) => Promise<void>;
+}
+
+/**
+ * After the owner acted, the holdings read at a block at or after `atLeast` (the last sent transaction's block): a
+ * public RPC behind it would show the vault as it was while the explorer already shows the move. Tries a few times,
+ * then reads as the RPC is.
+ */
+export async function readNowAfter(
+  d: PoolDeployment,
+  vault: Hex,
+  read: ReadCall,
+  atLeast: bigint,
+  chain: ChainHead,
+  tries = 10,
+  waitMs = 1500,
+): Promise<PositionNow> {
+  for (let i = 0; i < tries; i++) {
+    if (i > 0) await chain.wait(waitMs);
+    try {
+      const head = await chain.head();
+      if (head >= atLeast) return await readNow(d, vault, read, head, true);
+    } catch {
+      // A node behind the head it reported: look again.
+    }
+  }
+  return readNow(d, vault, read);
 }
 
 /** The owner's deposit and withdrawal transactions from their last action, and when it finished. */

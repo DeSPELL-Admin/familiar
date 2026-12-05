@@ -3,8 +3,8 @@
 import type { Hex } from "@familiar/shared";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { amount, fmt, usd } from "../lib/format.ts";
-import { DEPLOYMENTS } from "../lib/onchain.ts";
-import { publicRead, readHead } from "../lib/owner-liquidity.ts";
+import { DEPLOYMENTS, type PoolDeployment } from "../lib/onchain.ts";
+import { publicRead, readHead, readReceiptBlock } from "../lib/owner-liquidity.ts";
 import type { PoolOption } from "../lib/pools.ts";
 import {
   type FlowWait,
@@ -13,6 +13,7 @@ import {
   type RangeStatus,
   readHistory,
   readNow,
+  readNowAfter,
   shouldWait,
   summarize,
 } from "../lib/position-read.ts";
@@ -63,8 +64,7 @@ export function usePositionOnChain(
     const active = shouldWait(wait, seen.current, Date.now()) ? wait : null;
     const ready = (r: PositionRead) => setRead({ key, r: { state: "ready", read: r, at: Date.now() } });
     (async () => {
-      const block = await readHead(d).catch(() => undefined);
-      const now = await readNow(d, vault as Hex, publicRead(d), block);
+      const now = active ? await readAfter(d, vault as Hex, active.txs) : await readLatest(d, vault as Hex);
       if (ctl.signal.aborted) return;
       if (active) ready({ ...now, flows: null, catchingUp: true });
       const history = await readHistory(
@@ -90,6 +90,22 @@ export function usePositionOnChain(
     };
   }, [key, pool.id, vault, tick, version, wait]);
   return read && read.key === key ? read.r : { state: "loading" };
+}
+
+async function readLatest(d: PoolDeployment, vault: Hex) {
+  const block = await readHead(d).catch(() => undefined);
+  return readNow(d, vault, publicRead(d), block);
+}
+
+/** The holdings once the RPC has reached the blocks of the owner's sent transactions. */
+async function readAfter(d: PoolDeployment, vault: Hex, txs: readonly Hex[]) {
+  const blocks = await Promise.all(txs.map((t) => readReceiptBlock(d, t).catch(() => null)));
+  const atLeast = blocks.reduce<bigint>((m, b) => (b !== null && b > m ? b : m), 0n);
+  if (atLeast === 0n) return readLatest(d, vault);
+  return readNowAfter(d, vault, publicRead(d), atLeast, {
+    head: () => readHead(d),
+    wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+  });
 }
 
 function message(e: unknown): string {
@@ -158,7 +174,7 @@ export function PositionCard({ pool, read, actions }: { pool: PoolOption; read: 
   const shown: [number, number, number] = flip ? [1 / range.hi, 1 / price, 1 / range.lo] : [range.lo, price, range.hi];
   const print = (n: number) => (flip ? p4(n) : fmt(n, pool.priceDecimals));
   const feeLine = s.fees
-    ? `${amount(s.fees.amounts[0], pool.amountDecimals)} ${a} + ${amount(s.fees.amounts[1], 2)} ${b}`
+    ? `${fmt(s.fees.amounts[0], pool.amountDecimals)} ${a} + ${fmt(s.fees.amounts[1], 2)} ${b}`
     : null;
   return (
     <>

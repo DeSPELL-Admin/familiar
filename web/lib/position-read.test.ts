@@ -12,6 +12,7 @@ import {
   type PositionRead,
   rangeStatus,
   readHistory,
+  readNowAfter,
   readVaultLogs,
   shouldWait,
   summarize,
@@ -265,6 +266,22 @@ test("only deposit and withdraw calls are awaited", () => {
   assert.equal(isFlowCall(withdrawCall(VAULT, 2500)), true);
   assert.equal(isFlowCall(revokeAgentCall(VAULT)), false);
   assert.equal(isFlowCall({ data: "0x095ea7b3" }), false); // approve
+});
+
+test("after an action the holdings are read only once the RPC's head reaches the action's block", async () => {
+  const heads = [99n, 100n, 101n];
+  const pinned: (bigint | undefined)[] = [];
+  const read: ReadCall = async (call) => {
+    pinned.push(call.block);
+    throw new Error("block not found");
+  };
+  await assert.rejects(
+    readNowAfter(eth, VAULT, read, 100n, { head: async () => heads.shift() ?? 101n, wait: async () => {} }, 3, 0),
+  );
+  // Head 99 is behind: nothing read. Head 100 reaches it: read pinned there (and the node failing it is not
+  // read unpinned), then 101, then after the tries one unpinned read as the RPC is.
+  const blocks = [...new Set(pinned)];
+  assert.deepEqual(blocks, [100n, 101n, undefined]);
 });
 
 test("a history cut off at the page limit is an error, not a shorter history", async () => {
