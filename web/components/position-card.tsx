@@ -154,20 +154,26 @@ export function PositionTitle({ status }: { status: RangeStatus | null }) {
 
 /**
  * The position card (DES-900, design kit `position()`): value and change since the first deposit, the token split,
- * fees not yet collected, the range around the pool price with a unit flip, against holding, and APR. `actions` are
- * the owner's Add and Remove buttons; a watched vault shows the same card without them.
+ * fees not yet collected, the range around the pool price with a unit flip, the vault against holding, the agents'
+ * scored moves against holding (from the Track record), and APR. `actions` are the owner's Add and Remove buttons; a
+ * watched vault shows the same card without them.
  */
 export function PositionCard({
   pool,
   read,
   actions,
+  owner,
   beat,
+  scorerOff,
 }: {
   pool: PoolOption;
   read: Read;
   actions: ReactNode;
-  /** The Track record's moves against holding; null while the scorer has not answered. */
+  /** The viewer owns this vault (a watched vault is someone else's). */
+  owner: boolean;
+  /** The Track record's moves against holding; null while loading or when the scorer is off (`scorerOff`). */
   beat: BeatHolding | null;
+  scorerOff: boolean;
 }) {
   const [flip, setFlip] = useState(false);
   if (read.state !== "ready") {
@@ -259,7 +265,7 @@ export function PositionCard({
         <div className="kv">
           <span className="k">
             Vault vs. just holding
-            <small>All moves, incl. yours</small>
+            <small>{owner ? "All moves, incl. yours" : "All moves, incl. the owner's"}</small>
           </span>
           <span className={`v num ${s.vsHold === null ? "" : s.vsHold < 0 ? "down" : "up"}`}>
             {s.vsHold === null ? "—" : signedUsd(s.vsHold)}
@@ -271,7 +277,11 @@ export function PositionCard({
             Agent moves vs. holding
             {agents?.count && <small>{agents.count}</small>}
           </span>
-          <span className={`v num ${agents ? TONE[agents.tone] : ""}`}>{agents ? agents.value : "—"}</span>
+          {agents ? (
+            <span className={`v num ${agents.count ? TONE[agents.tone] : "wait"}`}>{agents.value}</span>
+          ) : (
+            <span className={`v num${scorerOff ? " wait" : ""}`}>{scorerOff ? "Scorer off" : "—"}</span>
+          )}
         </div>
         <div className="kv">
           <span className="k">APR since start</span>

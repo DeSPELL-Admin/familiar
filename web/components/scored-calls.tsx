@@ -15,12 +15,14 @@ import { timeText } from "./council-cards.tsx";
 
 /**
  * What the council screen's right panel needs from the scorer: each call's score, Kit's newest ERC-8004 entry, and the
- * Track record's moves against holding (null until the scorer answers).
+ * Track record's moves against holding (null while loading or when the scorer is off).
  */
 export interface ScoredCalls {
   byMeeting: Map<string, ScoredDecision>;
   kitEntry: { agentId: string; link: string } | null;
   beat: BeatHolding | null;
+  /** The scorer answered that it is off (no key, chain not served) or the server is not running. */
+  scorerOff: boolean;
 }
 
 export function useScoredCalls(chain: ChainKey, vault: string): ScoredCalls {
@@ -30,6 +32,7 @@ export function useScoredCalls(chain: ChainKey, vault: string): ScoredCalls {
     byMeeting: new Map((view?.decisions ?? []).map((d) => [d.meetingId, d])),
     kitEntry: agentCards(view).find((c) => c.agent === "kit")?.entry ?? null,
     beat: view ? beatHolding(view) : null,
+    scorerOff: scorer.state === "off",
   };
 }
 

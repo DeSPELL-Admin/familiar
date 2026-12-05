@@ -315,7 +315,7 @@ export interface TokenLine {
 const HOUR = 3_600_000;
 const YEAR = 365 * 24 * HOUR;
 /** APR is shown only once the first deposit is this old. */
-export const APR_AFTER = 7 * 24 * HOUR;
+const APR_AFTER = 7 * 24 * HOUR;
 /** Within this share of the range's width from an edge, the range is "near edge". */
 const EDGE_SHARE = 0.1;
 
