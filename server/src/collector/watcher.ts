@@ -60,8 +60,11 @@ export interface WakeLoopOptions {
   keep?: number;
   /** Vault reader; defaults to the contract reads in chain.ts. */
   readVault?: (client: ReadClient, vault: Address) => Promise<VaultView>;
-  /** Least ms from a vault's last meeting to an automatic wake. Default `MEETING_GAP_MS` (30 minutes). */
-  meetingGapMs?: number;
+  /**
+   * Least ms from a vault's last meeting to an automatic wake: one for every vault, or asked per vault at each check
+   * (the owner's calm goal makes it an hour, DES-932). Default `MEETING_GAP_MS` (30 minutes).
+   */
+  meetingGapMs?: number | ((chain: ChainKey, vault: Address) => number);
   /**
    * The vault's last meeting on the decision log (HCS), asked when the loop first checks a vault, so a restart does
    * not reset the meeting gap: null when it has none, undefined while the log is not read yet. Until then the vault
@@ -186,7 +189,7 @@ export class WakeLoop {
       preset,
       memory,
       extra,
-      ...(this.#o.meetingGapMs !== undefined ? { gapMs: this.#o.meetingGapMs } : {}),
+      ...this.#gapMs(collector.chain, vault),
     });
     for (const entry of result.entries) {
       const record: WakeLogRecord = {
@@ -218,6 +221,13 @@ export class WakeLoop {
       }
       this.#remember(record);
     }
+  }
+
+  /** The vault's meeting gap for `checkWake`, or nothing for its default. */
+  #gapMs(chain: ChainKey, vault: Address): { gapMs?: number } {
+    const gap = this.#o.meetingGapMs;
+    if (gap === undefined) return {};
+    return { gapMs: typeof gap === "number" ? gap : gap(chain, vault) };
   }
 
   /** Every source's signals for the vault; a failing source is logged once per failure streak and left out. */

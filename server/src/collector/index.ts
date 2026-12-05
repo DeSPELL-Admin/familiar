@@ -275,6 +275,8 @@ export interface CollectorServiceOptions {
   lastMeeting?: WakeLoopOptions["lastMeeting"];
   /** Extra wake signal sources (`WakeLoopOptions.signals`). */
   signals?: WakeLoopOptions["signals"];
+  /** Least ms between a vault's meetings for automatic wakes (`WakeLoopOptions.meetingGapMs`). */
+  meetingGapMs?: WakeLoopOptions["meetingGapMs"];
   log?: (scope: string, message: string) => void;
 }
 
@@ -329,6 +331,7 @@ export class CollectorService implements CollectorView {
       log: (m) => this.#log("wake", m),
       ...(options.lastMeeting ? { lastMeeting: options.lastMeeting } : {}),
       ...(options.signals ? { signals: options.signals } : {}),
+      ...(options.meetingGapMs !== undefined ? { meetingGapMs: options.meetingGapMs } : {}),
     });
     this.#wake = wake;
   }

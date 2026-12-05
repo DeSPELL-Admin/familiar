@@ -1,4 +1,4 @@
-import { OUTSIDE_CHAINS } from "@familiar/shared";
+import { goalRules, OUTSIDE_CHAINS } from "@familiar/shared";
 import type { ChatView } from "./agents/chat-routes.ts";
 import { ChatTurns } from "./agents/chat-turns.ts";
 import { councilModel, liveCouncil, loadCouncilSettings } from "./agents/live.ts";
@@ -10,6 +10,7 @@ import { Executor } from "./executor/executor.ts";
 import { GoalBook } from "./goals/book.ts";
 import { goalReading } from "./goals/reading.ts";
 import type { GoalView } from "./goals/routes.ts";
+import { goalSignalSource } from "./goals/signal.ts";
 import {
   type HcsLog,
   hcsLogFromEnv,
@@ -73,6 +74,8 @@ const outsideBases = Object.fromEntries(outsideSpecs.map((c) => [c.chain, c.spec
 const outsideChains = outsideSpecs.map((c) => c.chain);
 if (outsideChains.length) console.log(`[outside] on for ${outsideChains.join(", ")} (Hyperliquid, Coinbase, calendar)`);
 const reference = replayerReference(replayer);
+// The owners' goals (DES-932), set below with the council: they wake it (`goalSignalSource`) and set each vault's gap.
+let goalBook: GoalBook | null = null;
 // Set below once the council is on (COUNCIL_MODEL); until then a woken vault's meeting is only logged.
 let meet: ReturnType<typeof liveCouncil>["run"] | null = null;
 const collector = new CollectorService({
@@ -93,7 +96,13 @@ const collector = new CollectorService({
     if (!hcs.reader.caughtUp) return undefined;
     return lastMeetingOn(hcs.reader.vault(chain, vault));
   },
-  signals: [outsideSignalSource(outsideFeed, outsideBases)],
+  signals: [
+    outsideSignalSource(outsideFeed, outsideBases),
+    // Nothing reported while the goals are off (no council): the wake check keeps what it had.
+    (chain, vault, snapshot) => (goalBook ? goalSignalSource(goalBook)(chain, vault, snapshot) : []),
+  ],
+  // An hour between automatic wakes on the owner's calm pace, 30 minutes otherwise.
+  meetingGapMs: (chain, vault) => (goalBook?.rules(chain, vault) ?? goalRules(null)).meetingGapMin * 60_000,
 });
 collector.start();
 let hcsLog: HcsLog | null = null;
@@ -160,7 +169,6 @@ let chatView: ChatView | null = null;
 // The owners' goals (DES-932), on with the council: set over POST /goal, written to HCS first and read back from it
 // after a restart; each vault with a goal is measured once a minute.
 let goalsView: GoalView | null = null;
-let goalBook: GoalBook | null = null;
 const goalsStop = new AbortController();
 let goalsLoop: Promise<void> | null = null;
 const chatOff = councilSettings.state === "off" ? councilSettings.reason : "the executor is off";
