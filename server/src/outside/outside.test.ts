@@ -276,7 +276,7 @@ test("outside: wake signals carry ids, alerts as on, and short chip text with nu
   );
   assert.deepEqual(
     signals.map((s) => s.wakeOn),
-    ["funding 9.7× its 7-day average", "open interest +22% in 1h", "pool 1.7% below Coinbase", "US CPI release in 5h"],
+    ["funding 9.7× usual", "open interest +22% in 1h", "pool 1.7% below Coinbase", "US CPI release in 5h"],
   );
   for (const s of signals) assert.ok(Array.from(s.wakeOn).length <= WAKE_ON_MAX, s.wakeOn);
   assert.equal(

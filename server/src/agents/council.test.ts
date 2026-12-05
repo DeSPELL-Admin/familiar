@@ -1279,8 +1279,8 @@ function outsideOn(read: OutsideRead | Error, chains: ChainKey[] = ["hedera-test
   };
 }
 
-function councilWith(s: Pick<Scenario, "world">, outside: OutsidePort) {
-  return new Council({ ports: { ...s.world.ports(), outside }, model: demoModel(), now: () => NOW });
+function councilWith(s: Pick<Scenario, "world">, outside: OutsidePort, model = demoModel()) {
+  return new Council({ ports: { ...s.world.ports(), outside }, model, now: () => NOW });
 }
 
 test("outside: Lumen reads the outside signals as facts, and quiet ones change nothing", async () => {
@@ -1373,15 +1373,22 @@ test("outside: a read that fails is a failed call and the meeting goes on; the U
 
 test("outside: the wake text and signals go into the record and the one-message HCS hold summary", async () => {
   const s = hederaMove();
-  const c = councilWith(s, outsideOn(outsideRead(true)));
+  const model = demoModel();
+  const c = councilWith(s, outsideOn(outsideRead(true)), model);
   const record = await c.meet({
     ...request(s.world, s.poolId, { wake: "outside" }),
-    wakeOn: "funding 15× its 7-day average",
+    wakeOn: "funding 15× usual",
     signals: ["outside:funding"],
   });
   assert.equal(record.wake, "outside");
-  assert.equal(record.wakeOn, "funding 15× its 7-day average");
+  assert.equal(record.wakeOn, "funding 15× usual");
   assert.deepEqual(record.signals, ["outside:funding"]);
+  // The agents hear what woke them, never the chip text with its numbers.
+  assert.ok(model.calls.length > 0);
+  for (const call of model.calls) {
+    assert.ok(!call.prompt.includes("15×") && !call.system.includes("15×"), `${call.agent} ${call.task}`);
+  }
+  assert.ok(model.calls.some((call) => call.prompt.includes("woken by: outside")));
   const held: MeetingRecord = {
     ...record,
     decision: {
@@ -1426,6 +1433,24 @@ test("outside: the wake text and signals go into the record and the one-message 
       );
   }
   assert.deepEqual([...kept], ["funding,spot-gap,event", "funding", ""], "all, then the alerting one, then none");
+  // A reason shorter than HOLD_WHY_MIN is kept whole once the quiet signals make room: no "…" after an uncut reason.
+  const short = "Funding is spiking while the pool sits under Coinbase, so we hold and keep the range.";
+  const shortHeld: MeetingRecord = {
+    ...held,
+    decision: { ...held.decision, reasons: { ...held.decision.reasons, kit: short } },
+  };
+  let wholeWithFewer = false;
+  for (let n = 36; n < 900; n += 4) {
+    let e: ReturnType<typeof holdEntry>;
+    try {
+      e = holdEntry({ ...shortHeld, id: "m".repeat(n) });
+    } catch {
+      break;
+    }
+    assert.notEqual(e.hold.why, `${short}…`, `${n}`);
+    if ((e.hold.outside ?? []).length < 3 && e.hold.why === short) wholeWithFewer = true;
+  }
+  assert.ok(wholeWithFewer, "some header lengths keep the whole reason with only the alerting signal");
 
   // The owner's chat meeting is woken by "you asked".
   const r = request(s.world, s.poolId);

@@ -276,6 +276,9 @@ export function holdEntry(record: MeetingRecord): HoldEntry {
   if (!fits(cut(0))) {
     throw new Error(`hold ${record.id}: the summary is over ${HCS_CHUNK_BYTES} bytes even without Kit's reason`);
   }
+  // With fewer signals the whole reason may fit: then nothing is cut.
+  const uncut = entry(d.reasons.kit);
+  if (fits(uncut)) return uncut;
   // The longest prefix that fits: fits(cut(lo)) holds throughout, starting from the bare header cut(0).
   let lo = 0;
   let hi = chars.length;

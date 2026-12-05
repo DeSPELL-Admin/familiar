@@ -328,7 +328,7 @@ export function outsideWakeOn(s: OutsideSignal): string {
     case "funding": {
       if (s.baseline === null || s.baseline === 0) return `funding ${signed(s.value * 8, 3)} per 8h`;
       const times = Math.abs(s.value) / Math.abs(s.baseline);
-      return `funding ${times.toFixed(times >= 10 ? 0 : 1)}× its 7-day average`;
+      return `funding ${times.toFixed(times >= 10 ? 0 : 1)}× usual`;
     }
     case "open-interest":
       return `open interest ${signed(s.value, 0)} in 1h`;
