@@ -23,6 +23,7 @@ import {
   holdGuard,
   type Logged,
   meetingGuard,
+  notSentReason,
   type TierEvent,
   tierMove,
   wakeLabel,
@@ -225,13 +226,6 @@ export function GuardCard({ guard, hcs }: { guard: ReferenceGuard; hcs: { label:
       </div>
     </div>
   );
-}
-
-/** Why the executor did not take a move the council decided (Kit's `execute_move` error on the record), if logged. */
-function notSentReason(record: MeetingRecord): string | null {
-  if (record.outcome !== "not-sent") return null;
-  const call = record.toolCalls?.find((c) => c.tool === "execute_move" && !c.ok);
-  return typeof call?.error === "string" && call.error ? call.error : null;
 }
 
 /** What the meeting did: the move it sent, the signature it asked for, or the hold. */

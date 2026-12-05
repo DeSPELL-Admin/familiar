@@ -12,6 +12,7 @@ import {
   ledgerRows,
   meetingGuard,
   meetingItems,
+  notSentReason,
   parseTierCommand,
   readVaultLog,
   stampAfter,
@@ -439,4 +440,19 @@ test("the price check card reads a failed check from a full meeting or a hold su
   ]) {
     assert.equal(holdGuard({ ...summary, reference: broken } as unknown as typeof summary), null);
   }
+});
+
+test("the not-sent reason is Kit's failed execute_move error, and nothing from a malformed record", () => {
+  const error = "the executor refused the move: the vault refuses the move: The cooldown after the last move runs";
+  const record = (outcome: string, toolCalls: unknown) => ({ outcome, toolCalls }) as unknown as MeetingRecord;
+  const refused = { tool: "execute_move", ok: false, output: null, error };
+  assert.equal(notSentReason(record("not-sent", [{ tool: "pool_state", ok: true }, refused])), error);
+  assert.equal(notSentReason(record("sent", [refused])), null, "only a move that was not sent");
+  assert.equal(notSentReason(record("not-sent", [{ ...refused, ok: true }])), null, "a call that worked");
+  assert.equal(notSentReason(record("not-sent", [{ ...refused, error: "" }])), null, "no text");
+  // The log check does not read the tool calls: a missing list, a non-list or an odd element gives no reason.
+  for (const toolCalls of [undefined, null, "execute_move", { tool: "execute_move" }]) {
+    assert.equal(notSentReason(record("not-sent", toolCalls)), null);
+  }
+  assert.equal(notSentReason(record("not-sent", [null, 7, refused])), error, "odd elements are skipped");
 });

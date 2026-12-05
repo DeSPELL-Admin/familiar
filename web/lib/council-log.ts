@@ -529,6 +529,18 @@ export function holdGuard(hold: HoldSummary): ReferenceGuard | null {
   return readGuard(hold.reference);
 }
 
+/**
+ * Why the executor did not take a move the council decided: Kit's failed `execute_move` error on the record, or null.
+ * The log check does not read the tool calls, so a missing list or an odd call is skipped here.
+ */
+export function notSentReason(record: MeetingRecord): string | null {
+  if (record.outcome !== "not-sent") return null;
+  const calls: unknown = record.toolCalls;
+  if (!Array.isArray(calls)) return null;
+  const call = calls.find((c: unknown) => isObj(c) && c.tool === "execute_move" && c.ok === false);
+  return isObj(call) && typeof call.error === "string" && call.error ? call.error : null;
+}
+
 /** The server's `/hcs/vault` answer as a log, keeping only entries the screens can read. Null when it is not a log. */
 export function readVaultLog(body: unknown): { log: VaultLog; skipped: number } | null {
   if (!isObj(body) || !Array.isArray(body.decisions) || !Array.isArray(body.tierChanges)) return null;
