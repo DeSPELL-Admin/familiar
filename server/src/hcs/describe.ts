@@ -30,6 +30,15 @@ export function describeEntry(e: LoggedEntry): string {
       `  ${m.revert ? `${m.revert.origin}: ${m.revert.reason}` : "no reason from a re-run"}`,
     ].join("\n");
   }
+  if (e.entry.kind === "goal") {
+    const g = e.entry.goal;
+    const goal = `loss limit ${g.goal.lossLimit} | pace ${g.goal.pace} | end token ${g.goal.endToken}`;
+    return [
+      `goal ${g.chain} vault ${g.vault} | ${where}`,
+      `  ${goal}${g.previous ? ` | was loss limit ${g.previous.lossLimit}, ${g.previous.pace}, ${g.previous.endToken}` : " | first goal"}`,
+      `  baseline ${g.baseline.amount0} / ${g.baseline.amount1} at price ${g.baseline.price} (${g.baseline.at})`,
+    ].join("\n");
+  }
   const c = e.entry.change;
   return [
     `tier-change ${c.chain} vault ${c.vault} | ${where}`,
