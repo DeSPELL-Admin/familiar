@@ -32,7 +32,8 @@ import {
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
-import { AGENT_LABEL, splitMention } from "../lib/mention.ts";
+import { addressOf, type GoalCardStatus, withGoalCard } from "../lib/group-chat.ts";
+import { AGENT_LABEL } from "../lib/mention.ts";
 import { baseIsToken0, DEPLOYMENTS, rangeAtTicks } from "../lib/onchain.ts";
 import { isClosed, publicRead, readHoldings, type VaultHoldings } from "../lib/owner-liquidity.ts";
 import { clearOwnerSession } from "../lib/owner-session.ts";
@@ -94,7 +95,15 @@ type SessionItem =
       answering?: boolean;
     }
   /** A goal the owner's line asked for ("Be careful this week"), applied from its card (DES-931, DES-932). */
-  | { key: string; at: string; kind: "goal"; proposal: VaultGoal; previous: VaultGoal | null }
+  | {
+      key: string;
+      at: string;
+      kind: "goal";
+      proposal: VaultGoal;
+      previous: VaultGoal | null;
+      /** A newer card replaces one still waiting, so an old card cannot set a goal built on a stale "before". */
+      status: GoalCardStatus;
+    }
   | {
       key: string;
       at: string;
@@ -489,11 +498,8 @@ function Council({ vref }: { vref: VaultRef }) {
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    // A line typed as "@Nyx why…", or the chip: the agent it is for (the typed name wins, as the owner wrote it last).
-    // Only a question is that agent's to answer.
-    const typed = splitMention(text);
-    const said = typed.text;
-    const addressee = typed.to ?? to;
+    // A line typed as "@Nyx why…", or the chip: the agent it is for. Only a question is that agent's to answer.
+    const { to: addressee, text: said } = addressOf(text, to);
     if (!said) return;
     setText("");
     setTo(null);
@@ -578,7 +584,10 @@ function Council({ vref }: { vref: VaultRef }) {
     if (answer.kind === "said") {
       kitSays(answer.text, answer.agent);
       const goal = answer.goal;
-      if (goal) add({ key: nextKey(), at: stamp(2), kind: "goal", ...goal });
+      if (goal) {
+        const card = { key: nextKey(), at: stamp(2), kind: "goal" as const, ...goal, status: "waiting" as const };
+        setSession((xs) => withGoalCard<SessionItem>(xs, card));
+      }
       const raise = answer.raise;
       if (raise) {
         // One open raise at a time, as when the raise is typed here: the new card retires the waiting ones.
@@ -805,6 +814,13 @@ function Council({ vref }: { vref: VaultRef }) {
             if (it.kind === "goal") {
               // Goal cards come from the server's council, so only for a vault on chain with its owner stored.
               if (!vref.stored) return null;
+              if (it.status === "replaced") {
+                return (
+                  <AgentMessage key={it.key} agent="kit">
+                    <span className="dim">This goal card was replaced by the newer one below.</span>
+                  </AgentMessage>
+                );
+              }
               return (
                 <AgentMessage
                   key={it.key}
@@ -818,6 +834,11 @@ function Council({ vref }: { vref: VaultRef }) {
                       proposal={it.proposal}
                       previous={it.previous}
                       symbols={goalSymbols}
+                      onApplied={() =>
+                        setSession((xs) =>
+                          xs.map((x) => (x.key === it.key && x.kind === "goal" ? { ...x, status: "applied" } : x)),
+                        )
+                      }
                     />
                   }
                 />
