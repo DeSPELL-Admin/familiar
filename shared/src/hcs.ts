@@ -19,6 +19,7 @@
  */
 import type { ChainKey, ReferencePriceSource } from "./chains.ts";
 import type { DecodedRevert, Fact, GateId, MeetingRecord, TickRange, WakeReason } from "./decision.ts";
+import { type GoalRecord, isVaultGoal } from "./goal.ts";
 import { isTier, type PresetId, type Tier } from "./policy.ts";
 import type { Hex } from "./snapshot.ts";
 
@@ -173,6 +174,15 @@ export type HcsEntry =
     }
   | {
       p: typeof HCS_PROTOCOL;
+      kind: "goal";
+      /** `goal:<chain>:<vault>:<at>`. */
+      id: string;
+      chain: ChainKey;
+      vault: Hex;
+      goal: GoalRecord;
+    }
+  | {
+      p: typeof HCS_PROTOCOL;
       kind: "reverted";
       /** `reverted:<chain>:<txHash>`. */
       id: string;
@@ -186,6 +196,7 @@ export type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
 export type HoldEntry = Extract<HcsEntry, { kind: "hold" }>;
 export type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
 export type RevertedEntry = Extract<HcsEntry, { kind: "reverted" }>;
+export type GoalEntry = Extract<HcsEntry, { kind: "goal" }>;
 
 export function decisionEntry(record: MeetingRecord): DecisionEntry {
   return {
@@ -257,6 +268,18 @@ export function tierChangeEntry(change: TierChange): HcsEntry {
   };
 }
 
+/** The owner's goal for a vault (DES-932, `goal.ts`). The server reads the last one per vault back after a restart. */
+export function goalEntry(record: GoalRecord): GoalEntry {
+  return {
+    p: HCS_PROTOCOL,
+    kind: "goal",
+    id: `goal:${record.chain}:${record.vault.toLowerCase()}:${record.at}`,
+    chain: record.chain,
+    vault: record.vault,
+    goal: record,
+  };
+}
+
 export function revertedEntry(move: RevertedMove): RevertedEntry {
   return {
     p: HCS_PROTOCOL,
@@ -310,6 +333,18 @@ export function parseEntry(bytes: Uint8Array): HcsEntry | null {
     if (!isObject(change) || change.chain !== chain || change.vault !== vault) return null;
     if (change.by !== "scorer" && change.by !== "owner") return null;
     if (!isTier(change.from) || !isTier(change.to)) return null;
+    return raw as HcsEntry;
+  }
+  if (kind === "goal") {
+    const goal = raw.goal;
+    if (!isObject(goal) || goal.chain !== chain || goal.vault !== vault || typeof goal.at !== "string") return null;
+    if (!isVaultGoal(goal.goal) || (goal.previous !== null && !isVaultGoal(goal.previous))) return null;
+    const baseline = goal.baseline;
+    if (!isObject(baseline) || typeof baseline.amount0 !== "string" || typeof baseline.amount1 !== "string")
+      return null;
+    if (!/^\d+$/.test(baseline.amount0) || !/^\d+$/.test(baseline.amount1)) return null;
+    if (typeof baseline.price !== "number" || !Number.isFinite(baseline.price) || typeof baseline.at !== "string")
+      return null;
     return raw as HcsEntry;
   }
   if (kind === "reverted") {
