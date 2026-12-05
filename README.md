@@ -539,8 +539,8 @@ scripts/put-server-env.sh \
 
 `put-server-env.sh` merges the files in order, sends only the server names from `.env.example` that have a value,
 and lists the names the live app still needs. Non-secret settings (council model, Hedera pool, factory, HCS topic) are
-committed in [`deploy/server-settings.env`](deploy/server-settings.env); Unichain is off there because the replayer
-would spend the testnet ETH every few seconds.
+committed in [`deploy/server-settings.env`](deploy/server-settings.env), Unichain's pool and factory with them. The
+Unichain replayer steps every 10 s there (default 2 s) so its swaps spend less of the testnet ETH.
 
 On the VM, in the `ubuntu` user's home:
 
