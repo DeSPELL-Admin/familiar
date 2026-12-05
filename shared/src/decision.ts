@@ -8,6 +8,7 @@
  */
 import type { ChainKey, ReferencePriceSource } from "./chains.ts";
 import type { GoalStatus, VaultGoal } from "./goal.ts";
+import type { OutsideRead } from "./outside.ts";
 import type { PresetId, Tier } from "./policy.ts";
 import type { BigIntString, Hex } from "./snapshot.ts";
 
@@ -22,7 +23,7 @@ export type AgentName = (typeof AGENT_NAMES)[number];
  * request, HCS record, tier lowering, chat reply). The server refuses a call outside the caller's set.
  */
 export const AGENT_TOOLS = {
-  lumen: ["pool_state", "price_history", "market_stats", "backtest_range", "move_economics"],
+  lumen: ["pool_state", "price_history", "market_stats", "outside_signals", "backtest_range", "move_economics"],
   nyx: [
     "reference_price",
     "track_record",
@@ -44,6 +45,7 @@ export const TOOL_KINDS: Record<ToolName, ToolKind> = {
   pool_state: "read",
   price_history: "read",
   market_stats: "read",
+  outside_signals: "read",
   backtest_range: "read",
   move_economics: "read",
   reference_price: "read",
@@ -63,16 +65,53 @@ export const TOOL_KINDS: Record<ToolName, ToolKind> = {
 /**
  * Why the agents were woken (T6 wake check, or the chat). `new-vault` is a vault's first meeting (no meeting of it on
  * the decision log yet). `routine` (a timed check) no longer wakes them (DES-828); it stays for meetings recorded
- * before.
+ * before. `outside` is a market signal outside the pool (DES-933: funding, open interest, the exchange price, a
+ * scheduled event); `goal` is the owner's goal close to being missed.
  */
-export type WakeReason =
-  | "near-edge"
-  | "out-of-range"
-  | "market-shift"
-  | "new-vault"
-  | "routine"
-  | "user-request"
-  | "signature-result";
+export const WAKE_REASONS = [
+  "near-edge",
+  "out-of-range",
+  "market-shift",
+  "new-vault",
+  "routine",
+  "user-request",
+  "signature-result",
+  "outside",
+  "goal",
+] as const;
+export type WakeReason = (typeof WAKE_REASONS)[number];
+
+/** The four kinds of wake the screen tells apart (its chip colour). */
+export type WakeKind = "price" | "goal" | "outside" | "chat";
+
+/** Which kind a wake reason is: the pool's price, the owner's goal, a signal outside the pool, or the owner. */
+export function wakeKind(reason: WakeReason): WakeKind {
+  switch (reason) {
+    case "goal":
+      return "goal";
+    case "outside":
+      return "outside";
+    case "user-request":
+    case "signature-result":
+      return "chat";
+    default:
+      return "price";
+  }
+}
+
+/** Longest `wakeOn` text, in characters. */
+export const WAKE_ON_MAX = 60;
+
+/** Cut to `WAKE_ON_MAX` characters, ending in "…" when cut. */
+export function clampWakeOn(text: string): string {
+  const chars = Array.from(text.trim());
+  return chars.length <= WAKE_ON_MAX
+    ? chars.join("")
+    : `${chars
+        .slice(0, WAKE_ON_MAX - 1)
+        .join("")
+        .trimEnd()}…`;
+}
 
 /**
  * Units of a fact. `usd` is the quote token of our pools (a USD test stablecoin); `price` is token1 per token0;
@@ -301,6 +340,17 @@ export interface MeetingRecord {
   vault: Hex;
   snapshotHash: Hex;
   wake: WakeReason;
+  /**
+   * What woke the meeting in a few words, for the screen's "Woke on" chip ("0.80% from range edge"). Written by
+   * server code from numbers, at most `WAKE_ON_MAX` characters, never third-party text. Absent or null: the screen
+   * names the wake reason.
+   */
+  wakeOn?: string | null;
+  /**
+   * Ids of the extra wake signals (outside, goal) that were on when the meeting was called, e.g. "outside:funding".
+   * After a restart the wake check counts these as handled by this meeting.
+   */
+  signals?: string[];
   startedAt: string;
   userMessage: string | null;
   analysis: PoolAnalysis & {
@@ -321,6 +371,11 @@ export interface MeetingRecord {
     deviation: SourcedNumber | null;
     age: SourcedNumber | null;
   } | null;
+  /**
+   * What Lumen read outside the pool (`outside_signals`), with its sources. Absent or null where the chain has no
+   * outside signals (the Unichain replay) or for meetings from before.
+   */
+  outside?: OutsideRead | null;
   toolCalls: ToolCallRecord[];
   facts: Fact[];
   /**

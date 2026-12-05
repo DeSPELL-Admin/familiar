@@ -20,6 +20,7 @@
 import type { ChainKey, ReferencePriceSource } from "./chains.ts";
 import type { DecodedRevert, Fact, GateId, MeetingRecord, TickRange, WakeReason } from "./decision.ts";
 import { type GoalRecord, isVaultGoal } from "./goal.ts";
+import type { OutsideSignal } from "./outside.ts";
 import { isTier, type PresetId, type Tier } from "./policy.ts";
 import type { Hex } from "./snapshot.ts";
 
@@ -61,6 +62,10 @@ export interface TierChange {
  */
 export interface HoldSummary {
   wake: WakeReason;
+  /** `MeetingRecord.wakeOn`, when the meeting had one. */
+  wakeOn?: string | null;
+  /** `MeetingRecord.signals`: the extra wake signals on when it was called, read back after a restart. */
+  signals?: string[];
   startedAt: string;
   decidedAt: string;
   tier: Tier;
@@ -77,6 +82,11 @@ export interface HoldSummary {
   why: string;
   /** The reference price check's numbers, only when that check failed (the meeting held for a possible manipulation). */
   reference?: ReferenceGuard;
+  /**
+   * What Lumen read outside the pool (`MeetingRecord.outside` signals, numbers to 4 significant digits, no fact ids).
+   * Only the signals past their alert line when all of them do not fit the message; none when even those do not.
+   */
+  outside?: OutsideSignal[];
 }
 
 /** A meeting's reference price check as numbers (Nyx's `reference-deviation` gate), for the price check card. */
@@ -210,14 +220,27 @@ export function decisionEntry(record: MeetingRecord): DecisionEntry {
   };
 }
 
+/** An outside signal as the hold summary keeps it: no fact id, numbers to 4 significant digits. */
+function compactSignal({ fact: _, ...signal }: OutsideSignal): OutsideSignal {
+  const round = (x: number) => Number(x.toPrecision(4));
+  return { ...signal, value: round(signal.value), baseline: signal.baseline === null ? null : round(signal.baseline) };
+}
+
+/** How much of Kit's reason a hold summary keeps before it leaves out the quiet outside signals. */
+export const HOLD_WHY_MIN = 160;
+
 /**
  * The one-message summary of a hold (`record.decision.action === "hold"`). Kit's reason is cut, at a character
- * boundary, until the whole entry fits one HCS message. Throws when even an empty reason does not fit (ids far longer
- * than the UUIDs meetings use), so a hold is always one message.
+ * boundary, until the whole entry fits one HCS message. Before it is cut under `HOLD_WHY_MIN` characters, the quiet
+ * outside signals are left out (the alerting ones stay); when even an empty reason does not fit with those, none are
+ * kept. Throws when even that does not fit (ids far longer than the UUIDs meetings use), so a hold is always one
+ * message.
  */
 export function holdEntry(record: MeetingRecord): HoldEntry {
   const d = record.decision;
   const guard = referenceGuard(record);
+  const signals = (record.outside?.signals ?? []).map(compactSignal);
+  let outside = signals;
   const entry = (why: string): HoldEntry => ({
     p: HCS_PROTOCOL,
     kind: "hold",
@@ -226,6 +249,8 @@ export function holdEntry(record: MeetingRecord): HoldEntry {
     vault: record.vault,
     hold: {
       wake: record.wake,
+      ...(record.wakeOn ? { wakeOn: record.wakeOn } : {}),
+      ...(record.signals?.length ? { signals: record.signals } : {}),
       startedAt: record.startedAt,
       decidedAt: d.decidedAt,
       tier: d.tier,
@@ -236,6 +261,7 @@ export function holdEntry(record: MeetingRecord): HoldEntry {
       blocks: [...new Set(d.blocks.map((g) => g.id))],
       why,
       ...(guard && !guard.passed ? { reference: guard } : {}),
+      ...(outside.length ? { outside } : {}),
     },
   });
   const fits = (e: HcsEntry) => encodeEntry(e).length <= HCS_CHUNK_BYTES;
@@ -243,9 +269,16 @@ export function holdEntry(record: MeetingRecord): HoldEntry {
   if (fits(whole)) return whole;
   const chars = Array.from(d.reasons.kit);
   const cut = (n: number) => entry(`${chars.slice(0, n).join("").trimEnd()}…`);
+  // Kit's reason keeps HOLD_WHY_MIN characters before the quiet outside signals go; the alerting ones go only when not
+  // even the bare header fits with them.
+  if (!fits(cut(Math.min(chars.length, HOLD_WHY_MIN)))) outside = signals.filter((s) => s.alert);
+  if (!fits(cut(0))) outside = [];
   if (!fits(cut(0))) {
     throw new Error(`hold ${record.id}: the summary is over ${HCS_CHUNK_BYTES} bytes even without Kit's reason`);
   }
+  // With fewer signals the whole reason may fit: then nothing is cut.
+  const uncut = entry(d.reasons.kit);
+  if (fits(uncut)) return uncut;
   // The longest prefix that fits: fits(cut(lo)) holds throughout, starting from the bare header cut(0).
   let lo = 0;
   let hi = chars.length;

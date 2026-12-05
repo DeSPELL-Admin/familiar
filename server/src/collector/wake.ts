@@ -37,8 +37,15 @@
  * signals are ignored until it ends, and each ignored signal is logged once. A signal still on when the cooldown ends
  * wakes then. A range move restarts the range signals (out-of-range, near-edge), so the new range leaving the price
  * behind is a new signal.
+ *
+ * Extra signals (DES-933): sources outside this check (`ExtraSignal`: a market signal outside the pool, the owner's goal)
+ * add signals by id, and each id follows the same rules as a market signal: it wakes once when it turns on and again
+ * only after it turns off and back on, it waits for the meeting gap, and it is ignored during the cooldown unless it
+ * says `ignoresCooldown` (it then still waits for the gap). An id its source did not report this check (the source
+ * failed) keeps its memory, so a source that comes back does not wake again for a signal already met on. After a
+ * restart the ids the last meeting recorded as on (`MeetingRecord.signals`) count as handled by it.
  */
-import type { PoolSnapshot, Preset, WakeReason } from "@familiar/shared";
+import { clampWakeOn, type PoolSnapshot, type Preset, type WakeReason } from "@familiar/shared";
 import type { VaultView } from "./chain.ts";
 
 export type MarketSignal = "out-of-range" | "near-edge" | "market-shift";
@@ -51,11 +58,30 @@ export const WAKE_PRIORITY: readonly WakeReason[] = [
   "out-of-range",
   "user-request",
   "signature-result",
+  "goal",
   "near-edge",
+  "outside",
   "market-shift",
   "new-vault",
   "routine",
 ];
+
+/**
+ * A wake signal from a source outside this check: a market signal outside the pool (`outside`) or the owner's goal
+ * close to being missed (`goal`). Its source reports it at every check, on or off.
+ */
+export interface ExtraSignal {
+  /** Stable id, e.g. "outside:funding" or "goal:80". The wake memory is per id. */
+  id: string;
+  reason: "outside" | "goal";
+  on: boolean;
+  /** The "Woke on" chip text when it wakes the meeting: server-written, at most `WAKE_ON_MAX` characters. */
+  wakeOn: string;
+  /** The wake log's line for it. */
+  detail: string;
+  /** Wakes during the tier cooldown too (it still waits for the meeting gap). */
+  ignoresCooldown?: boolean;
+}
 
 export function wakeRank(reason: WakeReason): number {
   return WAKE_PRIORITY.indexOf(reason);
@@ -71,15 +97,15 @@ export const FAILED_RETRY_MS = 5 * 60_000;
 
 /** What the wake check remembers per vault between ticks. In memory; a restart rebuilds it with `restoredMemory`. */
 export interface VaultMemory {
-  /** When each market signal started being continuously on, wall ms. */
-  signalSince: Partial<Record<MarketSignal, number>>;
+  /** When each signal (a market signal, or an extra signal's id) started being continuously on, wall ms. */
+  signalSince: Record<string, number>;
   /** Wall ms the vault's last meeting started (any kind), or null. */
   lastMeeting: { at: number } | null;
   /** Wall ms a meeting failed, since the last one that did not: automatic wakes wait `FAILED_RETRY_MS` from it. */
   failedAt?: number;
   /** The rule-only hold is next noted `ruleCheckMin` after this: the last meeting, the last note, or when watching began. */
   quietFrom: number;
-  /** `${signal}@${since}` already logged as ignored during a cooldown. */
+  /** `${signal}@${since}` already logged as ignored during a cooldown (a market signal or an extra signal's id). */
   ignoredLogged: Set<string>;
   /** `${signal}@${since}` already logged as waiting for the meeting gap. */
   deferredLogged: Set<string>;
@@ -87,9 +113,11 @@ export interface VaultMemory {
   range?: string;
   /**
    * Until the vault's first check: the signals on at that check that count as handled by `lastMeeting`, all of them
-   * (a meeting this process saw start) or the one it woke for (read back from the topic after a restart).
+   * (a meeting this process saw start) or, read back from the topic after a restart, the market signal it woke for and
+   * the extra signals it recorded as on. An extra signal its source did not report at that check stays here until the
+   * source reports it, so a source that fails across a restart does not wake the council again for the same signal.
    */
-  handledAtFirstCheck?: readonly MarketSignal[] | "all";
+  handledAtFirstCheck?: readonly string[] | "all";
   /** The decision log was read and has no meeting of this vault: it meets once (`new-vault`) unless a signal wakes it. */
   firstMeeting?: boolean;
 }
@@ -107,32 +135,41 @@ export function newVaultMemory(now: number, firstMeeting = false): VaultMemory {
 
 const MARKET_SIGNALS: readonly MarketSignal[] = ["out-of-range", "near-edge", "market-shift"];
 
-/** A vault's last meeting as the decision log has it: when it started (wall ms) and what woke it. */
+/**
+ * A vault's last meeting as the decision log has it: when it started (wall ms), what woke it, and the extra signals
+ * that were on when it was called (`MeetingRecord.signals`).
+ */
 export interface LastMeeting {
   at: number;
   wake: WakeReason;
+  signals?: readonly string[];
 }
 
 /** The memory of a vault first seen after a restart, starting from its last meeting on the topic. */
 export function restoredMemory(now: number, last: LastMeeting): VaultMemory {
-  const woke = (MARKET_SIGNALS as readonly WakeReason[]).includes(last.wake) ? [last.wake as MarketSignal] : [];
-  return { ...newVaultMemory(now), lastMeeting: { at: last.at }, handledAtFirstCheck: woke };
+  const woke = (MARKET_SIGNALS as readonly WakeReason[]).includes(last.wake) ? [last.wake as string] : [];
+  return {
+    ...newVaultMemory(now),
+    lastMeeting: { at: last.at },
+    handledAtFirstCheck: [...woke, ...(last.signals ?? [])],
+  };
 }
 
 /** Signals measured against the vault's range: a new range starts them fresh. */
-const RANGE_SIGNALS: readonly MarketSignal[] = ["out-of-range", "near-edge"];
+const RANGE_SIGNALS: readonly string[] = ["out-of-range", "near-edge"];
 
+/** `signal` is a market signal, or an extra signal's id. */
 export type WakeLogEntry =
   | { kind: "wake"; reasons: WakeReason[]; detail: string }
   | {
       kind: "ignored";
-      signal: MarketSignal;
+      signal: string;
       readyAt: string;
       cooldownSec: number;
       tier: number;
       detail: string;
     }
-  | { kind: "deferred"; signal: MarketSignal; readyAt: string; gapMin: number; detail: string }
+  | { kind: "deferred"; signal: string; readyAt: string; gapMin: number; detail: string }
   | { kind: "rule-hold"; detail: string };
 
 export interface WakeInput {
@@ -144,12 +181,31 @@ export interface WakeInput {
   memory: VaultMemory;
   /** Least ms from the last meeting to an automatic wake. Default `MEETING_GAP_MS`. */
   gapMs?: number;
+  /** Signals from sources outside this check, as reported this time. */
+  extra?: readonly ExtraSignal[];
 }
 
 export interface WakeResult {
   /** Reasons to meet, highest priority first; empty when the agents stay asleep. */
   reasons: WakeReason[];
   entries: WakeLogEntry[];
+  /** With reasons: the "Woke on" text of the signal behind the first reason. */
+  wakeOn?: string;
+  /** With reasons: the ids of the extra signals on at this check (`MeetingRecord.signals`). */
+  signals?: string[];
+}
+
+/** One signal as the check weighs it: a market signal or an extra one. */
+interface Signal {
+  key: string;
+  reason: WakeReason;
+  on: boolean;
+  why: string;
+  wakeOn: string;
+  ignoresCooldown: boolean;
+  /** Measured against the vault's range (a range move restarts it). */
+  range: boolean;
+  extra: boolean;
 }
 
 const LN_TICK = Math.log(1.0001);
@@ -178,16 +234,52 @@ export function checkWake(input: WakeInput): WakeResult {
   // v4: a position is in range when tickLower <= tick < tickUpper.
   const outOfRange = snapshot.tick < vault.tickLower || snapshot.tick >= vault.tickUpper;
   const edge = toEdge(exactTick(snapshot.sqrtPriceX96), vault.tickLower, vault.tickUpper);
-  const active: Record<MarketSignal, boolean> = {
-    "out-of-range": outOfRange,
-    "near-edge": !outOfRange && edge <= preset.wakeDistance,
-    "market-shift": snapshot.volume1hRatio >= MARKET_SHIFT_RATIO || snapshot.volatility1hRatio >= MARKET_SHIFT_RATIO,
-  };
-  const why: Record<MarketSignal, string> = {
-    "out-of-range": `tick ${snapshot.tick} outside [${vault.tickLower}, ${vault.tickUpper})`,
-    "near-edge": `${pct(edge)} to the edge <= ${pct(preset.wakeDistance)} (${preset.name})`,
-    "market-shift": `volume ${snapshot.volume1hRatio.toFixed(2)}x, volatility ${snapshot.volatility1hRatio.toFixed(2)}x usual`,
-  };
+  const shift = Math.max(snapshot.volume1hRatio, snapshot.volatility1hRatio);
+  const market = (key: MarketSignal, on: boolean, why: string, wakeOn: string): Signal => ({
+    key,
+    reason: key,
+    on,
+    why,
+    wakeOn,
+    ignoresCooldown: false,
+    range: RANGE_SIGNALS.includes(key),
+    extra: false,
+  });
+  const all: Signal[] = [
+    market(
+      "out-of-range",
+      outOfRange,
+      `tick ${snapshot.tick} outside [${vault.tickLower}, ${vault.tickUpper})`,
+      `${pct(-edge)} out of range`,
+    ),
+    market(
+      "near-edge",
+      !outOfRange && edge <= preset.wakeDistance,
+      `${pct(edge)} to the edge <= ${pct(preset.wakeDistance)} (${preset.name})`,
+      `${pct(edge)} from range edge`,
+    ),
+    market(
+      "market-shift",
+      snapshot.volume1hRatio >= MARKET_SHIFT_RATIO || snapshot.volatility1hRatio >= MARKET_SHIFT_RATIO,
+      `volume ${snapshot.volume1hRatio.toFixed(2)}x, volatility ${snapshot.volatility1hRatio.toFixed(2)}x usual`,
+      `${snapshot.volume1hRatio >= snapshot.volatility1hRatio ? "volume" : "volatility"} ${shift.toFixed(1)}× usual`,
+    ),
+  ];
+  const seen = new Set(all.map((x) => x.key));
+  for (const x of input.extra ?? []) {
+    if (seen.has(x.id)) continue; // one report per id: the first wins
+    seen.add(x.id);
+    all.push({
+      key: x.id,
+      reason: x.reason,
+      on: x.on,
+      why: x.detail,
+      wakeOn: x.wakeOn,
+      ignoresCooldown: x.ignoresCooldown === true,
+      range: false,
+      extra: true,
+    });
+  }
 
   // After a range move, out of range or near the edge of the new range is a new signal, even when the old range was
   // in the same state at the last check: otherwise it would date from before the last meeting and never wake.
@@ -200,66 +292,76 @@ export function checkWake(input: WakeInput): WakeResult {
   // The vault's first check: a signal the last meeting handled dates from that meeting, unless it is a range signal and
   // the range has moved since. Anything else on now dates from now.
   const handledFirst = memory.handledAtFirstCheck;
-  delete memory.handledAtFirstCheck;
-  const handled = (signal: MarketSignal) =>
-    (handledFirst === "all" || (handledFirst?.includes(signal) ?? false)) &&
-    !(RANGE_SIGNALS.includes(signal) && vault.lastMoveAt * 1000 > lastAt);
-  const signals = Object.keys(active) as MarketSignal[];
-  for (const signal of signals) {
-    if (active[signal]) memory.signalSince[signal] ??= handled(signal) ? lastAt : now;
-    else delete memory.signalSince[signal];
+  const unreported = Array.isArray(handledFirst) ? handledFirst.filter((key) => !seen.has(key)) : [];
+  if (unreported.length) memory.handledAtFirstCheck = unreported;
+  else delete memory.handledAtFirstCheck;
+  const handled = (x: Signal) =>
+    (handledFirst === "all" || (handledFirst?.includes(x.key) ?? false)) &&
+    !(x.range && vault.lastMoveAt * 1000 > lastAt);
+  // An extra signal its source did not report keeps its memory (see the header).
+  for (const x of all) {
+    if (x.on) memory.signalSince[x.key] ??= handled(x) ? lastAt : now;
+    else delete memory.signalSince[x.key];
   }
-  const fresh = signals.filter((s) => active[s] && (memory.signalSince[s] ?? 0) > lastAt);
+  const fresh = all.filter((x) => x.on && (memory.signalSince[x.key] ?? 0) > lastAt);
+  const keyOf = (x: Signal) => `${x.key}@${memory.signalSince[x.key]}`;
 
-  // Cooldown from the contract: lastMoveAt + the current tier's cooldown.
+  // Cooldown from the contract: lastMoveAt + the current tier's cooldown. A signal that ignores it goes on to the gap.
+  let due = fresh;
   const readyAtMs = (vault.lastMoveAt + vault.cooldownSec) * 1000;
   if (vault.lastMoveAt > 0 && vault.cooldownSec > 0 && now < readyAtMs) {
     const readyAt = new Date(readyAtMs).toISOString();
-    for (const signal of fresh) {
-      const key = `${signal}@${memory.signalSince[signal]}`;
-      if (memory.ignoredLogged.has(key)) continue;
-      memory.ignoredLogged.add(key);
+    for (const x of fresh) {
+      if (x.ignoresCooldown || memory.ignoredLogged.has(keyOf(x))) continue;
+      memory.ignoredLogged.add(keyOf(x));
       entries.push({
         kind: "ignored",
-        signal,
+        signal: x.key,
         readyAt,
         cooldownSec: vault.cooldownSec,
         tier: vault.tier,
-        detail: `${why[signal]}; cooling down until ${readyAt} (tier ${vault.tier}, ${vault.cooldownSec} s from the vault)`,
+        detail: `${x.why}; cooling down until ${readyAt} (tier ${vault.tier}, ${vault.cooldownSec} s from the vault)`,
       });
     }
-    return { reasons: [], entries };
+    due = fresh.filter((x) => x.ignoresCooldown);
+    if (due.length === 0) return { reasons: [], entries };
+  } else {
+    memory.ignoredLogged.clear();
   }
-  memory.ignoredLogged.clear();
 
   // A meeting that failed is tried again no sooner than FAILED_RETRY_MS after it (later still if the gap ends later).
   const retryAtMs = (memory.failedAt ?? -Infinity) + FAILED_RETRY_MS;
-  if (fresh.length > 0) {
+  if (due.length > 0) {
     const retrying = retryAtMs > lastAt + gapMs;
     const gapEndsMs = Math.max(lastAt + gapMs, retryAtMs);
     if (now < gapEndsMs) {
       const readyAt = new Date(gapEndsMs).toISOString();
       const gapMin = (retrying ? FAILED_RETRY_MS : gapMs) / 60_000;
-      for (const signal of fresh) {
-        const key = `${signal}@${memory.signalSince[signal]}`;
-        if (memory.deferredLogged.has(key)) continue;
-        memory.deferredLogged.add(key);
+      for (const x of due) {
+        if (memory.deferredLogged.has(keyOf(x))) continue;
+        memory.deferredLogged.add(keyOf(x));
         entries.push({
           kind: "deferred",
-          signal,
+          signal: x.key,
           readyAt,
           gapMin,
           detail: retrying
-            ? `${why[signal]}; a meeting failed at ${new Date(memory.failedAt ?? 0).toISOString()}, so the agents try again from ${readyAt} if it is still on (${gapMin} min after a failure)`
-            : `${why[signal]}; the last meeting started at ${new Date(lastAt).toISOString()}, so the agents meet from ${readyAt} if it is still on (${gapMin} min between meetings)`,
+            ? `${x.why}; a meeting failed at ${new Date(memory.failedAt ?? 0).toISOString()}, so the agents try again from ${readyAt} if it is still on (${gapMin} min after a failure)`
+            : `${x.why}; the last meeting started at ${new Date(lastAt).toISOString()}, so the agents meet from ${readyAt} if it is still on (${gapMin} min between meetings)`,
         });
       }
       return { reasons: [], entries };
     }
     memory.deferredLogged.clear();
-    const reasons = sortReasons(fresh);
-    entries.push({ kind: "wake", reasons, detail: fresh.map((s) => why[s]).join("; ") });
-    return { reasons, entries };
+    const reasons = sortReasons(due.map((x) => x.reason));
+    const first = due.find((x) => x.reason === reasons[0]) as Signal;
+    entries.push({ kind: "wake", reasons, detail: due.map((x) => x.why).join("; ") });
+    return {
+      reasons,
+      entries,
+      wakeOn: clampWakeOn(first.wakeOn),
+      signals: all.filter((x) => x.extra && x.on).map((x) => x.key),
+    };
   }
   memory.deferredLogged.clear();
 
@@ -272,16 +374,16 @@ export function checkWake(input: WakeInput): WakeResult {
       reasons,
       detail: "no meeting of this vault on the decision log yet: its first meeting",
     });
-    return { reasons, entries };
+    return { reasons, entries, wakeOn: "first meeting", signals: all.filter((x) => x.extra && x.on).map((x) => x.key) };
   }
 
   if (now - memory.quietFrom < preset.ruleCheckMin * 60_000) return { reasons: [], entries };
   memory.quietFrom = now;
-  const met = signals.filter((s) => active[s]);
+  const met = all.filter((x) => x.on);
   entries.push({
     kind: "rule-hold",
     detail: met.length
-      ? `${met.map((s) => why[s]).join("; ")}, already met on: hold by rule, no meeting`
+      ? `${met.map((x) => x.why).join("; ")}, already met on: hold by rule, no meeting`
       : `in range, no signal: hold by rule, no meeting`,
   });
   return { reasons: [], entries };

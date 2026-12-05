@@ -3,13 +3,22 @@
  * the wake check and queue a meeting when it says so. Every decision (wake, ignored or deferred signal, rule-only hold)
  * goes to the wake log, which GET /collector serves and the server log prints.
  */
-import { type ChainKey, type Hex, isTier, type PoolSnapshot, presetById, type WakeReason } from "@familiar/shared";
+import {
+  type ChainKey,
+  clampWakeOn,
+  type Hex,
+  isTier,
+  type PoolSnapshot,
+  presetById,
+  type WakeReason,
+} from "@familiar/shared";
 import type { Address } from "viem";
 import { councilPaused, type ReadClient, readVault, type VaultView } from "./chain.ts";
 import type { ChainCollector } from "./collector.ts";
 import type { MeetingJob, MeetingQueue } from "./queue.ts";
 import {
   checkWake,
+  type ExtraSignal,
   type LastMeeting,
   newVaultMemory,
   restoredMemory,
@@ -26,6 +35,16 @@ export type WakeLogRecord = WakeLogEntry & {
   /** Where the job stands in the queue after this entry (wake entries only). */
   queued?: "queued" | "merged" | "next";
 };
+
+/**
+ * Reports extra wake signals (outside, goal) for one vault at each check, on or off. A source that throws (or rejects)
+ * drops only its own signals for that check; the check goes on with the rest.
+ */
+export type SignalSource = (
+  chain: ChainKey,
+  vault: VaultView,
+  snapshot: PoolSnapshot,
+) => readonly ExtraSignal[] | Promise<readonly ExtraSignal[]>;
 
 export interface WatchedChain {
   collector: ChainCollector;
@@ -51,6 +70,8 @@ export interface WakeLoopOptions {
   lastMeeting?: (chain: ChainKey, vault: Address) => LastMeeting | null | undefined;
   /** How long a vault waits for the decision log before its first check goes ahead without it. Default 5 minutes. */
   logWaitMs?: number;
+  /** Sources of extra wake signals (DES-933: outside the pool; the owner's goal). */
+  signals?: readonly SignalSource[];
 }
 
 const short = (vault: string) => `${vault.slice(0, 6)}…${vault.slice(-4)}`;
@@ -71,6 +92,8 @@ export class WakeLoop {
   readonly #waiting = new Set<string>();
   /** Vaults whose council the owner paused (agent 0), logged once each time it pauses. */
   readonly #paused = new Set<string>();
+  /** Signal sources failing for a vault, logged once until they report again. */
+  readonly #sourceFailed = new Set<string>();
 
   constructor(options: WakeLoopOptions) {
     this.#o = options;
@@ -155,12 +178,14 @@ export class WakeLoop {
       this.#memory.set(key, memory);
     }
     const preset = presetById(isTier(view.tierCeiling) ? view.tierCeiling : 0);
+    const extra = await this.#extraSignals(collector.chain, view, snapshot);
     const result = checkWake({
       now,
       vault: view,
       snapshot,
       preset,
       memory,
+      extra,
       ...(this.#o.meetingGapMs !== undefined ? { gapMs: this.#o.meetingGapMs } : {}),
     });
     for (const entry of result.entries) {
@@ -172,18 +197,46 @@ export class WakeLoop {
         snapshotHash: snapshot.hash,
       };
       if (entry.kind === "wake") {
-        // Already lined up for these reasons: the signal stays fresh until the meeting starts, so say it only once.
+        // Already lined up for these reasons and signals: they stay fresh until the meeting starts, so say it only once.
+        // A signal id that turned on since joins the queued job, so the meeting records it.
         const pending = this.#o.queue.pending(collector.chain, vault);
-        if (pending && result.reasons.every((r) => pending.reasons.includes(r))) continue;
+        if (
+          pending &&
+          result.reasons.every((r) => pending.reasons.includes(r)) &&
+          (result.signals ?? []).every((id) => pending.signals?.includes(id))
+        ) {
+          continue;
+        }
         record.queued = this.#o.queue.enqueue({
           chain: collector.chain,
           vault,
           poolId: view.poolId,
           reasons: result.reasons,
+          ...(result.wakeOn !== undefined ? { wakeOn: result.wakeOn } : {}),
+          ...(result.signals?.length ? { signals: result.signals } : {}),
         });
       }
       this.#remember(record);
     }
+  }
+
+  /** Every source's signals for the vault; a failing source is logged once per failure streak and left out. */
+  async #extraSignals(chain: ChainKey, view: VaultView, snapshot: PoolSnapshot): Promise<ExtraSignal[]> {
+    const out: ExtraSignal[] = [];
+    for (const [i, source] of (this.#o.signals ?? []).entries()) {
+      const key = `${i}:${chain}:${view.vault.toLowerCase()}`;
+      try {
+        out.push(...(await source(chain, view, snapshot)));
+        this.#sourceFailed.delete(key);
+      } catch (error) {
+        if (this.#sourceFailed.has(key)) continue;
+        this.#sourceFailed.add(key);
+        this.#log(
+          `${chain} ${short(view.vault)}: signal source ${i + 1} failed, its signals left out: ${(error as Error).message.split("\n")[0]}`,
+        );
+      }
+    }
+    return out;
   }
 
   /**
@@ -220,8 +273,14 @@ export class WakeLoop {
   }
 
   /** Adds a wake that did not come from the check (chat, signature result) to the same queue and log. */
-  wakeFor(chain: ChainKey, vault: Address, poolId: Hex, reason: WakeReason, detail: string): void {
-    const queued = this.#o.queue.enqueue({ chain, vault, poolId, reasons: [reason] });
+  wakeFor(chain: ChainKey, vault: Address, poolId: Hex, reason: WakeReason, detail: string, wakeOn?: string): void {
+    const queued = this.#o.queue.enqueue({
+      chain,
+      vault,
+      poolId,
+      reasons: [reason],
+      ...(wakeOn !== undefined ? { wakeOn: clampWakeOn(wakeOn) } : {}),
+    });
     this.#remember({
       kind: "wake",
       reasons: [reason],

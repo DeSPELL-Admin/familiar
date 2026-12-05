@@ -2,14 +2,21 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   AGENT_TOOLS,
+  type ChainKey,
+  encodeEntry,
   type Fact,
+  HCS_CHUNK_BYTES,
+  HOLD_WHY_MIN,
+  holdEntry,
   type MeetingRecord,
+  type OutsideRead,
   REFERENCE_MAX_AGE_SEC,
   type SourcedNumber,
   TOOL_KINDS,
   tierPolicy,
 } from "@familiar/shared";
 import { encodeErrorResult } from "viem";
+import type { OutsidePort } from "../outside/feed.ts";
 import { Council, meetingOutcome } from "./council.ts";
 import { templateProblems } from "./facts.ts";
 import { callsBy, demoAnswer, demoModel, SNAPSHOT_BLOCK } from "./fake.ts";
@@ -1238,4 +1245,216 @@ test("a model citing a replaced fact is asked again, then the code statement fro
   const kit = record.statements.find((x) => x.agent === "kit");
   assert.match(kit?.fallback ?? "", new RegExp(`unknown fact \\{${stale}\\}`));
   assert.ok(kit?.citations.some((x) => x.fact === record.decision.numbers.scoreGain?.fact));
+});
+
+// --- outside the pool (DES-933) ----------------------------------------------------------------------------------
+
+/** A Hedera vault whose move goes out alone (a fresh Chainlink price, Tier 3). */
+function hederaMove(center = 2870) {
+  return buildWorld(
+    { chain: "hedera-testnet", dayChange: 0.045, reference: { price: 3000, ageSec: 600 } },
+    { tier: 3, center },
+  );
+}
+
+function outsideRead(alert: boolean): OutsideRead {
+  return {
+    at: new Date(NOW).toISOString(),
+    signals: [
+      { id: "funding", value: alert ? -0.00009 : 0.00001, baseline: 0.000006, alert },
+      { id: "spot-gap", value: -0.004, baseline: 0.0451, alert: false },
+      { id: "event", value: 80, baseline: null, alert: false, name: "FOMC rate decision" },
+    ],
+    failed: ["coinbase"],
+  };
+}
+
+function outsideOn(read: OutsideRead | Error, chains: ChainKey[] = ["hedera-testnet"]): OutsidePort {
+  return {
+    covers: (chain) => chains.includes(chain),
+    read: async () => {
+      if (read instanceof Error) throw read;
+      return read;
+    },
+  };
+}
+
+function councilWith(s: Pick<Scenario, "world">, outside: OutsidePort, model = demoModel()) {
+  return new Council({ ports: { ...s.world.ports(), outside }, model, now: () => NOW });
+}
+
+test("outside: Lumen reads the outside signals as facts, and quiet ones change nothing", async () => {
+  const base = hederaMove();
+  const plain = await council(base).council.meet(request(base.world, base.poolId));
+  assert.equal(plain.decision.route, "execute");
+  assert.equal(plain.outside, null, "no outside port: no outside read");
+  assert.ok(!plain.toolCalls.some((t) => t.tool === "outside_signals"));
+
+  const s = hederaMove();
+  const record = await councilWith(s, outsideOn(outsideRead(false))).meet(request(s.world, s.poolId));
+  assert.equal(record.decision.route, "execute", "quiet outside signals do not hold a move back");
+  assert.deepEqual(record.kit.options, plain.kit.options);
+  const call = record.toolCalls.find((t) => t.tool === "outside_signals");
+  assert.equal(call?.agent, "lumen");
+  assert.ok(call?.ok);
+  assert.deepEqual(
+    record.outside?.signals.map((x) => [x.id, x.alert]),
+    [
+      ["funding", false],
+      ["spot-gap", false],
+      ["event", false],
+    ],
+  );
+  assert.deepEqual(record.outside?.failed, ["coinbase"]);
+  for (const x of record.outside?.signals ?? []) {
+    const fact = record.facts.find((f) => f.id === x.fact);
+    assert.equal(fact?.tool, "outside_signals");
+    assert.equal(fact?.value, x.value, `${x.id} is cited by its fact`);
+  }
+  assert.ok(record.facts.some((f) => f.label === "hours until FOMC rate decision (calendar)" && f.unit === "hours"));
+  const gate = record.nyx.gates.find((g) => g.id === "reference-deviation");
+  assert.doesNotMatch(gate?.reason ?? "", /outside/);
+  assert.equal(record.facts.find((f) => f.label === "largest gap allowed")?.value, 0.02);
+});
+
+test("outside: a signal past its alert line halves the reference gap, doubles the gain bar and keeps hold an option", async () => {
+  const s = hederaMove();
+  const record = await councilWith(s, outsideOn(outsideRead(true))).meet(request(s.world, s.poolId));
+  const limit = record.facts.find((f) => f.label === "largest gap allowed");
+  assert.equal(limit?.value, 0.01, "2% halved");
+  const gate = record.nyx.gates.find((g) => g.id === "reference-deviation");
+  assert.match(gate?.reason ?? "", /at most 1\.0%, halved while an outside signal is on/);
+  const bar = record.facts.find((f) => f.label === "gain bar while an outside signal is on");
+  assert.equal(bar?.value, 2);
+  const economics = record.nyx.gates.filter((g) => g.id === "economics");
+  assert.ok(economics.length > 0);
+  for (const g of economics) {
+    assert.ok(g.facts.includes(bar?.id ?? ""), "each economics gate cites the raised bar");
+    const [gain, threshold] = g.facts.map((id) => record.facts.find((f) => f.id === id)?.value ?? Number.NaN);
+    assert.equal(g.passed, (gain ?? 0) > 2 * (threshold ?? 0), g.reason);
+  }
+  assert.ok(record.kit.options.includes("hold"), "hold is always an option while an outside signal is on");
+  assert.deepEqual(
+    record.outside?.signals.filter((x) => x.alert).map((x) => x.id),
+    ["funding"],
+  );
+
+  assert.equal(record.decision.route, "none", "these gains clear the usual bar but not the doubled one");
+
+  // Careful, not frozen: a range further from the price gains more, clears the doubled bar and still moves.
+  const far = hederaMove(2800);
+  const moved = await councilWith(far, outsideOn(outsideRead(true))).meet(request(far.world, far.poolId));
+  const farGates = moved.nyx.gates.filter((g) => g.id === "economics");
+  assert.ok(
+    farGates.some((g) => g.passed),
+    farGates.map((g) => g.reason).join("; "),
+  );
+  assert.equal(moved.decision.route, "execute");
+  assert.ok(moved.kit.options.includes("hold"));
+  // Without the alert, the same world's gates are judged at the usual bar.
+  const quiet = hederaMove();
+  const usual = await councilWith(quiet, outsideOn(outsideRead(false))).meet(request(quiet.world, quiet.poolId));
+  for (const g of usual.nyx.gates.filter((x) => x.id === "economics")) assert.equal(g.facts.length, 2);
+});
+
+test("outside: a read that fails is a failed call and the meeting goes on; the Unichain replay has no outside read", async () => {
+  const s = hederaMove();
+  const record = await councilWith(s, outsideOn(new Error("Hyperliquid down"))).meet(request(s.world, s.poolId));
+  assert.equal(record.outside, null);
+  const call = record.toolCalls.find((t) => t.tool === "outside_signals");
+  assert.equal(call?.ok, false);
+  assert.equal(record.decision.route, "execute", "the meeting went on without it");
+
+  const u = trendMove();
+  const replay = await councilWith(u, outsideOn(outsideRead(true))).meet(u.request);
+  assert.equal(replay.outside, null);
+  assert.ok(!replay.toolCalls.some((t) => t.tool === "outside_signals"));
+});
+
+test("outside: the wake text and signals go into the record and the one-message HCS hold summary", async () => {
+  const s = hederaMove();
+  const model = demoModel();
+  const c = councilWith(s, outsideOn(outsideRead(true)), model);
+  const record = await c.meet({
+    ...request(s.world, s.poolId, { wake: "outside" }),
+    wakeOn: "funding 15× usual",
+    signals: ["outside:funding"],
+  });
+  assert.equal(record.wake, "outside");
+  assert.equal(record.wakeOn, "funding 15× usual");
+  assert.deepEqual(record.signals, ["outside:funding"]);
+  // The agents hear what woke them, never the chip text with its numbers.
+  assert.ok(model.calls.length > 0);
+  for (const call of model.calls) {
+    assert.ok(!call.prompt.includes("15×") && !call.system.includes("15×"), `${call.agent} ${call.task}`);
+  }
+  assert.ok(model.calls.some((call) => call.prompt.includes("woken by: outside")));
+  const held: MeetingRecord = {
+    ...record,
+    decision: {
+      ...record.decision,
+      action: "hold",
+      route: "none",
+      to: null,
+      reasons: { ...record.decision.reasons, kit: "k".repeat(2000) },
+    },
+  };
+  const entry = holdEntry(held);
+  assert.ok(encodeEntry(entry).length <= HCS_CHUNK_BYTES);
+  assert.equal(entry.hold.wakeOn, record.wakeOn);
+  assert.deepEqual(entry.hold.signals, ["outside:funding"]);
+  assert.deepEqual(
+    entry.hold.outside?.map((x) => [x.id, x.alert, "fact" in x]),
+    [
+      ["funding", true, false],
+      ["spot-gap", false, false],
+      ["event", false, false],
+    ],
+  );
+  // A hold whose header leaves no room for every signal keeps the alerting ones, then none, and still fits.
+  const kept = new Set<string>();
+  for (let n = 36; n < 900; n += 4) {
+    let crowded: ReturnType<typeof holdEntry>;
+    try {
+      crowded = holdEntry({ ...held, id: "m".repeat(n) });
+    } catch {
+      break; // the header alone no longer fits
+    }
+    assert.ok(encodeEntry(crowded).length <= HCS_CHUNK_BYTES);
+    const ids = (crowded.hold.outside ?? []).map((x) => x.id);
+    kept.add(ids.join(","));
+    const why = Array.from(crowded.hold.why).length;
+    if (ids.length === 3)
+      assert.ok(why > HOLD_WHY_MIN, `${n}: Kit's reason keeps ${HOLD_WHY_MIN} characters before a signal goes`);
+    if (ids.length < 3)
+      assert.ok(
+        (crowded.hold.outside ?? []).every((x) => x.alert),
+        `${n}: ${ids}`,
+      );
+  }
+  assert.deepEqual([...kept], ["funding,spot-gap,event", "funding", ""], "all, then the alerting one, then none");
+  // A reason shorter than HOLD_WHY_MIN is kept whole once the quiet signals make room: no "…" after an uncut reason.
+  const short = "Funding is spiking while the pool sits under Coinbase, so we hold and keep the range.";
+  const shortHeld: MeetingRecord = {
+    ...held,
+    decision: { ...held.decision, reasons: { ...held.decision.reasons, kit: short } },
+  };
+  let wholeWithFewer = false;
+  for (let n = 36; n < 900; n += 4) {
+    let e: ReturnType<typeof holdEntry>;
+    try {
+      e = holdEntry({ ...shortHeld, id: "m".repeat(n) });
+    } catch {
+      break;
+    }
+    assert.notEqual(e.hold.why, `${short}…`, `${n}`);
+    if ((e.hold.outside ?? []).length < 3 && e.hold.why === short) wholeWithFewer = true;
+  }
+  assert.ok(wholeWithFewer, "some header lengths keep the whole reason with only the alerting signal");
+
+  // The owner's chat meeting is woken by "you asked".
+  const r = request(s.world, s.poolId);
+  const context = { snapshot: r.snapshot, preset: r.preset, widthTicks: r.widthTicks };
+  const act = await c.handleMessage({ chain: "hedera-testnet", vault: VAULT, text: "move now", context });
+  assert.ok(act.kind === "action" && act.meeting.wakeOn === "you asked");
 });
