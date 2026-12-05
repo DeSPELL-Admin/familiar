@@ -27,6 +27,7 @@ import { fmt, pct, usd } from "../lib/format.ts";
 import { Avatar } from "./characters.tsx";
 import { AgentMessage, Typing } from "./chat.tsx";
 import { Icon, Pips } from "./icons.tsx";
+import { MoveChart } from "./move-chart.tsx";
 import { SignFrame } from "./sign-card.tsx";
 import "./council.css";
 
@@ -196,6 +197,7 @@ export function OutcomeCard({ logged }: { logged: Logged<Extract<Logged["entry"]
         </span>
         <span className="num when">{timeText(d.decidedAt)}</span>
       </div>
+      {to && <MoveChart record={record} />}
       <div>
         {from && (
           <div className="kv">
