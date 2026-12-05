@@ -38,7 +38,7 @@ export function useNow(on: boolean): number {
 }
 
 /** Price text that reads at any level: 2,512 for ETH, 0.2814 for HBAR. */
-function priceLabel(n: number): string {
+export function priceLabel(n: number): string {
   const abs = Math.abs(n);
   return fmt(n, abs >= 100 ? 0 : abs >= 1 ? 2 : 4);
 }
@@ -180,7 +180,7 @@ function Meter({
 }
 
 /** Swap, shift and wait against the tier, from the executor's limit check. */
-function Limits({ view }: { view: MoveView }) {
+export function Limits({ view }: { view: MoveView }) {
   const swapOver = view.violation !== null && view.swap > view.swapMax + 1e-9;
   const shiftOver = view.shift > view.shiftMax + 1e-9;
   return (
@@ -248,6 +248,45 @@ function useCardMemory(id: string) {
   };
 }
 
+/** The card's busy step and the wallet's last word while it runs, kept by request id. */
+async function runFor(id: string, kind: Busy, step: () => Promise<void>): Promise<boolean> {
+  memory.set(id, { busy: kind, note: null });
+  try {
+    await step();
+    return true;
+  } catch (e) {
+    memory.set(id, {
+      note:
+        e instanceof WalletStep
+          ? { text: e.message, dim: e.closed }
+          : { text: e instanceof Error ? e.message : String(e) },
+    });
+    return false;
+  } finally {
+    memory.set(id, { busy: null });
+  }
+}
+
+/**
+ * The owner signs a move request in MetaMask and the server sends it. The card for that request shows the step and the
+ * wallet's answer, wherever it is: "Sign in MetaMask" on the card, or "Adjust the range" handing its request over.
+ */
+export function signMoveRequest(
+  wallet: ReturnType<typeof useWallet>,
+  request: SignatureRequest,
+  onUpdate: (record: SignatureRequest) => void,
+): Promise<boolean> {
+  const move = request.move;
+  if (!move) return Promise.resolve(false);
+  return runFor(request.id, "sign", async () => {
+    const account = await ownerOn(wallet, request.owner, request.chain, move.typedData.domain.chainId);
+    const signature = await signTypedData(account, move.typedData);
+    const answer = await submitSignature(request.id, signature);
+    if (!answer.ok) throw new Error(answer.error);
+    onUpdate(answer.value);
+  });
+}
+
 /**
  * The card for a move over the tier's limits (DES-829): the plan against today's range, the limits it breaks and what
  * the vault answers without a signature. The owner signs it in MetaMask, shrinks it to what the agents may do alone
@@ -262,7 +301,7 @@ export function MoveSignCard({
 }) {
   const wallet = useWallet();
   const now = useNow(isLive(request));
-  const { busy, note, fit, setBusy, setNote, setFit } = useCardMemory(request.id);
+  const { busy, note, fit, setNote, setFit } = useCardMemory(request.id);
   const move = request.move;
   if (!move) return null;
   const state = cardState(request, now);
@@ -276,31 +315,8 @@ export function MoveSignCard({
     waiting || state.startsWith("sending") ? "wait" : state === "signed" || state === "alone" ? "done" : "no";
   const left = secondsLeft(request.deadline, now);
 
-  async function run(kind: Busy, step: () => Promise<void>) {
-    setBusy(kind);
-    setNote(null);
-    try {
-      await step();
-    } catch (e) {
-      setNote(
-        e instanceof WalletStep
-          ? { text: e.message, dim: e.closed }
-          : { text: e instanceof Error ? e.message : String(e) },
-      );
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  const sign = () =>
-    run("sign", async () => {
-      const chainId = move.typedData.domain.chainId;
-      const account = await ownerOn(wallet, request.owner, request.chain, chainId);
-      const signature = await signTypedData(account, move.typedData);
-      const answer = await submitSignature(request.id, signature);
-      if (!answer.ok) throw new Error(answer.error);
-      onUpdate(answer.value);
-    });
+  const run = (kind: Busy, step: () => Promise<void>) => runFor(request.id, kind, step);
+  const sign = () => signMoveRequest(wallet, request, onUpdate);
   // Rejecting and Shrink to fit answer for the owner without their signature, so the server takes the owner's session
   // for the vault (DES-861): the one kept since the vault's creation or an earlier answer, or one signed now.
   const session = async () => {

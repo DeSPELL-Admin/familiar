@@ -1,6 +1,6 @@
 "use client";
 
-import { type PointerEvent, useMemo, useRef, useState } from "react";
+import { type PointerEvent, type ReactNode, useMemo, useRef, useState } from "react";
 import { pct } from "../lib/format.ts";
 import type { PoolOption } from "../lib/pools.ts";
 import { priceFromShown, priceUnit, shownEdges, shownPrice } from "../lib/price-unit.ts";
@@ -41,17 +41,39 @@ export interface RangeCardProps {
   sample: boolean;
   onChange(range: PriceRange, mode: RangeMode): void;
   onUse(): void;
+  /** The same card in the vault ("Adjust the range"): its title, a badge after it, and the vault's range now (dashed). */
+  title?: string;
+  badge?: ReactNode;
+  now?: PriceRange;
+  /** Under the numbers: the tier's limits and what the vault answers. */
+  children?: ReactNode;
+  /** In place of "Use this range" (null: no row at all). */
+  actions?: ReactNode;
 }
 
 /** Range card: 7-day time-at-price bars with the range on top, presets, min/max boxes and what each choice means. */
-export function RangeCard({ pool, prices, range, mode, locked, sample, onChange, onUse }: RangeCardProps) {
+export function RangeCard({
+  pool,
+  prices,
+  range,
+  mode,
+  locked,
+  sample,
+  onChange,
+  onUse,
+  title = "Set price range",
+  badge,
+  now,
+  children,
+  actions,
+}: RangeCardProps) {
   const { price, priceDecimals: dp } = pool;
   // Same width the chat reports: around the range's own centre (a preset reports its exact width).
   const halfWidth = relativeHalfWidth(range, price, mode);
   // The chart shows at least ±12% around the price and always both edges, with some room past them.
   const pad = (range.hi - range.lo) * 0.25;
-  const min = Math.max(0, Math.min(price * 0.88, range.lo - pad));
-  const max = Math.max(price * 1.12, range.hi + pad);
+  const min = Math.max(0, Math.min(price * 0.88, range.lo - pad, now ? now.lo - pad : Number.POSITIVE_INFINITY));
+  const max = Math.max(price * 1.12, range.hi + pad, now ? now.hi + pad : 0);
   const centre = (min + max) / 2;
   const span = (max - min) / 2 / centre;
   const x = (p: number) => Math.max(0, Math.min(W, ((p - min) / (max - min)) * W));
@@ -119,7 +141,8 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
     <div className={`card cardpad rng${locked ? " locked" : ""}`} data-card="range">
       <div className="hd">
         <PairIcon token0={pool.token0} token1={pool.token1} chain={pool.chain} size={22} />
-        <b style={{ fontSize: 14, whiteSpace: "nowrap" }}>Set price range</b>
+        <b style={{ fontSize: 14, whiteSpace: "nowrap" }}>{title}</b>
+        {badge}
         <span className="num" style={{ marginLeft: "auto", color: "var(--muted)", fontSize: 12, whiteSpace: "nowrap" }}>
           Current <b style={{ color: "var(--text)" }}>{shownPrice(price, flipped, dp === 0 ? 1 : dp)}</b>
         </span>
@@ -162,6 +185,23 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
           role="img"
           aria-label={`Time spent at each price over the last 7 days, with the range ${shownPrice(edges[0].value, flipped, dp)} to ${shownPrice(edges[1].value, flipped, dp)} ${unit}`}
         >
+          {now && (
+            <g data-now>
+              <rect
+                x={Math.min(xv(now.lo), xv(now.hi))}
+                width={Math.abs(xv(now.hi) - xv(now.lo))}
+                y={0}
+                height={H}
+                fill="rgba(255,255,255,.025)"
+                stroke="var(--muted)"
+                strokeOpacity={0.5}
+                strokeDasharray="4 4"
+              />
+              <text x={Math.min(xv(now.lo), xv(now.hi)) + 6} y={13} fill="var(--muted)" fontSize={11}>
+                Now
+              </text>
+            </g>
+          )}
           <rect
             x={Math.min(xv(range.lo), xv(range.hi))}
             width={Math.abs(xv(range.hi) - xv(range.lo))}
@@ -250,12 +290,17 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
           </div>
         </div>
       </div>
-      <div className="hide-when-locked" style={{ display: "flex", alignItems: "center", gap: 10 }}>
-        {sample && <span className="note">Sample 7-day prices until the price replayer is connected</span>}
-        <button type="button" className="btn primary sm" style={{ marginLeft: "auto" }} onClick={onUse}>
-          Use this range
-        </button>
-      </div>
+      {children}
+      {actions !== undefined ? (
+        actions
+      ) : (
+        <div className="hide-when-locked" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {sample && <span className="note">Sample 7-day prices until the price replayer is connected</span>}
+          <button type="button" className="btn primary sm" style={{ marginLeft: "auto" }} onClick={onUse}>
+            Use this range
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -58,7 +58,13 @@ export function useSignatureRequests(
   const put = useCallback((record: SignatureRequest) => {
     setState((prev) =>
       prev.state === "ready"
-        ? { state: "ready", requests: prev.requests.map((r) => (r.id === record.id ? record : r)) }
+        ? {
+            state: "ready",
+            // A request made on this screen ("Adjust the range") is new to the list: it goes first, as the newest.
+            requests: prev.requests.some((r) => r.id === record.id)
+              ? prev.requests.map((r) => (r.id === record.id ? record : r))
+              : [record, ...prev.requests],
+          }
         : prev,
     );
     // Follow it at the live pace from now on.

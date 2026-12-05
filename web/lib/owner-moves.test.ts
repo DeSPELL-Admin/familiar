@@ -1,0 +1,134 @@
+import assert from "node:assert/strict";
+import { mock, test } from "node:test";
+import { OWNER_SESSION_HEADER } from "@familiar/shared";
+import {
+  adjustBadge,
+  keepWidth,
+  type OwnerMovePlan,
+  ownerPicked,
+  planOwnerMove,
+  readOwnerMovePlan,
+  readOwnerMoveResult,
+  roundingSlack,
+  sendOwnerMove,
+} from "./owner-moves.ts";
+import type { MoveView } from "./signatures.ts";
+
+const VIEW: MoveView = {
+  base: "tHBAR",
+  quote: "tUSD",
+  price: 0.05,
+  from: { min: 0.05, max: 0.0553 },
+  to: { min: 0.0505, max: 0.0558 },
+  swap: 40,
+  vault: 1980,
+  swapMax: 495,
+  shareBps: 202,
+  limitBps: 2500,
+  shift: 0.1,
+  shiftMax: 2,
+  cooldown: 300,
+  cooldownLeft: 0,
+  violation: null,
+};
+const PLAN: OwnerMovePlan = {
+  from: { tickLower: 28960, tickUpper: 29960 },
+  to: { tickLower: 28860, tickUpper: 29860 },
+  same: false,
+  view: VIEW,
+  alone: true,
+  reason: null,
+  fit: null,
+  fitReason: null,
+};
+
+test("a sideways pick keeps the vault's width; a real change of width stays as picked", () => {
+  const now = { tickLower: 28960, tickUpper: 29960 };
+  // Prices rounded outwards: one spacing wider, centred at 29415 -> the same 1000 ticks around it.
+  assert.deepEqual(keepWidth({ tickLower: 28910, tickUpper: 29920 }, now, 10), { tickLower: 28920, tickUpper: 29920 });
+  assert.deepEqual(keepWidth({ tickLower: 28900, tickUpper: 29890 }, now, 10), { tickLower: 28900, tickUpper: 29900 });
+  assert.deepEqual(keepWidth({ tickLower: 28960, tickUpper: 29960 }, now, 10), now);
+  const wider = { tickLower: 28860, tickUpper: 30060 };
+  assert.deepEqual(keepWidth(wider, now, 10), wider);
+  const narrower = { tickLower: 29000, tickUpper: 29900 };
+  assert.deepEqual(keepWidth(narrower, now, 10), narrower);
+  // HBAR at 0.05 with four price decimals: each edge rounds by up to about 20 ticks.
+  const slack = roundingSlack(0.05, 4, 10);
+  assert.equal(slack, 50);
+  assert.deepEqual(keepWidth({ tickLower: 28930, tickUpper: 29970 }, now, 10, slack), {
+    tickLower: 28950,
+    tickUpper: 29950,
+  });
+  assert.deepEqual(keepWidth(wider, now, 10, slack), wider, "one 0.5% step on each edge is a new width");
+});
+
+test("the badge: nothing moved, within the tier, or the owner's signature", () => {
+  assert.equal(adjustBadge(null), "none");
+  assert.equal(adjustBadge({ same: true, alone: false }), "none");
+  assert.equal(adjustBadge({ same: false, alone: true }), "alone");
+  assert.equal(adjustBadge({ same: false, alone: false }), "sign");
+});
+
+test("the server's plan and result are read only in the shape the card uses", () => {
+  assert.deepEqual(readOwnerMovePlan({ ...PLAN, violation: "0x", blockNumber: "12" }), {
+    ...PLAN,
+    violation: "0x",
+    blockNumber: "12",
+  });
+  assert.equal(readOwnerMovePlan({ ...PLAN, view: { ...VIEW, price: "0.05" } }), null);
+  assert.equal(readOwnerMovePlan({ ...PLAN, alone: "yes" }), null);
+  assert.equal(readOwnerMovePlan({ ...PLAN, to: { tickLower: 1.5, tickUpper: 2 } }), null);
+  const hash = `0x${"ab".repeat(32)}`;
+  assert.deepEqual(
+    readOwnerMoveResult({
+      via: "alone",
+      execution: { meetingId: "owner_1", status: "sent", txHash: hash, explorerUrl: "https://x/tx", agent: "0x1" },
+    }),
+    { via: "alone", execution: { meetingId: "owner_1", status: "sent", txHash: hash, explorerUrl: "https://x/tx" } },
+  );
+  assert.equal(readOwnerMoveResult({ via: "alone", execution: { meetingId: "owner_1", status: "sent" } }), null);
+  assert.equal(readOwnerMoveResult({ via: "signature", request: { id: "sig_1" } }), null, "not a whole request");
+  assert.equal(readOwnerMoveResult({ via: "other" }), null);
+});
+
+test("a request the owner made by picking a range is told apart from the council's", () => {
+  assert.equal(
+    ownerPicked({ meetingId: null, reasons: ["You picked this range, and the agents may not move there alone"] }),
+    true,
+  );
+  assert.equal(ownerPicked({ meetingId: "m1", reasons: ["You picked this range"] }), false);
+  assert.equal(ownerPicked({ meetingId: null, reasons: ["At Tier 1 the agents may move at most 10%"] }), false);
+});
+
+test("plan and move carry the owner's session; the plan names the ticks only when given", async () => {
+  const sent: { url: string; method: string; headers: Headers; body: unknown }[] = [];
+  const fetched = mock.method(globalThis, "fetch", async (url: string, init: RequestInit = {}) => {
+    sent.push({
+      url,
+      method: init.method ?? "GET",
+      headers: new Headers(init.headers),
+      body: init.body ? JSON.parse(String(init.body)) : null,
+    });
+    return Response.json(PLAN);
+  });
+  try {
+    const SESSION = "eyJvd25lciI6IjB4MTIzIn0";
+    const VAULT = "0x00000000000000000000000000000000000000aa";
+    const now = await planOwnerMove("hedera-testnet", VAULT, null, SESSION);
+    assert.ok(now.ok);
+    await planOwnerMove("hedera-testnet", VAULT, PLAN.to, SESSION);
+    const moved = await sendOwnerMove("hedera-testnet", VAULT, PLAN.to, SESSION);
+    assert.equal(moved.ok, false, "a plan is not a move's answer");
+    assert.deepEqual(
+      sent.map((s) => [s.method, s.url, s.headers.get(OWNER_SESSION_HEADER), s.body]),
+      [
+        ["GET", `/api/moves/plan?chain=hedera-testnet&vault=${VAULT}`, SESSION, null],
+        ["GET", `/api/moves/plan?chain=hedera-testnet&vault=${VAULT}&tickLower=28860&tickUpper=29860`, SESSION, null],
+        ["POST", "/api/moves", SESSION, { chain: "hedera-testnet", vault: VAULT, to: PLAN.to }],
+      ],
+    );
+    assert.equal(sent[2]?.headers.get("content-type"), "application/json");
+  } finally {
+    fetched.mock.restore();
+  }
+});
