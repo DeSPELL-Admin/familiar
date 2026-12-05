@@ -1274,14 +1274,20 @@ export function lowerTier(
   });
 }
 
+/**
+ * Kit's reply in the vault's chat. `from` names the agent whose words Kit relays when the owner addressed Lumen or Nyx
+ * with "@" (DES-931), so the call's record says whose answer it was.
+ */
 export function reply(
   hand: Hand<"kit">,
   ports: CouncilPorts,
   chain: ChainKey,
   vault: Hex,
   text: string,
+  from: AgentName = "kit",
 ): Promise<void> {
-  return hand.use("reply", { chain, vault, text }, () => ports.act.reply(chain, vault, text));
+  const input = from === "kit" ? { chain, vault, text } : { chain, vault, text, from };
+  return hand.use("reply", input, () => ports.act.reply(chain, vault, text));
 }
 
 function formatFact(fact: Fact): string {

@@ -107,9 +107,18 @@ function ToolChips({ statement }: { statement: AgentStatement }) {
   );
 }
 
-function Statement({ statement, card }: { statement: AgentStatement; card?: ReactNode }) {
+function Statement({
+  statement,
+  card,
+  replyTo,
+}: {
+  statement: AgentStatement;
+  card?: ReactNode;
+  /** The agent this line answers in the meeting's conversation (Nyx answers Lumen's proposal). */
+  replyTo?: AgentName;
+}) {
   return (
-    <AgentMessage agent={AGENT_FOR[statement.agent]} card={card}>
+    <AgentMessage agent={AGENT_FOR[statement.agent]} card={card} replyTo={replyTo && AGENT_FOR[replyTo]}>
       {statement.text}
       <ToolChips statement={statement} />
     </AgentMessage>
@@ -420,7 +429,7 @@ export function MeetingBlock({
             key: "nyx",
             agent: "nyx" as const,
             text: nyx.text,
-            node: <Statement statement={nyx} card={<ChecksCard record={record} />} />,
+            node: <Statement statement={nyx} card={<ChecksCard record={record} />} replyTo="lumen" />,
           },
         ]
       : []),

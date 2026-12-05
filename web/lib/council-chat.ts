@@ -4,27 +4,52 @@
  * while a meeting runs, by asking again with the turn's id. When the server has no council for this vault (off, the
  * vault not watched, the server down) the screen answers itself as before.
  */
-import { CHAIN_KEYS, type ChainKey, type Tier } from "@familiar/shared";
+import {
+  AGENT_NAMES,
+  type AgentName,
+  CHAIN_KEYS,
+  type ChainKey,
+  isVaultGoal,
+  type Tier,
+  type VaultGoal,
+} from "@familiar/shared";
 
-export type ChatInput = { chain: ChainKey; vault: string } & ({ text: string } | { lowerTo: Tier });
+/** A line may name the agent it is for (`to`, the group chat's "@"): that agent answers a question. */
+export type ChatInput = { chain: ChainKey; vault: string } & ({ text: string; to?: AgentName } | { lowerTo: Tier });
 
 /** The fields of a server turn the screen reads. */
 export interface ChatTurnView {
   id: string;
-  kind: "question" | "action" | "lower-tier" | "raise-tier";
+  kind: "question" | "action" | "lower-tier" | "raise-tier" | "goal";
   status: "running" | "done" | "failed";
   reply: string | null;
+  /** Who answered: the agent the line named for a question, Kit otherwise. */
+  replyAgent: AgentName;
   tier: { from: Tier; to: Tier } | null;
   raise: { from: Tier; to: Tier } | null;
+  /** goal: the goal the line asked for, applied from the card (DES-931), and the one it replaces. */
+  goal: ChatGoal | null;
   meeting: { id: string; hcsRef: string | null } | null;
   error: string | null;
+}
+
+export interface ChatGoal {
+  proposal: VaultGoal;
+  previous: VaultGoal | null;
 }
 
 export type ChatAnswer =
   /** The server has no council for this vault: the screen answers itself. */
   | { kind: "off"; reason: string }
-  /** What Kit says, and a raise card to show when the line asked for one. */
-  | { kind: "said"; text: string; raise: { from: Tier; to: Tier } | null };
+  /** What the agent says (Kit unless the line named another for a question), and a raise card when the line asked for one. */
+  | {
+      kind: "said";
+      agent: AgentName;
+      text: string;
+      raise: { from: Tier; to: Tier } | null;
+      /** A goal card to show (a goal line, DES-931). Absent when there is none. */
+      goal?: ChatGoal;
+    };
 
 /** The longest line the server takes. */
 export const MAX_CHAT_TEXT = 500;
@@ -35,8 +60,15 @@ export const CHAT_TURN_ID = /^chat_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 type Obj = Record<string, unknown>;
 const isObj = (x: unknown): x is Obj => typeof x === "object" && x !== null && !Array.isArray(x);
 const isTier = (x: unknown): x is Tier => x === 0 || x === 1 || x === 2 || x === 3;
-const KINDS = new Set(["question", "action", "lower-tier", "raise-tier"]);
+const isAgent = (x: unknown): x is AgentName => typeof x === "string" && (AGENT_NAMES as readonly string[]).includes(x);
+const KINDS = new Set(["question", "action", "lower-tier", "raise-tier", "goal"]);
 const STATUSES = new Set(["running", "done", "failed"]);
+
+function readGoal(x: unknown): ChatGoal | null {
+  if (!isObj(x) || !isVaultGoal(x.proposal)) return null;
+  if (x.previous !== null && !isVaultGoal(x.previous)) return null;
+  return { proposal: x.proposal, previous: x.previous };
+}
 
 function readMove(x: unknown): { from: Tier; to: Tier } | null {
   return isObj(x) && isTier(x.from) && isTier(x.to) ? { from: x.from, to: x.to } : null;
@@ -54,18 +86,20 @@ export function chatSessionHeader(value: string | null): string | null {
 
 /**
  * The chat body the web app passes on, rebuilt from checked fields only: a chain the app knows, a vault address, and
- * either a line of 1 to 500 characters or a tier to lower to. Null for anything else.
+ * either a line of 1 to 500 characters (with the agent it names, if any) or a tier to lower to. Null for anything else.
  */
 export function chatBody(raw: unknown): ChatInput | null {
   if (!isObj(raw)) return null;
-  const { chain, vault, text, lowerTo } = raw;
+  const { chain, vault, text, lowerTo, to } = raw;
   if (typeof chain !== "string" || !(CHAIN_KEYS as readonly string[]).includes(chain)) return null;
   if (typeof vault !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(vault)) return null;
   const where = { chain: chain as ChainKey, vault };
   if ((text === undefined) === (lowerTo === undefined)) return null;
-  if (lowerTo !== undefined) return isTier(lowerTo) ? { ...where, lowerTo } : null;
+  if (lowerTo !== undefined) return isTier(lowerTo) && to === undefined ? { ...where, lowerTo } : null;
   const line = typeof text === "string" ? text.trim() : "";
-  return line.length >= 1 && line.length <= MAX_CHAT_TEXT ? { ...where, text: line } : null;
+  if (line.length < 1 || line.length > MAX_CHAT_TEXT) return null;
+  if (to === undefined || to === null) return { ...where, text: line };
+  return isAgent(to) ? { ...where, text: line, to } : null;
 }
 
 /** A server turn, or null when the body is not one. */
@@ -74,14 +108,17 @@ export function readChatTurn(body: unknown): ChatTurnView | null {
   if (typeof body.kind !== "string" || !KINDS.has(body.kind)) return null;
   if (typeof body.status !== "string" || !STATUSES.has(body.status)) return null;
   const reply = isObj(body.reply) && typeof body.reply.text === "string" ? body.reply.text : null;
+  const replyAgent = isObj(body.reply) && isAgent(body.reply.agent) ? body.reply.agent : "kit";
   const m = body.meeting;
   return {
     id: body.id,
     kind: body.kind as ChatTurnView["kind"],
     status: body.status as ChatTurnView["status"],
     reply,
+    replyAgent,
     tier: readMove(body.tier),
     raise: readMove(body.raise),
+    goal: readGoal(body.goal),
     meeting:
       isObj(m) && typeof m.id === "string"
         ? { id: m.id, hcsRef: typeof m.hcsRef === "string" ? m.hcsRef : null }
@@ -90,11 +127,12 @@ export function readChatTurn(body: unknown): ChatTurnView | null {
   };
 }
 
-/** What Kit says for a finished turn. */
+/** What the answering agent says for a finished turn. */
 export function sayTurn(turn: ChatTurnView): ChatAnswer {
   if (turn.status === "failed") {
     return {
       kind: "said",
+      agent: turn.replyAgent,
       text: `That didn’t go through: ${turn.error ?? "the council could not answer"}.`,
       raise: null,
     };
@@ -105,7 +143,13 @@ export function sayTurn(turn: ChatTurnView): ChatAnswer {
       : turn.kind === "action" && turn.meeting
         ? "The council met. The decision is in the log."
         : "Done.";
-  return { kind: "said", text: turn.reply ?? fallback, raise: turn.kind === "raise-tier" ? turn.raise : null };
+  return {
+    kind: "said",
+    agent: turn.replyAgent,
+    text: turn.reply ?? fallback,
+    raise: turn.kind === "raise-tier" ? turn.raise : null,
+    ...(turn.kind === "goal" && turn.goal ? { goal: turn.goal } : {}),
+  };
 }
 
 const reasonOf = (body: unknown, status: number): string => {
@@ -123,17 +167,23 @@ export function readChatAnswer(status: number, body: unknown): ChatAnswer | { ki
   const turn = status === 200 || status === 202 ? readChatTurn(body) : null;
   if (turn) return turn.status === "running" ? { kind: "running", id: turn.id } : sayTurn(turn);
   if (status === 409 && isObj(body) && typeof body.turn === "string") {
-    return { kind: "said", text: "I’m still on your last message. Ask again once I’ve answered it.", raise: null };
+    return {
+      kind: "said",
+      agent: "kit",
+      text: "I’m still on your last message. Ask again once I’ve answered it.",
+      raise: null,
+    };
   }
   if (status === 429) {
     return {
       kind: "said",
+      agent: "kit",
       text: "The council is busy with other vaults right now. Try again in a minute.",
       raise: null,
     };
   }
   if (status === 400 || status === 413) {
-    return { kind: "said", text: `I couldn’t take that line: ${reasonOf(body, status)}.`, raise: null };
+    return { kind: "said", agent: "kit", text: `I couldn’t take that line: ${reasonOf(body, status)}.`, raise: null };
   }
   // The server's owner check: no readable session (401), or one that does not hold for this vault (403). Nothing ran,
   // and the screen must not act on the line by itself either. The screen forgets the refused session
@@ -141,6 +191,7 @@ export function readChatAnswer(status: number, body: unknown): ChatAnswer | { ki
   if (status === 401 || status === 403) {
     return {
       kind: "said",
+      agent: "kit",
       text: `Only this vault’s owner can talk to the council. Nothing was sent: ${reasonOf(body, status)}. The next try asks MetaMask for a new sign-in.`,
       raise: null,
     };
@@ -214,6 +265,7 @@ export async function sendChat(input: ChatInput, o: SendOptions = {}): Promise<C
   }
   return {
     kind: "said",
+    agent: "kit",
     text: "I lost track of that one. If it opened a meeting, the decision shows up here once it is in the log.",
     raise: null,
   };

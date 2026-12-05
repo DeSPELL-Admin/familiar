@@ -3,18 +3,25 @@
 import { CHAINS } from "@familiar/shared";
 import Link from "next/link";
 import { poolById } from "../lib/pools.ts";
-import { useVaults } from "../lib/vault-store.ts";
+import { useChainTiers } from "../lib/use-chain-tiers.ts";
+import { type StoredVault, useVaults } from "../lib/vault-store.ts";
+import { shownTier } from "../lib/vault-tier.ts";
 import { chainKeyOf, shortAddress, useWallet } from "../lib/wallet.tsx";
 import { LIVE_VAULTS, watchedVault, watchId, watchPath } from "../lib/watch-vault.ts";
 import { Fox } from "./characters.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { ChainLogo, PairIcon } from "./tokens.tsx";
 
+/** No wallet, no list to read tiers for (one array, so the reads do not restart on every render). */
+const NO_VAULTS: readonly StoredVault[] = [];
+
 /** Left column: brand, New vault, the user's vaults, wallet. */
 export function Side({ active }: { active: "new" | string | null }) {
   const wallet = useWallet();
   const vaults = useVaults(wallet.account);
+  // The tier the vault has now (the owner and the scorer change it), not the one it was made with.
   const connected = wallet.status === "connected";
+  const tiers = useChainTiers(connected ? vaults : NO_VAULTS);
   const chain = chainKeyOf(wallet.chainId);
 
   return (
@@ -37,6 +44,7 @@ export function Side({ active }: { active: "new" | string | null }) {
           vaults.map((v) => {
             const pool = poolById(v.poolId);
             if (!pool) return null;
+            const tier = shownTier(v, tiers[v.id]);
             return (
               <Link key={v.id} className={`vitem${active === v.id ? " on" : ""}`} href={`/vaults/${v.id}`}>
                 <PairIcon token0={pool.token0} token1={pool.token1} chain={pool.chain} size={26} />
@@ -45,8 +53,8 @@ export function Side({ active }: { active: "new" | string | null }) {
                     {pool.token0} / {pool.token1}
                   </div>
                   <div className="s">
-                    <Pips n={v.tier} cap={v.preset} />
-                    <span className="num">Tier {v.tier}</span>
+                    <Pips n={tier} cap={v.preset} />
+                    <span className="num">Tier {tier}</span>
                   </div>
                 </span>
               </Link>

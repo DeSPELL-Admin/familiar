@@ -44,7 +44,7 @@ import { formatValue, renderStatement, sourced, templateProblems } from "./facts
 import { centeredRange, priceToTick } from "./math.ts";
 import { type AgentModel, DEFAULT_MODELS, type ModelRequest, type ModelTask } from "./model.ts";
 import type { CouncilPorts, PoolInfo } from "./ports.ts";
-import { factsTable, SCHEMA, SYSTEM } from "./prompts.ts";
+import { answerSystem, factsTable, SCHEMA, SYSTEM } from "./prompts.ts";
 import { errorSummary } from "./revert.ts";
 import {
   backtestRange,
@@ -117,13 +117,18 @@ export interface ChatRequest {
   chain: ChainKey;
   vault: Hex;
   text: string;
+  /**
+   * The agent the owner addressed with "@" (the group chat). Only a question is answered by it, from the last meeting;
+   * a message that acts or changes the tier is Kit's whoever it names. Default (and null): Kit.
+   */
+  to?: AgentName | null;
   /** What a meeting needs if the message asks to act; a message without it that asks to act is refused. */
   context?: Omit<MeetingRequest, "vault" | "wake" | "userMessage">;
 }
 
 export type ChatResult =
   | { kind: "action"; meeting: MeetingRecord }
-  | { kind: "question" | "lower-tier" | "raise-tier"; reply: AgentStatement; toolCalls: ToolCallRecord[] };
+  | { kind: "question" | "lower-tier" | "raise-tier" | "goal"; reply: AgentStatement; toolCalls: ToolCallRecord[] };
 
 type MoveId = Exclude<CandidateId, "hold">;
 
@@ -749,10 +754,12 @@ export class Council {
 
   /**
    * An owner's chat message. Questions are answered by Kit alone from the last meeting; "move now" opens a meeting;
-   * "lower my tier" goes to the scorer without a meeting; "raise my tier" becomes a signature request.
+   * "lower my tier" goes to the scorer without a meeting; "raise my tier" becomes a signature request. A question
+   * addressed to Lumen or Nyx (`to`) is answered by that agent instead of Kit; the other two stay quiet.
    */
   async handleMessage(request: ChatRequest): Promise<ChatResult> {
     const { chain, vault, text } = request;
+    const to: AgentName = request.to ?? "kit";
     const route = routeMessage(text);
     if (route.kind === "action") {
       const { context } = request;
@@ -765,9 +772,9 @@ export class Council {
     }
     const session = new ToolSession("Q", "q");
     const kit = session.hand("kit");
-    const say = async (template: string): Promise<AgentStatement> => {
-      const statement = renderStatement("kit", "code", template, () => undefined);
-      await reply(kit, this.#ports, chain, vault, statement.text);
+    const say = async (template: string, agent: AgentName = "kit"): Promise<AgentStatement> => {
+      const statement = renderStatement(agent, "code", template, () => undefined);
+      await reply(kit, this.#ports, chain, vault, statement.text, agent);
       return statement;
     };
 
@@ -778,6 +785,7 @@ export class Council {
           kind: "question",
           reply: await say(
             `No meeting has run for this vault yet, so there is nothing to answer from. Say "Move now" to have the council meet now.`,
+            to,
           ),
           toolCalls: session.calls,
         };
@@ -796,20 +804,36 @@ export class Council {
         n.inRangeRatio ? `in range {${n.inRangeRatio.fact}}` : "",
       ].filter(Boolean);
       const prompt = [
-        `The owner asked: "${text}"`,
+        // As a JSON string, so the owner's quotes and line breaks cannot end the quote and read as the prompt's own text.
+        `The owner asked${to === "kit" ? "" : ` you (${to})`}: ${JSON.stringify(text)}`,
         `Last meeting ${latest.id} (${latest.startedAt}, woken by ${latest.wake}): ${d.action}${d.action === "move" ? ` to ${d.candidate}, routed to ${d.route}` : ""}.`,
         `The decision's numbers: ${numbers.join(", ")}.`,
         `What happened after the decision: ${outcome}`,
         ...latest.statements.map((s) => `${s.agent}: ${s.text}`),
+        ...(to === "nyx" ? [`Your verdict in that meeting: ${latest.nyx.verdict}.`] : []),
+        ...(to === "lumen"
+          ? [
+              `Your read of the market: ${latest.analysis.read}; you proposed ${latest.analysis.proposed.join(", ") || "no move"}.`,
+            ]
+          : []),
         ...d.blocks.map((g) => `Check failed (${g.id}): ${g.reason}`),
         factsTable(facts),
       ].join("\n\n");
-      const { statement } = await this.#ask("kit", "answer", SYSTEM.answer, prompt, SCHEMA.answer, facts, {
+      const { statement } = await this.#ask(to, "answer", answerSystem(to), prompt, SCHEMA.answer, facts, {
         parse: parseAnswer,
         fallback: () => ({ statement: `I could not answer that from the last meeting's numbers. ${outcome}` }),
       });
-      await reply(kit, this.#ports, chain, vault, statement.text);
+      await reply(kit, this.#ports, chain, vault, statement.text, to);
       return { kind: "question", reply: statement, toolCalls: session.calls };
+    }
+
+    if (route.kind === "goal") {
+      // A goal is set only from the owner's card (POST /goal); the chat route offers the card itself. Here, nothing changes.
+      return {
+        kind: "goal",
+        reply: await say("A goal changes only from the goal card, so nothing changed from this message."),
+        toolCalls: session.calls,
+      };
     }
 
     const state = await this.#ports.vaults.read(chain, vault);

@@ -7,6 +7,7 @@ import {
   DEPOSITED_TOPIC,
   type Flow,
   flowsFrom,
+  keepChasing,
   MAX_WAIT_MS,
   missingTxs,
   type PositionRead,
@@ -321,4 +322,15 @@ test("the range pill: in range, near an edge, out of range, closed", () => {
     holdings: { amounts: [0, 0], price: null, agent: "0x0000000000000000000000000000000000000000" },
   });
   assert.equal(rangeStatus(closed), "closed");
+});
+
+test("after a seen move the card looks again while the chain still shows the old range, and stops once it moves", () => {
+  const chase = { range: { lo: 1690, hi: 1726 }, until: 1_000_000 };
+  // The RPC still answers the range from before the move: look again.
+  assert.equal(keepChasing(chase, { lo: 1690, hi: 1726 }, 10_000), true);
+  // The new range is in: stop.
+  assert.equal(keepChasing(chase, { lo: 1702, hi: 1738 }, 10_000), false);
+  // The move never showed (reverted, or still pending): stop when the look runs out.
+  assert.equal(keepChasing(chase, { lo: 1690, hi: 1726 }, 1_000_000), false);
+  assert.equal(keepChasing(null, { lo: 1690, hi: 1726 }, 10_000), false);
 });

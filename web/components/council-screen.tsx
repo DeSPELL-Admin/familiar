@@ -1,11 +1,20 @@
 "use client";
 
-import { goalChips, type Hex, type MeetingRecord, type Tier, tierPolicy, type VaultGoal } from "@familiar/shared";
-import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AGENT_NAMES,
+  type AgentName,
+  goalChips,
+  type Hex,
+  type MeetingRecord,
+  type Tier,
+  tierPolicy,
+  type VaultGoal,
+} from "@familiar/shared";
+import { type FormEvent, Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { tierAfterCap } from "../lib/ceiling-call.ts";
 import { setCapWithWallet } from "../lib/ceiling-signer.ts";
 import { ownerChatSession } from "../lib/chat-session.ts";
-import { type ChatAnswer, MAX_CHAT_TEXT, sendChat } from "../lib/council-chat.ts";
+import { type ChatAnswer, sendChat } from "../lib/council-chat.ts";
 import { councilCsv } from "../lib/council-csv.ts";
 import {
   aloneLimit,
@@ -25,6 +34,8 @@ import {
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
 import { type GoalApplied, goalWiden } from "../lib/goals.ts";
+import { addressOf, type GoalCardStatus, withGoalCard } from "../lib/group-chat.ts";
+import { AGENT_LABEL } from "../lib/mention.ts";
 import { DEPLOYMENTS, rangeAtTicks } from "../lib/onchain.ts";
 import { isClosed, publicRead, readHoldings, type VaultHoldings } from "../lib/owner-liquidity.ts";
 import { clearOwnerSession } from "../lib/owner-session.ts";
@@ -38,11 +49,11 @@ import { useGoal } from "../lib/use-goal.ts";
 import { useSignatureRequests } from "../lib/use-signature-requests.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
 import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
-import { saveVault } from "../lib/vault-store.ts";
+import { patchVault, saveVault } from "../lib/vault-store.ts";
 import { shortAddress, useWallet } from "../lib/wallet.tsx";
 import { AdjustCard } from "./adjust-card.tsx";
 import { rangeLabel } from "./cards.tsx";
-import { Avatar } from "./characters.tsx";
+import { AGENTS, Avatar } from "./characters.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
 import {
   CAP_IDLE,
@@ -63,6 +74,7 @@ import {
 import { GoalAlert, GoalSheet, GoalStatusCard, goalSymbols } from "./goal-cards.tsx";
 import { GoalConfirmCard } from "./goal-confirm-card.tsx";
 import { GoalWidenCard } from "./goal-widen-card.tsx";
+import { GroupComposer } from "./group-composer.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { AddCard, CloseCard, type LiquidityDone, type LiquidityTarget, RemoveCard } from "./liquidity-cards.tsx";
 import { PositionCard, usePositionOnChain } from "./position-card.tsx";
@@ -76,8 +88,27 @@ type HoldLogged = Logged<Extract<Logged["entry"], { kind: "hold" }>>;
 
 /** Chat lines from this visit (not logged anywhere): what the owner typed and the replies. */
 type SessionItem =
-  | { key: string; at: string; kind: "user"; text: string }
-  | { key: string; at: string; kind: "agent"; agent: "kit" | "nyx" | "lumen"; text: ReactNode }
+  /** `to`: the agent the owner addressed with "@" (DES-931). */
+  | { key: string; at: string; kind: "user"; text: string; to?: AgentName | null }
+  | {
+      key: string;
+      at: string;
+      kind: "agent";
+      agent: AgentName;
+      text: ReactNode;
+      /** Answering the owner's "@": the line says so, and a quiet note says the other two only listened. */
+      answering?: boolean;
+    }
+  /** A goal the owner's line asked for ("Be careful this week"), applied from its card (DES-931, DES-932). */
+  | {
+      key: string;
+      at: string;
+      kind: "goal";
+      proposal: VaultGoal;
+      previous: VaultGoal | null;
+      /** A newer card replaces one still waiting, so an old card cannot set a goal built on a stale "before". */
+      status: GoalCardStatus;
+    }
   | {
       key: string;
       at: string;
@@ -93,7 +124,7 @@ type SessionItem =
   /** The owner's Add liquidity, Remove liquidity or Close vault card (DES-890). */
   | { key: string; at: string; kind: "liquidity"; op: LiquidityDone["op"] }
   /** A goal the owner set from Change goal (DES-932): the goal card, applied. */
-  | { key: string; at: string; kind: "goal"; previous: VaultGoal | null; set: GoalApplied }
+  | { key: string; at: string; kind: "goal-set"; previous: VaultGoal | null; set: GoalApplied }
   | AdjustItem;
 type RaiseItem = Extract<SessionItem, { kind: "raise" }>;
 /** "Adjust the range": the owner's range card, and the signature request it handed over (shown in its place). */
@@ -146,6 +177,11 @@ function Council({ vref }: { vref: VaultRef }) {
     (latest ? vaultValue(latest) : null) ??
     (vref.stored ? depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price) : null);
   const tier = currentTier(log, local, vref.startTier);
+  // The sidebar lists this browser's vaults with their kept tier: keep the one the log shows now.
+  const storedId = vref.stored?.id ?? null;
+  useEffect(() => {
+    if (storedId && log) patchVault(storedId, { tierSeen: tier });
+  }, [storedId, log, tier]);
   /** The executor and the scorer know vaults deployed on chain, not the demo vault or ones made in simulation. */
   const real = !vref.demo && vref.stored !== null && !vref.stored.simulated;
   const wallet = useWallet();
@@ -159,12 +195,18 @@ function Council({ vref }: { vref: VaultRef }) {
   const widenOffer = goalWiden(meetings.at(-1), DEPLOYMENTS[vref.pool.id].tickSpacing);
 
   const [session, setSession] = useState<SessionItem[]>([]);
+  /** Times a line was rewritten in place (Kit's "Thinking…" turning into the answer): growth the page follows too. */
+  const [rewrites, setRewrites] = useState(0);
+  /** The "Adjust the range" cards whose move within the tier landed on chain this visit. */
+  const [ownMoves, setOwnMoves] = useState<string[]>([]);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [sheet, setSheet] = useState(false);
   const [capSheet, setCapSheet] = useState(false);
   const [capStep, setCapStep] = useState<CapStep>(CAP_IDLE);
   const [signing, setSigning] = useState<string | null>(null);
   const [text, setText] = useState("");
+  /** The agent the composer's "@" chip names, or null: the whole council hears the line and Kit answers. */
+  const [to, setTo] = useState<AgentName | null>(null);
   const [menu, setMenu] = useState(false);
   /** The owner's vault on chain: the Add, Remove and Close cards act on it (DES-890). */
   // `vref` is built afresh each render: the card's target keeps its identity while the vault stays the same.
@@ -198,7 +240,24 @@ function Council({ vref }: { vref: VaultRef }) {
   const [widenRequest, setWidenRequest] = useState<string | null>(null);
   /** The owner's last deposits and withdrawals: the card's history lines wait until the explorer shows them. */
   const [flowWait, setFlowWait] = useState<FlowWait | null>(null);
-  const position = usePositionOnChain(vref.pool, onChain ? vref.vault : null, holdingsVersion, flowWait);
+  // Range moves the screen knows: meetings that handed a move to the executor, and signed or shrunk moves the chain
+  // confirmed. A new one has the position card look for its range.
+  const moved = [
+    ...(log?.decisions ?? []).filter((d) => d.entry.record.outcome === "handed-over").map((d) => d.entry.record.id),
+    ...requests.filter((r) => r.kind === "move" && r.status === "confirmed").map((r) => r.id),
+    // The owner's own moves within the tier ("Adjust the range", Apply): neither a decision nor a signature request.
+    ...ownMoves,
+  ]
+    .sort()
+    .join(",");
+  const movesKnown = logState.state !== "loading" && signatures.state !== "loading";
+  const position = usePositionOnChain(
+    vref.pool,
+    onChain ? vref.vault : null,
+    holdingsVersion,
+    flowWait,
+    movesKnown ? moved : null,
+  );
   const closed = holdings !== null && isClosed(holdings);
   const empty = holdings !== null && holdings.amounts[0] === 0 && holdings.amounts[1] === 0;
   const floor = Math.max(
@@ -216,7 +275,8 @@ function Council({ vref }: { vref: VaultRef }) {
   const requestIds = useRef(new Set<string>());
   for (const r of requests) requestIds.current.add(r.id);
   // `meetings` counts held meetings (a hold summary) as well as full ones: both are new blocks in the thread.
-  const lines = session.length + local.length + meetings.length + requestIds.current.size;
+  // A rewrite counts as a line: an answer that replaces "Thinking…" can run many lines past the bottom it scrolled to.
+  const lines = session.length + local.length + meetings.length + requestIds.current.size + rewrites;
   const { follow } = useFollowBottom(lines, logState.state !== "loading" && signatures.state !== "loading");
 
   const add = (...items: SessionItem[]) => setSession((xs) => [...xs, ...items]);
@@ -481,16 +541,18 @@ function Council({ vref }: { vref: VaultRef }) {
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    const said = text.trim();
+    // A line typed as "@Nyx why…", or the chip: the agent it is for. Only a question is that agent's to answer.
+    const { to: addressee, text: said } = addressOf(text, to);
     if (!said) return;
     setText("");
-    const to = parseTierCommand(said);
+    setTo(null);
+    const toTier = parseTierCommand(said);
     // A raise (or the tier we are at) stays on this screen: the raise card is signed here, not sent as chat.
-    if (to !== null && tierMove(tier, to) !== "lower") {
-      void changeTier(to, said);
+    if (toTier !== null && tierMove(tier, toTier) !== "lower") {
+      void changeTier(toTier, said);
       return;
     }
-    void ask(said, to);
+    void ask(said, toTier, addressee);
   }
 
   // Chat turns still being asked about stop when the screen goes (a meeting can run for minutes).
@@ -506,21 +568,30 @@ function Council({ vref }: { vref: VaultRef }) {
    * the owner's session for a vault on chain. When the server has no council for this vault (or the vault is not on
    * chain), the screen answers as before (and lowers on this screen only); a refused session lowers nothing.
    */
-  async function ask(said: string | null, lowerTo: Tier | null) {
+  async function ask(said: string | null, lowerTo: Tier | null, addressee: AgentName | null = null) {
     const signal = chatStop.current?.signal;
     const waiting = nextKey();
-    const kitSays = (text: ReactNode) =>
-      setSession((xs) => xs.map((x) => (x.key === waiting && x.kind === "agent" ? { ...x, text } : x)));
-    add(...(said ? [{ key: nextKey(), at: stamp(), kind: "user" as const, text: said }] : []), {
+    const kitSays = (text: ReactNode, agent?: AgentName) => {
+      setSession((xs) =>
+        xs.map((x) =>
+          x.key === waiting && x.kind === "agent"
+            ? { ...x, text, ...(agent ? { agent, answering: addressee !== null && agent === addressee } : {}) }
+            : x,
+        ),
+      );
+      setRewrites((n) => n + 1);
+    };
+    add(...(said ? [{ key: nextKey(), at: stamp(), kind: "user" as const, text: said, to: addressee }] : []), {
       key: waiting,
       at: stamp(1),
       kind: "agent",
-      agent: "kit",
+      // The addressed agent thinks; the answer may still come from Kit (a line that acts is Kit's).
+      agent: addressee ?? "kit",
       text: <span className="dim">Thinking…</span>,
     });
     const input =
       lowerTo === null
-        ? { chain: vref.chain, vault: vref.vault, text: said ?? "" }
+        ? { chain: vref.chain, vault: vref.vault, text: said ?? "", ...(addressee ? { to: addressee } : {}) }
         : { chain: vref.chain, vault: vref.vault, lowerTo };
     let answer: ChatAnswer;
     if (!real || !vref.stored) {
@@ -533,18 +604,22 @@ function Council({ vref }: { vref: VaultRef }) {
         session = await ownerChatSession(wallet, vref.chain, vref.vault as Hex, vref.stored.owner as Hex, () =>
           kitSays(
             <span className="dim">Sign in with MetaMask first: one signature for this vault, good for 24 hours…</span>,
+            "kit",
           ),
         );
       } catch (e) {
         if (signal?.aborted) return;
-        kitSays(`Nothing was sent. ${e instanceof WalletStep ? e.message : "MetaMask did not sign the session."}`);
+        kitSays(
+          `Nothing was sent. ${e instanceof WalletStep ? e.message : "MetaMask did not sign the session."}`,
+          "kit",
+        );
         return;
       }
       if (signal?.aborted) return;
-      kitSays(<span className="dim">Thinking…</span>);
+      kitSays(<span className="dim">Thinking…</span>, addressee ?? "kit");
       answer = await sendChat(input, {
         session,
-        onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>),
+        onRunning: () => kitSays(<span className="dim">On it. A council meeting takes a few minutes…</span>, "kit"),
         // As the signature card does: forget the session the server refused, so the next line signs a new one.
         onSessionRefused: () => clearOwnerSession(vref.chain, vref.vault as Hex),
         signal,
@@ -552,7 +627,12 @@ function Council({ vref }: { vref: VaultRef }) {
     }
     if (signal?.aborted) return;
     if (answer.kind === "said") {
-      kitSays(answer.text);
+      kitSays(answer.text, answer.agent);
+      const goal = answer.goal;
+      if (goal) {
+        const card = { key: nextKey(), at: stamp(2), kind: "goal" as const, ...goal, status: "waiting" as const };
+        setSession((xs) => withGoalCard<SessionItem>(xs, card));
+      }
       const raise = answer.raise;
       if (raise) {
         // One open raise at a time, as when the raise is typed here: the new card retires the waiting ones.
@@ -570,6 +650,7 @@ function Council({ vref }: { vref: VaultRef }) {
     }
     kitSays(
       "From here I can change your tier: try “Drop to Tier 1” or “Raise to Tier 3”. Questions to the whole council need the council running on the server.",
+      "kit",
     );
   }
 
@@ -756,18 +837,68 @@ function Council({ vref }: { vref: VaultRef }) {
             if (it.kind === "user") {
               return (
                 <div key={it.key} className="msg-u in">
+                  {it.to && (
+                    <span className="at" style={{ color: AGENTS[it.to].color }}>
+                      @{AGENT_LABEL[it.to]}
+                    </span>
+                  )}
                   {it.text}
                 </div>
               );
             }
             if (it.kind === "agent") {
+              const others = it.answering ? AGENT_NAMES.filter((a) => a !== it.agent).map((a) => AGENT_LABEL[a]) : [];
               return (
-                <AgentMessage key={it.key} agent={it.agent}>
-                  {it.text}
-                </AgentMessage>
+                <Fragment key={it.key}>
+                  <AgentMessage agent={it.agent} answering={it.answering}>
+                    {it.text}
+                  </AgentMessage>
+                  {others.length > 0 && (
+                    <div className="quiet">{others.join(" and ")} saw this, but stay quiet unless you @ them.</div>
+                  )}
+                </Fragment>
               );
             }
             if (it.kind === "goal") {
+              // Goal cards come from the server's council, so only for a vault on chain with its owner stored.
+              if (!vref.stored) return null;
+              if (it.status === "replaced") {
+                return (
+                  <AgentMessage key={it.key} agent="kit">
+                    <span className="dim">This goal card was replaced by the newer one below.</span>
+                  </AgentMessage>
+                );
+              }
+              return (
+                <AgentMessage
+                  key={it.key}
+                  agent="kit"
+                  card={
+                    <GoalConfirmCard
+                      chain={vref.chain}
+                      vault={vref.vault as Hex}
+                      owner={vref.stored.owner as Hex}
+                      wallet={wallet}
+                      proposal={it.proposal}
+                      previous={it.previous}
+                      symbols={symbols}
+                      onApplied={(set) => {
+                        putGoal(set);
+                        setSession((xs) =>
+                          // Only a waiting card: one a newer card replaced while its Apply was on the way stays replaced.
+                          xs.map((x) =>
+                            x.key === it.key && x.kind === "goal" && x.status === "waiting"
+                              ? { ...x, status: "applied" }
+                              : x,
+                          ),
+                        );
+                      }}
+                    />
+                  }
+                />
+              );
+            }
+            if (it.kind === "goal-set") {
               return (
                 <AgentMessage
                   key={it.key}
@@ -840,6 +971,7 @@ function Council({ vref }: { vref: VaultRef }) {
                           xs.map((x) => (x.key === it.key && x.kind === "adjust" ? { ...x, requestId: record.id } : x)),
                         );
                       }}
+                      onMoved={() => setOwnMoves((xs) => [...xs, it.key])}
                       onSay={(lines) =>
                         add(
                           ...lines.map((l, i) => ({
@@ -930,64 +1062,67 @@ function Council({ vref }: { vref: VaultRef }) {
         ) : (
           // The owner's own line from here always brings the thread to the bottom.
           <div className="composer" onClickCapture={follow} onSubmitCapture={follow}>
-            <div className="qr">
-              {target && goal.state === "ready" && (
-                <button type="button" className="goal-qr" onClick={() => setGoalSheet(true)}>
-                  Change goal
-                </button>
-              )}
-              {tier > 0 && (
-                <button type="button" onClick={() => void changeTier((tier - 1) as Tier, `Drop to Tier ${tier - 1}`)}>
-                  Drop to Tier {tier - 1}
-                </button>
-              )}
-              {tier < 3 && (
-                <button type="button" onClick={() => void changeTier((tier + 1) as Tier, `Raise to Tier ${tier + 1}`)}>
-                  Raise to Tier {tier + 1}
-                </button>
-              )}
-              {/* A plain "move it now" opens a meeting on the server; the council still decides. */}
-              <button type="button" onClick={() => void ask("Move it now", null)}>
-                Move it now
-              </button>
-              <button type="button" onClick={() => setSheet(true)}>
-                Change tier
-              </button>
-              {/* A closed or empty vault holds no position: no range to move. */}
-              {!closed && !empty && (
-                <button type="button" onClick={adjustRange}>
-                  Adjust the range
-                </button>
-              )}
-              <button type="button" onClick={whyThisRange}>
-                Why this range?
-              </button>
-              {target && !closed && (
-                <button type="button" onClick={() => openLiquidity("add")}>
-                  Add liquidity
-                </button>
-              )}
-              {target && !empty && (
-                <button type="button" onClick={() => openLiquidity("remove")}>
-                  Remove liquidity
-                </button>
-              )}
-              <button type="button" onClick={() => void ask("How are we doing today?", null)}>
-                How are we doing today?
-              </button>
-            </div>
-            <form onSubmit={submit}>
-              <input
-                aria-label="Talk to the council"
-                placeholder="Talk to the council · try “tier 0”"
-                maxLength={MAX_CHAT_TEXT}
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-              />
-              <button type="submit" className="send" aria-label="Send" disabled={!text.trim()}>
-                <Icon.up />
-              </button>
-            </form>
+            <GroupComposer
+              text={text}
+              setText={setText}
+              to={to}
+              setTo={setTo}
+              onSubmit={submit}
+              quick={
+                <>
+                  {target && goal.state === "ready" && (
+                    <button type="button" className="goal-qr" onClick={() => setGoalSheet(true)}>
+                      Change goal
+                    </button>
+                  )}
+                  {tier > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void changeTier((tier - 1) as Tier, `Drop to Tier ${tier - 1}`)}
+                    >
+                      Drop to Tier {tier - 1}
+                    </button>
+                  )}
+                  {tier < 3 && (
+                    <button
+                      type="button"
+                      onClick={() => void changeTier((tier + 1) as Tier, `Raise to Tier ${tier + 1}`)}
+                    >
+                      Raise to Tier {tier + 1}
+                    </button>
+                  )}
+                  {/* A plain "move it now" opens a meeting on the server; the council still decides. */}
+                  <button type="button" onClick={() => void ask("Move it now", null)}>
+                    Move it now
+                  </button>
+                  <button type="button" onClick={() => setSheet(true)}>
+                    Change tier
+                  </button>
+                  {/* A closed or empty vault holds no position: no range to move. */}
+                  {!closed && !empty && (
+                    <button type="button" onClick={adjustRange}>
+                      Adjust the range
+                    </button>
+                  )}
+                  <button type="button" onClick={whyThisRange}>
+                    Why this range?
+                  </button>
+                  {target && !closed && (
+                    <button type="button" onClick={() => openLiquidity("add")}>
+                      Add liquidity
+                    </button>
+                  )}
+                  {target && !empty && (
+                    <button type="button" onClick={() => openLiquidity("remove")}>
+                      Remove liquidity
+                    </button>
+                  )}
+                  <button type="button" onClick={() => void ask("How are we doing today?", null)}>
+                    How are we doing today?
+                  </button>
+                </>
+              }
+            />
           </div>
         )}
       </main>
@@ -1207,7 +1342,7 @@ function Council({ vref }: { vref: VaultRef }) {
                 kind: "user",
                 text: `Goal: ${goalChips(set.record.goal, symbols).join(" · ")}`,
               },
-              { key: nextKey(), at: stamp(1), kind: "goal", previous, set },
+              { key: nextKey(), at: stamp(1), kind: "goal-set", previous, set },
             );
           }}
         />

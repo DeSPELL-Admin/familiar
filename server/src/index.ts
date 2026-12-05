@@ -203,6 +203,9 @@ else {
     chains: live.chains,
     watches: (c, v) => collector.watches(c, v),
     snapshot: (c, poolId) => collector.snapshot(c, poolId),
+    stackToken: live.stackToken,
+    // The goal a line asks for is checked against the vault's goal now (DES-931 with DES-932).
+    goal: (c, v) => goalBook?.current(c, v) ?? null,
     // The owner's meeting starts the 30-minute gap for automatic wakes, as a woken one does.
     meetingStarted: (c, v) => collector.meetingStarted(c, v),
   });

@@ -1,7 +1,8 @@
 /**
  * The owner's chat over HTTP (DES-828), for the council screen (DES-830):
  *
- *   POST /chat       body {"chain","vault","text"}: one chat line (1 to 500 characters), or {"chain","vault","lowerTo"}:
+ *   POST /chat       body {"chain","vault","text"}: one chat line (1 to 500 characters), with an optional "to" (lumen,
+ *                    nyx or kit: the agent the group chat's "@" named, which answers a question), or {"chain","vault","lowerTo"}:
  *                    the tier sheet's lower (0 to 3). Answers the turn (`ChatTurn`): 200 once it is done or failed,
  *                    202 while it still runs (a meeting the line opens takes minutes with Claude); then
  *                    GET /chat/:id until its status is not "running". 409 while the vault's last turn runs (the body
@@ -23,6 +24,8 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  AGENT_NAMES,
+  type AgentName,
   CHAIN_KEYS,
   type ChainKey,
   type Hex,
@@ -87,7 +90,7 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
 
 /** The body as a chat input, or 400 with what is wrong. */
 export function chatInput(body: Record<string, unknown>): ChatInput {
-  const { chain, vault, text, lowerTo } = body;
+  const { chain, vault, text, lowerTo, to } = body;
   if (typeof chain !== "string" || !(CHAIN_KEYS as readonly string[]).includes(chain)) {
     throw new HttpError(400, `chain must be one of ${CHAIN_KEYS.join(", ")}`);
   }
@@ -96,6 +99,7 @@ export function chatInput(body: Record<string, unknown>): ChatInput {
   const where = { chain: chain as ChainKey, vault: getAddress(vault) as Hex };
   if ((text === undefined) === (lowerTo === undefined)) throw new HttpError(400, "send text or lowerTo, one of them");
   if (lowerTo !== undefined) {
+    if (to !== undefined) throw new HttpError(400, "to goes with a chat line, not with lowerTo");
     if (!isTier(lowerTo)) throw new HttpError(400, "lowerTo must be a tier: 0, 1, 2 or 3");
     return { ...where, lowerTo };
   }
@@ -103,7 +107,11 @@ export function chatInput(body: Record<string, unknown>): ChatInput {
   if (line === "" || line.length > MAX_CHAT_TEXT) {
     throw new HttpError(400, `text must be a chat line of 1 to ${MAX_CHAT_TEXT} characters`);
   }
-  return { ...where, text: line };
+  if (to === undefined || to === null) return { ...where, text: line };
+  if (typeof to !== "string" || !(AGENT_NAMES as readonly string[]).includes(to)) {
+    throw new HttpError(400, `to must be one of ${AGENT_NAMES.join(", ")}`);
+  }
+  return { ...where, text: line, to: to as AgentName };
 }
 
 /**

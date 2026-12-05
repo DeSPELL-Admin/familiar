@@ -58,6 +58,8 @@ export function formatValue(value: number, unit: FactUnit): string {
 }
 
 const REF = /\{([A-Z]\d+)\}/g;
+/** A citation with the sign a model sometimes writes in front of it ("-{F3}"), which the value already carries. */
+const SIGNED_REF = /([-\u2212+]?)\{([A-Z]\d+)\}/g;
 /** Tier names are identifiers, not computed numbers, so "Tier 2" may be written directly. */
 const ALLOWED_DIGITS = /\bTier [0-3]\b/g;
 
@@ -85,10 +87,14 @@ export function renderStatement(
   if (problems.length > 0) throw new Error(`statement has problems: ${problems.join("; ")}`);
   const citations: SourcedNumber[] = [];
   const fill = (annotate: boolean) =>
-    template.replace(REF, (_, id: string) => {
+    template.replace(SIGNED_REF, (_: string, sign: string, id: string, at: number) => {
       const fact = lookup(id) as Fact;
       if (!annotate) citations.push(sourced(fact));
-      const shown = formatValue(fact.value, fact.unit);
+      // A negative value prints its own minus, so a sign written before it would show "--$61.90". A hyphen right after
+      // a word or another citation ("{F1}-{F2}") separates a range and stays.
+      const before = at > 0 ? template.charAt(at - 1) : "";
+      const isSign = sign !== "" && !/[\w}%)$]/.test(before);
+      const shown = (fact.value < 0 && isSign ? "" : sign) + formatValue(fact.value, fact.unit);
       return annotate ? `${shown} [${fact.tool}]` : shown;
     });
   const text = fill(false);
