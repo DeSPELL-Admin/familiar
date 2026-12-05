@@ -5,10 +5,14 @@
  */
 import {
   type CandidateId,
+  CHAINS,
   type ChainKey,
   type HcsEntry,
+  type HoldSummary,
   isTier,
   type MeetingRecord,
+  type ReferenceGuard,
+  referenceGuard,
   type Tier,
   type TierChange,
   type TierChangeBy,
@@ -497,6 +501,32 @@ function isHoldLogged(x: unknown): x is Logged<HoldEntry> {
     h.blocks.every((b) => typeof b === "string") &&
     typeof h.why === "string"
   );
+}
+
+const REFERENCE_SOURCES = new Set<string>(Object.values(CHAINS).map((c) => c.referencePrice));
+const isFiniteNumber = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
+
+/** A price check the card can print, or null. */
+function readGuard(x: unknown): ReferenceGuard | null {
+  if (!isObj(x) || typeof x.source !== "string" || !REFERENCE_SOURCES.has(x.source)) return null;
+  if (![x.pool, x.reference, x.deviation, x.limit].every(isFiniteNumber) || typeof x.passed !== "boolean") return null;
+  return x as unknown as ReferenceGuard;
+}
+
+/** A full meeting's reference price check (Nyx's `reference-deviation` gate), or null when it has none to print. */
+export function meetingGuard(record: MeetingRecord): ReferenceGuard | null {
+  const gate = record.nyx.gates.find((g) => g.id === "reference-deviation");
+  // The log check reads a gate's id, reason and result only: the fact ids are checked here.
+  if (!gate || !Array.isArray(gate.facts)) return null;
+  return readGuard(referenceGuard(record));
+}
+
+/**
+ * The price check a hold summary carries when it failed (`HoldSummary.reference`), or null: none, or one the card
+ * cannot print (the summary itself still shows).
+ */
+export function holdGuard(hold: HoldSummary): ReferenceGuard | null {
+  return readGuard(hold.reference);
 }
 
 /** The server's `/hcs/vault` answer as a log, keeping only entries the screens can read. Null when it is not a log. */

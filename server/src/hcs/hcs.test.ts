@@ -9,11 +9,12 @@ import {
   holdEntry,
   type MeetingRecord,
   parseEntry,
+  referenceGuard,
   type TierChange,
 } from "@familiar/shared";
 import { Council } from "../agents/council.ts";
 import { demoModel } from "../agents/fake.ts";
-import { cooldown, NOW, overLimit, smallGain, trendMove, VAULT } from "../agents/scenarios.ts";
+import { cooldown, NOW, overLimit, smallGain, spike, trendMove, VAULT } from "../agents/scenarios.ts";
 import { decodeFromTopic, encodeForTopic, MAX_JSON_BYTES } from "./codec.ts";
 import { loadHcsSettings, loadHcsSettingsOrOff, TopicFollower } from "./index.ts";
 import { HcsLog, type TopicSubmitter } from "./log.ts";
@@ -180,6 +181,33 @@ test("a hold summary cuts Kit's reason to fit one message and keeps the rest", a
   assert.deepEqual(parseEntry(encodeEntry(entry)), entry);
   // Ids far longer than the UUIDs meetings use leave no room even for an empty reason: refused, never two messages.
   assert.throws(() => holdEntry({ ...hold, id: "m".repeat(HCS_CHUNK_BYTES) }), /even without Kit's reason/);
+});
+
+test("a hold for a failed reference check carries the check's numbers; other holds do not", async () => {
+  const blocked = await publicRecord(spike);
+  assert.equal(blocked.decision.action, "hold");
+  const entry = holdEntry(blocked);
+  assert.ok(entry.hold.blocks.includes("reference-deviation"));
+  const guard = entry.hold.reference;
+  assert.ok(guard, "the summary keeps the price check");
+  assert.equal(guard.passed, false);
+  assert.equal(guard.source, "mainnet-replay");
+  assert.equal(guard.limit, 0.02);
+  assert.ok(
+    Math.abs(guard.pool / guard.reference - 1 - guard.deviation) < 1e-9,
+    "the gap is the pool against the reference",
+  );
+  assert.ok(guard.deviation > guard.limit);
+  assert.deepEqual(referenceGuard(blocked), guard);
+  assert.ok(encodeEntry(entry).length <= HCS_CHUNK_BYTES);
+  assert.deepEqual(parseEntry(encodeEntry(entry)), entry);
+
+  // A hold whose price check passed keeps the summary as before.
+  const held = await publicRecord(smallGain);
+  assert.equal(referenceGuard(held)?.passed, true);
+  assert.equal("reference" in holdEntry(held).hold, false);
+  // No gate, no card.
+  assert.equal(referenceGuard({ ...held, nyx: { ...held.nyx, gates: [] } }), null);
 });
 
 test("the log keeps the newest full copies of holds only", async () => {
