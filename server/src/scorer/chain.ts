@@ -24,6 +24,7 @@ import {
 import { FACTORY_ABI, readVault, VAULT_ABI, type VaultSnapshot } from "../executor/vault.ts";
 import type { BaseCurrency } from "../replayer/pool-math.ts";
 import { erc20Abi } from "../replayer/v4.ts";
+import { inSenderLane } from "../sender-lane.ts";
 import { uncollectedFees } from "./fees.ts";
 import type {
   MoveFacts,
@@ -284,8 +285,11 @@ export class ViemScorerChain implements ScorerChain {
       args: [to],
     } as never);
     const wallet = createWalletClient({ account: this.#account, chain: link.chain, transport: link.transport });
-    const hash = await wallet.writeContract({ ...(request as object), gas: (estimate * 12n) / 10n } as never);
-    const receipt = await client.waitForTransactionReceipt({ hash, timeout: this.#timeout });
+    // The replayer may send from this key too: one transaction at a time, from its nonce to its receipt.
+    const { hash, receipt } = await inSenderLane(link.chain.id, this.#account.address, async () => {
+      const hash = await wallet.writeContract({ ...(request as object), gas: (estimate * 12n) / 10n } as never);
+      return { hash, receipt: await client.waitForTransactionReceipt({ hash, timeout: this.#timeout }) };
+    });
     if (receipt.status !== "success") throw new Error(`${functionName}(${to}) reverted (${hash})`);
     // No event: the vault was already at `to` when the transaction ran, so nothing changed.
     return tierChangeIn(receipt, vault) ?? { txHash: hash, from: to, to, source: "score", block: receipt.blockNumber };
