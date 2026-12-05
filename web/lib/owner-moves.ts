@@ -1,5 +1,5 @@
 import { type ChainKey, type Hex, OWNER_SESSION_HEADER, type TickRange } from "@familiar/shared";
-import { edgeTick, rangeTicks, type TickGrid, tickRangePrices } from "./onchain.ts";
+import { edgeTick, exactTick, rangeTicks, type TickGrid, tickRangePrices } from "./onchain.ts";
 import { type PriceRange, roundTo } from "./range.ts";
 import {
   type Answer,
@@ -166,8 +166,8 @@ export interface CardPick {
   intent: OwnerPrices;
   /** What the range card sends: both edges rounded to the pool's price decimals. */
   picked: PriceRange;
-  /** The whole range dragged sideways (RangeCard says so). */
-  shift?: boolean | undefined;
+  /** The whole range dragged sideways (RangeCard says so): where the drag started, as the card showed it then. */
+  drag?: RangeEdges | undefined;
   decimals: number;
   /** Ticks the price rounding can change a width by (`roundingSlack`). */
   slack: number;
@@ -176,7 +176,8 @@ export interface CardPick {
 /**
  * The owner's next pick on the Adjust card: their own prices, and the ticks to plan.
  *
- * - A drag of the whole range keeps the card's width, centred where the owner put it.
+ * - A drag of the whole range moves the ticks it started on by the whole number of spacings nearest to how far it moved
+ *   the prices: the width stays, and a drag back to where it started, or one no box shows, moves nothing.
  * - A box this pick did not change keeps the tick the card shows: turning its shown price back into a tick would round
  *   it outwards again.
  * - A box the owner changed rounds outwards to the spacing, or takes the vault's tick back at the vault's price.
@@ -201,13 +202,17 @@ function pickRaw(grid: TickGrid, p: CardPick): { owner: OwnerPrices; ticks: Tick
   const spacing = grid.tickSpacing;
   const all = Number.POSITIVE_INFINITY;
   const same = (a: number, b: number) => roundTo(a, decimals) === roundTo(b, decimals);
-  if (p.shift) {
+  if (p.drag) {
+    const owner = { range: picked, half: null };
     // Dragged back onto the vault's prices as the boxes show them: no move, whatever the width rounding says.
-    const home = same(picked.lo, now.range.lo) && same(picked.hi, now.range.hi);
-    return {
-      owner: { range: picked, half: null },
-      ticks: home ? now.ticks : keepWidth(rangeTicks(grid, picked), shown.ticks, spacing, all),
-    };
+    if (same(picked.lo, now.range.lo) && same(picked.hi, now.range.hi)) return { owner, ticks: now.ticks };
+    // Measured from where the drag started, so a drag back there, or one no box shows, is that start's own ticks. Each
+    // event re-rounding the ticks it got from the last one would drift a spacing on the way.
+    const from = p.drag;
+    const moved = (side: "lo" | "hi") =>
+      exactTick(grid, picked[side]) - exactTick(grid, roundTo(from.range[side], decimals));
+    const by = Math.round((moved("lo") + moved("hi")) / 2 / spacing) * spacing;
+    return { owner, ticks: { tickLower: from.ticks.tickLower + by, tickUpper: from.ticks.tickUpper + by } };
   }
   const touched = { lo: !same(picked.lo, shown.range.lo), hi: !same(picked.hi, shown.range.hi) };
   if (!touched.lo && !touched.hi) return { owner: intent, ticks: shown.ticks };

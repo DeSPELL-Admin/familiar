@@ -9,6 +9,7 @@ import {
   type OwnerPrices,
   pickTicks,
   planOwnerMove,
+  type RangeEdges,
   readOwnerMovePlan,
   readOwnerMoveResult,
   roundingSlack,
@@ -94,12 +95,20 @@ function cardOn(g: Grid, vault: TickRange, dp: number, planned = true) {
   const slack = roundingSlack(now.range.lo, dp, g.tickSpacing);
   let shown = now;
   let intent: OwnerPrices = { range: now.range, half: null };
-  const pick = (lo: number, hi: number, shift = false, plan = planned) => {
+  const pick = (lo: number, hi: number, drag?: RangeEdges, plan = planned) => {
     const r = { lo: roundTo(lo, dp), hi: roundTo(hi, dp) };
-    const next = pickTicks(g, { now, shown, intent, picked: r, shift, decimals: dp, slack });
+    const next = pickTicks(g, { now, shown, intent, picked: r, drag, decimals: dp, slack });
     intent = next.owner;
     shown = { range: plan ? rangeOf(g, next.ticks) : r, ticks: next.ticks };
     return next.ticks;
+  };
+  /** One drag of the whole range through these offsets from where it started. */
+  const dragPath = (offsets: number[]) => {
+    const start = shown;
+    let ticks = shown.ticks;
+    for (const o of offsets) ticks = pick(start.range.lo + o, start.range.hi + o, start, false);
+    if (planned) shown = { range: rangeOf(g, ticks), ticks };
+    return ticks;
   };
   return {
     vault: { lo: roundTo(now.range.lo, dp), hi: roundTo(now.range.hi, dp) },
@@ -108,22 +117,18 @@ function cardOn(g: Grid, vault: TickRange, dp: number, planned = true) {
     max: (v: number) => pick(shown.range.lo, v),
     /** A preset: both edges at once, not a drag. */
     preset: (lo: number, hi: number) => pick(lo, hi),
-    drag: (by: number, steps = 1) => {
-      const start = shown.range;
-      let ticks = shown.ticks;
-      for (let i = 1; i <= steps; i++) {
-        ticks = pick(start.lo + (by * i) / steps, start.hi + (by * i) / steps, true, false);
-      }
-      if (planned) shown = { range: rangeOf(g, ticks), ticks };
-      return ticks;
-    },
+    drag: (by: number, steps = 1) => dragPath(Array.from({ length: steps }, (_, i) => (by * (i + 1)) / steps)),
+    dragPath,
     /** One edge dragged by its handle: many picks from where it started, the other edge as it was then. */
     dragEdge: (side: "lo" | "hi", by: number, steps: number) => {
       const start = shown.range;
       let ticks = shown.ticks;
       for (let i = 1; i <= steps; i++) {
         const d = (by * i) / steps;
-        ticks = side === "lo" ? pick(start.lo + d, start.hi, false, false) : pick(start.lo, start.hi + d, false, false);
+        ticks =
+          side === "lo"
+            ? pick(start.lo + d, start.hi, undefined, false)
+            : pick(start.lo, start.hi + d, undefined, false);
       }
       if (planned) shown = { range: rangeOf(g, ticks), ticks };
       return ticks;
@@ -378,6 +383,49 @@ test("a move the boxes would show as the vault's own prices is no move", () => {
         }
       }
     }
+  }
+});
+
+test("a drag back to where it started, or one no box shows, leaves the ticks where they were", () => {
+  for (const { name, g, dp, from, unit } of SETUPS) {
+    let still = 0;
+    for (const planned of [true, false]) {
+      for (let k = 0; k < 30; k++) {
+        const vault = vaultAt(g, from + k * 10, 720);
+        const starts: [string, (c: ReturnType<typeof cardOn>) => void][] = [["the vault", () => {}]];
+        for (const i of [1, 3, 8]) {
+          starts.push([
+            `a typed shift of ${i}`,
+            (c) => {
+              c.max(c.vault.hi + i * unit);
+              c.min(c.vault.lo + i * unit);
+            },
+          ]);
+          starts.push([`one box typed ${i} up`, (c) => c.max(c.vault.hi + i * unit)]);
+        }
+        for (const [what, begin] of starts) {
+          for (const sign of [1, -1]) {
+            const at = `${name} ${planned ? "planned" : "unplanned"} ${k} from ${what}, ${sign > 0 ? "right" : "left"}`;
+            const card = cardOn(g, vault, dp, planned);
+            begin(card);
+            const was = card.shown().ticks;
+            // Out by up to 5 units and back, in one drag.
+            const path = [1, 2, 3, 4, 5, 4, 3, 2, 1, 0].map((n) => sign * n * unit);
+            assert.deepEqual(card.dragPath(path), was, `out and back, ${at}`);
+            assert.deepEqual(card.dragPath([0]), was, `pressed, not moved, ${at}`);
+            // Jitter under half a unit, when it changes no box.
+            const r = card.shown().range;
+            const j = sign * 0.4 * unit;
+            const kept = (d: number) =>
+              roundTo(r.lo + d, dp) === roundTo(r.lo, dp) && roundTo(r.hi + d, dp) === roundTo(r.hi, dp);
+            if (!kept(j) || !kept(-j)) continue;
+            still++;
+            assert.deepEqual(card.dragPath([j, -j, j / 2, 0]), was, `jitter, ${at}`);
+          }
+        }
+      }
+    }
+    assert.ok(still > 0, `${name}: no jitter left the boxes as they were`);
   }
 });
 

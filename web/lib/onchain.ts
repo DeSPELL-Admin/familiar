@@ -141,6 +141,11 @@ export function edgeTick(d: PoolDeployment | TickGrid, price: number, side: "lo"
   return ((side === "lo") === g.baseIsToken0 ? Math.floor(t + EDGE) : Math.ceil(t - EDGE)) * s;
 }
 
+/** A screen price's tick, not rounded to the spacing: how far a price moved, counted in ticks. */
+export function exactTick(d: PoolDeployment | TickGrid, price: number): number {
+  return Math.log(rawPoolPrice(gridOf(d), price)) / LOG_BASE;
+}
+
 /** The screen range (quote per base) a tick range covers: the way back from `rangeTicks`, without its rounding. */
 export function tickRangePrices(
   d: PoolDeployment | TickGrid,

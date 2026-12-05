@@ -12,6 +12,7 @@ import {
   type OwnerPrices,
   pickTicks,
   planOwnerMove,
+  type RangeEdges,
   roundingSlack,
   sameTicks,
   sendOwnerMove,
@@ -81,6 +82,8 @@ export function AdjustCard({
   const [prices, setPrices] = useState<number[] | null>(null);
   const session = useRef<Promise<string> | null>(null);
   const stop = useRef<AbortController | null>(null);
+  // The drag under way: the range RangeCard says it started from, and the card's range and ticks then.
+  const dragFrom = useRef<{ from: PriceRange; edges: RangeEdges } | null>(null);
 
   useEffect(() => {
     const c = new AbortController();
@@ -208,9 +211,12 @@ export function AdjustCard({
   const kind = adjustBadge(plan);
   const fresh = plan !== null && target !== null && sameTicks(plan.to, target) && !planning;
 
-  function pick(r: PriceRange, m: RangeMode, shift?: boolean) {
+  function pick(r: PriceRange, m: RangeMode, from?: PriceRange) {
     setMode(m);
     if (!base || !range || !target || !intent) return;
+    // A drag's first event: the ticks the card had where it started. Every event of the drag counts from there.
+    if (!from) dragFrom.current = null;
+    else if (dragFrom.current?.from !== from) dragFrom.current = { from, edges: { range: from, ticks: target } };
     // The vault's own pool (from the server), so its token order and spacing are the chain's, not a copied record's.
     const spacing = base.pool.tickSpacing;
     const now = { range: { lo: base.view.from.min, hi: base.view.from.max }, ticks: base.from };
@@ -222,7 +228,7 @@ export function AdjustCard({
         shown: { range, ticks: target },
         intent,
         picked: r,
-        shift,
+        drag: dragFrom.current?.edges,
         decimals: dp,
         slack,
       });
@@ -292,6 +298,7 @@ export function AdjustCard({
   function shrink() {
     const fit = plan?.fit;
     if (!fit) return;
+    dragFrom.current = null;
     setRange({ lo: fit.view.to.min, hi: fit.view.to.max });
     setIntent({ range: { lo: fit.view.to.min, hi: fit.view.to.max }, half: null });
     setMode("custom");
@@ -301,6 +308,7 @@ export function AdjustCard({
   /** Nothing is sent: the card goes back to the range the vault keeps. */
   function cancel() {
     if (!base) return;
+    dragFrom.current = null;
     setRange({ lo: base.view.from.min, hi: base.view.from.max });
     setIntent({ range: { lo: base.view.from.min, hi: base.view.from.max }, half: null });
     setMode("custom");
