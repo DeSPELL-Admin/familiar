@@ -1,5 +1,5 @@
 import { type ChainKey, type Hex, OWNER_SESSION_HEADER, type TickRange } from "@familiar/shared";
-import { rangeTicks, type TickGrid } from "./onchain.ts";
+import { edgeTick, rangeTicks, type TickGrid } from "./onchain.ts";
 import { type PriceRange, roundTo } from "./range.ts";
 import {
   type Answer,
@@ -149,41 +149,78 @@ export function roundingSlack(price: number, decimals: number, spacing: number):
 export type RangeEdges = { range: PriceRange; ticks: TickRange };
 
 /**
- * The owner's next pick on the Adjust card: their own prices edge by edge, and the ticks to plan.
- *
- * - `picked` is what the range card sends: both edges rounded to the pool's price decimals. A box this pick did not
- *   change shows the card's range (`shown`, the plan's once it is in), so that edge keeps the owner's own price from
- *   `intent` and the tick it already has: turning a shown price back into a tick would round it outwards again.
- * - An edge the owner moved rounds outwards to the spacing, or takes the vault's tick when it is back at the vault's price.
- * - Moved by one price, two edges move by different numbers of ticks, so the same width on screen keeps the width in
- *   ticks: the vault's when both edges left it (one box after the other, a drag), or the card's when this pick moved
- *   both (a range dragged again). A preset within `slack` ticks of the vault's width is a shift of the vault's width.
+ * The owner's own prices on the Adjust card, edge by edge, and the edge they set alone in their last pick (`half`): the
+ * first box of a shift typed one box after the other, until the other box follows.
  */
-export function pickTicks(
-  grid: TickGrid,
-  now: RangeEdges,
-  shown: RangeEdges,
-  intent: PriceRange,
-  picked: PriceRange,
-  decimals: number,
-  slack: number,
-): { owner: PriceRange; ticks: TickRange } {
+export interface OwnerPrices {
+  range: PriceRange;
+  half: "lo" | "hi" | null;
+}
+
+/** One pick on the Adjust card, with what the card had before it. */
+export interface CardPick {
+  /** The vault's range now. */
+  now: RangeEdges;
+  /** What the card shows (the plan's range once it is in) and the ticks it plans. */
+  shown: RangeEdges;
+  intent: OwnerPrices;
+  /** What the range card sends: both edges rounded to the pool's price decimals. */
+  picked: PriceRange;
+  /** The whole range dragged sideways (RangeCard says so). */
+  shift?: boolean | undefined;
+  decimals: number;
+  /** Ticks the price rounding can change a width by (`roundingSlack`). */
+  slack: number;
+}
+
+/**
+ * The owner's next pick on the Adjust card: their own prices, and the ticks to plan.
+ *
+ * - A drag of the whole range keeps the card's width, centred where the owner put it.
+ * - A box this pick did not change keeps the tick the card shows: turning its shown price back into a tick would round
+ *   it outwards again.
+ * - A box the owner changed rounds outwards to the spacing, or takes the vault's tick back at the vault's price.
+ * - One box after the other: when the other box follows the one set alone just before, and the two typed prices are
+ *   the vault's width apart on screen, it is a shift of the vault's width (moved by one price, the edges move by
+ *   different numbers of ticks). A preset within `slack` ticks of the vault's width is a shift too.
+ */
+export function pickTicks(grid: TickGrid, p: CardPick): { owner: OwnerPrices; ticks: TickRange } {
+  const { now, shown, intent, picked, decimals } = p;
+  const spacing = grid.tickSpacing;
+  const all = Number.POSITIVE_INFINITY;
+  if (p.shift) {
+    return {
+      owner: { range: picked, half: null },
+      ticks: keepWidth(rangeTicks(grid, picked), shown.ticks, spacing, all),
+    };
+  }
   const same = (a: number, b: number) => roundTo(a, decimals) === roundTo(b, decimals);
   const touched = { lo: !same(picked.lo, shown.range.lo), hi: !same(picked.hi, shown.range.hi) };
-  const owner = { lo: touched.lo ? picked.lo : intent.lo, hi: touched.hi ? picked.hi : intent.hi };
-  const done = (ticks: TickRange) => ({ owner, ticks });
-  const atVault = { lo: same(owner.lo, now.range.lo), hi: same(owner.hi, now.range.hi) };
-  if (atVault.lo && atVault.hi) return done(now.ticks);
-  if (!touched.lo && !touched.hi) return done(shown.ticks);
-  const raw = rangeTicks(grid, owner);
-  const spacing = grid.tickSpacing;
-  const width = (r: PriceRange) => roundTo(r.hi, decimals) - roundTo(r.lo, decimals);
-  const sameWidth = (r: PriceRange) => Math.abs(owner.hi - owner.lo - width(r)) <= 1.5 * 10 ** -decimals;
-  const all = Number.POSITIVE_INFINITY;
-  if (!atVault.lo && !atVault.hi && sameWidth(now.range)) return done(keepWidth(raw, now.ticks, spacing, all));
-  if (touched.lo && touched.hi && sameWidth(shown.range)) return done(keepWidth(raw, shown.ticks, spacing, all));
+  if (!touched.lo && !touched.hi) return { owner: intent, ticks: shown.ticks };
   // Quote per base rises with the tick when the base is currency0; otherwise the low price is the upper tick.
   const keyOf = (side: "lo" | "hi") => ((side === "lo") === grid.baseIsToken0 ? "tickLower" : "tickUpper");
+  const alone = touched.lo === touched.hi ? null : touched.lo ? "lo" : "hi";
+  // The box set alone just before, still at the tick its typed price gives: the first half of a shift.
+  const half = intent.half;
+  const partner =
+    alone !== null &&
+    half !== null &&
+    half !== alone &&
+    edgeTick(grid, intent.range[half], half) === shown.ticks[keyOf(half)]
+      ? half
+      : null;
+  const priceOf = (side: "lo" | "hi") =>
+    touched[side] ? picked[side] : side === partner ? intent.range[side] : shown.range[side];
+  const range = { lo: priceOf("lo"), hi: priceOf("hi") };
+  const done = (ticks: TickRange, next: "lo" | "hi" | null) => ({ owner: { range, half: next }, ticks });
+  const atVault = { lo: same(range.lo, now.range.lo), hi: same(range.hi, now.range.hi) };
+  if (atVault.lo && atVault.hi) return done(now.ticks, null);
+  const raw = rangeTicks(grid, range);
+  const vaultWidth = roundTo(now.range.hi, decimals) - roundTo(now.range.lo, decimals);
+  const sameWidth = Math.abs(range.hi - range.lo - vaultWidth) <= 1.5 * 10 ** -decimals;
+  if ((alone === null || partner !== null) && !atVault.lo && !atVault.hi && sameWidth) {
+    return done(keepWidth(raw, now.ticks, spacing, all), null);
+  }
   const edge = (side: "lo" | "hi") => {
     const key = keyOf(side);
     if (!touched[side]) return shown.ticks[key];
@@ -192,8 +229,8 @@ export function pickTicks(
   const lo = edge("lo");
   const hi = edge("hi");
   const next = keyOf("lo") === "tickLower" ? { tickLower: lo, tickUpper: hi } : { tickLower: hi, tickUpper: lo };
-  if (!(next.tickLower < next.tickUpper)) return done(raw);
-  return done(touched.lo && touched.hi ? keepWidth(next, now.ticks, spacing, slack) : next);
+  if (!(next.tickLower < next.tickUpper)) return done(raw, null);
+  return alone === null ? done(keepWidth(next, now.ticks, spacing, p.slack), null) : done(next, alone);
 }
 
 export const sameTicks = (a: TickRange, b: TickRange) => a.tickLower === b.tickLower && a.tickUpper === b.tickUpper;

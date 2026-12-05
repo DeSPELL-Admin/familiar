@@ -129,6 +129,18 @@ export function quotePerBase(d: PoolDeployment, token1PerToken0: number): number
   return baseIsToken0(d) ? token1PerToken0 : 1 / token1PerToken0;
 }
 
+// A price that is a tick's own (the server's range, read back) lands on that tick, not a spacing out from it.
+const EDGE = 1e-6;
+
+/** The tick one edge of a screen range rounds to (outwards, as `rangeTicks`): the min price's, or the max price's. */
+export function edgeTick(d: PoolDeployment | TickGrid, price: number, side: "lo" | "hi"): number {
+  const g = gridOf(d);
+  const s = g.tickSpacing;
+  const t = Math.log(rawPoolPrice(g, price)) / LOG_BASE / s;
+  // The min price is the lower tick when the base is currency0; otherwise the price runs the other way.
+  return ((side === "lo") === g.baseIsToken0 ? Math.floor(t + EDGE) : Math.ceil(t - EDGE)) * s;
+}
+
 /**
  * Ticks for a screen range, rounded outwards to the tick spacing so the position covers at least the range the user
  * chose. On a pool where the base token is currency1 the price runs the other way, so the edges swap.
@@ -141,8 +153,6 @@ export function rangeTicks(d: PoolDeployment | TickGrid, range: PriceRange): { t
   const s = g.tickSpacing;
   const minUsable = Math.ceil(MIN_TICK / s) * s;
   const maxUsable = Math.floor(MAX_TICK / s) * s;
-  // A price that is a tick's own (the server's range, read back) lands on that tick, not a spacing out from it.
-  const EDGE = 1e-6;
   let tickLower = Math.max(minUsable, Math.floor(Math.min(a, b) / s + EDGE) * s);
   let tickUpper = Math.min(maxUsable, Math.ceil(Math.max(a, b) / s - EDGE) * s);
   if (tickUpper <= tickLower) {

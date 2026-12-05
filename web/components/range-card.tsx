@@ -39,7 +39,8 @@ export interface RangeCardProps {
   locked: boolean;
   /** True while prices come from the sample source instead of the replayer. */
   sample: boolean;
-  onChange(range: PriceRange, mode: RangeMode): void;
+  /** `shift`: the whole range dragged sideways, its width meant to stay as it was. */
+  onChange(range: PriceRange, mode: RangeMode, shift?: boolean): void;
   onUse(): void;
   /** The same card in the vault ("Adjust the range"): its title, a badge after it, and the vault's range now (dashed). */
   title?: string;
@@ -88,10 +89,10 @@ export function RangeCard({
   const unit = priceUnit(pool.token0, pool.token1, flipped);
   const minGap = price * MIN_HALF_WIDTH * 2;
 
-  const setEdges = (lo: number, hi: number) => {
+  const setEdges = (lo: number, hi: number, shift = false) => {
     const r = { lo: roundTo(Math.max(0, lo), dp), hi: roundTo(hi, dp) };
     if (!widthAllowed(r)) return;
-    onChange(r, "custom");
+    onChange(r, "custom", shift);
   };
 
   const pickMode = (m: RangeMode) => {
@@ -126,7 +127,7 @@ export function RangeCard({
     const dp_ = priceAt(toChartX(e)) - priceAt(d.startX);
     if (d.zone === "lo") setEdges(Math.min(d.start.lo + dp_, d.start.hi - minGap), d.start.hi);
     else if (d.zone === "hi") setEdges(d.start.lo, Math.max(d.start.hi + dp_, d.start.lo + minGap));
-    else setEdges(d.start.lo + dp_, d.start.hi + dp_);
+    else setEdges(d.start.lo + dp_, d.start.hi + dp_, true);
   };
   const onUp = () => {
     drag.current = null;

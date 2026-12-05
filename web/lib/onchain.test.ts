@@ -6,6 +6,7 @@ import {
   baseIsToken0,
   createVaultCall,
   DEPLOYMENTS,
+  edgeTick,
   FACTORY_ABI,
   poolKey,
   quotePerBase,
@@ -65,6 +66,26 @@ test("a tick's own price lands on that tick, either way round", () => {
         ? { lo: p(t.tickLower), hi: p(t.tickUpper) }
         : { lo: p(t.tickUpper), hi: p(t.tickLower) };
       assert.deepEqual(rangeTicks(grid, range), t);
+    }
+  }
+});
+
+test("one edge's tick is the tick rangeTicks gives that edge, either way round", () => {
+  for (const baseIsToken0 of [true, false]) {
+    const grid = { baseIsToken0, baseDecimals: 8, quoteDecimals: 6, tickSpacing: 10 };
+    // The min price is the lower tick when the base is currency0, the upper one when it is currency1.
+    const of = (t: { tickLower: number; tickUpper: number }, side: "lo" | "hi") =>
+      (side === "lo") === baseIsToken0 ? t.tickLower : t.tickUpper;
+    for (let lo = 0.21; lo < 0.33; lo += 0.00137) {
+      // A price between ticks, and one that is a tick's own (read back from the server).
+      for (const range of [
+        { lo, hi: lo * 1.07 },
+        { lo: 100 / 1.0001 ** 58420, hi: lo * 3 },
+      ]) {
+        const t = rangeTicks(grid, range);
+        assert.equal(edgeTick(grid, range.lo, "lo"), of(t, "lo"), `${baseIsToken0} lo ${range.lo}`);
+        assert.equal(edgeTick(grid, range.hi, "hi"), of(t, "hi"), `${baseIsToken0} hi ${range.hi}`);
+      }
     }
   }
 });

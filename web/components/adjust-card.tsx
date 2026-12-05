@@ -9,6 +9,7 @@ import {
   handedLines,
   type OwnerMovePlan,
   type OwnerMoveResult,
+  type OwnerPrices,
   pickTicks,
   planOwnerMove,
   roundingSlack,
@@ -70,7 +71,7 @@ export function AdjustCard({
   const [base, setBase] = useState<OwnerMovePlan | null>(null);
   const [range, setRange] = useState<PriceRange | null>(null);
   // The owner's own prices, edge by edge: the boxes show the plan's range instead once it is in.
-  const [intent, setIntent] = useState<PriceRange | null>(null);
+  const [intent, setIntent] = useState<OwnerPrices | null>(null);
   const [mode, setMode] = useState<RangeMode>("custom");
   const [target, setTarget] = useState<TickRange | null>(null);
   const [plan, setPlan] = useState<OwnerMovePlan | null>(null);
@@ -129,7 +130,7 @@ export function AdjustCard({
         setPlan(now);
         setTarget(now.from);
         setRange({ lo: now.view.from.min, hi: now.view.from.max });
-        setIntent({ lo: now.view.from.min, hi: now.view.from.max });
+        setIntent({ range: { lo: now.view.from.min, hi: now.view.from.max }, half: null });
         setPrices(sampleHistory(now.view.price, `${vref.chain}:${vref.vault}`));
         setPhase({ at: "edit" });
       } catch (e) {
@@ -207,7 +208,7 @@ export function AdjustCard({
   const kind = adjustBadge(plan);
   const fresh = plan !== null && target !== null && sameTicks(plan.to, target) && !planning;
 
-  function pick(r: PriceRange, m: RangeMode) {
+  function pick(r: PriceRange, m: RangeMode, shift?: boolean) {
     setMode(m);
     if (!base || !range || !target || !intent) return;
     // The vault's own pool (from the server), so its token order and spacing are the chain's, not a copied record's.
@@ -216,7 +217,15 @@ export function AdjustCard({
     const slack = roundingSlack(base.view.price, dp, spacing);
     let next: ReturnType<typeof pickTicks>;
     try {
-      next = pickTicks(base.pool, now, { range, ticks: target }, intent, r, dp, slack);
+      next = pickTicks(base.pool, {
+        now,
+        shown: { range, ticks: target },
+        intent,
+        picked: r,
+        shift,
+        decimals: dp,
+        slack,
+      });
     } catch {
       // A range the pool cannot take (0 or below): the card keeps the last one.
       return;
@@ -284,7 +293,7 @@ export function AdjustCard({
     const fit = plan?.fit;
     if (!fit) return;
     setRange({ lo: fit.view.to.min, hi: fit.view.to.max });
-    setIntent({ lo: fit.view.to.min, hi: fit.view.to.max });
+    setIntent({ range: { lo: fit.view.to.min, hi: fit.view.to.max }, half: null });
     setMode("custom");
     setTarget(fit.to);
   }
@@ -293,7 +302,7 @@ export function AdjustCard({
   function cancel() {
     if (!base) return;
     setRange({ lo: base.view.from.min, hi: base.view.from.max });
-    setIntent({ lo: base.view.from.min, hi: base.view.from.max });
+    setIntent({ range: { lo: base.view.from.min, hi: base.view.from.max }, half: null });
     setMode("custom");
     setTarget(base.from);
     setPlan(base);
