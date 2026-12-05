@@ -141,6 +141,21 @@ export function edgeTick(d: PoolDeployment | TickGrid, price: number, side: "lo"
   return ((side === "lo") === g.baseIsToken0 ? Math.floor(t + EDGE) : Math.ceil(t - EDGE)) * s;
 }
 
+/** The screen range (quote per base) a tick range covers: the way back from `rangeTicks`, without its rounding. */
+export function tickRangePrices(
+  d: PoolDeployment | TickGrid,
+  ticks: { tickLower: number; tickUpper: number },
+): PriceRange {
+  const g = gridOf(d);
+  const price = (tick: number) =>
+    g.baseIsToken0
+      ? 1.0001 ** tick * 10 ** (g.baseDecimals - g.quoteDecimals)
+      : 10 ** (g.baseDecimals - g.quoteDecimals) / 1.0001 ** tick;
+  return g.baseIsToken0
+    ? { lo: price(ticks.tickLower), hi: price(ticks.tickUpper) }
+    : { lo: price(ticks.tickUpper), hi: price(ticks.tickLower) };
+}
+
 /**
  * Ticks for a screen range, rounded outwards to the tick spacing so the position covers at least the range the user
  * chose. On a pool where the base token is currency1 the price runs the other way, so the edges swap.

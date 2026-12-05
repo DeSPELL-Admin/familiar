@@ -117,6 +117,17 @@ function cardOn(g: Grid, vault: TickRange, dp: number, planned = true) {
       if (planned) shown = { range: rangeOf(g, ticks), ticks };
       return ticks;
     },
+    /** One edge dragged by its handle: many picks from where it started, the other edge as it was then. */
+    dragEdge: (side: "lo" | "hi", by: number, steps: number) => {
+      const start = shown.range;
+      let ticks = shown.ticks;
+      for (let i = 1; i <= steps; i++) {
+        const d = (by * i) / steps;
+        ticks = side === "lo" ? pick(start.lo + d, start.hi, false, false) : pick(start.lo, start.hi + d, false, false);
+      }
+      if (planned) shown = { range: rangeOf(g, ticks), ticks };
+      return ticks;
+    },
     /** Shrink to fit: the card takes the fit's range. */
     take: (fit: TickRange) => {
       shown = { range: rangeOf(g, fit), ticks: fit };
@@ -309,6 +320,56 @@ test("a drag back onto the vault's prices as the boxes show them is no move", ()
       }
     }
     assert.ok(home > 0, `${name}: no drag ended on the vault's prices`);
+  }
+});
+
+test("one box typed, then the other edge dragged past the vault's width, leaves the typed box where it was", () => {
+  for (const { name, g, dp, from, unit } of SETUPS) {
+    for (const planned of [true, false]) {
+      for (let k = 0; k < 30; k++) {
+        const vault = vaultAt(g, from + k * 10, 720);
+        for (const i of [1, 3, 8]) {
+          const at = `${name} ${planned ? "planned" : "unplanned"} ${k} i=${i}`;
+          // Max typed up, then the Min handle dragged from where it is to well past Max's shift and back a little.
+          const up = cardOn(g, vault, dp, planned);
+          const typed = tickAt(g, up.max(up.vault.hi + i * unit), "hi");
+          const t = up.dragEdge("lo", (i + 6) * unit, 40);
+          assert.equal(tickAt(g, t, "hi"), typed, `up ${at}`);
+          assert.equal(tickAt(g, up.dragEdge("lo", -6 * unit, 40), "hi"), typed, `up, back ${at}`);
+          // Min typed down, then the Max handle dragged down past it.
+          const down = cardOn(g, vault, dp, planned);
+          const kept = tickAt(g, down.min(down.vault.lo - i * unit), "lo");
+          assert.equal(tickAt(g, down.dragEdge("hi", -(i + 6) * unit, 40), "lo"), kept, `down ${at}`);
+        }
+      }
+    }
+  }
+});
+
+test("a move the boxes would show as the vault's own prices is no move", () => {
+  for (const { name, g, dp, from, unit } of SETUPS) {
+    for (const planned of [true, false]) {
+      for (let k = 0; k < 30; k++) {
+        const vault = vaultAt(g, from + k * 10, 720);
+        const looks = (t: TickRange) => {
+          const r = rangeOf(g, t);
+          return (
+            roundTo(r.lo, dp) === roundTo(rangeOf(g, vault).lo, dp) &&
+            roundTo(r.hi, dp) === roundTo(rangeOf(g, vault).hi, dp)
+          );
+        };
+        for (let i = 1; i <= 6; i++) {
+          for (let j = -2; j <= 2; j++) {
+            // A typed shift, then dragged back home give or take a unit or two.
+            const card = cardOn(g, vault, dp, planned);
+            card.max(card.vault.hi + i * unit);
+            card.min(card.vault.lo + i * unit);
+            const t = card.drag(card.vault.lo - card.shown().range.lo + j * unit, 25);
+            if (looks(t)) assert.deepEqual(t, vault, `${name} ${planned ? "planned" : "unplanned"} ${k} i=${i} j=${j}`);
+          }
+        }
+      }
+    }
   }
 });
 

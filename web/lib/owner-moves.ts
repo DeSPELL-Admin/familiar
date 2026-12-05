@@ -1,5 +1,5 @@
 import { type ChainKey, type Hex, OWNER_SESSION_HEADER, type TickRange } from "@familiar/shared";
-import { edgeTick, rangeTicks, type TickGrid } from "./onchain.ts";
+import { edgeTick, rangeTicks, type TickGrid, tickRangePrices } from "./onchain.ts";
 import { type PriceRange, roundTo } from "./range.ts";
 import {
   type Answer,
@@ -176,16 +176,27 @@ export interface CardPick {
 /**
  * The owner's next pick on the Adjust card: their own prices, and the ticks to plan.
  *
- * - A drag of the whole range keeps the card's width, centred where the owner put it; dragged back onto the vault's
- *   prices as the boxes show them, it is the vault's range.
+ * - A drag of the whole range keeps the card's width, centred where the owner put it.
  * - A box this pick did not change keeps the tick the card shows: turning its shown price back into a tick would round
  *   it outwards again.
  * - A box the owner changed rounds outwards to the spacing, or takes the vault's tick back at the vault's price.
- * - One box after the other: when the other box follows the one set alone just before, and the two typed prices are
+ * - One box after the other: when the other box follows the one that began it (`half`), and the two typed prices are
  *   the vault's width apart on screen, it is a shift of the vault's width (moved by one price, the edges move by
- *   different numbers of ticks). A preset within `slack` ticks of the vault's width is a shift too.
+ *   different numbers of ticks): the first box keeps its tick and the second sits the vault's width from it. A preset
+ *   within `slack` ticks of the vault's width is a shift too, centred where the owner put it.
+ * - Ticks the boxes would show as the vault's own prices are the vault's ticks: a move the owner cannot see is no move.
  */
 export function pickTicks(grid: TickGrid, p: CardPick): { owner: OwnerPrices; ticks: TickRange } {
+  const next = pickRaw(grid, p);
+  // Ticks whose prices the boxes would show as the vault's own: no move, whatever the rounding on the way said.
+  const shows = tickRangePrices(grid, next.ticks);
+  const same = (a: number, b: number) => roundTo(a, p.decimals) === roundTo(b, p.decimals);
+  const home = same(shows.lo, p.now.range.lo) && same(shows.hi, p.now.range.hi);
+  return home ? { owner: next.owner, ticks: p.now.ticks } : next;
+}
+
+/** `pickTicks` up to its last rule. */
+function pickRaw(grid: TickGrid, p: CardPick): { owner: OwnerPrices; ticks: TickRange } {
   const { now, shown, intent, picked, decimals } = p;
   const spacing = grid.tickSpacing;
   const all = Number.POSITIVE_INFINITY;
@@ -221,8 +232,19 @@ export function pickTicks(grid: TickGrid, p: CardPick): { owner: OwnerPrices; ti
   const raw = rangeTicks(grid, range);
   const vaultWidth = roundTo(now.range.hi, decimals) - roundTo(now.range.lo, decimals);
   const sameWidth = Math.abs(range.hi - range.lo - vaultWidth) <= 1.5 * 10 ** -decimals;
-  if ((alone === null || partner !== null) && !atVault.lo && !atVault.hi && sameWidth) {
-    return done(keepWidth(raw, now.ticks, spacing, all), null);
+  if (!atVault.lo && !atVault.hi && sameWidth) {
+    if (alone === null) return done(keepWidth(raw, now.ticks, spacing, all), null);
+    if (partner !== null) {
+      // The first box stays on the tick its typed price gave; the second sits the vault's width from it. Re-centring
+      // would move the first box, and keep moving it through an edge drag that passes this width.
+      const width = now.ticks.tickUpper - now.ticks.tickLower;
+      const key = keyOf(partner);
+      const at = shown.ticks[key];
+      return done(
+        key === "tickLower" ? { tickLower: at, tickUpper: at + width } : { tickLower: at - width, tickUpper: at },
+        null,
+      );
+    }
   }
   const edge = (side: "lo" | "hi") => {
     const key = keyOf(side);

@@ -11,6 +11,7 @@ import {
   poolKey,
   quotePerBase,
   rangeTicks,
+  tickRangePrices,
   toUnits,
 } from "./onchain.ts";
 
@@ -66,6 +67,7 @@ test("a tick's own price lands on that tick, either way round", () => {
         ? { lo: p(t.tickLower), hi: p(t.tickUpper) }
         : { lo: p(t.tickUpper), hi: p(t.tickLower) };
       assert.deepEqual(rangeTicks(grid, range), t);
+      assert.deepEqual(rangeTicks(grid, tickRangePrices(grid, t)), t, "and tickRangePrices is that way back");
     }
   }
 });
