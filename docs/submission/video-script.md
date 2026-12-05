@@ -112,7 +112,8 @@ the track record, against simply holding.
 ## 2:20 — A wider range: I sign (≈30 s)
 
 *On screen:* **Adjust the range** to a wider width. Nyx's simulation shows the width check (`WidthChanged`), zoomed so
-the reason reads; the signature card shows the reason and the deadline. Sign (the wait for the transaction is cut). The
+the reason reads; the signature card shows the reason and the deadline. Sign (the wait for the transaction is cut; the recording signs with a
+test wallet in the browser, so no MetaMask window appears and the card goes straight to its result). The
 result card, then the Uniscan transaction zoomed on its status and hash, then the width check and the hook line on
 GitHub (zoomed).
 
