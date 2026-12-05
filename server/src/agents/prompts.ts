@@ -8,6 +8,7 @@ import { formatValue } from "./facts.ts";
 const CITING = [
   "Every number you mention must be cited from the facts table as {ID}, for example {F3}; the server fills in the value.",
   "Never write a digit yourself, not even in words like 'two percent'. Tier names such as 'Tier 2' are fine.",
+  "A cited value carries its own sign, so never write a minus or plus sign in front of a citation.",
   "Write one to three short, plain-English sentences for the vault owner. No jargon beyond 'range', 'fees' and 'LVR'.",
 ].join(" ");
 
