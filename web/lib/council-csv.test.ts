@@ -22,7 +22,7 @@ test("consensus time turns into ISO time", () => {
   assert.equal(consensusIso("1796350416.667193104"), new Date(1796350416667).toISOString());
 });
 
-test("one row per entry, oldest first, with the HCS transaction to find it by", () => {
+test("one row per entry (a reverted move too), oldest first, with the HCS transaction to find it by", () => {
   const log = {
     decisions: [],
     holds: [
@@ -51,10 +51,32 @@ test("one row per entry, oldest first, with the HCS transaction to find it by", 
         },
       },
     ],
+    reverted: [
+      {
+        ...meta("300.0", 3),
+        entry: {
+          p: "familiar/1",
+          kind: "reverted",
+          id: "reverted:hedera-testnet:0xab",
+          chain: "hedera-testnet",
+          vault: VAULT,
+          move: {
+            meetingId: "m2",
+            txHash: "0xab",
+            revert: { error: "TierShareExceeded", origin: "hook", reason: "The move is bigger than this tier allows." },
+          },
+        },
+      },
+    ],
   } as unknown as VaultLog;
   const lines = councilCsv(log).trimEnd().split("\r\n");
   assert.equal(lines[0], "consensus_time,hcs_sequence,hcs_transaction_id,kind,id,tier,action,outcome,reason,tx_hash");
-  assert.equal(lines.length, 3);
+  assert.equal(lines.length, 4);
   assert.ok((lines[1] ?? "").includes(",0.0.9-1,tier-change,tier:1,0>1,tier-change,owner,The owner raised it.,"));
   assert.ok((lines[2] ?? "").endsWith(',hold,m2,1,hold,held,"Price sits mid range, so we keep it.",'));
+  assert.ok(
+    (lines[3] ?? "").endsWith(
+      ",reverted,reverted:hedera-testnet:0xab,,move,reverted,The move is bigger than this tier allows.,0xab",
+    ),
+  );
 });

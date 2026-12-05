@@ -53,11 +53,19 @@ function fields(e: HcsEntry): Record<"tier" | "action" | "outcome" | "reason" | 
         reason: e.change.reason,
         tx_hash: e.change.txHash,
       };
+    case "reverted":
+      return {
+        tier: null,
+        action: "move",
+        outcome: "reverted",
+        reason: e.move.revert?.reason ?? null,
+        tx_hash: e.move.txHash,
+      };
   }
 }
 
 export function councilCsv(log: VaultLog): string {
-  const all: Logged[] = [...log.decisions, ...log.holds, ...log.tierChanges];
+  const all: Logged[] = [...log.decisions, ...log.holds, ...log.tierChanges, ...log.reverted];
   all.sort((a, b) => Number(a.consensusTimestamp) - Number(b.consensusTimestamp));
   const rows = all.map((l) => {
     const f = fields(l.entry);
