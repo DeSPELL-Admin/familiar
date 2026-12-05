@@ -11,12 +11,14 @@
  *   it compressed behind a readable header line (server `hcs/codec.ts`); it is the same JSON once read back.
  * - a hold: a one-message summary, a `hold` entry (`holdEntry`). Holds are never scored, so nothing is recomputed
  *   from them.
+ * A move that was sent and then reverted on chain gets one more entry, `reverted` (`revertedEntry`): the decision says
+ * it was handed to the executor, this says what became of it.
  *
  * The log is public and permanent: no owner chat text, no keys, no RPC URLs. Decisions are the council's public copy
  * (`userMessage` is always null), and tier-change reasons are written by code.
  */
-import type { ChainKey } from "./chains.ts";
-import type { GateId, MeetingRecord, TickRange, WakeReason } from "./decision.ts";
+import type { ChainKey, ReferencePriceSource } from "./chains.ts";
+import type { DecodedRevert, Fact, GateId, MeetingRecord, TickRange, WakeReason } from "./decision.ts";
 import { isTier, type PresetId, type Tier } from "./policy.ts";
 import type { Hex } from "./snapshot.ts";
 
@@ -72,6 +74,69 @@ export interface HoldSummary {
   blocks: GateId[];
   /** Kit's reason, cut to fit the message (ending in "…" when cut). */
   why: string;
+  /** The reference price check's numbers, only when that check failed (the meeting held for a possible manipulation). */
+  reference?: ReferenceGuard;
+}
+
+/** A meeting's reference price check as numbers (Nyx's `reference-deviation` gate), for the price check card. */
+export interface ReferenceGuard {
+  source: ReferencePriceSource;
+  /** The pool's price, quote per base. */
+  pool: number;
+  /** The reference price, quote per base. */
+  reference: number;
+  /** The gap, |pool / reference - 1|. */
+  deviation: number;
+  /** The largest gap allowed. */
+  limit: number;
+  passed: boolean;
+}
+
+/**
+ * The reference price check of a meeting: the `reference-deviation` gate and the four facts it cites (the gap, the
+ * largest gap allowed, the reference and the pool price; `reference_price` in server/src/agents/tools.ts). Null when
+ * the meeting has no such gate (no reference price) or a cited number is missing.
+ */
+export function referenceGuard(record: Pick<MeetingRecord, "nyx" | "facts" | "reference">): ReferenceGuard | null {
+  const gate = record.nyx.gates.find((g) => g.id === "reference-deviation");
+  const source = record.reference?.source;
+  if (!gate || !source) return null;
+  const cited = record.facts.filter((f) => gate.facts.includes(f.id));
+  const value = (match: (f: Fact) => boolean) => cited.find(match)?.value;
+  const deviation = value((f) => f.tool === "reference_price" && f.label === "pool price vs reference");
+  const limit = value((f) => f.tool === "reference_price" && f.label === "largest gap allowed");
+  const reference = value((f) => f.tool === "reference_price" && f.unit === "price");
+  const pool = value((f) => f.tool === "pool_state" && f.unit === "price");
+  if (deviation === undefined || limit === undefined || reference === undefined || pool === undefined) return null;
+  return { source, pool, reference, deviation, limit, passed: gate.passed };
+}
+
+/**
+ * A move that was sent and that the chain reverted. A reverted transaction changes nothing in the vault: its range
+ * and funds stay as they were, and only the network fee is spent.
+ */
+export interface RevertedMove {
+  /** The meeting that decided the move, or the id of the request that sent it when no meeting did. */
+  meetingId: string;
+  chain: ChainKey;
+  vault: Hex;
+  /** "alone": the agent sent it within the tier; "signature": the owner's signed approval, sent by the agent wallet. */
+  via: "alone" | "signature";
+  /** The vault's range when the move was sent, which it still has. */
+  from: TickRange;
+  /** The range the move tried. */
+  to: TickRange;
+  txHash: Hex;
+  blockNumber: string;
+  /** What the transaction paid for gas (gas used x effective gas price), in the chain's smallest native unit. */
+  fee: string;
+  /**
+   * Why it reverted: the transaction run again on the state after its block, decoded like a simulation's revert. Null
+   * when that run went through or the node gave no revert data.
+   */
+  revert: Pick<DecodedRevert, "error" | "origin" | "reason"> | null;
+  /** ISO time the receipt was read. */
+  at: string;
 }
 
 /**
@@ -105,12 +170,22 @@ export type HcsEntry =
       chain: ChainKey;
       vault: Hex;
       change: TierChange;
+    }
+  | {
+      p: typeof HCS_PROTOCOL;
+      kind: "reverted";
+      /** `reverted:<chain>:<txHash>`. */
+      id: string;
+      chain: ChainKey;
+      vault: Hex;
+      move: RevertedMove;
     };
 
 export type HcsEntryKind = HcsEntry["kind"];
 export type DecisionEntry = Extract<HcsEntry, { kind: "decision" }>;
 export type HoldEntry = Extract<HcsEntry, { kind: "hold" }>;
 export type TierChangeEntry = Extract<HcsEntry, { kind: "tier-change" }>;
+export type RevertedEntry = Extract<HcsEntry, { kind: "reverted" }>;
 
 export function decisionEntry(record: MeetingRecord): DecisionEntry {
   return {
@@ -131,6 +206,7 @@ export function decisionEntry(record: MeetingRecord): DecisionEntry {
  */
 export function holdEntry(record: MeetingRecord): HoldEntry {
   const d = record.decision;
+  const guard = referenceGuard(record);
   const entry = (why: string): HoldEntry => ({
     p: HCS_PROTOCOL,
     kind: "hold",
@@ -148,6 +224,7 @@ export function holdEntry(record: MeetingRecord): HoldEntry {
       nyx: record.nyx.verdict,
       blocks: [...new Set(d.blocks.map((g) => g.id))],
       why,
+      ...(guard && !guard.passed ? { reference: guard } : {}),
     },
   });
   const fits = (e: HcsEntry) => encodeEntry(e).length <= HCS_CHUNK_BYTES;
@@ -177,6 +254,17 @@ export function tierChangeEntry(change: TierChange): HcsEntry {
     chain: change.chain,
     vault: change.vault,
     change,
+  };
+}
+
+export function revertedEntry(move: RevertedMove): RevertedEntry {
+  return {
+    p: HCS_PROTOCOL,
+    kind: "reverted",
+    id: `reverted:${move.chain}:${move.txHash.toLowerCase()}`,
+    chain: move.chain,
+    vault: move.vault,
+    move,
   };
 }
 
@@ -222,6 +310,14 @@ export function parseEntry(bytes: Uint8Array): HcsEntry | null {
     if (!isObject(change) || change.chain !== chain || change.vault !== vault) return null;
     if (change.by !== "scorer" && change.by !== "owner") return null;
     if (!isTier(change.from) || !isTier(change.to)) return null;
+    return raw as HcsEntry;
+  }
+  if (kind === "reverted") {
+    const move = raw.move;
+    if (!isObject(move) || move.chain !== chain || move.vault !== vault) return null;
+    if (typeof move.meetingId !== "string" || typeof move.txHash !== "string" || typeof move.at !== "string")
+      return null;
+    if (!isObject(move.from) || !isObject(move.to)) return null;
     return raw as HcsEntry;
   }
   return null;

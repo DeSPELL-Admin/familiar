@@ -41,16 +41,16 @@
   font-weight: 650;
   font-variant-numeric: tabular-nums;
 }
-.signc .simrow b {
+:is(.signc, .adjc) .simrow b {
   color: var(--text);
 }
-.signc .rlims {
+:is(.signc, .adjc) .rlims {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 14px;
   padding-top: 4px;
 }
-.signc .rlims .l {
+:is(.signc, .adjc) .rlims .l {
   font-size: 12px;
   color: var(--muted);
   display: flex;
@@ -58,28 +58,28 @@
   gap: 6px;
   margin-bottom: 6px;
 }
-.signc .rlims .l b {
+:is(.signc, .adjc) .rlims .l b {
   color: var(--text);
   font-variant-numeric: tabular-nums;
 }
-.signc .rlims .l b.over {
+:is(.signc, .adjc) .rlims .l b.over {
   color: var(--coral);
 }
-.signc .meter {
+:is(.signc, .adjc) .meter {
   height: 6px;
   border-radius: 3px;
   background: var(--line);
   position: relative;
   overflow: hidden;
 }
-.signc .meter i {
+:is(.signc, .adjc) .meter i {
   position: absolute;
   left: 0;
   top: 0;
   bottom: 0;
   border-radius: 3px;
 }
-.signc .simrow {
+:is(.signc, .adjc) .simrow {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -91,25 +91,25 @@
   font-size: 12.5px;
   color: var(--muted);
 }
-.signc .simrow.ok {
+:is(.signc, .adjc) .simrow.ok {
   background: var(--mint-soft);
   border-color: #1f4a37;
 }
-.signc .simrow code.err {
+:is(.signc, .adjc) .simrow code.err {
   font:
     600 12px ui-monospace,
     Menlo,
     monospace;
   color: var(--coral);
 }
-.signc .acts {
+:is(.signc, .adjc) .acts {
   display: flex;
   gap: 10px;
   align-items: center;
   flex-wrap: wrap;
   padding-top: 4px;
 }
-.signc .btn.ghost {
+:is(.signc, .adjc) .btn.ghost {
   background: transparent;
   border-color: transparent;
   color: var(--muted);
@@ -129,14 +129,14 @@
   font-variant-numeric: tabular-nums;
   color: var(--text);
 }
-.signc .signnote {
+:is(.signc, .adjc) .signnote {
   font-size: 12.5px;
   color: var(--amber);
 }
-.signc .signnote.dim {
+:is(.signc, .adjc) .signnote.dim {
   color: var(--muted);
 }
-.signc .links {
+:is(.signc, .adjc) .links {
   display: flex;
   gap: 16px;
   flex-wrap: wrap;
@@ -150,7 +150,7 @@
 }
 
 @media (max-width: 640px) {
-  .signc .rlims {
+  :is(.signc, .adjc) .rlims {
     grid-template-columns: 1fr;
   }
   .signc .expires {

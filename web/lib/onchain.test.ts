@@ -6,10 +6,13 @@ import {
   baseIsToken0,
   createVaultCall,
   DEPLOYMENTS,
+  edgeTick,
   FACTORY_ABI,
   poolKey,
   quotePerBase,
+  rangeAtTicks,
   rangeTicks,
+  tickRangePrices,
   toUnits,
 } from "./onchain.ts";
 
@@ -52,6 +55,66 @@ test("range ticks: outward to the spacing, and flipped where the base token is c
   const r = record(296);
   assert.ok(h.tickLower > Number(r.backgroundTickLower) && h.tickUpper < Number(r.backgroundTickUpper));
   assert.ok(Math.abs(quotePerBase(hbar, 1 / 0.0522) - 0.0522) < 1e-12);
+});
+
+test("a tick's own price lands on that tick, either way round", () => {
+  for (const baseIsToken0 of [true, false]) {
+    const grid = { baseIsToken0, baseDecimals: 8, quoteDecimals: 6, tickSpacing: 10 };
+    for (let lower = -60000; lower < 60000; lower += 1230) {
+      const t = { tickLower: lower, tickUpper: lower + 720 };
+      // The server's way: the price from the tick, read back as quote per base.
+      const p = (tick: number) => (baseIsToken0 ? 1.0001 ** tick * 100 : 100 / 1.0001 ** tick);
+      const range = baseIsToken0
+        ? { lo: p(t.tickLower), hi: p(t.tickUpper) }
+        : { lo: p(t.tickUpper), hi: p(t.tickLower) };
+      assert.deepEqual(rangeTicks(grid, range), t);
+      assert.deepEqual(rangeTicks(grid, tickRangePrices(grid, t)), t, "and tickRangePrices is that way back");
+    }
+  }
+});
+
+test("one edge's tick is the tick rangeTicks gives that edge, either way round", () => {
+  for (const baseIsToken0 of [true, false]) {
+    const grid = { baseIsToken0, baseDecimals: 8, quoteDecimals: 6, tickSpacing: 10 };
+    // The min price is the lower tick when the base is currency0, the upper one when it is currency1.
+    const of = (t: { tickLower: number; tickUpper: number }, side: "lo" | "hi") =>
+      (side === "lo") === baseIsToken0 ? t.tickLower : t.tickUpper;
+    for (let lo = 0.21; lo < 0.33; lo += 0.00137) {
+      // A price between ticks, and one that is a tick's own (read back from the server).
+      for (const range of [
+        { lo, hi: lo * 1.07 },
+        { lo: 100 / 1.0001 ** 58420, hi: lo * 3 },
+      ]) {
+        const t = rangeTicks(grid, range);
+        assert.equal(edgeTick(grid, range.lo, "lo"), of(t, "lo"), `${baseIsToken0} lo ${range.lo}`);
+        assert.equal(edgeTick(grid, range.hi, "hi"), of(t, "hi"), `${baseIsToken0} hi ${range.hi}`);
+      }
+    }
+  }
+});
+
+test("range ticks from a vault's own pool: the same prices in a pool whose tokens sort the other way", () => {
+  const eth = DEPLOYMENTS["eth-usdc"];
+  const range = { lo: 1900, hi: 2100 };
+  const grid = { baseIsToken0: true, baseDecimals: 18, quoteDecimals: 18, tickSpacing: 10 };
+  assert.deepEqual(rangeTicks(grid, range), rangeTicks(eth, range), "the deploy record's own order");
+  // A local chain's tETH sorting after tUSD: the price runs the other way, so the ticks mirror.
+  const flipped = rangeTicks({ ...grid, baseIsToken0: false }, range);
+  assert.ok(flipped.tickLower < 0 && flipped.tickUpper < 0, JSON.stringify(flipped));
+  assert.ok(1.0001 ** flipped.tickLower <= 1 / 2100 && 1.0001 ** flipped.tickUpper >= 1 / 1900);
+  assert.equal(rangeTicks({ ...grid, tickSpacing: 60 }, range).tickLower % 60, 0);
+});
+
+test("a range read back from its ticks covers the range the ticks were made for, on both pool orders", () => {
+  for (const [id, range] of [
+    ["eth-usdc", { lo: 1900, hi: 2100 }],
+    ["hbar-usdc", { lo: 0.05, hi: 0.055 }],
+  ] as const) {
+    const d = DEPLOYMENTS[id];
+    const [lo, hi] = rangeAtTicks(d, rangeTicks(d, range));
+    assert.ok(lo <= range.lo && lo > range.lo * 0.998, `${id} lower ${lo}`);
+    assert.ok(hi >= range.hi && hi < range.hi * 1.002, `${id} upper ${hi}`);
+  }
 });
 
 test("createVault: amounts go in pool order and the preset is the tier ceiling", () => {

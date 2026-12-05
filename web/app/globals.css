@@ -708,7 +708,8 @@ code.tool {
   padding: 0 14px;
   border-radius: 999px;
   border: 1px solid var(--line2);
-  background: transparent;
+  /* Filled: with more replies the row wraps up into the composer's clear top, over the thread. */
+  background: var(--bg);
   font-size: 13px;
   color: var(--muted);
   cursor: pointer;
@@ -1408,6 +1409,7 @@ code.tool {
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
+    max-width: none;
     margin: 0 -14px 10px;
     padding: 0 14px;
   }
@@ -1432,6 +1434,14 @@ code.tool {
   }
   .wallet.off {
     padding: 6px;
+  }
+  /* Two price boxes side by side with their steps: a six-character price (0.2792) fits at this size. */
+  .pricebox {
+    padding: 10px 12px;
+    column-gap: 8px;
+  }
+  .pricebox input {
+    font-size: 18px;
   }
 }
 

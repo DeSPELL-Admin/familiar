@@ -1,6 +1,6 @@
 "use client";
 
-import { type Hex, type Tier, tierPolicy } from "@familiar/shared";
+import { type Hex, type MeetingRecord, type Tier, tierPolicy } from "@familiar/shared";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { tierAfterCap } from "../lib/ceiling-call.ts";
 import { setCapWithWallet } from "../lib/ceiling-signer.ts";
@@ -12,15 +12,18 @@ import {
   type Logged,
   meetingItems,
   parseTierCommand,
+  revertedFor,
+  revertedRanges,
   stampAfter,
   type TierEvent,
   tierEvents,
   tierMove,
+  type VaultLog,
   vaultValue,
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
-import { DEPLOYMENTS } from "../lib/onchain.ts";
+import { DEPLOYMENTS, rangeAtTicks } from "../lib/onchain.ts";
 import { isClosed, publicRead, readHoldings, type VaultHoldings } from "../lib/owner-liquidity.ts";
 import { clearOwnerSession } from "../lib/owner-session.ts";
 import { WalletStep } from "../lib/owner-wallet.ts";
@@ -33,6 +36,7 @@ import { useVaultLog } from "../lib/use-vault-log.ts";
 import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
 import { saveVault } from "../lib/vault-store.ts";
 import { shortAddress, useWallet } from "../lib/wallet.tsx";
+import { AdjustCard } from "./adjust-card.tsx";
 import { rangeLabel } from "./cards.tsx";
 import { Avatar } from "./characters.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
@@ -41,6 +45,7 @@ import {
   CapSheet,
   type CapStep,
   Erc8004Link,
+  type FailedMove,
   HeldBlock,
   MeetingBlock,
   RaiseCard,
@@ -78,8 +83,11 @@ type SessionItem =
       hash?: Hex | null;
     }
   /** The owner's Add liquidity, Remove liquidity or Close vault card (DES-890). */
-  | { key: string; at: string; kind: "liquidity"; op: LiquidityDone["op"] };
+  | { key: string; at: string; kind: "liquidity"; op: LiquidityDone["op"] }
+  | AdjustItem;
 type RaiseItem = Extract<SessionItem, { kind: "raise" }>;
+/** "Adjust the range": the owner's range card, and the signature request it handed over (shown in its place). */
+type AdjustItem = { key: string; at: string; kind: "adjust"; tier: Tier; requestId?: string };
 
 type TimelineItem =
   | { at: string; kind: "meeting"; logged: DecisionLogged; index: number }
@@ -94,6 +102,14 @@ export function CouncilScreen({ id }: { id: string }) {
   const state = useVaultRef(id);
   if (state.status !== "ready") return <VaultGate id={id} state={state} />;
   return <Council key={state.ref.id} vref={state.ref} />;
+}
+
+/** The meeting's move the chain reverted, if any, with the ranges its card prints. */
+function failedMove(log: VaultLog | null, record: MeetingRecord, vref: VaultRef): FailedMove | null {
+  const logged = revertedFor(log, record.id);
+  if (!logged) return null;
+  const d = DEPLOYMENTS[vref.pool.id];
+  return { logged, ...revertedRanges(record, logged.entry.move, (ticks) => rangeAtTicks(d, ticks)) };
 }
 
 let seq = 0;
@@ -405,6 +421,22 @@ function Council({ vref }: { vref: VaultRef }) {
     );
   }
 
+  /** "Adjust the range": the owner moves the range themselves, checked against the tier as they go. */
+  function adjustRange() {
+    add({ key: nextKey(), at: stamp(), kind: "user", text: "Adjust the range" });
+    if (!real || !vref.stored) {
+      add({
+        key: nextKey(),
+        at: stamp(1),
+        kind: "agent",
+        agent: "kit",
+        text: "This vault is not on chain, so there is no range of ours to move here.",
+      });
+      return;
+    }
+    add({ key: nextKey(), at: stamp(1), kind: "adjust", tier });
+  }
+
   function whyThisRange() {
     const at = stamp();
     add({ key: nextKey(), at, kind: "user", text: "Why this range?" });
@@ -516,6 +548,7 @@ function Council({ vref }: { vref: VaultRef }) {
     );
   }
 
+  const handed = new Set(session.flatMap((x) => (x.kind === "adjust" && x.requestId ? [x.requestId] : [])));
   const timeline: TimelineItem[] = [
     ...(vref.stored ? [{ at: vref.stored.createdAt, kind: "opened" as const }] : []),
     ...meetings.map(
@@ -526,11 +559,14 @@ function Council({ vref }: { vref: VaultRef }) {
     ),
     ...events.map((event, i) => ({ at: event.at, kind: "tier" as const, event, key: `t${i}` })),
     ...session.map((item) => ({ at: item.at, kind: "session" as const, item })),
-    ...unplaced(requests, new Set(decisions.map((d) => d.entry.record.id))).map((request) => ({
-      at: request.createdAt,
-      kind: "sign" as const,
-      request,
-    })),
+    ...unplaced(requests, new Set(decisions.map((d) => d.entry.record.id)))
+      // A request an "Adjust the range" card handed over shows in that card's place.
+      .filter((r) => !handed.has(r.id))
+      .map((request) => ({
+        at: request.createdAt,
+        kind: "sign" as const,
+        request,
+      })),
   ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 
   const toggle = (meetingId: string) =>
@@ -625,6 +661,7 @@ function Council({ vref }: { vref: VaultRef }) {
                   open={open.has(mid)}
                   onToggle={() => toggle(mid)}
                   sign={request && <MoveSignCard request={request} onUpdate={signatures.put} />}
+                  failed={failedMove(log, t.logged.entry.record, vref)}
                 />
               );
             }
@@ -686,6 +723,40 @@ function Council({ vref }: { vref: VaultRef }) {
                     />
                   )}
                 </div>
+              );
+            }
+            if (it.kind === "adjust") {
+              return (
+                <AgentMessage
+                  key={it.key}
+                  agent="kit"
+                  card={
+                    <AdjustCard
+                      vref={vref}
+                      tier={it.tier}
+                      request={requests.find((r) => r.id === it.requestId)}
+                      onRequest={(record) => {
+                        signatures.put(record);
+                        setSession((xs) =>
+                          xs.map((x) => (x.key === it.key && x.kind === "adjust" ? { ...x, requestId: record.id } : x)),
+                        );
+                      }}
+                      onSay={(lines) =>
+                        add(
+                          ...lines.map((l, i) => ({
+                            key: nextKey(),
+                            at: stamp(i + 1),
+                            kind: "agent" as const,
+                            agent: l.agent,
+                            text: l.text,
+                          })),
+                        )
+                      }
+                    />
+                  }
+                >
+                  Here’s where we are. Move it and I’ll check it against Tier {it.tier}.
+                </AgentMessage>
               );
             }
             return (
@@ -753,6 +824,12 @@ function Council({ vref }: { vref: VaultRef }) {
               <button type="button" onClick={() => setSheet(true)}>
                 Change tier
               </button>
+              {/* A closed or empty vault holds no position: no range to move. */}
+              {!closed && !empty && (
+                <button type="button" onClick={adjustRange}>
+                  Adjust the range
+                </button>
+              )}
               <button type="button" onClick={whyThisRange}>
                 Why this range?
               </button>

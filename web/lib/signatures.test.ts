@@ -142,6 +142,24 @@ test("Kit's line says why the owner signs: past the tier, or within it for the c
     whySign({ ...within, reasons: [] }),
     "This move is within Tier 1, but we won't make it alone, so it needs your signature.",
   );
+  // A range the owner picked ("Adjust the range") is theirs: the line says so, and gives the reason after the colon.
+  const picked = request({
+    meetingId: null,
+    reasons: ["You picked this range, and the agents may not move there alone"],
+  });
+  assert.equal(
+    whySign(picked),
+    "You picked this range. It is past what Tier 1 lets us do alone, so it needs your signature.",
+  );
+  assert.equal(
+    whySign({
+      ...within,
+      meetingId: null,
+      reasons: ["You picked this range, and the agents may not move there alone now: There is no reference price."],
+    }),
+    "You picked this range. It is within Tier 1, but we won't make it alone, so it needs your signature. Why: There is no reference price.",
+  );
+  assert.match(whySign({ ...picked, meetingId: "m1" }), /^This move is/, "a meeting's request is the council's");
 });
 
 test("a meeting's request sits in it; one without a logged meeting stands alone", () => {
