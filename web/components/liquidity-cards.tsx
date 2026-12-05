@@ -4,10 +4,11 @@ import { CHAINS, type ChainKey, type Hex } from "@familiar/shared";
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
 import { type Amounts, depositValue, exceedsBalance } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
-import type { PoolDeployment } from "../lib/onchain.ts";
+import type { Call, PoolDeployment } from "../lib/onchain.ts";
 import {
   BPS,
   depositSteps,
+  isFlowCall,
   type OwnerStep,
   type PoolRange,
   pairedAmounts,
@@ -54,6 +55,8 @@ export interface LiquidityDone {
   shareBps?: number;
   /** USD value at the vault's price. */
   value: number;
+  /** The deposit and withdrawal transactions sent (the position card waits for the explorer to show them). */
+  flowTxs: Hex[];
 }
 
 type Phase = "edit" | "sending" | "done" | "cancel";
@@ -71,6 +74,8 @@ interface SendHandlers {
   signal: AbortSignal;
   onStep(label: string, n: number, of: number): void;
   onSent(url: string): void;
+  /** A step whose receipt was seen going through. */
+  onConfirmed(hash: Hex, call: Call): void;
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -92,6 +97,8 @@ async function sendSteps(
   if (resume) {
     const out = await confirm(t, resume, h.signal);
     if (out) return out;
+    const step = resume.steps[resume.index];
+    if (step) h.onConfirmed(resume.hash, step.call);
     from = resume.index + 1;
   }
   for (let i = from; i < all.length; i++) {
@@ -109,6 +116,7 @@ async function sendSteps(
     h.onSent(explorerTxUrl(t.chain, hash));
     const out = await confirm(t, { hash, steps: all, index: i }, h.signal);
     if (out) return out;
+    h.onConfirmed(hash, step.call);
   }
   return { ok: true };
 }
@@ -152,6 +160,8 @@ function useSender(wallet: WalletState, t: LiquidityTarget) {
   const [pending, setPending] = useState<Pending | null>(null);
   const stop = useRef<AbortController | null>(null);
   const busy = useRef(false);
+  /** Deposit and withdrawal transactions this card sent that went through, for `LiquidityDone.flowTxs`. */
+  const flows = useRef<Hex[]>([]);
   useEffect(() => () => stop.current?.abort(), []);
 
   async function send(plan: (() => Promise<OwnerStep[]>) | null): Promise<boolean> {
@@ -189,6 +199,9 @@ function useSender(wallet: WalletState, t: LiquidityTarget) {
         signal: ctl.signal,
         onStep: (label, n, of) => setStep({ label, n, of }),
         onSent: (url) => setLinks((xs) => [...xs, url]),
+        onConfirmed: (hash, call) => {
+          if (isFlowCall(call)) flows.current = [...flows.current, hash];
+        },
       },
       steps ? undefined : (pending ?? undefined),
     );
@@ -204,7 +217,7 @@ function useSender(wallet: WalletState, t: LiquidityTarget) {
     setPhase("edit");
     return false;
   }
-  return { phase, setPhase, note, step, links, pending, send };
+  return { phase, setPhase, note, step, links, pending, send, flowTxs: () => flows.current };
 }
 
 /** The card's note: the step in flight, else what went wrong. */
@@ -354,7 +367,7 @@ export function RemoveCard({
       call: withdrawCall(t.vault, bps),
     };
     if (await s.send(s.pending ? null : async () => [step]))
-      onDone({ op: "remove", amounts: shown, fees, shareBps: bps, value: out ?? 0 });
+      onDone({ op: "remove", amounts: shown, fees, shareBps: bps, value: out ?? 0, flowTxs: s.flowTxs() });
   }
 
   const open = s.phase === "edit" || s.phase === "sending";
@@ -500,7 +513,7 @@ export function AddCard({
         throw new Error(`The allowance could not be read: ${message(e)}`);
       }
     };
-    if (await s.send(s.pending ? null : plan)) onDone({ op: "add", amounts, fees: null, value });
+    if (await s.send(s.pending ? null : plan)) onDone({ op: "add", amounts, fees: null, value, flowTxs: s.flowTxs() });
   }
 
   const open = s.phase === "edit" || s.phase === "sending";
@@ -599,7 +612,8 @@ export function CloseCard({
 
   async function close() {
     if (!holdings || !shown) return;
-    const done = () => onDone({ op: "close", amounts: shown, fees, value: depositValue(shown, price) });
+    const done = () =>
+      onDone({ op: "close", amounts: shown, fees, value: depositValue(shown, price), flowTxs: s.flowTxs() });
     // Read again: a retry after a half-done close sends only what is left.
     const plan = async () => {
       let now: VaultHoldings;

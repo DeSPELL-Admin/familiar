@@ -847,7 +847,8 @@ span.tierchip,
   z-index: 40;
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
 }
-.menu button {
+.menu button,
+.menu a[role="menuitem"] {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -866,7 +867,11 @@ span.tierchip,
   opacity: 0.5;
   cursor: default;
 }
-.menu button:hover:not(:disabled) {
+.menu a[role="menuitem"] {
+  text-decoration: none;
+}
+.menu button:hover:not(:disabled),
+.menu a[role="menuitem"]:hover {
   background: var(--sunk);
 }
 .menu .danger {
@@ -883,4 +888,134 @@ span.tierchip,
     left: 0;
     right: auto;
   }
+}
+
+/* Position card read from the chain (DES-900, design kit position()). */
+.postitle {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.postitle .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  display: inline-block;
+}
+.card.pos {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.pos .val {
+  font-size: 32px;
+  font-weight: 750;
+  letter-spacing: -0.01em;
+  line-height: 1.1;
+}
+.pos .chg {
+  font-size: 13px;
+  color: var(--mint);
+  font-variant-numeric: tabular-nums;
+}
+.pos .chg.down,
+.pos .kv .v.down {
+  color: var(--coral);
+}
+.pos .kv .v.up {
+  color: var(--mint);
+}
+.pos .posbtns {
+  margin: 0;
+}
+.trow {
+  display: grid;
+  grid-template-columns: 20px 1fr auto auto;
+  gap: 10px;
+  align-items: center;
+  font-size: 13px;
+}
+.trow .a {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.trow .p {
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  width: 34px;
+  text-align: right;
+}
+.pos .sep {
+  height: 1px;
+  background: var(--line);
+}
+.pos .fees .k {
+  font-size: 12px;
+  color: var(--muted);
+}
+.pos .feev {
+  font-weight: 750;
+  font-size: 18px;
+}
+.pos .feel {
+  font-size: 12px;
+  color: var(--dim);
+}
+.prhead {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.invbtn {
+  border: 1px solid var(--line);
+  background: var(--sunk);
+  color: var(--muted);
+  border-radius: 8px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  cursor: pointer;
+}
+.invbtn:hover {
+  color: var(--text);
+}
+.invbtn .sw {
+  color: var(--ember);
+  font-weight: 700;
+}
+.prange {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 6px;
+  text-align: center;
+}
+.prange div {
+  background: var(--sunk);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 4px;
+}
+.prange .cur {
+  border-color: var(--line2);
+}
+.prange small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+}
+.prange .pv {
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+}
+.pos .kv {
+  padding: 0;
+  border-bottom: 0;
 }

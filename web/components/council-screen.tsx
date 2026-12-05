@@ -6,6 +6,7 @@ import { tierAfterCap } from "../lib/ceiling-call.ts";
 import { setCapWithWallet } from "../lib/ceiling-signer.ts";
 import { ownerChatSession } from "../lib/chat-session.ts";
 import { type ChatAnswer, MAX_CHAT_TEXT, sendChat } from "../lib/council-chat.ts";
+import { councilCsv } from "../lib/council-csv.ts";
 import {
   aloneLimit,
   currentTier,
@@ -27,6 +28,7 @@ import { DEPLOYMENTS, rangeAtTicks } from "../lib/onchain.ts";
 import { isClosed, publicRead, readHoldings, type VaultHoldings } from "../lib/owner-liquidity.ts";
 import { clearOwnerSession } from "../lib/owner-session.ts";
 import { WalletStep } from "../lib/owner-wallet.ts";
+import type { FlowWait } from "../lib/position-read.ts";
 import { explorerTxUrl, finishRaise, type RaiseOutcome, raiseWithWallet } from "../lib/raise-signer.ts";
 import { requestForMeeting, type SignatureRequest, unplaced, whySign } from "../lib/signatures.ts";
 import { localTierPort, useLocalTierChanges } from "../lib/tier-port.ts";
@@ -58,6 +60,7 @@ import {
 } from "./council-cards.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { AddCard, CloseCard, type LiquidityDone, type LiquidityTarget, RemoveCard } from "./liquidity-cards.tsx";
+import { PositionCard, usePositionOnChain } from "./position-card.tsx";
 import { CallResult, scoredCount, useScoredCalls } from "./scored-calls.tsx";
 import { Side } from "./side.tsx";
 import { MoveSignCard, TxLink } from "./sign-card.tsx";
@@ -174,7 +177,12 @@ function Council({ vref }: { vref: VaultRef }) {
         : null,
     [ownerAddress, chain, vault, pool, rangeText],
   );
-  const [holdings, refreshHoldings] = useHoldingsOnChain(target);
+  const [holdings, refreshHoldings, holdingsVersion] = useHoldingsOnChain(target);
+  /** Vaults on chain show the position read from it (DES-900); the demo vault and simulated ones keep what was stored. */
+  const onChain = real || vref.watch;
+  /** The owner's last deposits and withdrawals: the card's history lines wait until the explorer shows them. */
+  const [flowWait, setFlowWait] = useState<FlowWait | null>(null);
+  const position = usePositionOnChain(vref.pool, onChain ? vref.vault : null, holdingsVersion, flowWait);
   const closed = holdings !== null && isClosed(holdings);
   const empty = holdings !== null && holdings.amounts[0] === 0 && holdings.amounts[1] === 0;
   const floor = Math.max(
@@ -394,6 +402,7 @@ function Council({ vref }: { vref: VaultRef }) {
   }
 
   function liquidityDone(d: LiquidityDone) {
+    setFlowWait({ txs: d.flowTxs, at: Date.now() });
     refreshHoldings();
     const [base, quote] = d.amounts;
     const tokens = `${amount(base, vref.pool.amountDecimals)} ${vref.pool.token0} and ${amount(quote, 2)} ${vref.pool.token1}`;
@@ -579,6 +588,69 @@ function Council({ vref }: { vref: VaultRef }) {
 
   const raising = signing ? session.find((x) => x.key === signing) : undefined;
   const policy = tierPolicy(tier);
+  const topicUrl = logState.state === "ready" ? logState.topicUrl : null;
+
+  /** The council log as a CSV file in the viewer's downloads (DES-900). */
+  function exportLog() {
+    setMenu(false);
+    if (!log) return;
+    const url = URL.createObjectURL(new Blob([councilCsv(log)], { type: "text/csv;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `council-log-${vref.chain}-${vref.vault.slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  /** The header's ⋯ menu: the log for anyone who opens the vault, Close vault for its owner only. */
+  const vaultMenu = (
+    <div className="menuw">
+      <button
+        type="button"
+        className="menubtn"
+        aria-label="Vault menu"
+        aria-expanded={menu}
+        onClick={() => setMenu((m) => !m)}
+      >
+        ⋯
+      </button>
+      {menu && (
+        <div className="menu" role="menu">
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!log || meetings.length + log.tierChanges.length === 0}
+            onClick={exportLog}
+          >
+            <Icon.down />
+            Export council log (CSV)
+          </button>
+          {topicUrl ? (
+            <a role="menuitem" href={topicUrl} target="_blank" rel="noreferrer" onClick={() => setMenu(false)}>
+              <Icon.ext />
+              Council log on HashScan
+            </a>
+          ) : (
+            <button type="button" role="menuitem" disabled>
+              <Icon.ext />
+              Council log on HashScan
+            </button>
+          )}
+          {target && (
+            <button
+              type="button"
+              role="menuitem"
+              className="danger"
+              disabled={closed}
+              onClick={() => openLiquidity("close")}
+            >
+              {closed ? "Vault closed" : "Close vault"}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div className="app">
@@ -589,42 +661,20 @@ function Council({ vref }: { vref: VaultRef }) {
           tab="council"
           extra={
             vref.watch ? (
-              <span className="tierchip">
-                <Pips n={tier} cap={cap} />
-                <span className="num">Tier {tier}</span>
-              </span>
+              <>
+                <span className="tierchip">
+                  <Pips n={tier} cap={cap} />
+                  <span className="num">Tier {tier}</span>
+                </span>
+                {vaultMenu}
+              </>
             ) : (
               <>
                 <button type="button" className="tierchip" onClick={() => setSheet(true)} aria-label="Change tier">
                   <Pips n={tier} cap={cap} />
                   <span className="num">Tier {tier}</span>
                 </button>
-                {target && (
-                  <div className="menuw">
-                    <button
-                      type="button"
-                      className="menubtn"
-                      aria-label="Vault menu"
-                      aria-expanded={menu}
-                      onClick={() => setMenu((m) => !m)}
-                    >
-                      ⋯
-                    </button>
-                    {menu && (
-                      <div className="menu" role="menu">
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="danger"
-                          disabled={closed}
-                          onClick={() => openLiquidity("close")}
-                        >
-                          {closed ? "Vault closed" : "Close vault"}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
+                {vaultMenu}
               </>
             )
           }
@@ -863,52 +913,51 @@ function Council({ vref }: { vref: VaultRef }) {
         )}
       </main>
       <aside className="right">
-        {vref.stored && (
-          <>
-            <div className="rtitle">POSITION</div>
-            <div className="card" style={{ padding: "4px 16px" }} data-card="position">
-              <div className="kv">
-                <span className="k">Deposited</span>
-                <span className="v num">
-                  {usd(depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price))}
-                </span>
+        {onChain ? (
+          <PositionCard
+            pool={vref.pool}
+            read={position}
+            actions={
+              target && (
+                <div className="posbtns">
+                  <button type="button" className="btn sm" disabled={closed} onClick={() => openLiquidity("add")}>
+                    <Icon.plus />
+                    Add liquidity
+                  </button>
+                  <button type="button" className="btn sm" disabled={empty} onClick={() => openLiquidity("remove")}>
+                    <Icon.minus />
+                    Remove
+                  </button>
+                </div>
+              )
+            }
+          />
+        ) : (
+          vref.stored && (
+            <>
+              <div className="rtitle">POSITION</div>
+              <div className="card" style={{ padding: "4px 16px" }} data-card="position">
+                <div className="kv">
+                  <span className="k">Deposited</span>
+                  <span className="v num">
+                    {usd(depositValue(vref.stored.amounts, vref.stored.price ?? vref.pool.price))}
+                  </span>
+                </div>
+                <div className="kv">
+                  <span className="k">{vref.pool.token0}</span>
+                  <span className="v num">{amount(vref.stored.amounts[0], vref.pool.amountDecimals)}</span>
+                </div>
+                <div className="kv">
+                  <span className="k">{vref.pool.token1}</span>
+                  <span className="v num">{amount(vref.stored.amounts[1], 2)}</span>
+                </div>
+                <div className="kv">
+                  <span className="k">Range</span>
+                  <span className="v num">{rangeLabel(vref.stored.range, vref.pool)}</span>
+                </div>
               </div>
-              <div className="kv">
-                <span className="k">{vref.pool.token0}</span>
-                <span className="v num">{amount(vref.stored.amounts[0], vref.pool.amountDecimals)}</span>
-              </div>
-              <div className="kv">
-                <span className="k">{vref.pool.token1}</span>
-                <span className="v num">{amount(vref.stored.amounts[1], 2)}</span>
-              </div>
-              <div className="kv">
-                <span className="k">Range</span>
-                <span className="v num">{rangeLabel(vref.stored.range, vref.pool)}</span>
-              </div>
-              {target && (
-                <>
-                  {closed && (
-                    <div className="kv">
-                      <span className="k">Status</span>
-                      <span className="v">
-                        <span className="pill grey">Closed · agent revoked</span>
-                      </span>
-                    </div>
-                  )}
-                  <div className="posbtns">
-                    <button type="button" className="btn sm" disabled={closed} onClick={() => openLiquidity("add")}>
-                      <Icon.plus />
-                      Add liquidity
-                    </button>
-                    <button type="button" className="btn sm" disabled={empty} onClick={() => openLiquidity("remove")}>
-                      <Icon.minus />
-                      Remove
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          </>
+            </>
+          )
         )}
         <div className="rtitle">AUTONOMY</div>
         <div className="card tierc" data-card="autonomy">
@@ -1102,7 +1151,7 @@ function TierLine({ event, cap, value }: { event: TierEvent; cap: Tier; value: n
 }
 
 /** The owner's vault on chain: what it holds and its agent, read again after the owner adds, removes or closes. */
-function useHoldingsOnChain(target: LiquidityTarget | null): [VaultHoldings | null, () => void] {
+function useHoldingsOnChain(target: LiquidityTarget | null): [VaultHoldings | null, () => void, number] {
   const [read, setRead] = useState<{ vault: string; h: VaultHoldings } | null>(null);
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -1116,5 +1165,5 @@ function useHoldingsOnChain(target: LiquidityTarget | null): [VaultHoldings | nu
       stop = true;
     };
   }, [target, tick]);
-  return [read && target && read.vault === target.vault ? read.h : null, () => setTick((n) => n + 1)];
+  return [read && target && read.vault === target.vault ? read.h : null, () => setTick((n) => n + 1), tick];
 }
