@@ -17,24 +17,25 @@ There are two versions. They share the opening, the signature, the scorecard and
 
 ---
 
-## 0:00 — Hook (≈20 s)
+## 0:00 — Hook and one-line pitch (≈20 s)
 
-*On screen:* The Hedera demo vault's activity: a "moved alone" row. Click its HashScan link; the transaction opens.
+*On screen:* The Hedera demo vault's activity: a "Range moved · Done alone" card. Then its HashScan transaction,
+zoomed so the status and the hash read.
 
 *Proof:* HashScan transaction of the agent wallet's move.
 
 **Narration:**
-On Uniswap you earn fees only while the price stays in your range. When it leaves, the fees stop. Someone has to watch
-all day and decide when to move. Here, an agent did it alone, on Hedera.
+On Uniswap you earn fees only while the price stays in your range. Someone has to watch all day and decide when to move.
+Familiar is a council of AI agents that does the watching, within limits the chain enforces. Here, it moved a range
+alone, on Hedera.
 
-## 0:20 — What Familiar is (≈20 s)
+## 0:20 — The council and the Tier (≈20 s)
 
-*On screen:* Start screen with the three characters. Then the Tier ladder (the vault's Autonomy card, or the README
-table zoomed in).
+*On screen:* Start screen with the three characters. Then the vault's Autonomy card, zoomed.
 
 **Narration:**
-Familiar is a council of three agents that tends your position. Lumen reads the pool. Nyx checks the risk. Kit decides.
-How much they may move alone is their Tier. It rises only with results, and you can drop it at any time.
+There are three agents. Lumen reads the pool. Nyx checks the risk. Kit decides. How much they may move alone is their
+Tier. It rises only with results, and you can drop it at any time.
 
 ## 0:40 — Create a vault and set a goal (≈30 s)
 
@@ -110,9 +111,10 @@ the track record, against simply holding.
 
 ## 2:20 — A wider range: I sign (≈30 s)
 
-*On screen:* **Adjust the range** to a wider width. Nyx's simulation shows the width check (`WidthChanged`); the
-signature card shows the reason and the deadline. Sign. The result card, the Uniscan transaction, then the width check
-and the hook line on GitHub (zoomed).
+*On screen:* **Adjust the range** to a wider width. Nyx's simulation shows the width check (`WidthChanged`), zoomed so
+the reason reads; the signature card shows the reason and the deadline. Sign (the wait for the transaction is cut). The
+result card, then the Uniscan transaction zoomed on its status and hash, then the width check and the hook line on
+GitHub (zoomed).
 
 *Proof:* Uniscan transaction; the width check
 [`FamiliarLimits.sol#L99-L119`](../../contracts/src/libraries/FamiliarLimits.sol#L99-L119), run on every agent move by
@@ -125,10 +127,10 @@ signature, it cannot happen.
 
 ## 2:50 — Results set the Tier (≈25 s)
 
-*On screen:* Track record: each move scored against holding, the Tier step chart, HashScan links. The agent's ERC-8004
-identity. Then the terminal: the scorer test on a local chain drops Tier 2 to Tier 1 after one bad move.
+*On screen:* Track record: each move scored against holding, the Tier ladder, the agents' ERC-8004 links. Then 5–8
+seconds of the scorer test on a local chain, zoomed on its one result line: Tier 2 → Tier 1 after one bad move.
 
-**Caption** (over the terminal): Test environment: real contracts on a local anvil chain.
+**Caption** (over the test line): Test environment: real contracts on a local anvil chain.
 
 *Proof:* ERC-8004 identity on HashScan; `server/src/scorer/anvil.e2e.ts` test "one move more than 1% worse than holding
 drops Tier 2 to Tier 1 at once".
@@ -139,7 +141,7 @@ drops it at once. Each score also goes to the agents' ERC-8004 reputation.
 
 ## 3:15 — Close (≈15 s)
 
-*On screen:* The architecture diagram from the README. Then the live app address: familiar.despell.io.
+*On screen:* One slide: how it fits together, and four lines. Then the live app address: familiar.despell.io.
 
 **Narration:**
 Agents earn autonomy by results. The chain enforces the limit. You stay in charge. Try it at familiar dot despell dot
@@ -153,8 +155,8 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 
 | Version | Narration words | Reading | With pauses |
 |---|---|---|---|
-| A | 336 | ~2:20 | ~3:30 |
-| B | 314 | ~2:10 | ~3:20 |
+| A | 339 | ~2:20 | ~3:30 |
+| B | 317 | ~2:10 | ~3:20 |
 
 ## Before recording
 
@@ -163,5 +165,8 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 - Show the testnet caption whenever replayed prices are on screen.
 - Never describe a Tier change as the agents getting smarter. The agents stay the same; only what they may do alone
   changes.
+- Everything but the closing slide is the live app or an explorer, recorded at real speed (over two minutes of live
+  demo). Waiting for a wallet or a transaction is cut, never sped up. Explorer pages are opened once before the take so
+  they load at once.
 - The shot list (vault, screen, state to prepare, clicks, transactions, fallback) is kept with the recordings, outside
   the repository.
