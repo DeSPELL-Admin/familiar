@@ -14,6 +14,7 @@ import {
   tierEventText,
   vaultValue,
 } from "../lib/council-log.ts";
+import { csvText, downloadCsv } from "../lib/csv.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { type AgentCard, agentCards, beatHolding, pct, resultCell, toneOf } from "../lib/scorecard.ts";
 import { useLocalTierChanges } from "../lib/tier-port.ts";
@@ -72,6 +73,31 @@ function Ledger({ vref }: { vref: VaultRef }) {
   const scoreOf = new Map((scores?.decisions ?? []).map((d) => [d.meetingId, d]));
   const beat = beatHolding(scores);
   const cards = agentCards(scores);
+
+  /** The log rows under the chosen filter, as the table shows them, to a CSV file. */
+  function exportLog() {
+    const lines = rows.map((r) => {
+      const score = r.meetingId ? scoreOf.get(r.meetingId) : undefined;
+      const cell = resultCell(score, timeText);
+      const entry = score?.agents.find((a) => a.agent === "kit")?.feedback ?? null;
+      return [
+        r.at,
+        r.pill[0],
+        r.what,
+        r.who,
+        cell ? cell[0] : (r.result ?? r.unscored ?? ""),
+        r.chain,
+        r.hcs ? r.hcs.label : "Simulated · this browser",
+        r.hcs ? r.hcs.url : "",
+        entry ? entry.link : "",
+      ];
+    });
+    const header = ["Time (UTC)", "Type", "What", "Who", "vs. holding", "Chain", "HCS", "HCS link", "ERC-8004"];
+    downloadCsv(
+      `familiar-${vref.chain}-${vref.vault.slice(0, 8)}-log${filter === "all" ? "" : `-${filter}`}.csv`,
+      csvText([header, ...lines]),
+    );
+  }
 
   return (
     <div className="app no-right">
@@ -192,6 +218,10 @@ function Ledger({ vref }: { vref: VaultRef }) {
                   </button>
                 ))}
               </div>
+              <button type="button" className="btn sm" onClick={exportLog} disabled={rows.length === 0}>
+                <Icon.down />
+                Export CSV
+              </button>
               {topicUrl && topicId ? (
                 <a className="chip" href={topicUrl} target="_blank" rel="noreferrer">
                   <span className="hmark">H</span>
