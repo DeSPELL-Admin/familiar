@@ -2,14 +2,27 @@
 
 import type { ChainKey } from "@familiar/shared";
 import type { ReactNode } from "react";
-import { agentCards, type ResultTone, resultCell, type ScoredDecision } from "../lib/scorecard.ts";
+import {
+  agentCards,
+  type BeatHolding,
+  beatHolding,
+  type ResultTone,
+  resultCell,
+  type ScoredDecision,
+} from "../lib/scorecard.ts";
 import { useScorer } from "../lib/use-scorer.ts";
 import { timeText } from "./council-cards.tsx";
 
-/** What the council screen's right panel needs from the scorer: each call's score, and Kit's newest ERC-8004 entry. */
+/**
+ * What the council screen's right panel needs from the scorer: each call's score, Kit's newest ERC-8004 entry, and the
+ * Track record's moves against holding (null while loading or when the scorer is off).
+ */
 export interface ScoredCalls {
   byMeeting: Map<string, ScoredDecision>;
   kitEntry: { agentId: string; link: string } | null;
+  beat: BeatHolding | null;
+  /** The scorer answered that it is off (no key, chain not served) or the server is not running. */
+  scorerOff: boolean;
 }
 
 export function useScoredCalls(chain: ChainKey, vault: string): ScoredCalls {
@@ -18,6 +31,8 @@ export function useScoredCalls(chain: ChainKey, vault: string): ScoredCalls {
   return {
     byMeeting: new Map((view?.decisions ?? []).map((d) => [d.meetingId, d])),
     kitEntry: agentCards(view).find((c) => c.agent === "kit")?.entry ?? null,
+    beat: view ? beatHolding(view) : null,
+    scorerOff: scorer.state === "off",
   };
 }
 

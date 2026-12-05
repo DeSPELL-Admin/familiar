@@ -94,8 +94,15 @@ export const pct = (share: number, digits = 2) => {
   return value > 0 ? `+${text}` : value < 0 ? `−${text}` : text;
 };
 
-/** Moves scored against holding: how many, how many beat it, and the results added up. */
-export function beatHolding(view: ScorerVault | null): { scored: number; beat: number; total: number | null } {
+/** Moves scored against holding: how many, how many beat it, and the results added up (null before any). */
+export interface BeatHolding {
+  scored: number;
+  beat: number;
+  total: number | null;
+}
+
+/** Moves scored against holding, as the Track record counts them. */
+export function beatHolding(view: ScorerVault | null): BeatHolding {
   const scored = (view?.decisions ?? []).filter((d) => d.status === "scored" && d.vsHold !== null);
   return {
     scored: scored.length,
@@ -111,6 +118,16 @@ export const toneOf = (share: number, digits = 2): ResultTone => {
   const value = shown(share, digits);
   return value > 0 ? "mint" : value < 0 ? "coral" : "dim";
 };
+
+/**
+ * The position card's "Agent moves vs. holding" line: the Track record's beat-holding numbers, the results added up
+ * as the value and how many beat holding under the name, e.g. "+0.68%" and "1 of 2 beat". Nothing new is worked out;
+ * before any scored move it says so.
+ */
+export function agentMovesLine(b: BeatHolding): { value: string; count: string | null; tone: ResultTone } {
+  if (b.scored === 0 || b.total === null) return { value: "No scored moves yet", count: null, tone: "dim" };
+  return { value: pct(b.total), count: `${b.beat} of ${b.scored} beat`, tone: toneOf(b.total) };
+}
 
 /** The "vs. holding" cell of a decision row: the score, or why there is none yet. */
 export function resultCell(d: ScoredDecision | undefined, time: (iso: string) => string): [string, ResultTone] | null {
