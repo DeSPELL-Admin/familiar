@@ -45,6 +45,7 @@ import {
   MeetingBlock,
   RaiseCard,
   type RaiseStatus,
+  ScoringBlock,
   SimulatedTierSign,
   TierChangeCard,
   TierSheet,
@@ -745,6 +746,10 @@ function Council({ vref }: { vref: VaultRef }) {
                   Raise to Tier {tier + 1}
                 </button>
               )}
+              {/* A plain "move it now" opens a meeting on the server; the council still decides. */}
+              <button type="button" onClick={() => void ask("Move it now", null)}>
+                Move it now
+              </button>
               <button type="button" onClick={() => setSheet(true)}>
                 Change tier
               </button>
@@ -761,6 +766,9 @@ function Council({ vref }: { vref: VaultRef }) {
                   Remove liquidity
                 </button>
               )}
+              <button type="button" onClick={() => void ask("How are we doing today?", null)}>
+                How are we doing today?
+              </button>
             </div>
             <form onSubmit={submit}>
               <input
@@ -998,14 +1006,8 @@ function Council({ vref }: { vref: VaultRef }) {
 
 /** A tier change in the chat, said by the agent who owns it: Nyx for results, Kit for the owner's own changes. */
 function TierLine({ event, cap, value }: { event: TierEvent; cap: Tier; value: number | null }) {
+  if (event.by === "scorer") return <ScoringBlock event={event} cap={cap} value={value} />;
   const card = <TierChangeCard event={event} cap={cap} />;
-  if (event.by === "scorer") {
-    return (
-      <AgentMessage agent="nyx" mood="alert" card={card}>
-        Scored our calls against just holding. Tier {event.from} → {event.to}.{event.reason ? ` ${event.reason}.` : ""}
-      </AgentMessage>
-    );
-  }
   if (event.to < event.from) {
     return (
       <AgentMessage agent="nyx" card={card}>

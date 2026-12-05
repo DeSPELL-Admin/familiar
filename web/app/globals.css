@@ -1403,8 +1403,19 @@ code.tool {
   .rng .seg {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  /* One row that scrolls sideways, edge to edge: more quick replies must not push the composer up over the thread. */
   .qr {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin: 0 -14px 10px;
+    padding: 0 14px;
+  }
+  .qr::-webkit-scrollbar {
+    display: none;
+  }
+  .qr button {
+    flex: none;
   }
   .newv,
   .wallet {

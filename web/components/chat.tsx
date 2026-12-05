@@ -40,7 +40,8 @@ export function AgentMessage({
   );
 }
 
-function Typing({ agent }: { agent: AgentKey }) {
+/** An agent's "typing" row: its avatar and three blinking dots. */
+export function Typing({ agent }: { agent: AgentKey }) {
   const a = AGENTS[agent];
   return (
     <div className={`msg-a in ${agent}`} role="status" aria-label={`${a.name} is typing`}>
