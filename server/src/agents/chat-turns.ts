@@ -2,7 +2,8 @@
  * The owner's chat as turns (DES-828), for the chat route: one line from the council screen (DES-830) goes to the live
  * council and its answer is kept as a turn the screen reads back.
  *
- *   question    Kit answers from the last meeting (one model call)
+ *   question    Kit answers from the last meeting (one model call), or the agent the owner addressed with "@"
+ *               (`to`: Lumen or Nyx) while the other two stay quiet
  *   lower-tier  the council's `lower_tier`: the scorer sends `lowerTierForOwner` at once (one transaction)
  *   raise-tier  not sent anywhere: the answer names the tier, and the owner raises it from the screen's card with the
  *               scorer's `setTier` (GET /scorer/raise, then POST /scorer/owner-tier). The council's own raise would
@@ -15,6 +16,7 @@
  */
 import { randomUUID } from "node:crypto";
 import {
+  type AgentName,
   type CandidateId,
   type ChainKey,
   type DecisionAction,
@@ -51,11 +53,13 @@ export interface ChatTurn {
   chain: ChainKey;
   vault: Hex;
   kind: ChatTurnKind;
+  /** The agent the owner addressed with "@", or null. It answers a question; any other kind is Kit's. */
+  to: AgentName | null;
   status: "running" | "done" | "failed";
   startedAt: string;
   finishedAt: string | null;
-  /** Kit's answer once the turn is done. */
-  reply: { agent: "kit"; text: string } | null;
+  /** The answer once the turn is done: the addressed agent's for a question, Kit's otherwise. */
+  reply: { agent: AgentName; text: string } | null;
   /** lower-tier: the change the scorer sent (by owner). null when nothing changed (already that low). */
   tier: { from: Tier; to: Tier } | null;
   /** raise-tier: the raise the owner signs from the card. null when the target is not above the tier. */
@@ -66,8 +70,11 @@ export interface ChatTurn {
   error: string | null;
 }
 
-/** One chat line, or the tier sheet's lower (`lowerTo`), which goes to the council as "Lower my tier to N.". */
-export type ChatInput = { chain: ChainKey; vault: Hex } & ({ text: string } | { lowerTo: Tier });
+/**
+ * One chat line, or the tier sheet's lower (`lowerTo`), which goes to the council as "Lower my tier to N.". A line may
+ * name the agent it is for (`to`, the group chat's "@"); the tier sheet's lower is always Kit's.
+ */
+export type ChatInput = { chain: ChainKey; vault: Hex } & ({ text: string; to?: AgentName } | { lowerTo: Tier });
 
 /** A chat the turns do not take: the status the route answers with. */
 export class ChatRefused extends Error {
@@ -109,7 +116,7 @@ export interface ChatTurnsOptions {
 
 export const CHAT_TURN_ID = /^chat_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-const kit = (text: string) => ({ agent: "kit" as const, text });
+const kit = (text: string) => ({ agent: "kit" as AgentName, text });
 
 export class ChatTurns {
   readonly #o: ChatTurnsOptions;
@@ -148,12 +155,14 @@ export class ChatTurns {
       throw new ChatRefused(429, `the council is answering ${this.#running.size} chats; try again shortly`);
     }
     const text = "lowerTo" in input ? `Lower my tier to ${input.lowerTo}.` : input.text;
+    const to = "text" in input ? (input.to ?? null) : null;
     const route = routeMessage(text);
     const turn: ChatTurn = {
       id: this.#newId(),
       chain,
       vault,
       kind: route.kind,
+      to,
       status: "running",
       startedAt: new Date(this.#now()).toISOString(),
       finishedAt: null,
@@ -164,7 +173,7 @@ export class ChatTurns {
       error: null,
     };
     this.#turns.set(turn.id, turn);
-    this.#log(`[chat] ${chain} ${vault}: ${turn.id} ${turn.kind}`);
+    this.#log(`[chat] ${chain} ${vault}: ${turn.id} ${turn.kind}${to ? ` @${to}` : ""}`);
     const done = this.#answer(turn, route, text).then(
       () => this.#finish(turn, "done", null),
       (error: unknown) => this.#finish(turn, "failed", errorText(error)),
@@ -226,10 +235,12 @@ export class ChatTurns {
       // agent, so it goes on. A vault that cannot be read is answered as before.
       const paused = route.kind === "question" && (await this.#o.vault(chain, vault).then(councilPaused, () => false));
       if (paused) {
-        turn.reply = kit(PAUSED_REPLY);
+        turn.reply = { agent: turn.to ?? "kit", text: PAUSED_REPLY };
         return;
       }
-      this.#take(turn, await this.#o.chat({ chain, vault, text }));
+      // Only a question goes to the addressed agent; lowering the tier is Kit's whoever the line names.
+      const to = route.kind === "question" ? turn.to : null;
+      this.#take(turn, await this.#o.chat({ chain, vault, text, ...(to ? { to } : {}) }));
       return;
     }
     // The vault and its pool are read in the vault's turn, after any meeting before this one has moved it.
@@ -267,7 +278,7 @@ export class ChatTurns {
 
   #take(turn: ChatTurn, result: Awaited<ReturnType<LiveCouncil["chat"]>>): void {
     if (result.kind !== "action") {
-      turn.reply = kit(result.reply.text);
+      turn.reply = { agent: result.reply.agent, text: result.reply.text };
       if (result.kind === "lower-tier") turn.tier = lowered(result.toolCalls);
       return;
     }

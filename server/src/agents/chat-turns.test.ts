@@ -99,6 +99,30 @@ test("chat turns: a question gets Kit's answer, with no meeting context; the own
   assert.deepEqual(turns.turn(turn.id), turn);
 });
 
+test("chat turns: a question addressed with @ goes to that agent and the turn shows who answered; other kinds stay Kit's", async () => {
+  const { s, turns, requests, lines, lowered } = setup();
+  await new Council({ ports: s.world.ports(), model: demoModel(), now: () => s.world.now }).meet(s.request);
+  const asked = await turns.send({ chain: CHAIN, vault: VAULT, text: "Why did you oppose?", to: "nyx" });
+  assert.equal(asked.status, "done", asked.error ?? "");
+  assert.deepEqual([asked.kind, asked.to, asked.reply?.agent], ["question", "nyx", "nyx"]);
+  assert.equal(requests.at(-1)?.to, "nyx");
+  assert.ok(lines.some((l) => l.endsWith(`${asked.id} question @nyx`)));
+
+  // Lowering the tier is Kit's whoever the line names: the council is not told the addressee.
+  const lower = await turns.send({ chain: CHAIN, vault: VAULT, text: "Lower my tier.", to: "lumen" });
+  assert.equal(lower.status, "done", lower.error ?? "");
+  assert.deepEqual([lower.kind, lower.to, lower.reply?.agent], ["lower-tier", "lumen", "kit"]);
+  assert.equal(requests.at(-1)?.to, undefined);
+  assert.equal(lowered.length, 1);
+});
+
+test("chat turns: while paused, an addressed question gets the paused reply from that agent", async () => {
+  const { turns, requests } = setup({ paused: true });
+  const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Why?", to: "lumen" });
+  assert.equal(turn.reply?.agent, "lumen");
+  assert.equal(requests.length, 0);
+});
+
 test("chat turns: the tier sheet's lowerTo goes to the council as 'Lower my tier to N.'; the turn carries the scorer's change", async () => {
   const { turns, requests, lowered } = setup();
   const turn = await turns.send({ chain: CHAIN, vault: VAULT, lowerTo: 1 });
