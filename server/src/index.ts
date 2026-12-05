@@ -6,6 +6,9 @@ import { loadConfig } from "./config.ts";
 import { loadReputationSettings } from "./erc8004/config.ts";
 import { loadExecutorSettingsOrOff } from "./executor/config.ts";
 import { Executor } from "./executor/executor.ts";
+import { GoalBook } from "./goals/book.ts";
+import { goalReading } from "./goals/reading.ts";
+import type { GoalView } from "./goals/routes.ts";
 import {
   type HcsLog,
   hcsLogFromEnv,
@@ -16,6 +19,7 @@ import {
   topicReader,
 } from "./hcs/index.ts";
 import { createHttpServer } from "./http.ts";
+import { runEvery } from "./replayer/followers.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
 import {
   ChainScoreEvidence,
@@ -143,6 +147,11 @@ const councilSettings = loadCouncilSettings();
 // checks the owner's session against the vault's on-chain owner, read through the executor.
 let chat: ChatTurns | null = null;
 let chatView: ChatView | null = null;
+// The owners' goals (DES-932), on with the council: set over POST /goal, written to HCS first and read back from it
+// after a restart; each vault with a goal is measured once a minute.
+let goalsView: GoalView | null = null;
+const goalsStop = new AbortController();
+let goalsLoop: Promise<void> | null = null;
 const chatOff = councilSettings.state === "off" ? councilSettings.reason : "the executor is off";
 if (councilSettings.state === "off") console.log(`[council] off: ${councilSettings.reason}`);
 else if (!executor || executorSettings.state === "off") console.log("[council] off: the executor is off");
@@ -158,6 +167,31 @@ else {
     scorer,
   });
   meet = live.run;
+  const book = new GoalBook({
+    topic: hcs ? hcs.reader : null,
+    log: hcsLog,
+    reader: {
+      async read(chain, vault) {
+        const state = await live.ports.vaults.read(chain, vault);
+        const info = await live.ports.pools.info(chain, state.poolId);
+        const snapshot = collector.snapshot(chain, state.poolId);
+        if (!snapshot) throw new Error(`no ${chain} snapshot of the vault's pool yet`);
+        return goalReading(state, info, snapshot);
+      },
+    },
+  });
+  goalsView = {
+    get ready() {
+      return book.ready;
+    },
+    current: (c, v) => book.current(c, v),
+    status: (c, v) => book.status(c, v),
+    rules: (c, v) => book.rules(c, v),
+    set: (c, v, goal) => book.set(c, v, goal),
+    watches: (c, v) => collector.watches(c, v),
+    vaultOwner: (c, v) => executor.vaultOwner(c, v),
+  };
+  goalsLoop = runEvery(60_000, () => book.refreshAll(collector.watched()), goalsStop.signal);
   const turns = new ChatTurns({
     chat: live.chat,
     exclusive: live.exclusive,
@@ -194,11 +228,18 @@ const server = createHttpServer({
   scorerOff: scorerSettings.state === "off" ? scorerSettings.reason : "",
   chat: chatView,
   chatOff,
+  goals: goalsView,
+  goalsOff: chatOff,
 });
 
 server.listen(config.port, config.host, () => {
   console.log(`familiar-server listening on http://${config.host}:${config.port}`);
 });
+
+function stopGoals(): Promise<void> | null {
+  goalsStop.abort();
+  return goalsLoop;
+}
 
 async function shutdown(signal: string): Promise<void> {
   console.log(`familiar-server received ${signal}, closing`);
@@ -210,6 +251,7 @@ async function shutdown(signal: string): Promise<void> {
     Promise.all([collector.stop(), scorer?.stop(), chat?.close()]).then(() => hcsLog?.close()),
     hcs?.stop(),
     scorerRestore?.stop(),
+    stopGoals(),
     new Promise<void>((resolve) => server.close(() => resolve())),
   ]);
   process.exit(0);

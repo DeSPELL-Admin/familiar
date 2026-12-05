@@ -3,6 +3,7 @@ import { CHAIN_KEYS, type ChainKey, hashscanTopicUrl, type ReplayerChainStatus }
 import { type ChatView, handleChatRoute } from "./agents/chat-routes.ts";
 import type { CollectorView } from "./collector/index.ts";
 import { type ExecutorView, handleExecutorRoute } from "./executor/routes.ts";
+import { type GoalView, handleGoalRoute } from "./goals/routes.ts";
 import type { ServedVaultLog, TopicReaderStatus } from "./hcs/index.ts";
 import type { ReferenceHistory } from "./replayer/index.ts";
 import { handleScorerRoute, type ScorerView } from "./scorer/routes.ts";
@@ -40,6 +41,9 @@ export interface HttpDeps {
   /** The owner's chat (DES-828); its routes answer 503 with `chatOff` when the council is off. */
   chat?: ChatView | null;
   chatOff?: string;
+  /** The owners' goals (DES-932); /goal answers 503 with `goalsOff` when they are off. */
+  goals?: GoalView | null;
+  goalsOff?: string;
 }
 
 const MAX_HISTORY_MINUTES = 7 * 24 * 60;
@@ -132,6 +136,9 @@ export function createHttpServer(deps: HttpDeps = {}): Server {
       return;
     }
     if (handleChatRoute(deps.chat ?? null, deps.chatOff ?? "the council is not running", req, res, path ?? "/")) {
+      return;
+    }
+    if (handleGoalRoute(deps.goals ?? null, deps.goalsOff ?? "goals are off", req, res, path ?? "/", query)) {
       return;
     }
     sendJson(res, 404, { error: "not_found" });

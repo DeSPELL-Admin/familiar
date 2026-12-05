@@ -444,6 +444,11 @@ export class CollectorService implements CollectorView {
     return collector?.vaults().some((v) => v.toLowerCase() === vault.toLowerCase()) ?? false;
   }
 
+  /** Every vault watched, on every chain (the goals' measure, DES-932). */
+  watched(): { chain: ChainKey; vault: Hex }[] {
+    return this.#collectors.flatMap((c) => c.vaults().map((vault) => ({ chain: c.chain, vault: vault as Hex })));
+  }
+
   /** A pool's swaps between two wall-clock times (the scorer's price path, DES-828). */
   swapPath(chain: ChainKey, poolId: Hex, from: number, to: number, afterBlock?: bigint): PoolPath {
     const collector = this.#collectors.find((c) => c.chain === chain);

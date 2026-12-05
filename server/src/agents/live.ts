@@ -391,6 +391,8 @@ export interface LiveCouncilOptions {
 
 export interface LiveCouncil {
   council: Council;
+  /** The council's reads (pools, vaults), shared with the goals' measure (DES-932). */
+  ports: CouncilPorts;
   meetings: MemoryMeetingStore;
   /** For `CollectorService` `runMeeting`. Waits for the vault's turn (`exclusive`), then reads the pool's snapshot. */
   run: (job: MeetingJob, latest: () => PoolSnapshot | null) => Promise<MeetingRecord | null>;
@@ -480,5 +482,5 @@ export function liveCouncil(options: LiveCouncilOptions): LiveCouncil {
     if (!client) return Promise.reject(new Error(`the council is not on for ${chain}`));
     return readVaultView(client, address);
   };
-  return { council, meetings, run, chat, exclusive, vault, chains: Object.keys(clients) as ChainKey[] };
+  return { council, ports, meetings, run, chat, exclusive, vault, chains: Object.keys(clients) as ChainKey[] };
 }
