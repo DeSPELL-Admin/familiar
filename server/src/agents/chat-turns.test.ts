@@ -134,7 +134,8 @@ const goalRecord = (goal: VaultGoal): GoalRecord => ({
 
 test("chat turns: a goal line proposes a goal one step more careful for the card; nothing reaches the council", async () => {
   let current: GoalRecord | null = null;
-  const { turns, requests, lines } = setup({ goal: () => current });
+  // Unichain: ETH sorts first, so it is token0 and USDC token1.
+  const { turns, requests, lines } = setup({ goal: () => current, stackToken: () => "token0" });
   const first = await turns.send({ chain: CHAIN, vault: VAULT, text: "Be careful this week" });
   assert.equal(first.status, "done", first.error ?? "");
   assert.equal(first.kind, "goal");
@@ -155,6 +156,10 @@ test("chat turns: a goal line proposes a goal one step more careful for the card
   const dollars = await turns.send({ chain: CHAIN, vault: VAULT, text: "Keep dollars" });
   assert.deepEqual(dollars.goal?.proposal, { lossLimit: 0.03, pace: "calm", endToken: "token1" });
 
+  current = goalRecord({ lossLimit: 0.03, pace: "calm", endToken: "token1" });
+  const eth = await turns.send({ chain: CHAIN, vault: VAULT, text: "Stack ETH" });
+  assert.deepEqual(eth.goal?.proposal, { lossLimit: 0.03, pace: "calm", endToken: "token0" });
+
   // Already as careful as it gets: no card.
   current = goalRecord({ lossLimit: 0.01, pace: "calm", endToken: "any" });
   const same = await turns.send({ chain: CHAIN, vault: VAULT, text: "Play it safe" });
@@ -162,8 +167,26 @@ test("chat turns: a goal line proposes a goal one step more careful for the card
   assert.match(same.reply?.text ?? "", /already that careful/);
 });
 
+test("chat turns: 'stack' ends in the chain's own token and 'keep dollars' in the other, wherever each sits in the pool", async () => {
+  // Hedera: USDC's address sorts first, so HBAR is token1.
+  const { turns } = setup({ goal: () => null, stackToken: () => "token1" });
+  const hbar = await turns.send({ chain: CHAIN, vault: VAULT, text: "Stack HBAR" });
+  assert.deepEqual(hbar.goal?.proposal, { lossLimit: 0.03, pace: "normal", endToken: "token1" });
+  const usdc = await turns.send({ chain: CHAIN, vault: VAULT, text: "Keep my dollars" });
+  assert.deepEqual(usdc.goal?.proposal, { lossLimit: 0.03, pace: "normal", endToken: "token0" });
+  const both = await turns.send({ chain: CHAIN, vault: VAULT, text: "Be careful and keep USDC" });
+  assert.deepEqual(both.goal?.proposal, { lossLimit: 0.03, pace: "calm", endToken: "token0" });
+
+  // A chain whose token sides are unknown reads only "careful"; an end token alone is answered as a question.
+  const blind = setup({ goal: () => null });
+  const careful = await blind.turns.send({ chain: CHAIN, vault: VAULT, text: "Be careful and stack HBAR" });
+  assert.deepEqual(careful.goal?.proposal, { lossLimit: 0.03, pace: "calm", endToken: "any" });
+  const sent = await blind.turns.send({ chain: CHAIN, vault: VAULT, text: "Stack HBAR" });
+  assert.equal((await until(blind.turns, sent.id)).kind, "question");
+});
+
 test("chat turns: without the goal book a goal line is answered like a question and changes nothing", async () => {
-  const { turns, requests } = setup();
+  const { turns, requests } = setup({ stackToken: () => "token1" });
   const sent = await turns.send({ chain: CHAIN, vault: VAULT, text: "Stack HBAR" });
   const turn = await until(turns, sent.id);
   assert.deepEqual([turn.kind, turn.status, turn.goal], ["question", "done", null]);

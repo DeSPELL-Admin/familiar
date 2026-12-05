@@ -46,6 +46,10 @@ import { decisionRef, type LiveCouncil, type VaultTurn } from "./live.ts";
 
 export type ChatTurnKind = ChatRoute["kind"];
 
+/** A goal wish placed on this chain's pool: the end token as the pool side it is. */
+type GoalRoute = { kind: "goal"; careful: boolean; endToken: "token0" | "token1" | null };
+type PlacedRoute = Exclude<ChatRoute, { kind: "goal" }> | GoalRoute;
+
 /** What a meeting the chat opened decided, to match with its entry in the HCS log (`record.id`). */
 export interface ChatMeeting {
   id: string;
@@ -113,6 +117,11 @@ export interface ChatTurnsOptions {
   watches(chain: ChainKey, vault: Hex): boolean;
   /** The vault's current goal (DES-932 `GoalBook.current`), for a goal line's proposal. Without it, goals are off. */
   goal?(chain: ChainKey, vault: Hex): GoalRecord | null;
+  /**
+   * The pool side of the chain's gas token (`LiveCouncil.stackToken`): "Stack HBAR" ends in it, "keep dollars" in the
+   * other side. Without it (or null), a goal line's end token is not read.
+   */
+  stackToken?(chain: ChainKey): "token0" | "token1" | null;
   /** The pool's latest snapshot (the collector's). */
   snapshot(chain: ChainKey, poolId: Hex): PoolSnapshot | null;
   /**
@@ -173,9 +182,7 @@ export class ChatTurns {
     }
     const text = "lowerTo" in input ? `Lower my tier to ${input.lowerTo}.` : input.text;
     const to = "text" in input ? (input.to ?? null) : null;
-    const routed = routeMessage(text);
-    // Without a goal book there is no goal to change: the line is answered like any other question.
-    const route: ChatRoute = routed.kind === "goal" && !this.#o.goal ? { kind: "question" } : routed;
+    const route = this.#route(chain, text);
     const turn: ChatTurn = {
       id: this.#newId(),
       chain,
@@ -234,7 +241,7 @@ export class ChatTurns {
     return this.idle();
   }
 
-  async #answer(turn: ChatTurn, route: ChatRoute, text: string): Promise<void> {
+  async #answer(turn: ChatTurn, route: PlacedRoute, text: string): Promise<void> {
     const { chain, vault } = turn;
     if (route.kind === "goal") {
       this.#proposeGoal(turn, route);
@@ -300,8 +307,23 @@ export class ChatTurns {
     });
   }
 
+  /**
+   * The line's route, with a goal wish read for this chain: "stack" and "keep" become the pool sides. Without a goal
+   * book, or with only an end token this chain cannot place, there is no goal to change and the line is answered like
+   * any other question.
+   */
+  #route(chain: ChainKey, text: string): PlacedRoute {
+    const routed = routeMessage(text);
+    if (routed.kind !== "goal") return routed;
+    const side = this.#o.stackToken?.(chain) ?? null;
+    const other = side === "token0" ? "token1" : "token0";
+    const endToken = routed.end === null || side === null ? null : routed.end === "stack" ? side : other;
+    if (!this.#o.goal || (!routed.careful && endToken === null)) return { kind: "question" };
+    return { kind: "goal", careful: routed.careful, endToken };
+  }
+
   /** A goal line: the goal it asks for, one step more careful than the current one, for the owner's card. */
-  #proposeGoal(turn: ChatTurn, route: Extract<ChatRoute, { kind: "goal" }>): void {
+  #proposeGoal(turn: ChatTurn, route: GoalRoute): void {
     const previous = this.#o.goal?.(turn.chain, turn.vault)?.goal ?? null;
     const proposal = goalFor(previous, route);
     if (sameGoal(previous, proposal)) {

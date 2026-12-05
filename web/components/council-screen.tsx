@@ -33,7 +33,7 @@ import {
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
 import { AGENT_LABEL, splitMention } from "../lib/mention.ts";
-import { DEPLOYMENTS, rangeAtTicks } from "../lib/onchain.ts";
+import { baseIsToken0, DEPLOYMENTS, rangeAtTicks } from "../lib/onchain.ts";
 import { isClosed, publicRead, readHoldings, type VaultHoldings } from "../lib/owner-liquidity.ts";
 import { clearOwnerSession } from "../lib/owner-session.ts";
 import { WalletStep } from "../lib/owner-wallet.ts";
@@ -600,6 +600,11 @@ function Council({ vref }: { vref: VaultRef }) {
     );
   }
 
+  // The goal's token0 and token1 in the pool's own order (the address that sorts first): on Hedera USDC is token0, so
+  // the screen's HBAR/USDC pair is swapped. The pair's first token is the base (the chain's gas token).
+  const goalSymbols = baseIsToken0(DEPLOYMENTS[vref.pool.id])
+    ? { token0: vref.pool.token0, token1: vref.pool.token1 }
+    : { token0: vref.pool.token1, token1: vref.pool.token0 };
   const handed = new Set(session.flatMap((x) => (x.kind === "adjust" && x.requestId ? [x.requestId] : [])));
   const timeline: TimelineItem[] = [
     ...(vref.stored ? [{ at: vref.stored.createdAt, kind: "opened" as const }] : []),
@@ -812,7 +817,7 @@ function Council({ vref }: { vref: VaultRef }) {
                       wallet={wallet}
                       proposal={it.proposal}
                       previous={it.previous}
-                      symbols={{ token0: vref.pool.token0, token1: vref.pool.token1 }}
+                      symbols={goalSymbols}
                     />
                   }
                 />

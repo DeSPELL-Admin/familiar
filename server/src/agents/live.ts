@@ -404,6 +404,11 @@ export interface LiveCouncil {
   /** The vault as the wake check reads it, on a chain the council is on. */
   vault: (chain: ChainKey, vault: Hex) => Promise<VaultView>;
   chains: ChainKey[];
+  /**
+   * The pool side of the chain's gas token (HBAR, ETH), the token a goal "stacks"; the other side is the dollar token it
+   * "keeps". The pool's own order: on Hedera USDC sorts first, so HBAR is token1. Null for a chain without a pool.
+   */
+  stackToken: (chain: ChainKey) => "token0" | "token1" | null;
 }
 
 export type VaultTurn = <T>(chain: ChainKey, vault: Hex, run: () => Promise<T>) => Promise<T>;
@@ -480,5 +485,9 @@ export function liveCouncil(options: LiveCouncilOptions): LiveCouncil {
     if (!client) return Promise.reject(new Error(`the council is not on for ${chain}`));
     return readVaultView(client, address);
   };
-  return { council, meetings, run, chat, exclusive, vault, chains: Object.keys(clients) as ChainKey[] };
+  const stackToken: LiveCouncil["stackToken"] = (chain) => {
+    const base = options.pools[chain]?.base;
+    return base === "currency0" ? "token0" : base === "currency1" ? "token1" : null;
+  };
+  return { council, meetings, run, chat, exclusive, vault, chains: Object.keys(clients) as ChainKey[], stackToken };
 }
