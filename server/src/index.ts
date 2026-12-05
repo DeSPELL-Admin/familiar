@@ -1,3 +1,4 @@
+import { OUTSIDE_CHAINS } from "@familiar/shared";
 import type { ChatView } from "./agents/chat-routes.ts";
 import { ChatTurns } from "./agents/chat-turns.ts";
 import { councilModel, liveCouncil, loadCouncilSettings } from "./agents/live.ts";
@@ -16,6 +17,7 @@ import {
   topicReader,
 } from "./hcs/index.ts";
 import { createHttpServer } from "./http.ts";
+import { OutsideFeed, outsidePort, outsideSignalSource } from "./outside/feed.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
 import {
   ChainScoreEvidence,
@@ -59,6 +61,13 @@ if (hcs) hcs.start();
 else if ("reason" in hcsSettings) console.log(`[hcs] off: ${hcsSettings.reason}`);
 // Collector, snapshots, wake check and queue (DES-825). Read-only; on for every chain with a pool line.
 const collectorSettings = loadCollectorSettings();
+// Market signals outside the pool (DES-933), keyless public APIs: Hedera vaults only. The Unichain pool replays a day of
+// mainnet trades, so live market data would not match it.
+const outsideFeed = new OutsideFeed();
+const outsideSpecs = collectorSettings.chains.filter((c) => OUTSIDE_CHAINS.includes(c.chain));
+const outsideBases = Object.fromEntries(outsideSpecs.map((c) => [c.chain, c.spec.base]));
+const outsideChains = outsideSpecs.map((c) => c.chain);
+if (outsideChains.length) console.log(`[outside] on for ${outsideChains.join(", ")} (Hyperliquid, Coinbase, calendar)`);
 const reference = replayerReference(replayer);
 // Set below once the council is on (COUNCIL_MODEL); until then a woken vault's meeting is only logged.
 let meet: ReturnType<typeof liveCouncil>["run"] | null = null;
@@ -80,6 +89,7 @@ const collector = new CollectorService({
     if (!hcs.reader.caughtUp) return undefined;
     return lastMeetingOn(hcs.reader.vault(chain, vault));
   },
+  signals: [outsideSignalSource(outsideFeed, outsideBases)],
 });
 collector.start();
 let hcsLog: HcsLog | null = null;
@@ -156,6 +166,7 @@ else {
     executor,
     hcs: hcsLog,
     scorer,
+    outside: outsidePort(outsideFeed, outsideChains),
   });
   meet = live.run;
   const turns = new ChatTurns({

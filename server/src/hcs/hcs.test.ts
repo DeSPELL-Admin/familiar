@@ -519,6 +519,39 @@ test("lastMeetingOn: the vault's newest meeting on the topic, a decision or a ho
   assert.equal(lastMeetingOn(reader.vault("hedera-testnet", VAULT)), null, "another chain's log");
 });
 
+test("lastMeetingOn: the extra signals a meeting recorded as on come back from a decision and from a hold summary", async () => {
+  const hold = {
+    ...(await publicRecord(smallGain)),
+    wake: "outside" as const,
+    wakeOn: "HBAR funding −0.072%/8h",
+    signals: ["outside:funding", "goal:80"],
+    startedAt: "2026-12-05T02:00:00.000Z",
+  };
+  const move = {
+    ...(await publicRecord(trendMove)),
+    id: "m-move",
+    signals: ["outside:spot-gap"],
+    startedAt: "2026-12-05T03:00:00.000Z",
+  };
+  const { log, reader } = setup();
+  await log.logDecision(hold);
+  await reader.poll();
+  const summary = reader.vault("unichain-sepolia", VAULT).holds[0]?.entry.hold;
+  assert.equal(summary?.wakeOn, "HBAR funding −0.072%/8h");
+  assert.deepEqual(lastMeetingOn(reader.vault("unichain-sepolia", VAULT)), {
+    at: Date.parse(hold.startedAt),
+    wake: "outside",
+    signals: ["outside:funding", "goal:80"],
+  });
+  await log.logDecision(move);
+  await reader.poll();
+  assert.deepEqual(lastMeetingOn(reader.vault("unichain-sepolia", VAULT)), {
+    at: Date.parse(move.startedAt),
+    wake: move.wake,
+    signals: ["outside:spot-gap"],
+  });
+});
+
 test("the reader says when a read has reached the end of the topic", async () => {
   const topic = new MemoryTopic({ payer: PAYER, pageSize: 1 });
   const log = new HcsLog({ topicId: TOPIC, submitter: topic, log: () => {} });

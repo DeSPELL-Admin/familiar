@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Hex, type PoolSnapshot, PRESETS, presetById } from "@familiar/shared";
+import { clampWakeOn, type Hex, type PoolSnapshot, PRESETS, presetById } from "@familiar/shared";
 import { type Address, encodeAbiParameters, encodeEventTopics } from "viem";
 import { priceToSqrtPriceX96, priceToTick, sqrtPriceX96ToPrice } from "../replayer/pool-math.ts";
 import { poolIdOf, poolLiquiditySlot } from "../replayer/v4.ts";
@@ -23,8 +23,16 @@ import {
 } from "./logs.ts";
 import { type MeetingJob, MeetingQueue } from "./queue.ts";
 import { buildSnapshot, canonicalJson, snapshotHash } from "./snapshot.ts";
-import { checkWake, type LastMeeting, newVaultMemory, restoredMemory, toEdge, type VaultMemory } from "./wake.ts";
-import { WakeLoop } from "./watcher.ts";
+import {
+  checkWake,
+  type ExtraSignal,
+  type LastMeeting,
+  newVaultMemory,
+  restoredMemory,
+  toEdge,
+  type VaultMemory,
+} from "./wake.ts";
+import { type SignalSource, WakeLoop } from "./watcher.ts";
 
 const PM: Address = "0x00000000000000000000000000000000000000aa";
 const FACTORY: Address = "0x00000000000000000000000000000000000000fa";
@@ -1695,4 +1703,225 @@ test("settings: the scorer's restore reads each chain's own log feed, and none f
     ),
     null,
   );
+});
+
+// --- extra wake signals (DES-933) --------------------------------------------------------------------------------
+
+function extraSignal(id: string, on: boolean, o: Partial<ExtraSignal> = {}): ExtraSignal {
+  return { id, reason: "outside", on, wakeOn: `${id} on`, detail: `${id} detail`, ...o };
+}
+
+/** The wake check at a minute after T0, with these extra signals reported. */
+function checkAt(memory: VaultMemory, view: VaultView, minute: number, extra: ExtraSignal[]) {
+  return checkWake({
+    now: T0 + minute * MINUTE_MS,
+    vault: view,
+    snapshot: snapshotAt(2000),
+    preset: NORMAL,
+    memory,
+    extra,
+  });
+}
+
+const notedKinds = (r: ReturnType<typeof checkWake>) =>
+  r.entries
+    .filter((e) => e.kind !== "rule-hold")
+    .map((e) => [e.kind, "signal" in e ? e.signal : e.kind === "wake" ? e.reasons.join("+") : ""]);
+
+test("wake: an extra signal wakes once per id when it turns on, and again only after it turns off and back on", () => {
+  const memory = newVaultMemory(T0);
+  const view = vaultView({ cooldownSec: 0 });
+  const funding = (on: boolean) => extraSignal("outside:funding", on);
+  const gap = (on: boolean) => extraSignal("outside:spot-gap", on);
+  // In range at 2000, funding on: the outside signal alone wakes the agents, with its chip text and the ids on.
+  let r = checkAt(memory, view, 0, [funding(true), gap(false)]);
+  assert.deepEqual(r.reasons, ["outside"]);
+  assert.equal(r.wakeOn, "outside:funding on");
+  assert.deepEqual(r.signals, ["outside:funding"]);
+  memory.lastMeeting = { at: T0 }; // the meeting starts (WakeLoop.meetingStarted)
+  // Still on after the gap: already met on, no meeting.
+  assert.deepEqual(checkAt(memory, view, 31, [funding(true), gap(false)]).reasons, []);
+  // Another id turns on: its own wake, with its own text; both ids are on.
+  r = checkAt(memory, view, 40, [funding(true), gap(true)]);
+  assert.deepEqual(r.reasons, ["outside"]);
+  assert.equal(r.wakeOn, "outside:spot-gap on");
+  assert.deepEqual(r.signals, ["outside:funding", "outside:spot-gap"]);
+  memory.lastMeeting = { at: T0 + 40 * MINUTE_MS };
+  // Funding turns off and back on inside the 30-minute gap: it waits (logged once) and wakes when the gap ends.
+  assert.deepEqual(checkAt(memory, view, 50, [funding(false), gap(true)]).reasons, []);
+  r = checkAt(memory, view, 55, [funding(true), gap(true)]);
+  assert.deepEqual(r.reasons, []);
+  assert.deepEqual(notedKinds(r), [["deferred", "outside:funding"]]);
+  assert.deepEqual(notedKinds(checkAt(memory, view, 60, [funding(true), gap(true)])), []);
+  r = checkAt(memory, view, 70, [funding(true), gap(true)]);
+  assert.deepEqual(r.reasons, ["outside"]);
+  assert.equal(r.wakeOn, "outside:funding on");
+});
+
+test("wake: an id its source did not report keeps its memory, so a source that comes back does not wake again", () => {
+  const memory = newVaultMemory(T0);
+  const view = vaultView({ cooldownSec: 0 });
+  assert.deepEqual(checkAt(memory, view, 0, [extraSignal("outside:funding", true)]).reasons, ["outside"]);
+  memory.lastMeeting = { at: T0 };
+  // The source fails for a check (nothing reported), then reports the same signal still on: met on already.
+  assert.deepEqual(checkAt(memory, view, 40, []).reasons, []);
+  assert.deepEqual(checkAt(memory, view, 41, [extraSignal("outside:funding", true)]).reasons, []);
+});
+
+test("wake: in the cooldown an extra signal is ignored unless it ignores the cooldown; the 30-minute gap holds for both", () => {
+  // The last move (and its meeting) at T0; the tier's cooldown runs an hour, longer than the meeting gap.
+  const view = vaultView({ lastMoveAt: T0 / 1000, cooldownSec: 3600 });
+  const outside = extraSignal("outside:funding", true);
+  const goal = extraSignal("goal:80", true, { reason: "goal", wakeOn: "loss at 80% of limit", ignoresCooldown: true });
+
+  // Both on 10 minutes after the move: the outside signal is ignored until the cooldown ends, the goal signal waits
+  // for the gap only. Each is logged once.
+  const memory = newVaultMemory(T0);
+  memory.lastMeeting = { at: T0 };
+  let r = checkAt(memory, view, 10, [outside, goal]);
+  assert.deepEqual(r.reasons, []);
+  assert.deepEqual(notedKinds(r), [
+    ["ignored", "outside:funding"],
+    ["deferred", "goal:80"],
+  ]);
+  assert.deepEqual(notedKinds(checkAt(memory, view, 20, [outside, goal])), []);
+  // The gap ends inside the cooldown: the goal signal wakes; the outside one is still ignored.
+  r = checkAt(memory, view, 30, [outside, goal]);
+  assert.deepEqual(r.reasons, ["goal"]);
+  assert.equal(r.wakeOn, "loss at 80% of limit");
+  assert.deepEqual(r.signals, ["outside:funding", "goal:80"]);
+  memory.lastMeeting = { at: T0 + 30 * MINUTE_MS };
+  // That meeting saw the outside signal too: no wake for it when the cooldown ends.
+  assert.deepEqual(checkAt(memory, view, 61, [outside, goal]).reasons, []);
+
+  // Without the goal signal, the outside signal still on when the cooldown ends wakes then.
+  const alone = newVaultMemory(T0);
+  alone.lastMeeting = { at: T0 };
+  assert.deepEqual(checkAt(alone, view, 10, [outside]).reasons, []);
+  assert.deepEqual(checkAt(alone, view, 59, [outside]).reasons, []);
+  assert.deepEqual(checkAt(alone, view, 60, [outside]).reasons, ["outside"]);
+
+  // A goal signal that turns on 5 minutes after the move waits for the gap, whatever the cooldown.
+  const early = newVaultMemory(T0);
+  early.lastMeeting = { at: T0 };
+  assert.deepEqual(checkAt(early, view, 5, [goal]).reasons, []);
+  assert.deepEqual(checkAt(early, view, 29, [goal]).reasons, []);
+  assert.deepEqual(checkAt(early, view, 30, [goal]).reasons, ["goal"]);
+});
+
+test("wake: after a restart the extra signals the last meeting recorded as on count as handled; others wait for the gap", () => {
+  const view = vaultView({ cooldownSec: 0 });
+  const memory = restoredMemory(T0 + 10 * MINUTE_MS, { at: T0, wake: "outside", signals: ["outside:funding"] });
+  const signals = [extraSignal("outside:funding", true), extraSignal("goal:80", true, { reason: "goal" })];
+  const r = checkAt(memory, view, 10, signals);
+  assert.deepEqual(r.reasons, []);
+  assert.deepEqual(notedKinds(r), [["deferred", "goal:80"]], "funding was on at that meeting; the goal signal is new");
+  assert.deepEqual(checkAt(memory, view, 30, signals).reasons, ["goal"]);
+  memory.lastMeeting = { at: T0 + 30 * MINUTE_MS };
+  assert.deepEqual(checkAt(memory, view, 61, signals).reasons, [], "funding stays handled");
+  // A meeting from before DES-933 (no signals recorded): every extra signal on is new.
+  const before = restoredMemory(T0 + 10 * MINUTE_MS, { at: T0, wake: "near-edge" });
+  assert.deepEqual(notedKinds(checkAt(before, view, 10, signals)), [
+    ["deferred", "outside:funding"],
+    ["deferred", "goal:80"],
+  ]);
+});
+
+test("wake: priority puts goal above near-edge and outside below it; the chip text follows the first reason", () => {
+  // 2095 is inside 1900..2100 and within Normal's 1% of the upper edge.
+  const r = checkWake({
+    now: T0,
+    vault: vaultView({ cooldownSec: 0 }),
+    snapshot: snapshotAt(2095),
+    preset: NORMAL,
+    memory: newVaultMemory(T0),
+    extra: [
+      extraSignal("outside:funding", true),
+      extraSignal("goal:80", true, { reason: "goal", wakeOn: "goal text" }),
+    ],
+  });
+  assert.deepEqual(r.reasons, ["goal", "near-edge", "outside"]);
+  assert.equal(r.wakeOn, "goal text");
+  const nearOnly = checkWake({
+    now: T0,
+    vault: vaultView({ cooldownSec: 0 }),
+    snapshot: snapshotAt(2095),
+    preset: NORMAL,
+    memory: newVaultMemory(T0),
+    extra: [extraSignal("outside:funding", true)],
+  });
+  assert.deepEqual(nearOnly.reasons, ["near-edge", "outside"]);
+  assert.match(nearOnly.wakeOn ?? "", /^0\.2\d% from the range edge$/);
+  assert.equal(Array.from(clampWakeOn("x".repeat(80))).length, 60);
+  assert.ok(clampWakeOn("x".repeat(80)).endsWith("…"));
+});
+
+test("queue: a merged job keeps the chip text of its first reason and every extra signal id", () => {
+  const queue = new MeetingQueue({ run: async () => {}, log: () => {}, now: () => T0 });
+  queue.hold();
+  const job = { chain: "hedera-testnet" as const, vault: VAULT_A, poolId: POOL_ID };
+  queue.enqueue({ ...job, reasons: ["outside"], wakeOn: "HBAR funding +0.040%/8h", signals: ["outside:funding"] });
+  queue.enqueue({ ...job, reasons: ["near-edge"], wakeOn: "0.80% from the range edge", signals: ["goal:80"] });
+  queue.enqueue({ ...job, reasons: ["market-shift"], wakeOn: "volume 2.1× usual" });
+  const merged = queue.pending("hedera-testnet", VAULT_A);
+  assert.deepEqual(merged?.reasons, ["near-edge", "outside", "market-shift"]);
+  assert.equal(merged?.wakeOn, "0.80% from the range edge");
+  assert.deepEqual(merged?.signals, ["outside:funding", "goal:80"]);
+});
+
+test("wake loop: a signal source that fails drops only its own signals, logged once until it reports again", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 };
+  const { collector, client } = makeCollector(source, now, { price: 2000, block: 100 });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  const jobs: MeetingJob[] = [];
+  const logs: string[] = [];
+  let loop: WakeLoop | null = null;
+  const queue = new MeetingQueue({
+    concurrency: 1,
+    log: () => {},
+    now: () => now.t,
+    run: async (job) => {
+      loop?.meetingStarted(job);
+      jobs.push(job);
+    },
+  });
+  let failing = true;
+  const broken: SignalSource = async () => {
+    if (failing) throw new Error("source down");
+    return [extraSignal("goal:80", false, { reason: "goal" })];
+  };
+  const working: SignalSource = (chain, vault, snapshot) => {
+    assert.equal(chain, "unichain-sepolia");
+    assert.equal(vault.vault, VAULT_A);
+    assert.ok(Math.abs(snapshot.price - 2000) < 1);
+    return [extraSignal("outside:spot-gap", true, { wakeOn: "pool 1.6% below Coinbase HBAR-USD" })];
+  };
+  const wake = new WakeLoop({
+    chains: [{ collector, client }],
+    queue,
+    now: () => now.t,
+    log: (m) => logs.push(m),
+    readVault: async () => vaultView({ cooldownSec: 0 }),
+    signals: [broken, working],
+  });
+  loop = wake;
+  await wake.tick();
+  await new Promise((r) => setImmediate(r));
+  now.t = T0 + MINUTE_MS;
+  await wake.tick();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(
+    jobs.map((j) => [j.reasons, j.wakeOn, j.signals]),
+    [[["outside"], "pool 1.6% below Coinbase HBAR-USD", ["outside:spot-gap"]]],
+  );
+  assert.equal(logs.filter((l) => l.includes("signal source 1 failed")).length, 1);
+  failing = false;
+  now.t = T0 + 2 * MINUTE_MS;
+  await wake.tick();
+  failing = true;
+  now.t = T0 + 3 * MINUTE_MS;
+  await wake.tick();
+  assert.equal(logs.filter((l) => l.includes("signal source 1 failed")).length, 2, "a new failure after it reported");
 });

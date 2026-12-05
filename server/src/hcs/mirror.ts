@@ -97,15 +97,27 @@ export function servedVaultLog(log: VaultLog, heldRecord: (meetingId: string) =>
   return { ...log, decisions: [...log.decisions, ...held].sort((a, b) => first(a) - first(b)), holds: summaries };
 }
 
-/** The vault's newest meeting on the topic, a decision or a hold summary: when it started and what woke it. */
-export function lastMeetingOn(log: VaultLog): { at: number; wake: WakeReason } | null {
-  let last: { at: number; wake: WakeReason } | null = null;
-  const see = (startedAt: string, wake: WakeReason) => {
+export interface LastMeetingOnTopic {
+  at: number;
+  wake: WakeReason;
+  /** The extra wake signals on when it was called (`MeetingRecord.signals`), when it recorded any. */
+  signals?: string[];
+}
+
+/**
+ * The vault's newest meeting on the topic, a decision or a hold summary: when it started, what woke it and the extra
+ * signals it recorded as on.
+ */
+export function lastMeetingOn(log: VaultLog): LastMeetingOnTopic | null {
+  let last: LastMeetingOnTopic | null = null;
+  const see = (startedAt: string, wake: WakeReason, signals: unknown) => {
     const at = Date.parse(startedAt);
-    if (!Number.isNaN(at) && (!last || at > last.at)) last = { at, wake };
+    if (Number.isNaN(at) || (last && at <= last.at)) return;
+    const ids = Array.isArray(signals) ? signals.filter((s): s is string => typeof s === "string") : [];
+    last = { at, wake, ...(ids.length ? { signals: ids } : {}) };
   };
-  for (const d of log.decisions) see(d.entry.record.startedAt, d.entry.record.wake);
-  for (const h of log.holds) see(h.entry.hold.startedAt, h.entry.hold.wake);
+  for (const d of log.decisions) see(d.entry.record.startedAt, d.entry.record.wake, d.entry.record.signals);
+  for (const h of log.holds) see(h.entry.hold.startedAt, h.entry.hold.wake, h.entry.hold.signals);
   return last;
 }
 
