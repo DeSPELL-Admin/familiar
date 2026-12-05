@@ -54,8 +54,8 @@ export interface MoveChart {
   move: { x: number; y: number | null; price: number | null };
   /** The price now: while the window reaches now it is a dot at the line's end, else a mark on the right edge. */
   now: { x: number; y: number; price: number; inWindow: boolean } | null;
-  /** Time labels: the window's start, the move, its end. */
-  times: { x: number; t: number; anchor: "start" | "middle" | "end" }[];
+  /** Time labels: the window's start, the move, its end. `flush`: the move's label ends at the move, not around it. */
+  times: { x: number; t: number; anchor: "start" | "middle" | "end"; flush?: boolean }[];
 }
 
 /** The window around a move: some hours before, and after it as far as now. */
@@ -95,8 +95,10 @@ export function moveChart(input: MoveChartInput): MoveChart {
     const first = inWin[0] as PricePoint;
     const parts = [`M${x(first.t).toFixed(1)},${y(first.price).toFixed(1)}`];
     for (const p of inWin.slice(1)) parts.push(`H${x(p.t).toFixed(1)}V${y(p.price).toFixed(1)}`);
-    // The last price holds until the window ends (or now, if that is earlier).
-    parts.push(`H${x(Math.min(end, input.nowMs)).toFixed(1)}`);
+    // The last price holds until the window ends (or now, if that is earlier; never left of the last swap when the
+    // viewer's clock runs behind the chain's).
+    const last = inWin.at(-1) as PricePoint;
+    parts.push(`H${x(Math.max(last.t, Math.min(end, input.nowMs))).toFixed(1)}`);
     line = parts.join("");
   }
   const mx = x(input.movedAt);
@@ -114,12 +116,19 @@ export function moveChart(input: MoveChartInput): MoveChart {
     line,
     move: { x: mx, y: input.priceAtMove ? y(input.priceAtMove) : null, price: input.priceAtMove },
     now,
-    // A move this recent leaves no room for the end's label beside the move's.
-    times: [
-      { x: 0, t: start, anchor: "start" as const },
-      { x: mx, t: input.movedAt, anchor: "middle" as const },
-      { x: CHART_W, t: end, anchor: "end" as const },
-    ].filter((l) => l.anchor !== "end" || CHART_W - mx >= MIN_LABEL_GAP),
+    // A move this recent leaves no room for the end's label beside the move's, and its own label ends at the move so
+    // it stays inside the card.
+    times:
+      CHART_W - mx >= MIN_LABEL_GAP
+        ? [
+            { x: 0, t: start, anchor: "start" },
+            { x: mx, t: input.movedAt, anchor: "middle" },
+            { x: CHART_W, t: end, anchor: "end" },
+          ]
+        : [
+            { x: 0, t: start, anchor: "start" },
+            { x: mx, t: input.movedAt, anchor: "middle", flush: true },
+          ],
   };
 }
 

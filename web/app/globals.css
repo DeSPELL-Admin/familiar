@@ -1537,7 +1537,8 @@ code.tool {
   transform: translateX(-50%);
   color: var(--mint);
 }
-.mchart .axis .end {
+.mchart .axis .end,
+.mchart .axis .middle.flush {
   transform: translateX(-100%);
 }
 .mchart .legend {

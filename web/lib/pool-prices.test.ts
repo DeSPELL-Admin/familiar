@@ -45,6 +45,7 @@ test("only the Hedera pool has a price path; a meeting finds its pool by id", ()
   assert.equal(hasPricePath("eth-usdc"), false);
   assert.equal(poolOfRecord(HBAR.poolId.toUpperCase().replace("0X", "0x")), "hbar-usdc");
   assert.equal(poolOfRecord("0x01"), null);
+  assert.equal(poolOfRecord(undefined), null);
 });
 
 test("a swap log becomes a screen price, quote per base (tUSD sorts first, so the pool's price is inverted)", () => {
@@ -64,7 +65,9 @@ test("logs from another contract, another pool or garbage are skipped", () => {
 
 test("the Mirror Node query asks for the pool's swaps in the window", () => {
   assert.equal(mirrorTimestamp(1796370650079), "1796370650.079000000");
-  const q = new URLSearchParams(swapLogsPath(HBAR, 1000, 2000, "asc", 100).split("?")[1]);
+  const [path, query] = swapLogsPath(HBAR, 1000, 2000, "asc", 100).split("?");
+  assert.equal(path, `/api/v1/contracts/${HEDERA_POOL_MANAGER}/results/logs`);
+  const q = new URLSearchParams(query);
   assert.equal(q.get("topic0"), SWAP_TOPIC);
   assert.equal(q.get("topic1"), HBAR.poolId);
   assert.deepEqual(q.getAll("timestamp"), ["gte:1.000000000", "lte:2.000000000"]);

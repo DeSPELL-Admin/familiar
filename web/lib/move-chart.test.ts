@@ -56,6 +56,15 @@ test("a recent move puts now at the line's end and drops the crowded end label",
     c.times.map((t) => t.anchor),
     ["start", "middle"],
   );
+  assert.equal(c.times[1]?.flush, true);
+});
+
+test("a viewer clock behind the last swap does not draw the line backwards", () => {
+  // The move is 10 minutes old by the viewer's clock, but the chain already has a swap 20 minutes after it.
+  const swap = { t: MOVED + 20 * 60_000, price: 0.0481 };
+  const c = moveChart({ ...input, path: [...input.path.slice(0, 3), swap], now: swap, nowMs: MOVED + 10 * 60_000 });
+  // 8 h 30 min across 600 units: 8 h 20 min in is x 588.2.
+  assert.match(c.line ?? "", /H588\.2V[\d.]+H588\.2$/);
 });
 
 test("without swaps the picture keeps the meeting's numbers: both ranges and the price at the move", () => {

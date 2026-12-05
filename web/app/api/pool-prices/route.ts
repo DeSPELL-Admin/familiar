@@ -17,6 +17,7 @@ export async function GET(req: Request): Promise<Response> {
   if (!Number.isInteger(from) || !Number.isInteger(to) || from <= 0 || to <= from || to - from > MAX_WINDOW_MS) {
     return Response.json({ error: "from and to must be Unix ms, from < to, at most 2 days apart" }, { status: 400 });
   }
+  if (from >= now) return Response.json({ error: "from must be in the past" }, { status: 400 });
   try {
     const path = await readPricePath(pool, from, Math.min(to, now), now);
     return Response.json(path, { headers: { "cache-control": "public, max-age=30" } });

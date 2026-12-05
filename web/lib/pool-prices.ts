@@ -43,8 +43,9 @@ export function hasPricePath(poolId: PoolOption["id"]): boolean {
   return DEPLOYMENTS[poolId].chain === "hedera-testnet";
 }
 
-/** The pool a meeting ran on, by its pool id. */
-export function poolOfRecord(poolId: string): PoolOption["id"] | null {
+/** The pool a meeting ran on, by its pool id (older or partial records may lack one). */
+export function poolOfRecord(poolId: unknown): PoolOption["id"] | null {
+  if (typeof poolId !== "string") return null;
   const hit = (Object.keys(DEPLOYMENTS) as PoolOption["id"][]).find(
     (id) => DEPLOYMENTS[id].poolId.toLowerCase() === poolId.toLowerCase(),
   );
@@ -57,7 +58,7 @@ export function mirrorTimestamp(ms: number): string {
   return `${s}.${String((ms - s * 1000) * 1_000_000).padStart(9, "0")}`;
 }
 
-/** The Mirror Node logs query for the pool's swaps in [from, to]. */
+/** The Mirror Node logs query for the pool's swaps in [from, to], asked of the PoolManager's own logs. */
 export function swapLogsPath(
   d: PoolDeployment,
   from: number,
@@ -72,7 +73,7 @@ export function swapLogsPath(
   p.append("timestamp", `lte:${mirrorTimestamp(to)}`);
   p.set("order", order);
   p.set("limit", String(limit));
-  return `/api/v1/contracts/results/logs?${p}`;
+  return `/api/v1/contracts/${HEDERA_POOL_MANAGER}/results/logs?${p}`;
 }
 
 interface MirrorLog {

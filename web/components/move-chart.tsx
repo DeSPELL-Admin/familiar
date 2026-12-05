@@ -74,7 +74,13 @@ export function MoveChart({ record }: { record: MeetingRecord }) {
     top: `${(y / CHART_H) * 100}%`,
   });
   const pct = (x: number) => `${(x / CHART_W) * 100}%`;
-  const label = done ? "Moved" : "Asked";
+  // Moved: the executor took it. Asked: it went to the owner for a signature. Decided: the council chose it but it
+  // was not sent.
+  const label = done
+    ? "Moved"
+    : record.outcome === "signature-requested" || record.outcome === "signature-failed"
+      ? "Asked"
+      : "Decided";
   return (
     <div className="mchart" data-chart="move" data-source={path ? "swaps" : loaded.status}>
       <div
@@ -134,7 +140,7 @@ export function MoveChart({ record }: { record: MeetingRecord }) {
       </div>
       <div className="axis num">
         {c.times.map((t) => (
-          <span key={t.anchor} className={t.anchor} style={{ left: pct(t.x) }}>
+          <span key={t.anchor} className={`${t.anchor}${t.flush ? " flush" : ""}`} style={{ left: pct(t.x) }}>
             {t.anchor === "middle" ? `${label} ${clockText(t.t)}` : clockText(t.t)}
           </span>
         ))}
