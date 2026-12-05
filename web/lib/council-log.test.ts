@@ -4,6 +4,7 @@ import type { HcsEntry, MeetingRecord, Tier } from "@familiar/shared";
 import {
   aloneLimit,
   currentTier,
+  feeText,
   filterRows,
   hcsLabel,
   holdGuard,
@@ -12,8 +13,14 @@ import {
   ledgerRows,
   meetingGuard,
   meetingItems,
+  notSentReason,
   parseTierCommand,
   readVaultLog,
+  revertedFor,
+  revertedRanges,
+  revertLabel,
+  revertLine,
+  revertWhy,
   stampAfter,
   tierEventText,
   tierMove,
@@ -96,6 +103,7 @@ const LOG: VaultLog = {
   ],
   holds: [],
   tierChanges: [logged(tierChange("2026-12-04T02:00:00Z", 3, 2, "scorer"), [5])],
+  reverted: [],
 };
 
 /** A hold's one-message summary, as the topic has it once the server no longer keeps the full record. */
@@ -163,7 +171,11 @@ test("hcsLabel shows a single sequence or the chunk range", () => {
 test("currentTier takes the newest change from the topic or this browser", () => {
   assert.equal(currentTier(LOG, LOCAL, 3), 1);
   assert.equal(currentTier(LOG, [], 3), 2);
-  assert.equal(currentTier({ decisions: LOG.decisions, holds: [], tierChanges: [] }, [], 3), 2, "last decision's tier");
+  assert.equal(
+    currentTier({ decisions: LOG.decisions, holds: [], tierChanges: [], reverted: [] }, [], 3),
+    2,
+    "last decision's tier",
+  );
   assert.equal(currentTier(null, [], 3), 3, "fallback");
 });
 
@@ -439,4 +451,115 @@ test("the price check card reads a failed check from a full meeting or a hold su
   ]) {
     assert.equal(holdGuard({ ...summary, reference: broken } as unknown as typeof summary), null);
   }
+});
+
+test("the not-sent reason is Kit's failed execute_move error, and nothing from a malformed record", () => {
+  const error = "the executor refused the move: the vault refuses the move: The cooldown after the last move runs";
+  const record = (outcome: string, toolCalls: unknown) => ({ outcome, toolCalls }) as unknown as MeetingRecord;
+  const refused = { tool: "execute_move", ok: false, output: null, error };
+  assert.equal(notSentReason(record("not-sent", [{ tool: "pool_state", ok: true }, refused])), error);
+  assert.equal(notSentReason(record("sent", [refused])), null, "only a move that was not sent");
+  assert.equal(notSentReason(record("not-sent", [{ ...refused, ok: true }])), null, "a call that worked");
+  assert.equal(notSentReason(record("not-sent", [{ ...refused, error: "" }])), null, "no text");
+  // The log check does not read the tool calls: a missing list, a non-list or an odd element gives no reason.
+  for (const toolCalls of [undefined, null, "execute_move", { tool: "execute_move" }]) {
+    assert.equal(notSentReason(record("not-sent", toolCalls)), null);
+  }
+  assert.equal(notSentReason(record("not-sent", [null, 7, refused])), error, "odd elements are skipped");
+});
+
+test("readVaultLog reads reverted moves; the card finds a meeting's latest one and names who stopped it", () => {
+  const move = (meetingId: string, at: string, revert: unknown) => ({
+    meetingId,
+    chain: "unichain-sepolia",
+    vault: VAULT,
+    via: "alone",
+    from: { tickLower: 77000, tickUpper: 79000 },
+    to: { tickLower: 77500, tickUpper: 79500 },
+    txHash: `0x${"ab".repeat(32)}`,
+    blockNumber: "123",
+    fee: "111236709517326",
+    revert,
+    at,
+  });
+  const hook = {
+    error: "SignatureRequired",
+    origin: "hook",
+    reason: "At Tier 0 every move needs the owner's signature",
+  };
+  const entry = (m: ReturnType<typeof move>) =>
+    ({
+      p: "familiar/hcs/1",
+      kind: "reverted",
+      id: `reverted:unichain-sepolia:${m.txHash}`,
+      chain: m.chain,
+      vault: VAULT,
+      move: m,
+    }) as unknown as HcsEntry;
+  const first = logged(entry(move("m1", "2026-12-04T01:01:00Z", null)), [40]);
+  const again = logged(entry(move("m1", "2026-12-04T01:05:00Z", hook)), [41]);
+  const other = logged(entry(move("owner_1", "2026-12-04T01:06:00Z", hook)), [42]);
+  const broken = [
+    move("m1", "2026-12-04T01:07:00Z", { ...hook, origin: "elsewhere" }),
+    { ...move("m1", "2026-12-04T01:07:00Z", null), txHash: "0x12" },
+    { ...move("m1", "2026-12-04T01:07:00Z", null), fee: "1.5" },
+    { ...move("m1", "2026-12-04T01:07:00Z", null), to: null },
+    { ...move("m1", "2026-12-04T01:07:00Z", null), chain: "mainnet" },
+  ].map((m, i) => logged(entry(m as ReturnType<typeof move>), [50 + i]));
+  const read = readVaultLog({ ...LOG, reverted: [again, first, other, ...broken] });
+  assert.ok(read);
+  assert.equal(read.log.reverted.length, 3);
+  assert.equal(read.skipped, broken.length);
+  assert.equal(revertedFor(read.log, "m1")?.entry.move.at, "2026-12-04T01:05:00Z", "the latest one");
+  assert.equal(revertedFor(read.log, "m2"), null);
+  // A server from before reverted entries sends none.
+  assert.deepEqual(readVaultLog({ decisions: [], tierChanges: [] })?.log.reverted, []);
+
+  const m = again.entry.kind === "reverted" ? again.entry.move : null;
+  assert.ok(m);
+  assert.equal(revertLabel(m), "Blocked by vault hook");
+  assert.equal(revertLabel({ ...m, revert: { ...hook, origin: "vault" } } as typeof m), "Blocked by the vault");
+  // The price moved while it landed: the vault's own price checks read as the design's plain "Reverted", and Kit speaks.
+  const slipped = {
+    ...m,
+    revert: { error: "SlippageExceeded", origin: "vault", reason: "Vault blocked the move: Slippage limit hit: x" },
+  } as typeof m;
+  assert.equal(revertLabel(slipped), "Reverted");
+  assert.deepEqual(revertLine(slipped), { agent: "kit", text: "It didn’t go through: slippage limit hit: x." });
+  assert.equal(revertLabel({ ...m, revert: { ...hook, origin: "pool-manager" } } as typeof m), "Reverted");
+  assert.equal(revertLabel({ ...m, revert: null }), "Reverted");
+  assert.deepEqual(revertLine(m), {
+    agent: "nyx",
+    text: "The vault hook stopped it on chain: at Tier 0 every move needs the owner's signature.",
+  });
+  assert.equal(revertLine({ ...m, revert: null }).agent, "kit");
+  assert.equal(revertWhy(m), "At Tier 0 every move needs the owner's signature", "the pill says who");
+  const gas = { error: "OutOfGas", origin: "unknown", reason: "The move ran out of gas" } as const;
+  assert.equal(revertWhy({ ...m, revert: gas }), "The move ran out of gas", "no prefix to drop");
+  assert.deepEqual(revertLine({ ...m, revert: gas }), {
+    agent: "kit",
+    text: "It didn’t go through: the move ran out of gas.",
+  });
+  assert.equal(revertWhy({ ...m, revert: null }), null);
+  assert.equal(feeText("unichain-sepolia", m.fee), "0.000111 ETH");
+
+  // The card's ranges: a scored range prints the meeting's prices, another is read from its ticks.
+  const scored = {
+    candidates: [
+      { ...candidate("hold", 2700, 3000), range: { tickLower: 77000, tickUpper: 79000 } },
+      { ...candidate("spot", 2800, 3100), range: { tickLower: 77500, tickUpper: 79500 } },
+    ],
+  } as unknown as MeetingRecord;
+  const atTicks = (t: { tickLower: number; tickUpper: number }): [number, number] => [t.tickLower, t.tickUpper];
+  assert.deepEqual(revertedRanges(scored, m, atTicks), { tried: [2800, 3100], kept: [2700, 3000] });
+  const shrunk = { ...m, to: { tickLower: 77200, tickUpper: 79200 } };
+  assert.deepEqual(revertedRanges(scored, shrunk, atTicks), { tried: [77200, 79200], kept: [2700, 3000] });
+  const noRanges = { candidates: [candidate("spot", 2800, 3100)] } as unknown as MeetingRecord;
+  assert.deepEqual(revertedRanges(noRanges, m, atTicks).tried, [77500, 79500], "a candidate without ticks");
+  assert.equal(feeText("hedera-testnet", "2500000000000000000"), "2.5 HBAR");
+  assert.equal(feeText("hedera-testnet", "0"), "0 HBAR");
+  assert.equal(feeText("unichain-sepolia", "300000000000"), "0.0000003 ETH", "a tiny L2 fee, not 3e-7");
+  assert.equal(feeText("unichain-sepolia", "31234"), "0.0000000000000312 ETH");
+  assert.equal(feeText("unichain-sepolia", "1"), "0.000000000000000001 ETH");
+  assert.equal(feeText("hedera-testnet", "12000000000000000000"), "12 HBAR");
 });

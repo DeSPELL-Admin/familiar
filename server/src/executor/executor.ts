@@ -31,6 +31,7 @@ import {
   type CouncilDecision,
   type DecodedRevert,
   type Hex,
+  type RevertedMove,
   type SignatureRequestDraft,
   type TickRange,
   type Tier,
@@ -129,6 +130,9 @@ export interface ExecutorOptions {
 }
 
 export type ExecutionStatus = "checking" | "sent" | "confirmed" | "reverted" | "refused";
+
+/** A sent move as a reverted-move report names it (`RevertedMove`): whose it was, how it went, and where to. */
+type Tried = Pick<RevertedMove, "meetingId" | "via" | "to">;
 
 /** One hand-off and what became of it. */
 export interface ExecutionRecord {
@@ -298,6 +302,8 @@ export class Executor {
   readonly #agentIdLookups = new Map<string, Promise<string | null>>();
   readonly #agentIdMisses = new Map<string, number>();
   readonly #locks = new Map<string, Promise<void>>();
+  /** Told of each sent move the chain reverted (`watchReverted`). */
+  readonly #revertWatchers = new Set<(move: RevertedMove) => void>();
   /** The move on its way for each vault (`chain:vault`), until its receipt, or until the node no longer knows it. */
   readonly #moving = new Map<string, Hex>();
   /** A registration sent for an agent wallet (`chain:wallet`) whose receipt was not seen yet. */
@@ -318,6 +324,17 @@ export class Executor {
     this.#log = options.log ?? ((line) => console.log(`[executor] ${line}`));
     this.#reference = options.reference ?? null;
     this.#referenceLimits = options.referenceLimits ?? REFERENCE_LIMITS;
+  }
+
+  /**
+   * Calls `listener` once for each move this executor sent that the chain reverted, after its receipt, with why (the
+   * transaction run again on the state after its block), its fee and the range the vault kept. Returns a stop function.
+   */
+  watchReverted(listener: (move: RevertedMove) => void): () => void {
+    this.#revertWatchers.add(listener);
+    return () => {
+      this.#revertWatchers.delete(listener);
+    };
   }
 
   /** The chains this executor can send on. */
@@ -497,7 +514,8 @@ export class Executor {
     record.explorerUrl = txUrl(intent.chain, hash);
     record.sentAt = iso(this.#now());
     this.#log(`sent ${intent.chain}:${decision.meetingId} ${record.explorerUrl} (share ${ours.shareBps} bps)`);
-    void this.#settle(intent.chain, hash, record, vault, () => {
+    const tried = { meetingId: decision.meetingId, via: "alone", to: intent.to } as const;
+    void this.#settle(intent.chain, hash, record, vault, tried, () => {
       record.status = "refused";
       record.refusal = "other";
       record.detail = "the transaction never reached the chain, so nothing was sent";
@@ -811,7 +829,8 @@ export class Executor {
     record.txHash = hash;
     record.explorerUrl = txUrl(record.chain, hash);
     this.#log(`sent signed move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
-    void this.#settle(record.chain, hash, record, vault, () => {
+    const tried = { meetingId: record.meetingId ?? record.id, via: "signature", to: record.move.to } as const;
+    void this.#settle(record.chain, hash, record, vault, tried, () => {
       // Nothing landed and the approval still holds: the owner's signature can be sent again before its deadline.
       record.status = "pending";
       record.via = null;
@@ -895,7 +914,8 @@ export class Executor {
       record.explorerUrl = txUrl(record.chain, hash);
       record.detail = null;
       this.#log(`sent shrunk move ${record.id} from ${agent.address}: ${record.explorerUrl}`);
-      void this.#settle(record.chain, hash, record, vault, () => {
+      const tried = { meetingId: record.meetingId ?? record.id, via: "alone", to: plan.to } as const;
+      void this.#settle(record.chain, hash, record, vault, tried, () => {
         record.status = "pending";
         record.via = null;
         record.fit = null;
@@ -1365,6 +1385,7 @@ export class Executor {
     hash: Hex,
     record: { status: string; detail: string | null; settledAt?: string | null },
     vault: VaultSnapshot,
+    tried: Tried,
     gone: () => void,
   ): Promise<void> {
     const key = this.#moveKey(vault);
@@ -1384,6 +1405,8 @@ export class Executor {
           if (receipt.status !== "success") record.detail = "the transaction reverted on chain";
           if ("settledAt" in record) record.settledAt = iso(this.#now());
           this.#log(`${record.status} ${txUrl(chain, hash)}`);
+          // Reading why takes two more RPC calls: the vault is free for its next move meanwhile.
+          if (receipt.status !== "success") void this.#reportReverted(chain, receipt, vault, tried);
           return;
         } catch (error) {
           record.detail = `no receipt yet: ${errorText(error)}`;
@@ -1392,6 +1415,66 @@ export class Executor {
       }
     } finally {
       if (this.#moving.get(key) === hash) this.#moving.delete(key);
+    }
+  }
+
+  /** Tells the `watchReverted` listeners of a sent move the chain reverted. Never throws (`#settle` does not wait). */
+  async #reportReverted(chain: ChainKey, receipt: TransactionReceipt, vault: VaultSnapshot, tried: Tried) {
+    if (this.#revertWatchers.size === 0) return;
+    const hash = receipt.transactionHash;
+    let revert: RevertedMove["revert"] = null;
+    try {
+      revert = await this.#whyReverted(chain, receipt);
+    } catch (error) {
+      this.#log(`no reason for the reverted ${txUrl(chain, hash)}: ${errorText(error)}`);
+    }
+    const move: RevertedMove = {
+      meetingId: tried.meetingId,
+      chain,
+      vault: vault.vault,
+      via: tried.via,
+      from: { tickLower: vault.range.tickLower, tickUpper: vault.range.tickUpper },
+      to: { tickLower: tried.to.tickLower, tickUpper: tried.to.tickUpper },
+      txHash: hash,
+      blockNumber: receipt.blockNumber.toString(),
+      fee: (receipt.gasUsed * receipt.effectiveGasPrice).toString(),
+      revert,
+      at: iso(this.#now()),
+    };
+    for (const listener of this.#revertWatchers) {
+      try {
+        listener(move);
+      } catch (error) {
+        this.#log(`a reverted-move listener failed for ${txUrl(chain, hash)}: ${errorText(error)}`);
+      }
+    }
+  }
+
+  /**
+   * Why a mined transaction reverted. With no trace API on the public RPCs, the transaction is run again as a call on
+   * the state after its block: what stopped it there (a tier lowered, a price moved earlier in the block) is still
+   * there, and the reverted transaction itself changed nothing. A transaction that used all its gas ran out of it.
+   */
+  async #whyReverted(chain: ChainKey, receipt: TransactionReceipt): Promise<RevertedMove["revert"]> {
+    const client = this.client(chain);
+    const tx = await client.getTransaction({ hash: receipt.transactionHash });
+    if (receipt.gasUsed >= tx.gas) {
+      return { error: "OutOfGas", origin: "unknown", reason: "The move ran out of gas" };
+    }
+    try {
+      await client.call({
+        account: tx.from,
+        to: tx.to,
+        data: tx.input,
+        value: tx.value,
+        blockNumber: receipt.blockNumber,
+      });
+      return null;
+    } catch (error) {
+      const data = revertDataFromError(error);
+      if (!data || data === "0x") return null;
+      const { error: name, origin, reason } = decodeRevert(data);
+      return { error: name, origin, reason };
     }
   }
 

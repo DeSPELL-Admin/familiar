@@ -22,6 +22,14 @@ export function describeEntry(e: LoggedEntry): string {
       `  kit: ${h.why}`,
     ].join("\n");
   }
+  if (e.entry.kind === "reverted") {
+    const m = e.entry.move;
+    return [
+      `reverted ${m.meetingId} ${m.chain} vault ${m.vault} | ${where}`,
+      `  tx ${m.txHash} (block ${m.blockNumber}, fee ${m.fee}) | via ${m.via} | tried [${m.to.tickLower}, ${m.to.tickUpper}) from [${m.from.tickLower}, ${m.from.tickUpper})`,
+      `  ${m.revert ? `${m.revert.origin}: ${m.revert.reason}` : "no reason from a re-run"}`,
+    ].join("\n");
+  }
   const c = e.entry.change;
   return [
     `tier-change ${c.chain} vault ${c.vault} | ${where}`,
