@@ -24,6 +24,11 @@ export const Icon = {
       />
     </svg>
   ),
+  down: () => (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden>
+      <path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10" {...stroke} strokeWidth="1.6" />
+    </svg>
+  ),
   ext: () => (
     <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden>
       <path d="M4.5 2.5h5v5M9.5 2.5 3 9" {...stroke} strokeWidth="1.4" />
@@ -37,6 +42,11 @@ export const Icon = {
   chev: () => (
     <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
       <path d="M3.5 5.5 7 9l3.5-3.5" {...stroke} strokeWidth="1.6" />
+    </svg>
+  ),
+  replay: () => (
+    <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden>
+      <path d="M2.5 7a4.5 4.5 0 1 0 1.4-3.3M2.5 2.5v2.8h2.8" {...stroke} strokeWidth="1.5" />
     </svg>
   ),
   check: () => (

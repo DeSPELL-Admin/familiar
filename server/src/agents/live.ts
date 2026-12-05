@@ -24,7 +24,7 @@ import type {
 } from "@familiar/shared";
 import { isTier } from "@familiar/shared";
 import { type Chain, createPublicClient, type PublicClient, type Transport } from "viem";
-import { readVault as readVaultView, type VaultView } from "../collector/chain.ts";
+import { councilPaused, readVault as readVaultView, type VaultView } from "../collector/chain.ts";
 import type { ReferenceSource } from "../collector/collector.ts";
 import type { MeetingJob } from "../collector/queue.ts";
 import { chainVaultReader } from "../executor/vault.ts";
@@ -327,6 +327,10 @@ export function meetingRunner(
       return null;
     }
     const view = await readVaultView(client, job.vault);
+    if (councilPaused(view)) {
+      log(`[meeting] ${label}: council paused (no agent on the vault), not met`);
+      return null;
+    }
     if (!view.hasRange) {
       log(`[meeting] ${label}: no position yet, not met`);
       return null;

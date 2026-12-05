@@ -791,6 +791,7 @@ function vaultView(extra: Partial<VaultView> = {}): VaultView {
     tierCeiling: 2,
     lastMoveAt: 0,
     cooldownSec: 900,
+    agent: "0x00000000000000000000000000000000000a9e17",
     ...extra,
   };
 }
@@ -1430,6 +1431,50 @@ test("wake loop: a vault with no meeting on the decision log meets once, in rang
     await settle();
     assert.deepEqual(jobs, []);
   }
+});
+
+test("wake loop: a paused council (agent 0) gets no wake, and a signal on when it resumes wakes it", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 };
+  // Out of range (1900..2100) at 2150.
+  const { collector, client } = makeCollector(source, now, { price: 2150, block: 100 });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  const jobs: MeetingJob[] = [];
+  const lines: string[] = [];
+  let agent: Address = "0x0000000000000000000000000000000000000000";
+  const queue = new MeetingQueue({
+    concurrency: 1,
+    log: () => {},
+    now: () => now.t,
+    run: async (job) => {
+      jobs.push(job);
+    },
+  });
+  const loop = new WakeLoop({
+    chains: [{ collector, client }],
+    queue,
+    now: () => now.t,
+    log: (line) => lines.push(line),
+    readVault: async () => vaultView({ cooldownSec: 0, agent }),
+  });
+  for (let i = 0; i < 3; i++) {
+    await loop.tick();
+    now.t += MINUTE_MS;
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(jobs.length, 0);
+  assert.deepEqual(loop.records(), []);
+  assert.equal(lines.filter((l) => l.includes("council paused")).length, 1, "logged once");
+  // Resumed (a new agent): the signal still on wakes it.
+  agent = "0x00000000000000000000000000000000000a9e17";
+  await loop.tick();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(
+    jobs.map((j) => j.reasons),
+    [["out-of-range"]],
+  );
+  assert.equal(lines.filter((l) => l.includes("council resumed")).length, 1);
 });
 
 // --- settings ----------------------------------------------------------------------------------------------------

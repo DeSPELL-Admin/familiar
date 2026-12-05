@@ -10,7 +10,8 @@ import {
   type ToolName,
   tierPolicy,
 } from "@familiar/shared";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { tierAfterCap } from "../lib/ceiling-call.ts";
 import {
   aloneLimit,
   CANDIDATE_LABELS,
@@ -24,7 +25,7 @@ import {
 } from "../lib/council-log.ts";
 import { fmt, pct, usd } from "../lib/format.ts";
 import { Avatar } from "./characters.tsx";
-import { AgentMessage } from "./chat.tsx";
+import { AgentMessage, Typing } from "./chat.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { SignFrame } from "./sign-card.tsx";
 import "./council.css";
@@ -237,10 +238,17 @@ export function OutcomeCard({ logged }: { logged: Logged<Extract<Logged["entry"]
   );
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** How long a replayed line types before it shows (longer lines a little longer), and the pause after it. */
+const replayTypingMs = (text: string) => Math.min(1500, 520 + text.length * 4);
+const REPLAY_GAP_MS = 260;
+
 /**
  * One council meeting from the HCS log. Folded, it shows Kit's call and what happened; unfolded, the whole meeting:
  * Lumen's read, the candidate scores, Nyx's checks and Kit's reasons. `sign` is the live signature card of a meeting
- * that asked for the owner's signature (DES-829); it takes the logged outcome's place.
+ * that asked for the owner's signature (DES-829); it takes the logged outcome's place. Replay plays the meeting again,
+ * one agent at a time with the typing dots, and leaves it unfolded.
  */
 export function MeetingBlock({
   logged,
@@ -261,6 +269,54 @@ export function MeetingBlock({
   const nyx = by("nyx");
   const kit = by("kit");
   const split = record.nyx.verdict === "oppose";
+  const outcome = sign ?? <OutcomeCard logged={logged} />;
+  const steps: { agent: AgentName; text: string; node: ReactNode }[] = [
+    { agent: "lumen", text: lumen.text, node: <Statement statement={lumen} card={<ScoreCard record={record} />} /> },
+    ...(nyx
+      ? [
+          {
+            agent: "nyx" as const,
+            text: nyx.text,
+            node: <Statement statement={nyx} card={<ChecksCard record={record} />} />,
+          },
+        ]
+      : []),
+    kit
+      ? { agent: "kit", text: kit.text, node: <Statement statement={kit} card={outcome} /> }
+      : {
+          agent: "kit",
+          text: record.decision.reasons.kit,
+          // An entry without Kit's line still shows what happened, with the reason from the decision.
+          node: (
+            <AgentMessage agent="kit" card={outcome}>
+              {record.decision.reasons.kit || "What the council did:"}
+            </AgentMessage>
+          ),
+        },
+  ];
+  // While replaying: how many lines are back and who is typing the next one. A newer replay (or leaving) stops the old.
+  const [replay, setReplay] = useState<{ shown: number; typing: AgentName | null } | null>(null);
+  const run = useRef(0);
+  useEffect(
+    () => () => {
+      run.current++;
+    },
+    [],
+  );
+  async function replayMeeting() {
+    const me = ++run.current;
+    const wasOpen = open;
+    for (const [i, step] of steps.entries()) {
+      setReplay({ shown: i, typing: step.agent });
+      await sleep(replayTypingMs(step.text));
+      if (run.current !== me) return;
+      setReplay({ shown: i + 1, typing: null });
+      await sleep(REPLAY_GAP_MS);
+      if (run.current !== me) return;
+    }
+    setReplay(null);
+    if (!wasOpen) onToggle();
+  }
   return (
     <div className="meeting" data-meeting={record.id}>
       <div className="council in">
@@ -277,27 +333,35 @@ export function MeetingBlock({
           {wakeLabel(record.wake)}
         </span>
         {split && <span className="pill coral">Nyx objects</span>}
-        <button type="button" className="mtoggle" aria-expanded={open} onClick={onToggle}>
+        <button
+          type="button"
+          className="replay"
+          disabled={replay !== null}
+          aria-label={`Replay council #${index}`}
+          onClick={() => void replayMeeting()}
+        >
+          <Icon.replay />
+          Replay
+        </button>
+        <button type="button" className="mtoggle" aria-expanded={open} disabled={replay !== null} onClick={onToggle}>
           {open ? "Hide meeting" : "Show meeting"}
           <span className={`chev${open ? " up" : ""}`}>
             <Icon.chev />
           </span>
         </button>
       </div>
-      {open && (
-        <>
-          <Statement statement={lumen} card={<ScoreCard record={record} />} />
-          {nyx && <Statement statement={nyx} card={<ChecksCard record={record} />} />}
-        </>
-      )}
-      {kit ? (
-        <Statement statement={kit} card={sign ?? <OutcomeCard logged={logged} />} />
-      ) : (
-        // An entry without Kit's line still shows what happened, with the reason from the decision.
-        <AgentMessage agent="kit" card={sign ?? <OutcomeCard logged={logged} />}>
-          {record.decision.reasons.kit || "What the council did:"}
-        </AgentMessage>
-      )}
+      {steps.map((step, i) => {
+        const last = i === steps.length - 1;
+        const visible = replay ? i < replay.shown : open || last;
+        // Kit's card stays mounted through a replay, only hidden: it can be the live signature card mid-signing.
+        if (!visible && !last) return null;
+        return (
+          <div key={step.agent} className="step" hidden={!visible}>
+            {step.node}
+          </div>
+        );
+      })}
+      {replay?.typing && <Typing agent={replay.typing} />}
     </div>
   );
 }
@@ -390,6 +454,45 @@ export function TierChangeCard({ event, cap }: { event: TierEvent; cap: Tier }) 
   );
 }
 
+/**
+ * A tier step the scorer took (DES-828), shown as its own scene: a "Scoring" divider, Nyx with the scorer's reason
+ * (written by code, with the numbers), the tier card, and Kit on what changes. The scorer does not vote: it compares
+ * each move with just holding, drops a tier after one move more than 1% worse, and climbs after 4 good calls of 5.
+ */
+export function ScoringBlock({ event, cap, value }: { event: TierEvent; cap: Tier; value: number | null }) {
+  const down = event.to < event.from;
+  const reason = event.reason ? `${event.reason.replace(/[.\s]+$/, "")}.` : `Tier ${event.from} → ${event.to}.`;
+  return (
+    <div className="meeting" data-scoring={down ? "down" : "up"}>
+      <div className="council in">
+        <span className="stack">
+          <Avatar agent="nyx" size={22} />
+        </span>
+        <b>{timeText(event.at)} · Scoring</b>
+        <span className="pill amber wake">
+          <Icon.eye />
+          Scheduled scoring
+        </span>
+        <span className={`pill ${down ? "coral" : "mint"}`}>{down ? "Tier down" : "Tier up"}</span>
+      </div>
+      <AgentMessage agent="nyx" mood={down ? "alert" : "happy"}>
+        Scored our calls against just holding. {reason}
+        <span className="tools">
+          <code className="tool">track_record</code>
+        </span>
+      </AgentMessage>
+      <AgentMessage agent="nyx" card={<TierChangeCard event={event} cap={cap} />}>
+        {down ? "No vote on this one. " : ""}Tier {event.to} now: alone {aloneLimit(event.to, value)}.
+      </AgentMessage>
+      <AgentMessage agent="kit" mood={down ? undefined : "happy"}>
+        {down
+          ? "Fair. Bigger moves come to you again. We climb back after 4 good calls out of 5, or you can raise it yourself with a signature."
+          : `Tier ${event.to} from the next council. Lowering it stays yours, any time.`}
+      </AgentMessage>
+    </div>
+  );
+}
+
 /** The tier picker: lowering applies now, raising goes to a signature. */
 export function TierSheet({
   current,
@@ -397,12 +500,15 @@ export function TierSheet({
   value,
   onClose,
   onApply,
+  onCap,
 }: {
   current: Tier;
   cap: Tier;
   value: number | null;
   onClose(): void;
   onApply(to: Tier): void;
+  /** Opens the Cap sheet (the right column, where the cap button sits, is hidden on a phone). */
+  onCap?: () => void;
 }) {
   const [pick, setPick] = useState<Tier>(current);
   const move = tierMove(current, pick);
@@ -457,6 +563,12 @@ export function TierSheet({
           </button>
         ))}
         <div className="acts2">
+          {onCap && (
+            <button type="button" className="btn ghost sm capopen" onClick={onCap}>
+              Cap · Tier {cap}
+              <Icon.chev />
+            </button>
+          )}
           <button type="button" className="btn ghost sm" onClick={onClose}>
             Close
           </button>
@@ -475,6 +587,130 @@ export function TierSheet({
               "Lower now"
             ) : (
               "No change"
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** What each cap lets the agents reach by results (the design's names). */
+const CAP_NAMES = ["Ask me every time", "Small moves", "Medium moves", "Big moves"] as const;
+
+/**
+ * Where the cap change is: `signing` while MetaMask is open, `sending` once it left and the chain has not answered.
+ * `target` is the cap being set (kept so the sheet shows it again when reopened meanwhile).
+ */
+export type CapStep = {
+  state: "idle" | "signing" | "sending";
+  target: Tier | null;
+  note: string | null;
+  txUrl: string | null;
+};
+
+export const CAP_IDLE: CapStep = { state: "idle", target: null, note: null, txUrl: null };
+
+/**
+ * The cap picker: the highest tier the agents climb to by results. For a vault on chain the owner's MetaMask sends
+ * `setTierCeiling` either way (the contract takes it from the owner only); a demo vault changes it on this screen.
+ */
+export function CapSheet({
+  cap,
+  tier,
+  wallet,
+  step,
+  onClose,
+  onApply,
+}: {
+  cap: Tier;
+  tier: Tier;
+  /** True when the owner's MetaMask sends it. */
+  wallet: boolean;
+  step: CapStep;
+  onClose(): void;
+  onApply(to: Tier): void;
+}) {
+  const [pick, setPick] = useState<Tier>(step.target ?? cap);
+  const busy = step.state !== "idle";
+  useEffect(() => {
+    const close = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && step.state !== "signing") onClose();
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [onClose, step.state]);
+  const same = pick === cap;
+  return (
+    <div className="sheet-bg">
+      <div className="sheet tiersheet" role="dialog" aria-label="Cap">
+        <div className="hd">
+          <Avatar agent="nyx" size={36} />
+          <span className="title">Cap</span>
+          <span className="pill grey num" style={{ marginLeft: "auto" }}>
+            Now Tier {cap}
+          </span>
+        </div>
+        <div className="rtitle">CLIMBS BY RESULTS UP TO</div>
+        {TIERS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            className={`opt${pick === t.id ? " on" : ""}`}
+            aria-pressed={pick === t.id}
+            disabled={busy}
+            onClick={() => setPick(t.id)}
+          >
+            <Pips n={t.id} cap={3} />
+            <span className="lb">
+              <b className="num">Tier {t.id}</b>
+              <span className="sm">{CAP_NAMES[t.id]}</span>
+            </span>
+            <span className="sm">
+              {t.id === cap ? "Current" : tierAfterCap(tier, cap, t.id) !== tier ? `Tier ${tier} drops to ${t.id}` : ""}
+            </span>
+          </button>
+        ))}
+        <div className="note">
+          Results move the tier up one step at a time, never past the cap. You can still set any tier yourself.
+        </div>
+        {(step.note || step.txUrl) && (
+          <div className="note" role="status">
+            {step.note}
+            {step.txUrl && (
+              <>
+                {step.note ? " " : ""}
+                <a className="link" href={step.txUrl} target="_blank" rel="noreferrer">
+                  Transaction
+                  <Icon.ext />
+                </a>
+              </>
+            )}
+          </div>
+        )}
+        <div className="acts2">
+          <button type="button" className="btn ghost sm" onClick={onClose} disabled={step.state === "signing"}>
+            Close
+          </button>
+          <button
+            type="button"
+            className={`btn sm${same && !busy ? "" : " primary"}`}
+            disabled={same || busy}
+            onClick={() => onApply(pick)}
+          >
+            {step.state === "signing" ? (
+              "Confirm in MetaMask…"
+            ) : step.state === "sending" ? (
+              "Waiting for the chain…"
+            ) : same ? (
+              "No change"
+            ) : wallet ? (
+              <>
+                <Icon.lock />
+                Set cap · confirm in MetaMask
+              </>
+            ) : (
+              "Set cap"
             )}
           </button>
         </div>

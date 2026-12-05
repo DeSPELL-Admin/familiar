@@ -1,8 +1,9 @@
 "use client";
 
 import { type PointerEvent, useMemo, useRef, useState } from "react";
-import { fmt, pct } from "../lib/format.ts";
+import { pct } from "../lib/format.ts";
 import type { PoolOption } from "../lib/pools.ts";
+import { priceFromShown, priceUnit, shownEdges, shownPrice } from "../lib/price-unit.ts";
 import {
   MIN_HALF_WIDTH,
   type PriceRange,
@@ -54,12 +55,15 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
   const centre = (min + max) / 2;
   const span = (max - min) / 2 / centre;
   const x = (p: number) => Math.max(0, Math.min(W, ((p - min) / (max - min)) * W));
+  // ⇄ flips the shown unit: the chart runs the other way (higher token0-per-token1 to the right) and the boxes swap.
+  const [flipped, setFlipped] = useState(false);
+  const xv = (p: number) => (flipped ? W - x(p) : x(p));
   const priceAt = (px: number) => min + (px / W) * (max - min);
 
   const bins = useMemo(() => (prices ? priceHistogram(prices, centre, span, BINS) : []), [prices, centre, span]);
   const peak = Math.max(0.0001, ...bins.map((b) => b.share));
   const stats = prices ? rangeStats(prices, price, range, dp) : null;
-  const unit = `${pool.token1} per ${pool.token0}`;
+  const unit = priceUnit(pool.token0, pool.token1, flipped);
   const minGap = price * MIN_HALF_WIDTH * 2;
 
   const setEdges = (lo: number, hi: number) => {
@@ -79,7 +83,9 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
   const [dragging, setDragging] = useState(false);
   const toChartX = (e: PointerEvent) => {
     const r = svgRef.current?.getBoundingClientRect();
-    return r ? ((e.clientX - r.left) / r.width) * W : 0;
+    const shown = r ? ((e.clientX - r.left) / r.width) * W : 0;
+    // Back to the chart's own direction, where the drag math works in the pool's unit.
+    return flipped ? W - shown : shown;
   };
   const onDown = (e: PointerEvent<SVGSVGElement>) => {
     if (locked) return;
@@ -106,6 +112,7 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
   };
 
   const step = Math.max(10 ** -dp, roundTo(price * 0.005, dp));
+  const edges = shownEdges(range, flipped);
   const ticks = [0, 18, 36, 54, 71].map((i) => min + ((i + 0.5) / BINS) * (max - min));
 
   return (
@@ -114,8 +121,17 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
         <PairIcon token0={pool.token0} token1={pool.token1} chain={pool.chain} size={22} />
         <b style={{ fontSize: 14, whiteSpace: "nowrap" }}>Set price range</b>
         <span className="num" style={{ marginLeft: "auto", color: "var(--muted)", fontSize: 12, whiteSpace: "nowrap" }}>
-          Current <b style={{ color: "var(--text)" }}>{fmt(price, dp === 0 ? 1 : dp)}</b> {unit}
+          Current <b style={{ color: "var(--text)" }}>{shownPrice(price, flipped, dp === 0 ? 1 : dp)}</b>
         </span>
+        <button
+          type="button"
+          className="invbtn"
+          aria-label={`Prices in ${unit}. Show in ${priceUnit(pool.token0, pool.token1, !flipped)}`}
+          onClick={() => setFlipped((f) => !f)}
+        >
+          {unit}
+          <span aria-hidden>⇄</span>
+        </button>
       </div>
       <div className="seg dim-when-locked" role="radiogroup" aria-label="Range width">
         {MODES.map(([m, label]) => (
@@ -144,9 +160,15 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
           onPointerUp={onUp}
           onPointerCancel={onUp}
           role="img"
-          aria-label={`Time spent at each price over the last 7 days, with the range ${fmt(range.lo, dp)} to ${fmt(range.hi, dp)}`}
+          aria-label={`Time spent at each price over the last 7 days, with the range ${shownPrice(edges[0].value, flipped, dp)} to ${shownPrice(edges[1].value, flipped, dp)} ${unit}`}
         >
-          <rect x={x(range.lo)} width={x(range.hi) - x(range.lo)} y={0} height={H} fill="rgba(255,138,61,.07)" />
+          <rect
+            x={Math.min(xv(range.lo), xv(range.hi))}
+            width={Math.abs(xv(range.hi) - xv(range.lo))}
+            y={0}
+            height={H}
+            fill="rgba(255,138,61,.07)"
+          />
           {bins.map((b, i) => {
             const mid = (b.from + b.to) / 2;
             const on = mid >= range.lo && mid < range.hi;
@@ -155,7 +177,7 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
               <rect
                 // biome-ignore lint/suspicious/noArrayIndexKey: bins are positional
                 key={i}
-                x={((i * W) / BINS + 1).toFixed(1)}
+                x={(((flipped ? BINS - 1 - i : i) * W) / BINS + 1).toFixed(1)}
                 y={H - h}
                 width={(W / BINS - 2).toFixed(1)}
                 height={h}
@@ -171,45 +193,42 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
               ["hi", range.hi],
             ] as const
           ).map(([edge, v]) => (
-            <g key={edge} data-edge={edge} data-x={Math.round(x(v))}>
-              <line x1={x(v)} x2={x(v)} y1={0} y2={H} stroke="var(--ember)" strokeWidth={2} />
+            <g key={edge} data-edge={edge} data-x={Math.round(xv(v))}>
+              <line x1={xv(v)} x2={xv(v)} y1={0} y2={H} stroke="var(--ember)" strokeWidth={2} />
               {!locked && (
                 <>
-                  <rect x={x(v) - 4} y={H / 2 - 16} width={8} height={32} rx={3} fill="var(--ember)" />
-                  <line x1={x(v) - 1.5} x2={x(v) - 1.5} y1={H / 2 - 7} y2={H / 2 + 7} stroke="var(--ember-ink)" />
-                  <line x1={x(v) + 1.5} x2={x(v) + 1.5} y1={H / 2 - 7} y2={H / 2 + 7} stroke="var(--ember-ink)" />
+                  <rect x={xv(v) - 4} y={H / 2 - 16} width={8} height={32} rx={3} fill="var(--ember)" />
+                  <line x1={xv(v) - 1.5} x2={xv(v) - 1.5} y1={H / 2 - 7} y2={H / 2 + 7} stroke="var(--ember-ink)" />
+                  <line x1={xv(v) + 1.5} x2={xv(v) + 1.5} y1={H / 2 - 7} y2={H / 2 + 7} stroke="var(--ember-ink)" />
                 </>
               )}
             </g>
           ))}
-          <line x1={x(price)} x2={x(price)} y1={-4} y2={H} stroke="var(--text)" strokeDasharray="3 3" />
+          <line x1={xv(price)} x2={xv(price)} y1={-4} y2={H} stroke="var(--text)" strokeDasharray="3 3" />
           <line x1={0} x2={W} y1={H} y2={H} stroke="var(--line)" />
           {ticks.map((t) => (
-            <text key={t} x={x(t)} y={H + 16} fill="var(--dim)" fontSize={11} textAnchor="middle">
-              {fmt(t, dp)}
+            <text key={t} x={xv(t)} y={H + 16} fill="var(--dim)" fontSize={11} textAnchor="middle">
+              {shownPrice(t, flipped, dp)}
             </text>
           ))}
         </svg>
       </div>
       <div className="mm">
-        <PriceBox
-          label="Min price"
-          value={range.lo}
-          decimals={dp}
-          unit={unit}
-          locked={locked}
-          onSet={(v) => setEdges(v, range.hi)}
-          onNudge={(d) => setEdges(range.lo + d * step, range.hi)}
-        />
-        <PriceBox
-          label="Max price"
-          value={range.hi}
-          decimals={dp}
-          unit={unit}
-          locked={locked}
-          onSet={(v) => setEdges(range.lo, v)}
-          onNudge={(d) => setEdges(range.lo, range.hi + d * step)}
-        />
+        {(["Min price", "Max price"] as const).map((label, i) => {
+          const box = edges[i] ?? edges[0];
+          const set = (v: number) => (box.edge === "lo" ? setEdges(v, range.hi) : setEdges(range.lo, v));
+          return (
+            <PriceBox
+              key={label}
+              label={label}
+              text={shownPrice(box.value, flipped, dp)}
+              unit={unit}
+              locked={locked}
+              onSet={(typed) => set(priceFromShown(typed, flipped))}
+              onNudge={(d) => set(box.value + d * box.dir * step)}
+            />
+          );
+        })}
       </div>
       <div className="nums">
         <div className="stat">
@@ -243,16 +262,15 @@ export function RangeCard({ pool, prices, range, mode, locked, sample, onChange,
 
 function PriceBox({
   label,
-  value,
-  decimals,
+  text,
   unit,
   locked,
   onSet,
   onNudge,
 }: {
   label: string;
-  value: number;
-  decimals: number;
+  /** The price as shown (in the card's current unit). */
+  text: string;
   unit: string;
   locked: boolean;
   onSet(v: number): void;
@@ -272,7 +290,7 @@ function PriceBox({
         aria-label={label}
         inputMode="decimal"
         readOnly={locked}
-        value={draft ?? fmt(value, decimals)}
+        value={draft ?? text}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => {

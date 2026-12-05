@@ -27,6 +27,7 @@ import {
   type Tier,
   type ToolCallRecord,
 } from "@familiar/shared";
+import { councilPaused, PAUSED_REPLY } from "../collector/chain.ts";
 import { errorText } from "../executor/executor.ts";
 import { type ChatRoute, routeMessage } from "./chat.ts";
 import { decisionRef, type LiveCouncil, type VaultTurn } from "./live.ts";
@@ -218,12 +219,23 @@ export class ChatTurns {
       return;
     }
     if (route.kind !== "action") {
+      // A question is answered from the last meeting; while paused the owner hears that first. Lowering the tier needs no
+      // agent, so it goes on. A vault that cannot be read is answered as before.
+      const paused = route.kind === "question" && (await this.#o.vault(chain, vault).then(councilPaused, () => false));
+      if (paused) {
+        turn.reply = kit(PAUSED_REPLY);
+        return;
+      }
       this.#take(turn, await this.#o.chat({ chain, vault, text }));
       return;
     }
     // The vault and its pool are read in the vault's turn, after any meeting before this one has moved it.
     await this.#o.exclusive(chain, vault, async () => {
       const view = await this.#o.vault(chain, vault);
+      if (councilPaused(view)) {
+        turn.reply = kit(PAUSED_REPLY);
+        return;
+      }
       if (!view.hasRange) {
         turn.reply = kit("This vault has no position yet, so there is nothing to move.");
         return;
