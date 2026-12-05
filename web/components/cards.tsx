@@ -661,14 +661,17 @@ export function NewVaultSummary({
   step,
   range,
   value,
+  goal = null,
   preset,
   live,
 }: {
   pool: PoolOption | null;
-  /** 1 pool · 2 range · 3 deposit · 4 autonomy · 5 sign · 6 live */
+  /** 1 pool · 2 range · 3 deposit · 4 goal · 5 autonomy · 6 sign · 7 live */
   step: number;
   range: PriceRange | null;
   value: number | null;
+  /** The goal's chips once past the goal step ([] when skipped), null before. */
+  goal?: string[] | null;
   preset: PresetId | null;
   live: boolean;
 }) {
@@ -685,8 +688,16 @@ export function NewVaultSummary({
     ["Price range", pool && range && step > 2 ? rangeLabel(range, pool) : null],
     ["Deposit", value !== null && step > 3 ? usd(value) : null],
     [
+      "Goal",
+      goal === null || step <= 4
+        ? null
+        : goal.length === 0
+          ? "None"
+          : goal.map((c) => c.replace(" vs. holding", "")).join(" · "),
+    ],
+    [
       "Autonomy",
-      preset !== null && step > 4 ? (
+      preset !== null && step > 5 ? (
         <Fragment key="preset">
           <Pips n={preset} cap={preset} />
           {presetById(preset).name}

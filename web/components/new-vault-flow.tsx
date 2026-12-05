@@ -1,6 +1,6 @@
 "use client";
 
-import { CHAINS, type ChainKey } from "@familiar/shared";
+import { CHAINS, type ChainKey, goalChips, type Hex, type VaultGoal } from "@familiar/shared";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { createChainVaultClient } from "../lib/chain-vault-client.ts";
@@ -52,13 +52,15 @@ import {
 } from "./cards.tsx";
 import { Fox } from "./characters.tsx";
 import { type ChatItem, Thread, useThread } from "./chat.tsx";
+import { DEFAULT_GOAL, GoalStepCard, goalSymbols } from "./goal-cards.tsx";
+import { GoalConfirmCard, GoalRules } from "./goal-confirm-card.tsx";
 import { Icon } from "./icons.tsx";
 import { RangeCard } from "./range-card.tsx";
 import { Side } from "./side.tsx";
 import { ChainChip } from "./tokens.tsx";
 
 /** Steps of the new-vault chat. */
-const STEP = { pool: 1, range: 2, deposit: 3, preset: 4, sign: 5, live: 6 } as const;
+const STEP = { pool: 1, range: 2, deposit: 3, goal: 4, preset: 5, sign: 6, live: 7 } as const;
 
 /** Sample wallet balances for a simulated vault (a real one mints the test tokens the wallet lacks). */
 const SAMPLE_BALANCES: Record<PoolOption["id"], Amounts> = {
@@ -114,6 +116,11 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   const [mode, setMode] = useState<RangeMode>(DEFAULT_RANGE_MODE);
   const [amounts, setAmounts] = useState<Amounts>([0, 0]);
   const [preset, setPreset] = useState<PresetId>(DEFAULT_PRESET_ID);
+  /** The goal step (DES-932): the choice on the card, and what the owner went on with (null: skipped). */
+  const [goalPick, setGoalPick] = useState<VaultGoal>(DEFAULT_GOAL);
+  const [goal, setGoal] = useState<VaultGoal | null>(null);
+  /** The new vault's owner: the goal is set with their session once the vault is open. */
+  const [createdOwner, setCreatedOwner] = useState<Hex | null>(null);
   const [signDone, setSignDone] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedVault | null>(null);
@@ -317,7 +324,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
 
   const continueDeposit = async () => {
     if (!pool || step !== STEP.deposit || talking.current) return;
-    setStep(STEP.preset);
+    setStep(STEP.goal);
     await run([
       {
         kind: "user",
@@ -325,15 +332,44 @@ export function NewVaultFlow({ speed }: { speed: number }) {
       },
       {
         kind: "agent",
-        agent: "nyx",
-        text: (
-          <>
-            My job is to stop the others when a move is too big. How big a move can they make <b>without asking you</b>?
-          </>
-        ),
-        card: "preset",
+        agent: "kit",
+        text: "Deposit set. One more thing before the tier: what are you after? This changes how the three of us judge a move, not what we’re allowed to do.",
+        card: "goal",
       },
     ]);
+  };
+
+  const askPreset: ChatItem = {
+    kind: "agent",
+    agent: "nyx",
+    text: (
+      <>
+        My job is to stop the others when a move is too big. How big a move can they make <b>without asking you</b>?
+      </>
+    ),
+    card: "preset",
+  };
+
+  /** The goal step's Continue, or Skip (`chosen` null): the goal is set on the server once the vault is open. */
+  const finishGoal = async (chosen: VaultGoal | null) => {
+    if (!pool || step !== STEP.goal || talking.current) return;
+    setGoal(chosen);
+    setStep(STEP.preset);
+    await run(
+      chosen
+        ? [
+            { kind: "user", text: `Goal: ${goalChips(chosen, goalSymbols(pool)).join(" · ")}` },
+            { kind: "agent", agent: "kit", text: "Here’s what each of us changes for that goal:", card: "goal-rules" },
+            {
+              kind: "agent",
+              agent: "nyx",
+              replyTo: "kit",
+              text: "And I’ll hold the council if the loss reaches 80% of the limit.",
+            },
+            askPreset,
+          ]
+        : [{ kind: "user", text: "Skip · no goal" }, askPreset],
+    );
   };
 
   const confirmPreset = async () => {
@@ -599,6 +635,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
       createdAt: new Date().toISOString(),
     };
     unsaved.current = saveVault(record) ? null : record;
+    setCreatedOwner(draft.owner);
     setCreated(v);
     setStep(STEP.live);
     if (unsaved.current) {
@@ -619,6 +656,17 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         text: "We wake up when the price nears an edge, or every 30 minutes to check. I’ll bring the charts.",
       },
       { kind: "agent", agent: "nyx", text: "I’ll bring the limits." },
+      // The goal waits for the vault: the server measures it against the vault's tokens from now on.
+      ...(goal && !client.simulated
+        ? [
+            {
+              kind: "agent" as const,
+              agent: "kit" as const,
+              text: "Last thing: your goal. Apply it now that the vault is open. No transaction, just your sign-in.",
+              card: "goal-apply",
+            },
+          ]
+        : []),
     ]);
   };
 
@@ -776,6 +824,43 @@ export function NewVaultFlow({ speed }: { speed: number }) {
             </div>
           </div>
         );
+      case "goal":
+        return pool ? (
+          <GoalStepCard
+            value={goalPick}
+            onChange={setGoalPick}
+            symbols={goalSymbols(pool)}
+            stepLabel="Step 4 of 6"
+            locked={step !== STEP.goal}
+            onContinue={() => void finishGoal(goalPick)}
+            onSkip={() => void finishGoal(null)}
+          />
+        ) : null;
+      case "goal-rules":
+        return pool && goal ? (
+          <div className="goal-card" data-card="goal-confirm">
+            <div className="goal-hd">
+              New goal
+              <span className="pill grey" style={{ marginLeft: "auto" }}>
+                {client.simulated ? "Simulated vault" : "Set when the vault opens"}
+              </span>
+            </div>
+            <GoalRules proposal={goal} previous={null} symbols={goalSymbols(pool)} />
+          </div>
+        ) : null;
+      case "goal-apply":
+        return pool && goal && created && createdOwner ? (
+          <GoalConfirmCard
+            chain={created.chain}
+            vault={created.vault}
+            owner={createdOwner}
+            wallet={wallet}
+            proposal={goal}
+            previous={null}
+            symbols={goalSymbols(pool)}
+            title="Your goal"
+          />
+        ) : null;
       case "ladder":
         return <LadderCard value={value} cap={preset} />;
       case "sign":
@@ -866,6 +951,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         step={step}
         range={range}
         value={pool ? value : null}
+        goal={step > STEP.goal ? (goal && pool ? goalChips(goal, goalSymbols(pool)) : []) : null}
         preset={step > STEP.preset ? preset : null}
         live={step === STEP.live}
       />

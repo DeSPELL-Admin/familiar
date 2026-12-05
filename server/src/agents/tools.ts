@@ -18,7 +18,6 @@ import {
   type Fact,
   type FactUnit,
   type Gate,
-  GOAL_WIDEN_TO,
   type GoalRecord,
   type GoalStatus,
   type Hex,
@@ -32,6 +31,7 @@ import {
   type Tier,
   type ToolCallRecord,
   type ToolName,
+  widenRange,
 } from "@familiar/shared";
 import { measureGoal } from "../goals/book.ts";
 import { goalReading } from "../goals/reading.ts";
@@ -655,18 +655,6 @@ export interface GoalCheck {
   gate: Gate;
   /** The range offered to the owner when the gate fails (`widenRange`), or null. */
   widen: TickRange | null;
-}
-
-/**
- * The same center at ±`GOAL_WIDEN_TO` in price, snapped outward to the tick spacing; null when the range is that wide
- * already. A price ratio is the same number of ticks at any price, so the width does not depend on the pool.
- */
-export function widenRange(range: TickRange, tickSpacing: number): TickRange | null {
-  const half = Math.ceil(Math.log(1 + GOAL_WIDEN_TO) / Math.log(1.0001));
-  const center = (range.tickLower + range.tickUpper) / 2;
-  const tickLower = Math.floor((center - half) / tickSpacing) * tickSpacing;
-  const tickUpper = Math.ceil((center + half) / tickSpacing) * tickSpacing;
-  return tickUpper - tickLower > range.tickUpper - range.tickLower ? { tickLower, tickUpper } : null;
 }
 
 /**

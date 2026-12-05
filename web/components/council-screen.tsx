@@ -1,6 +1,6 @@
 "use client";
 
-import { type Hex, type MeetingRecord, type Tier, tierPolicy } from "@familiar/shared";
+import { goalChips, type Hex, type MeetingRecord, type Tier, tierPolicy, type VaultGoal } from "@familiar/shared";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { tierAfterCap } from "../lib/ceiling-call.ts";
 import { setCapWithWallet } from "../lib/ceiling-signer.ts";
@@ -24,6 +24,7 @@ import {
 } from "../lib/council-log.ts";
 import { depositValue } from "../lib/deposit.ts";
 import { amount, usd } from "../lib/format.ts";
+import { type GoalApplied, goalWiden } from "../lib/goals.ts";
 import { DEPLOYMENTS, rangeAtTicks } from "../lib/onchain.ts";
 import { isClosed, publicRead, readHoldings, type VaultHoldings } from "../lib/owner-liquidity.ts";
 import { clearOwnerSession } from "../lib/owner-session.ts";
@@ -33,6 +34,7 @@ import { explorerTxUrl, finishRaise, type RaiseOutcome, raiseWithWallet } from "
 import { requestForMeeting, type SignatureRequest, unplaced, whySign } from "../lib/signatures.ts";
 import { localTierPort, useLocalTierChanges } from "../lib/tier-port.ts";
 import { useFollowBottom } from "../lib/use-follow-bottom.ts";
+import { useGoal } from "../lib/use-goal.ts";
 import { useSignatureRequests } from "../lib/use-signature-requests.ts";
 import { useVaultLog } from "../lib/use-vault-log.ts";
 import { useVaultRef, type VaultRef } from "../lib/vault-ref.ts";
@@ -58,6 +60,9 @@ import {
   TierSheet,
   timeText,
 } from "./council-cards.tsx";
+import { GoalAlert, GoalSheet, GoalStatusCard, goalSymbols } from "./goal-cards.tsx";
+import { GoalConfirmCard } from "./goal-confirm-card.tsx";
+import { GoalWidenCard } from "./goal-widen-card.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { AddCard, CloseCard, type LiquidityDone, type LiquidityTarget, RemoveCard } from "./liquidity-cards.tsx";
 import { PositionCard, usePositionOnChain } from "./position-card.tsx";
@@ -87,6 +92,8 @@ type SessionItem =
     }
   /** The owner's Add liquidity, Remove liquidity or Close vault card (DES-890). */
   | { key: string; at: string; kind: "liquidity"; op: LiquidityDone["op"] }
+  /** A goal the owner set from Change goal (DES-932): the goal card, applied. */
+  | { key: string; at: string; kind: "goal"; previous: VaultGoal | null; set: GoalApplied }
   | AdjustItem;
 type RaiseItem = Extract<SessionItem, { kind: "raise" }>;
 /** "Adjust the range": the owner's range card, and the signature request it handed over (shown in its place). */
@@ -149,6 +156,7 @@ function Council({ vref }: { vref: VaultRef }) {
   const lastBy = events.at(-1)?.by ?? null;
   const scored = useScoredCalls(vref.chain, vref.vault);
   const lastFive = meetings.slice(-5).reverse();
+  const widenOffer = goalWiden(meetings.at(-1), DEPLOYMENTS[vref.pool.id].tickSpacing);
 
   const [session, setSession] = useState<SessionItem[]>([]);
   const [open, setOpen] = useState<Set<string>>(new Set());
@@ -180,6 +188,14 @@ function Council({ vref }: { vref: VaultRef }) {
   const [holdings, refreshHoldings, holdingsVersion] = useHoldingsOnChain(target);
   /** Vaults on chain show the position read from it (DES-900); the demo vault and simulated ones keep what was stored. */
   const onChain = real || vref.watch;
+  /** The owner's goal (DES-932): the server measures the vault against it every minute. */
+  const { goal, put: putGoal } = useGoal(vref.chain, vref.vault, onChain);
+  const goalView = goal.state === "ready" ? goal.view : null;
+  const goalStatus = goalView?.record ? goalView.status : null;
+  const symbols = goalSymbols(vref.pool);
+  const [goalSheet, setGoalSheet] = useState(false);
+  /** The signature request the goal's widen card handed over, shown in the card's place. */
+  const [widenRequest, setWidenRequest] = useState<string | null>(null);
   /** The owner's last deposits and withdrawals: the card's history lines wait until the explorer shows them. */
   const [flowWait, setFlowWait] = useState<FlowWait | null>(null);
   const position = usePositionOnChain(vref.pool, onChain ? vref.vault : null, holdingsVersion, flowWait);
@@ -557,7 +573,15 @@ function Council({ vref }: { vref: VaultRef }) {
     );
   }
 
-  const handed = new Set(session.flatMap((x) => (x.kind === "adjust" && x.requestId ? [x.requestId] : [])));
+  // The goal's widen card shows while the loss is past 80% of the limit, and stays once it handed a request over.
+  const widenShown =
+    target !== null &&
+    widenOffer !== null &&
+    (widenRequest !== null || (goalStatus !== null && goalStatus.state !== "ok"));
+  const handed = new Set([
+    ...session.flatMap((x) => (x.kind === "adjust" && x.requestId ? [x.requestId] : [])),
+    ...(widenShown && widenRequest ? [widenRequest] : []),
+  ]);
   const timeline: TimelineItem[] = [
     ...(vref.stored ? [{ at: vref.stored.createdAt, kind: "opened" as const }] : []),
     ...meetings.map(
@@ -594,7 +618,7 @@ function Council({ vref }: { vref: VaultRef }) {
   function exportLog() {
     setMenu(false);
     if (!log) return;
-    const url = URL.createObjectURL(new Blob([councilCsv(log)], { type: "text/csv;charset=utf-8" }));
+    const url = URL.createObjectURL(new Blob([councilCsv(log, symbols)], { type: "text/csv;charset=utf-8" }));
     const a = document.createElement("a");
     a.href = url;
     a.download = `council-log-${vref.chain}-${vref.vault.slice(0, 10)}.csv`;
@@ -743,6 +767,31 @@ function Council({ vref }: { vref: VaultRef }) {
                 </AgentMessage>
               );
             }
+            if (it.kind === "goal") {
+              return (
+                <AgentMessage
+                  key={it.key}
+                  agent="kit"
+                  card={
+                    target && (
+                      <GoalConfirmCard
+                        chain={vref.chain}
+                        vault={target.vault}
+                        owner={target.owner}
+                        wallet={wallet}
+                        proposal={it.set.record.goal}
+                        previous={it.previous}
+                        symbols={symbols}
+                        title="Goal changed"
+                        applied={it.set}
+                      />
+                    )
+                  }
+                >
+                  Here’s what each of us changes for that goal:
+                </AgentMessage>
+              );
+            }
             if (it.kind === "liquidity") {
               if (!target) return null;
               const props = {
@@ -839,6 +888,31 @@ function Council({ vref }: { vref: VaultRef }) {
               />
             );
           })}
+          {goalView?.record && goalStatus && goalStatus.state !== "ok" && (
+            <GoalAlert status={goalStatus} limit={goalView.record.goal.lossLimit} />
+          )}
+          {widenShown && target && widenOffer && (
+            <AgentMessage
+              agent="nyx"
+              mood="alert"
+              card={
+                <GoalWidenCard
+                  vref={vref}
+                  from={widenOffer.from}
+                  widen={widenOffer.widen}
+                  request={requests.find((r) => r.id === widenRequest)}
+                  onRequest={(r) => {
+                    signatures.put(r);
+                    setWidenRequest(r.id);
+                  }}
+                />
+              }
+            >
+              {goalStatus?.state === "over"
+                ? "We’re at your loss limit, so every move waits for you. Widening the same center to ±10% swaps nothing and keeps us earning; it changes the width, so only you can sign it."
+                : "We hold rather than lock in the loss with a swap. Widening the same center to ±10% swaps nothing and keeps us earning; it changes the width, so only you can sign it."}
+            </AgentMessage>
+          )}
           {logState.state === "ready" && meetings.length === 0 && (
             <AgentMessage agent="lumen">
               No council yet. We meet when the price nears an edge or leaves the range, when the market moves, or when
@@ -857,6 +931,11 @@ function Council({ vref }: { vref: VaultRef }) {
           // The owner's own line from here always brings the thread to the bottom.
           <div className="composer" onClickCapture={follow} onSubmitCapture={follow}>
             <div className="qr">
+              {target && goal.state === "ready" && (
+                <button type="button" className="goal-qr" onClick={() => setGoalSheet(true)}>
+                  Change goal
+                </button>
+              )}
               {tier > 0 && (
                 <button type="button" onClick={() => void changeTier((tier - 1) as Tier, `Drop to Tier ${tier - 1}`)}>
                   Drop to Tier {tier - 1}
@@ -913,6 +992,9 @@ function Council({ vref }: { vref: VaultRef }) {
         )}
       </main>
       <aside className="right">
+        {goalView && (goalView.record || target) && (
+          <GoalStatusCard view={goalView} symbols={symbols} onChange={target ? () => setGoalSheet(true) : undefined} />
+        )}
         {onChain ? (
           <PositionCard
             pool={vref.pool}
@@ -1101,6 +1183,32 @@ function Council({ vref }: { vref: VaultRef }) {
           onCap={() => {
             setSheet(false);
             setCapSheet(true);
+          }}
+        />
+      )}
+      {goalSheet && target && (
+        <GoalSheet
+          chain={vref.chain}
+          vault={target.vault}
+          owner={target.owner}
+          wallet={wallet}
+          current={goalView?.record?.goal ?? null}
+          setOn={goalView?.record?.at ?? null}
+          symbols={symbols}
+          onClose={() => setGoalSheet(false)}
+          onApplied={(set) => {
+            const previous = goalView?.record?.goal ?? null;
+            putGoal(set);
+            setGoalSheet(false);
+            add(
+              {
+                key: nextKey(),
+                at: stamp(),
+                kind: "user",
+                text: `Goal: ${goalChips(set.record.goal, symbols).join(" · ")}`,
+              },
+              { key: nextKey(), at: stamp(1), kind: "goal", previous, set },
+            );
           }}
         />
       )}

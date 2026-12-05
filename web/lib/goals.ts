@@ -6,8 +6,11 @@ import {
   type GoalStatus,
   isVaultGoal,
   OWNER_SESSION_HEADER,
+  type TickRange,
   type VaultGoal,
+  widenRange,
 } from "@familiar/shared";
+import type { MeetingItem } from "./council-log.ts";
 import { type Answer, call } from "./signatures.ts";
 
 /**
@@ -123,6 +126,8 @@ export function goalRefusalText(answer: { status: number; error: string }): stri
   if (status === 503 && error.includes("still being read"))
     return "The goal log is still being read. Try again in a minute.";
   if (status === 0) return "The page could not reach the server. Nothing was set.";
+  // A vault just opened: the server picks it up from the factory's log within a minute or so.
+  if (status === 404) return "The server hasn’t picked up this vault yet. Try again in a minute.";
   return `Nothing was set: ${error}`;
 }
 
@@ -131,4 +136,26 @@ export function goalHcsLink(ref: string | null): { label: string; url: string } 
   const m = ref?.match(/^(\d+\.\d+\.\d+)@(\d+)$/);
   if (!m) return null;
   return { label: `HCS #${m[2]} · goal`, url: `https://hashscan.io/testnet/topic/${m[1]}` };
+}
+
+/**
+ * The widen offer of the last meeting, when it held for the goal (`goal-loss`, from 80% of the loss limit): the range
+ * it kept, ±10% on the same center. A full record carries it (`record.goal.widen`); a hold's one-message summary does
+ * not, so it is worked out again from the kept range with the council's own `widenRange`. Null otherwise.
+ */
+export function goalWiden(
+  last: MeetingItem | undefined,
+  tickSpacing: number,
+): { meetingId: string; from: TickRange; widen: TickRange } | null {
+  if (!last) return null;
+  if (last.kind === "full") {
+    const r = last.logged.entry.record;
+    if (r.decision.action !== "hold" || !r.decision.blocks.some((g) => g.id === "goal-loss")) return null;
+    const widen = r.goal?.widen ?? widenRange(r.decision.from, tickSpacing);
+    return widen ? { meetingId: r.id, from: r.decision.from, widen } : null;
+  }
+  const h = last.logged.entry.hold;
+  if (!h.blocks.includes("goal-loss")) return null;
+  const widen = widenRange(h.range, tickSpacing);
+  return widen ? { meetingId: last.id, from: h.range, widen } : null;
 }

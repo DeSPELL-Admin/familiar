@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { GoalRecord, VaultGoal } from "@familiar/shared";
+import { type GoalRecord, type VaultGoal, widenRange } from "@familiar/shared";
 import { toRaw } from "../goals/book.ts";
 import { goalReading } from "../goals/reading.ts";
 import { Council } from "./council.ts";
 import { demoModel } from "./fake.ts";
 import { NOW, type Scenario, trendMove, VAULT, WIDTH } from "./scenarios.ts";
-import { widenRange } from "./tools.ts";
 
 /**
  * A goal whose baseline puts the scenario's vault `behind` (0.025 = 2.5%) behind just holding at the snapshot price:
