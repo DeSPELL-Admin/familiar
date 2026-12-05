@@ -27,9 +27,11 @@ import {
   type PublicClient,
   parseEventLogs,
   TransactionNotFoundError,
+  type TransactionReceipt,
   type Transport,
 } from "viem";
 import { txUrl } from "../executor/executor.ts";
+import { inSenderLane } from "../sender-lane.ts";
 import { NEW_FEEDBACK_EVENT, REPUTATION_ABI, type Registries } from "./registries.ts";
 
 /** tag1 for each agent, as it appears on chain. */
@@ -240,6 +242,7 @@ export class ReputationWriter {
       this.#sent.delete(key);
       txHash = undefined;
     }
+    let receipt: TransactionReceipt;
     if (!txHash) {
       // Simulating first turns a refusal (self-feedback, an unknown agent id) into an error before any gas is spent.
       await client.simulateContract({
@@ -253,22 +256,27 @@ export class ReputationWriter {
       const estimate = await client.estimateGas({ account: this.#account.address, to: registry, data });
       const gas = (estimate * BigInt(Math.round((1 + this.#headroom) * 1000))) / 1000n;
       const wallet = createWalletClient({ account: this.#account, chain: link.chain, transport: link.transport });
-      const prepared = await wallet.prepareTransactionRequest({
-        account: this.#account,
-        chain: link.chain,
-        to: registry,
-        data,
-        gas,
-      });
-      // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what signTransaction takes.
-      const serialized = await wallet.signTransaction(prepared as any);
-      txHash = keccak256(serialized);
-      // Kept before sending: if the RPC errors after taking it, a retry finds it instead of sending a second one.
-      this.#sent.set(key, txHash);
-      await client.sendRawTransaction({ serializedTransaction: serialized });
-      this.#log(`${AGENT_TAGS[score.agent]} on agent ${score.agentId} (${score.chain}): ${txUrl(score.chain, txHash)}`);
+      // The replayer may send from this key too: one transaction at a time, from its nonce to its receipt.
+      ({ txHash, receipt } = await inSenderLane(link.chain.id, this.#account.address, async () => {
+        const prepared = await wallet.prepareTransactionRequest({
+          account: this.#account,
+          chain: link.chain,
+          to: registry,
+          data,
+          gas,
+        });
+        // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what signTransaction takes.
+        const serialized = await wallet.signTransaction(prepared as any);
+        const hash = keccak256(serialized);
+        // Kept before sending: if the RPC errors after taking it, a retry finds it instead of sending a second one.
+        this.#sent.set(key, hash);
+        await client.sendRawTransaction({ serializedTransaction: serialized });
+        this.#log(`${AGENT_TAGS[score.agent]} on agent ${score.agentId} (${score.chain}): ${txUrl(score.chain, hash)}`);
+        return { txHash: hash, receipt: await client.waitForTransactionReceipt({ hash, timeout: this.#timeout }) };
+      }));
+    } else {
+      receipt = await client.waitForTransactionReceipt({ hash: txHash, timeout: this.#timeout });
     }
-    const receipt = await client.waitForTransactionReceipt({ hash: txHash, timeout: this.#timeout });
     if (receipt.status !== "success") {
       this.#sent.delete(key);
       throw new Error(`the feedback ${txUrl(score.chain, txHash)} reverted`);

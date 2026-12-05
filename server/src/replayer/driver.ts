@@ -11,6 +11,7 @@ import {
   type Transport,
   type WalletClient,
 } from "viem";
+import { inSenderLane } from "../sender-lane.ts";
 import {
   type BaseCurrency,
   MAX_SQRT_PRICE,
@@ -323,31 +324,35 @@ export class PoolDriver {
   async send(call: ContractCall, beforeWrite?: () => void): Promise<Hex> {
     const { account, chain } = this.walletClient;
     const local = account as Partial<LocalAccount>;
-    if (!local.signTransaction)
+    const signTransaction = local.signTransaction?.bind(local);
+    if (!signTransaction)
       throw new Error("the replayer wallet must be a local account (a private key), so it signs without the RPC");
     await this.publicClient.simulateContract({ ...call, account });
-    const rpcChainId = await this.walletClient.getChainId();
-    if (rpcChainId !== chain.id) {
-      throw new Error(`the RPC serves chain ${rpcChainId}, not ${chain.id} (${this.pool.chain}); nothing was sent`);
-    }
-    const prepared = await this.walletClient.prepareTransactionRequest({
-      account,
-      chain,
-      to: call.address,
-      data: encodeFunctionData({ abi: call.abi, functionName: call.functionName, args: call.args }),
-      ...(call.value === undefined ? {} : { value: call.value }),
+    // The scorer may send from this key too: one transaction at a time, from its nonce to its receipt.
+    return inSenderLane(chain.id, account.address, async () => {
+      const rpcChainId = await this.walletClient.getChainId();
+      if (rpcChainId !== chain.id) {
+        throw new Error(`the RPC serves chain ${rpcChainId}, not ${chain.id} (${this.pool.chain}); nothing was sent`);
+      }
+      const prepared = await this.walletClient.prepareTransactionRequest({
+        account,
+        chain,
+        to: call.address,
+        data: encodeFunctionData({ abi: call.abi, functionName: call.functionName, args: call.args }),
+        ...(call.value === undefined ? {} : { value: call.value }),
+      });
+      beforeWrite?.();
+      const { account: _account, chain: _chain, ...transaction } = prepared;
+      const serializedTransaction = await signTransaction(
+        // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what a local account signs; viem's generics do not line up here.
+        { ...transaction, chainId: chain.id } as any,
+        { serializer: chain.serializers?.transaction },
+      );
+      beforeWrite?.();
+      const hash = await this.walletClient.sendRawTransaction({ serializedTransaction });
+      const receipt = await this.publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== "success") throw new Error(`transaction ${hash} reverted on ${this.pool.chain}`);
+      return hash;
     });
-    beforeWrite?.();
-    const { account: _account, chain: _chain, ...transaction } = prepared;
-    const serializedTransaction = await local.signTransaction(
-      // biome-ignore lint/suspicious/noExplicitAny: the prepared request is exactly what a local account signs; viem's generics do not line up here.
-      { ...transaction, chainId: chain.id } as any,
-      { serializer: chain.serializers?.transaction },
-    );
-    beforeWrite?.();
-    const hash = await this.walletClient.sendRawTransaction({ serializedTransaction });
-    const receipt = await this.publicClient.waitForTransactionReceipt({ hash });
-    if (receipt.status !== "success") throw new Error(`transaction ${hash} reverted on ${this.pool.chain}`);
-    return hash;
   }
 }

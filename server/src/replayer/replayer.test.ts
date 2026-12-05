@@ -11,6 +11,7 @@ import {
   toFunctionSelector,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { inSenderLane } from "../sender-lane.ts";
 import { ReplayClock, realizedVolatility, WEEK_MINUTES } from "./clock.ts";
 import { PoolDriver, type PoolState, planSwap, type SwapPlan } from "./driver.ts";
 import { CHAINLINK_HBAR_USD_HEDERA_TESTNET, ChainlinkFeed, type FeedPrice, type LiveFeed } from "./feeds.ts";
@@ -804,6 +805,64 @@ test("PoolDriver.send: no RPC call between the price check and the broadcast; a 
     /the RPC serves chain 1, not 296 \(hedera-testnet\); nothing was sent/,
   );
   assert.equal(wrong.broadcast.length, 0);
+});
+
+test("PoolDriver.send shares the key's sender lane with the scorer: it waits for its send, and holds the lane to its receipt", async () => {
+  const swapSelector = selector("swap((address,address,uint24,int24,address),(bool,int256,uint160),(bool,bool),bytes)");
+  let next: (() => Promise<string[]>) | null = null;
+  let seen: Promise<string[]> | undefined;
+  const rpc = mockRpc({
+    calls: {
+      [selector("extsload(bytes32)")]: () => SLOT0_PRICE_ONE,
+      [selector("allowance(address,address)")]: () => word(2n ** 256n - 1n),
+      [swapSelector]: () => word(0n),
+    },
+    onEstimate: () => {
+      // Preparing the swap: queue another sender on the same key (the scorer) from inside the swap's turn.
+      if (next) seen = inSenderLane(296, rpc.walletClient.account.address, next);
+      next = null;
+    },
+  });
+  const driver = new PoolDriver({
+    pool: mockPool("hedera-testnet"),
+    publicClient: rpc.publicClient,
+    walletClient: rpc.walletClient,
+    maxInput: { currency0: 10n ** 14n, currency1: 10n ** 14n },
+    deadband: 0.002,
+  });
+  const { plan } = await driver.prepare(1.5);
+  assert.ok(plan);
+
+  // The scorer is sending from the same key on the same chain (the address in another letter case): the swap
+  // neither takes a nonce nor broadcasts until that send is done.
+  let release = () => {};
+  const scorer = inSenderLane(
+    296,
+    rpc.walletClient.account.address.toLowerCase(),
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+  );
+  rpc.events.length = 0;
+  const swap = driver.swap(plan);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.ok(rpc.events.includes("eth_call"), "the swap was simulated while it waited");
+  assert.equal(rpc.events.includes("eth_getTransactionCount"), false, "no nonce taken while the scorer sends");
+  assert.equal(rpc.broadcast.length, 0);
+  release();
+  await scorer;
+  await swap;
+  assert.equal(rpc.broadcast.length, 1);
+
+  // A send asked for while the swap is being prepared starts only after the swap's receipt.
+  rpc.events.length = 0;
+  next = async () => [...rpc.events];
+  await driver.swap(plan);
+  assert.ok(seen, "the second sender was queued while the swap was prepared");
+  const atStart = await seen;
+  assert.ok(atStart.includes("eth_sendRawTransaction"));
+  assert.ok(atStart.includes("eth_getTransactionReceipt"), "it waited for the swap's receipt");
 });
 
 test("PoolDriver.refillIfThin: only under half, cooldown, count limit, and failures before sending do not count", async () => {
