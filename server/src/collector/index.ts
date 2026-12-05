@@ -304,9 +304,14 @@ export class CollectorService implements CollectorView {
       concurrency: options.settings.concurrency,
       log: (m) => this.#log("queue", m),
       run: async (job) => {
-        wake?.meetingStarted(job);
+        const failed = wake?.meetingStarted(job);
         const collector = this.#collectors.find((c) => c.chain === job.chain);
-        await options.runMeeting(job, () => collector?.snapshot(job.poolId) ?? null);
+        try {
+          await options.runMeeting(job, () => collector?.snapshot(job.poolId) ?? null);
+        } catch (error) {
+          failed?.();
+          throw error;
+        }
       },
     });
     for (const c of options.settings.chains) {
@@ -335,9 +340,12 @@ export class CollectorService implements CollectorView {
     return c && client ? chainLogSource(c, client, filters, lookbackMs, 50) : null;
   }
 
-  /** The owner's chat meeting for the vault starts now: the wake loop's meeting gap counts it. */
-  meetingStarted(chain: ChainKey, vault: Hex): void {
-    this.#wake.meetingStarted({ chain, vault });
+  /**
+   * The owner's chat meeting for the vault starts now: the wake loop's meeting gap counts it. Returns what to call if
+   * that meeting fails, so it does not hold back automatic wakes (`WakeLoop.meetingStarted`).
+   */
+  meetingStarted(chain: ChainKey, vault: Hex): () => void {
+    return this.#wake.meetingStarted({ chain, vault });
   }
 
   start(): void {

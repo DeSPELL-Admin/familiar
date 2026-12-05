@@ -1294,6 +1294,105 @@ test("wake loop: the owner's chat meeting (outside the queue) starts the 30-minu
   assert.equal(loop.records().at(-1)?.kind, "rule-hold");
 });
 
+test("wake loop: a failed meeting is not the last meeting: its signal and a new vault's first meeting try again 5 minutes on", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 };
+  // Out of range (1900..2100) at 2150 from the start.
+  const { collector, client, state } = makeCollector(source, now, { price: 2150, block: 100 });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  const jobs: MeetingJob[] = [];
+  const failing: boolean[] = [];
+  const settle = () => new Promise((r) => setImmediate(r));
+  const loopWith = (lastMeeting?: () => LastMeeting | null | undefined) => {
+    let loop: WakeLoop | null = null;
+    const queue = new MeetingQueue({
+      concurrency: 1,
+      log: () => {},
+      now: () => now.t,
+      // As CollectorService runs a job: a meeting that rejects tells the loop it failed.
+      run: async (job) => {
+        const failed = loop?.meetingStarted(job);
+        jobs.push(job);
+        if (failing.shift()) {
+          failed?.();
+          throw new Error("Requested resource not found. Details: block not found");
+        }
+      },
+    });
+    loop = new WakeLoop({
+      chains: [{ collector, client }],
+      queue,
+      now: () => now.t,
+      log: () => {},
+      readVault: async () => vaultView({ cooldownSec: 0 }),
+      ...(lastMeeting ? { lastMeeting } : {}),
+    });
+    return loop;
+  };
+  const at = async (loop: WakeLoop, minute: number) => {
+    now.t = T0 + minute * MINUTE_MS;
+    await loop.tick();
+    await settle();
+  };
+
+  const loop = loopWith();
+  failing.push(true);
+  await at(loop, 0);
+  assert.deepEqual(
+    jobs.map((j) => j.reasons),
+    [["out-of-range"]],
+  );
+  // The meeting failed: no 30-minute gap from it, but no new try before 5 minutes, logged once.
+  await at(loop, 1);
+  await at(loop, 4);
+  assert.equal(jobs.length, 1);
+  const deferred = loop.records().filter((r) => r.kind === "deferred");
+  assert.equal(deferred.length, 1);
+  assert.match(
+    deferred[0]?.detail ?? "",
+    /a meeting failed at 2026-12-04T10:00:00\.000Z, so the agents try again from 2026-12-04T10:05:00\.000Z/,
+  );
+  await at(loop, 5);
+  assert.equal(jobs.length, 2, "tried again 5 minutes after the failure");
+  // That one went through: it is the last meeting, so the next wake waits the full gap from it.
+  await at(loop, 10);
+  assert.equal(jobs.length, 2);
+
+  // A meeting that started after the failed one keeps its place: the gap runs from it.
+  const failFirst = loop.meetingStarted({ chain: "unichain-sepolia", vault: VAULT_A });
+  now.t = T0 + 11 * MINUTE_MS;
+  loop.meetingStarted({ chain: "unichain-sepolia", vault: VAULT_A });
+  failFirst();
+  state.price = 2000;
+  await collector.poll();
+  await at(loop, 12);
+  state.price = 2150;
+  await collector.poll();
+  await at(loop, 13);
+  assert.equal(jobs.length, 2);
+  assert.match(loop.records().at(-1)?.detail ?? "", /the last meeting started at 2026-12-04T10:11:00\.000Z/);
+
+  // A new vault whose first meeting fails: asked again 5 minutes on, not every minute and not never.
+  state.price = 2000;
+  await collector.poll();
+  jobs.length = 0;
+  const fresh = loopWith(() => null);
+  failing.push(true);
+  for (const minute of [20, 21, 22, 24]) await at(fresh, minute);
+  assert.deepEqual(
+    jobs.map((j) => j.reasons),
+    [["new-vault"]],
+  );
+  await at(fresh, 25);
+  await at(fresh, 26);
+  assert.deepEqual(
+    jobs.map((j) => j.reasons),
+    [["new-vault"], ["new-vault"]],
+    "once more after the failure, then not again: that meeting went through",
+  );
+});
+
 test("wake loop: after a restart a vault's first check waits for the decision log, then starts from its last meeting", async () => {
   const source = new FakeSource();
   const now = { t: T0 };
