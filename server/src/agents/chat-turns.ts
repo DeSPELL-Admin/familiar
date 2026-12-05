@@ -324,8 +324,7 @@ export class ChatTurns {
     const side = this.#o.stackToken?.(chain) ?? null;
     const other = side === "token0" ? "token1" : "token0";
     const foreign = routed.named !== null && routed.named !== CHAINS[chain].nativeSymbol;
-    const endToken =
-      routed.end === null || side === null || foreign ? null : routed.end === "stack" ? side : other;
+    const endToken = routed.end === null || side === null || foreign ? null : routed.end === "stack" ? side : other;
     return { kind: "goal", careful: routed.careful, endToken, unread: routed.end !== null && endToken === null };
   }
 
