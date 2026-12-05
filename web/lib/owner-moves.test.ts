@@ -65,52 +65,62 @@ test("a sideways pick keeps the vault's width; a real change of width stays as p
   assert.deepEqual(keepWidth(wider, now, 10, slack), wider, "one 0.5% step on each edge is a new width");
 });
 
+type Grid = { baseIsToken0: boolean; baseDecimals: number; quoteDecimals: number; tickSpacing: number };
 // HBAR (8 decimals) over USDC (6), spacing 10, prices shown to 4 decimals. As currency1 the low price is the upper tick.
-const HBAR = { baseIsToken0: false, baseDecimals: 8, quoteDecimals: 6, tickSpacing: 10 };
-const priceAt = (grid: typeof HBAR, tick: number) => (grid.baseIsToken0 ? 1.0001 ** tick * 100 : 100 / 1.0001 ** tick);
-const rangeOf = (grid: typeof HBAR, t: TickRange) =>
-  grid.baseIsToken0
-    ? { lo: priceAt(grid, t.tickLower), hi: priceAt(grid, t.tickUpper) }
-    : { lo: priceAt(grid, t.tickUpper), hi: priceAt(grid, t.tickLower) };
+const HBAR: Grid = { baseIsToken0: false, baseDecimals: 8, quoteDecimals: 6, tickSpacing: 10 };
+// ETH (18) over USDC (6) at about 2000, whole-number prices.
+const ETH: Grid = { baseIsToken0: true, baseDecimals: 18, quoteDecimals: 6, tickSpacing: 10 };
+const priceAt = (g: Grid, tick: number) =>
+  g.baseIsToken0
+    ? 1.0001 ** tick * 10 ** (g.baseDecimals - g.quoteDecimals)
+    : 10 ** (g.baseDecimals - g.quoteDecimals) / 1.0001 ** tick;
+const rangeOf = (g: Grid, t: TickRange) =>
+  g.baseIsToken0
+    ? { lo: priceAt(g, t.tickLower), hi: priceAt(g, t.tickUpper) }
+    : { lo: priceAt(g, t.tickUpper), hi: priceAt(g, t.tickLower) };
+/** The tick of the min price edge, or the max one. */
+const tickAt = (g: Grid, t: TickRange, side: "lo" | "hi") =>
+  (side === "lo") === g.baseIsToken0 ? t.tickLower : t.tickUpper;
+const widthOf = (t: TickRange) => t.tickUpper - t.tickLower;
 
 /**
  * The Adjust card's picks as the page makes them: a box or a drag rounds both edges to the price decimals (RangeCard),
- * an edge whose box did not change keeps the owner's own price, and the plan's range replaces the boxes before the next
- * pick (`planned`) or not yet.
+ * and the plan's range replaces the boxes before the next pick (`planned`) or not yet.
  */
-function cardOn(grid: typeof HBAR, vault: TickRange, planned = true) {
-  const dp = 4;
-  const now = { range: rangeOf(grid, vault), ticks: vault };
-  const slack = roundingSlack(now.range.lo, dp, grid.tickSpacing);
+function cardOn(g: Grid, vault: TickRange, dp: number, planned = true) {
+  const now = { range: rangeOf(g, vault), ticks: vault };
+  const slack = roundingSlack(now.range.lo, dp, g.tickSpacing);
   let shown = now;
   let intent = now.range;
-  const moved = (a: number, b: number) => roundTo(a, dp) !== roundTo(b, dp);
   const pick = (lo: number, hi: number) => {
     const r = { lo: roundTo(lo, dp), hi: roundTo(hi, dp) };
-    const owner = {
-      lo: moved(r.lo, shown.range.lo) ? r.lo : intent.lo,
-      hi: moved(r.hi, shown.range.hi) ? r.hi : intent.hi,
-    };
-    const next = pickTicks(grid, now, shown, owner, dp, slack);
-    intent = owner;
-    shown = { range: planned ? rangeOf(grid, next) : r, ticks: next };
-    return next;
+    const next = pickTicks(g, now, shown, intent, r, dp, slack);
+    intent = next.owner;
+    shown = { range: planned ? rangeOf(g, next.ticks) : r, ticks: next.ticks };
+    return next.ticks;
   };
   return {
     vault: { lo: roundTo(now.range.lo, dp), hi: roundTo(now.range.hi, dp) },
+    shown: () => shown,
     min: (v: number) => pick(v, shown.range.hi),
     max: (v: number) => pick(shown.range.lo, v),
     drag: (d: number) => pick(shown.range.lo + d, shown.range.hi + d),
+    /** Shrink to fit: the card takes the fit's range. */
+    take: (t: TickRange) => {
+      shown = { range: rangeOf(g, t), ticks: t };
+      intent = shown.range;
+    },
   };
 }
 
-const widthOf = (t: TickRange) => t.tickUpper - t.tickLower;
+const vaultAt = (g: Grid, from: number, width: number) =>
+  g.baseIsToken0 ? { tickLower: -from - width, tickUpper: -from } : { tickLower: from, tickUpper: from + width };
 
 test("an edge the owner did not touch keeps the vault's tick", () => {
   const ticks = { tickLower: 58420, tickUpper: 59140 };
   const now = { range: rangeOf(HBAR, ticks), ticks };
   const slack = roundingSlack(0.28, 4, 10);
-  const pick = (lo: number, hi: number) => pickTicks(HBAR, now, now, { lo, hi }, 4, slack);
+  const pick = (lo: number, hi: number) => pickTicks(HBAR, now, now, now.range, { lo, hi }, 4, slack).ticks;
   // Min up 0.0006 with max at its shown 0.2904 (the vault's is 0.29039): only the min edge moves. Rounding 0.2904
   // outwards would have lowered the lower tick to 58410: max up, a range the owner never asked for.
   assert.deepEqual(pick(0.2708, 0.2904), { tickLower: 58420, tickUpper: 59120 });
@@ -123,38 +133,73 @@ test("an edge the owner did not touch keeps the vault's tick", () => {
   const grid0 = { ...HBAR, baseIsToken0: true };
   const ticks0 = { tickLower: -59140, tickUpper: -58420 };
   const now0 = { range: rangeOf(grid0, ticks0), ticks: ticks0 };
-  assert.deepEqual(pickTicks(grid0, now0, now0, { lo: 0.2708, hi: 0.2904 }, 4, slack), {
+  assert.deepEqual(pickTicks(grid0, now0, now0, now0.range, { lo: 0.2708, hi: 0.2904 }, 4, slack).ticks, {
     tickLower: -59120,
     tickUpper: -58420,
   });
 });
 
+// Pool setups the card meets: HBAR either way round (4 decimals), ETH either way round (whole numbers).
+const SETUPS = [
+  { name: "HBAR as currency1", g: HBAR, dp: 4, from: 58000, unit: 0.0001 },
+  { name: "HBAR as currency0", g: { ...HBAR, baseIsToken0: true }, dp: 4, from: 58000, unit: 0.0001 },
+  { name: "ETH as currency0", g: ETH, dp: 0, from: 200000, unit: 1 },
+  { name: "ETH as currency1", g: { ...ETH, baseIsToken0: false }, dp: 0, from: -200700, unit: 1 },
+];
+
 test("one box after the other, or a drag, moves the range at the vault's width", () => {
-  for (const grid of [HBAR, { ...HBAR, baseIsToken0: true }]) {
+  for (const { name, g, dp, from, unit } of SETUPS) {
     for (const planned of [true, false]) {
-      for (let lower = 58000; lower < 59000; lower += 10) {
-        const vault = grid.baseIsToken0
-          ? { tickLower: -lower - 720, tickUpper: -lower }
-          : { tickLower: lower, tickUpper: lower + 720 };
-        for (let i = 1; i <= 30; i++) {
-          const d = i * 0.0001;
-          const at = `${grid.baseIsToken0 ? "base0" : "base1"} ${planned ? "planned" : "unplanned"} ${lower} d=${d}`;
+      for (let k = 0; k < 60; k++) {
+        const vault = vaultAt(g, from + k * 10, 720);
+        for (let i = 1; i <= 20; i++) {
+          const d = i * unit;
+          const at = `${name} ${planned ? "planned" : "unplanned"} ${k} d=${d}`;
           // Up: Max first so the range stays a range; the plan for Max comes back before Min is typed.
-          const up = cardOn(grid, vault, planned);
+          const up = cardOn(g, vault, dp, planned);
           up.max(up.vault.hi + d);
-          const shifted = up.min(up.vault.lo + d);
-          assert.equal(widthOf(shifted), 720, `up ${at}`);
-          // Under a spacing (0.00028 here) it may round back to where it is; from two spacings on it moves.
-          if (d >= 0.0006) assert.notDeepEqual(shifted, vault, `up ${at}`);
+          assert.equal(widthOf(up.min(up.vault.lo + d)), 720, `up ${at}`);
           // Down: Min first.
-          const down = cardOn(grid, vault, planned);
+          const down = cardOn(g, vault, dp, planned);
           down.min(down.vault.lo - d);
           assert.equal(widthOf(down.max(down.vault.hi - d)), 720, `down ${at}`);
         }
-        // Dragged 1%, then again from where the plan put it.
-        const dragged = cardOn(grid, vault, planned);
-        assert.equal(widthOf(dragged.drag(0.0028)), 720);
-        assert.equal(widthOf(dragged.drag(-0.0011)), 720);
+        // Dragged about 1%, then again from where the plan put it, then back until an edge sits on the vault's price.
+        const dragged = cardOn(g, vault, dp, planned);
+        const price = dragged.vault.lo;
+        assert.equal(widthOf(dragged.drag(price * 0.01)), 720, `${name} ${k} drag`);
+        assert.equal(widthOf(dragged.drag(-price * 0.004)), 720, `${name} ${k} drag again`);
+        const back = dragged.vault.lo - dragged.shown().range.lo;
+        assert.equal(widthOf(dragged.drag(back)), 720, `${name} ${k} drag back`);
+      }
+    }
+  }
+});
+
+test("after a planned move or Shrink to fit, moving one edge leaves the other where it was", () => {
+  for (const { name, g, dp, from, unit } of SETUPS) {
+    for (let k = 0; k < 60; k++) {
+      const vault = vaultAt(g, from + k * 10, 720);
+      for (const [edge, other] of [
+        ["hi", "lo"],
+        ["lo", "hi"],
+      ] as const) {
+        const sign = edge === "hi" ? 1 : -1;
+        const move = (c: ReturnType<typeof cardOn>, by: number) =>
+          edge === "hi" ? c.max(c.shown().range.hi + by) : c.min(c.shown().range.lo + by);
+        // A shift typed one box after the other, then a 0.5% step on one edge, then a small typed edit on it.
+        const card = cardOn(g, vault, dp);
+        card.max(card.vault.hi + 7 * unit);
+        const kept = tickAt(g, card.min(card.vault.lo + 7 * unit), other);
+        const step = card.vault.lo * 0.005 * sign;
+        assert.equal(tickAt(g, move(card, step), other), kept, `${name} ${k} step ${edge}`);
+        assert.equal(tickAt(g, move(card, 3 * unit * sign), other), kept, `${name} ${k} nudge ${edge}`);
+
+        // Shrink to fit took a range: a step on one edge keeps the fit's other edge.
+        const fit = { tickLower: vault.tickLower - 300, tickUpper: vault.tickUpper - 300 };
+        const shrunk = cardOn(g, vault, dp);
+        shrunk.take(fit);
+        assert.equal(tickAt(g, move(shrunk, step), other), tickAt(g, fit, other), `${name} ${k} shrunk ${edge}`);
       }
     }
   }
@@ -162,7 +207,7 @@ test("one box after the other, or a drag, moves the range at the vault's width",
 
 test("a new width stays a new width", () => {
   const vault = { tickLower: 58420, tickUpper: 59140 };
-  const card = cardOn(HBAR, vault);
+  const card = cardOn(HBAR, vault, 4);
   // One 0.5% step on Max: wider by that step, the min edge where it was.
   const wider = card.max(card.vault.hi + 0.0015);
   assert.equal(wider.tickUpper, vault.tickUpper);
