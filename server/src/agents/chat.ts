@@ -18,7 +18,7 @@ export type ChatRoute =
    * A wish to be more careful (a tighter loss limit, calm pace) and/or to end with one token: `stack` the chain's own
    * token (HBAR, ETH), or `keep` dollars. Which pool side that is depends on the chain (`ChatTurnsOptions.stackToken`).
    */
-  | { kind: "goal"; careful: boolean; end: "stack" | "keep" | null };
+  | { kind: "goal"; careful: boolean; end: "stack" | "keep" | null; named: "HBAR" | "ETH" | null };
 
 /**
  * Questions are recognised first, so asking about the tier ("Why did my tier go down?", "티어를 낮추면 어떻게 돼") or
@@ -85,9 +85,15 @@ const CAREFUL = [
   /\b(?:careful|cautious|carefully|cautiously|safer|safe side|play it safe|calm(?:er)?|slow(?:er)? down|move less|fewer moves|less risk|lower risk|less risky|conservative)\b/i,
   /(조심|신중|안전하게|천천히|덜\s*움직|보수적)/,
 ];
+/** A wish the other way ("less careful", "be bolder"): never read as careful, so the line is a question Kit answers. */
+const LOOSER = [
+  /\b(?:less|not so|not as|too|over-?)\s*(?:careful|cautious|conservative|calm|safe)\b/i,
+  /\b(?:aggressive|bolder|braver|riskier|more risk|faster|loosen)\b/i,
+  /(?:덜\s*(?:조심|신중|보수)|공격적|과감)/,
+];
 const END_STACK = [
-  /\b(?:stack|keep|accumulate|hold|end (?:up )?(?:with|in)|more)\s+(?:my\s+|the\s+)?(?:hbar|eth)\b/i,
-  /(?:hbar|eth|HBAR|ETH)\s*(?:을|를)?\s*(?:모아|쌓아|늘려|남겨)/i,
+  /\b(?:stack|keep|accumulate|hold|end (?:up )?(?:with|in)|more)\s+(?:my\s+|the\s+)?(?<t>hbar|eth)\b/i,
+  /(?<t>hbar|eth)\s*(?:을|를)?\s*(?:모아|쌓아|늘려|남겨)/i,
 ];
 const END_KEEP = [
   /\b(?:keep|stay in|end (?:up )?(?:with|in)|more|hold)\s+(?:my\s+|the\s+)?(?:dollars?|usdc|usd|stables?|stablecoins?)\b/i,
@@ -123,12 +129,14 @@ export function routeMessage(raw: string): ChatRoute {
   const raise = matchTier(text, RAISE);
   if (raise) return { kind: "raise-tier", ...raise };
   if (ACT.some((re) => re.test(text))) return { kind: "action" };
-  if (!WISH.some((re) => re.test(text))) return { kind: "question" };
+  if (!WISH.some((re) => re.test(text)) || LOOSER.some((re) => re.test(text))) return { kind: "question" };
   const careful = CAREFUL.some((re) => re.test(text));
-  const stack = END_STACK.some((re) => re.test(text));
+  const stacked = END_STACK.map((re) => re.exec(text)?.groups?.t).find(Boolean);
   const keep = END_KEEP.some((re) => re.test(text));
   // Both at once is no clear wish: the end token stays as it is.
-  const end = stack === keep ? null : stack ? "stack" : "keep";
-  if (careful || end) return { kind: "goal", careful, end };
+  const end = Boolean(stacked) === keep ? null : stacked ? "stack" : "keep";
+  // The token the line names, so a chain can tell "Stack ETH" on Hedera is not about its own token.
+  const named = end === "stack" && stacked ? (stacked.toUpperCase() as "HBAR" | "ETH") : null;
+  if (careful || end) return { kind: "goal", careful, end, named };
   return { kind: "question" };
 }

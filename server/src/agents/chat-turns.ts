@@ -22,6 +22,7 @@ import { randomUUID } from "node:crypto";
 import {
   type AgentName,
   type CandidateId,
+  CHAINS,
   type ChainKey,
   type DecisionAction,
   type DecisionRoute,
@@ -47,7 +48,13 @@ import { decisionRef, type LiveCouncil, type VaultTurn } from "./live.ts";
 export type ChatTurnKind = ChatRoute["kind"];
 
 /** A goal wish placed on this chain's pool: the end token as the pool side it is. */
-type GoalRoute = { kind: "goal"; careful: boolean; endToken: "token0" | "token1" | null };
+type GoalRoute = {
+  kind: "goal";
+  careful: boolean;
+  endToken: "token0" | "token1" | null;
+  /** The line named an end token this chain could not place. */
+  unread: boolean;
+};
 type PlacedRoute = Exclude<ChatRoute, { kind: "goal" }> | GoalRoute;
 
 /** What a meeting the chat opened decided, to match with its entry in the HCS log (`record.id`). */
@@ -308,23 +315,31 @@ export class ChatTurns {
   }
 
   /**
-   * The line's route, with a goal wish read for this chain: "stack" and "keep" become the pool sides. Without a goal
-   * book, or with only an end token this chain cannot place, there is no goal to change and the line is answered like
-   * any other question.
+   * The line's route, with a goal wish read for this chain: "stack" and "keep" become the pool sides. "Stack ETH" on a
+   * chain whose own token is HBAR names a token the pool does not hold, so its end token is not read.
    */
   #route(chain: ChainKey, text: string): PlacedRoute {
     const routed = routeMessage(text);
     if (routed.kind !== "goal") return routed;
     const side = this.#o.stackToken?.(chain) ?? null;
     const other = side === "token0" ? "token1" : "token0";
-    const endToken = routed.end === null || side === null ? null : routed.end === "stack" ? side : other;
-    if (!this.#o.goal || (!routed.careful && endToken === null)) return { kind: "question" };
-    return { kind: "goal", careful: routed.careful, endToken };
+    const foreign = routed.named !== null && routed.named !== CHAINS[chain].nativeSymbol;
+    const endToken =
+      routed.end === null || side === null || foreign ? null : routed.end === "stack" ? side : other;
+    return { kind: "goal", careful: routed.careful, endToken, unread: routed.end !== null && endToken === null };
   }
 
   /** A goal line: the goal it asks for, one step more careful than the current one, for the owner's card. */
   #proposeGoal(turn: ChatTurn, route: GoalRoute): void {
-    const previous = this.#o.goal?.(turn.chain, turn.vault)?.goal ?? null;
+    if (!this.#o.goal) {
+      turn.reply = kit("Goals are not on for this vault yet, so nothing changed.");
+      return;
+    }
+    if (!route.careful && route.unread) {
+      turn.reply = kit("That token is not one this vault's pool holds, so nothing changed.");
+      return;
+    }
+    const previous = this.#o.goal(turn.chain, turn.vault)?.goal ?? null;
     const proposal = goalFor(previous, route);
     if (sameGoal(previous, proposal)) {
       turn.reply = kit("Your goal is already that careful, so there is nothing to change.");

@@ -9,6 +9,7 @@ import { chatHandler, decisionRef, liveActuators, oneMeetingPerVault } from "./l
 import { trendMove, VAULT } from "./scenarios.ts";
 
 const CHAIN = "unichain-sepolia" as const;
+const HEDERA = "hedera-testnet" as const;
 const OTHER_VAULT: Hex = "0x00000000000000000000000000000000000000c3";
 
 /** A live-like chat on the trend scenario's fake world: the real council (demo model) and the live actuators. */
@@ -169,30 +170,41 @@ test("chat turns: a goal line proposes a goal one step more careful for the card
 
 test("chat turns: 'stack' ends in the chain's own token and 'keep dollars' in the other, wherever each sits in the pool", async () => {
   // Hedera: USDC's address sorts first, so HBAR is token1.
-  const { turns } = setup({ goal: () => null, stackToken: () => "token1" });
-  const hbar = await turns.send({ chain: CHAIN, vault: VAULT, text: "Stack HBAR" });
+  const { turns } = setup({
+    goal: () => null,
+    stackToken: () => "token1",
+    chains: [HEDERA],
+    watches: (chain) => chain === HEDERA,
+  });
+  const at = { chain: HEDERA, vault: VAULT };
+  const hbar = await turns.send({ ...at, text: "Stack HBAR" });
   assert.deepEqual(hbar.goal?.proposal, { lossLimit: 0.03, pace: "normal", endToken: "token1" });
-  const usdc = await turns.send({ chain: CHAIN, vault: VAULT, text: "Keep my dollars" });
+  const usdc = await turns.send({ ...at, text: "Keep my dollars" });
   assert.deepEqual(usdc.goal?.proposal, { lossLimit: 0.03, pace: "normal", endToken: "token0" });
-  const both = await turns.send({ chain: CHAIN, vault: VAULT, text: "Be careful and keep USDC" });
+  const both = await turns.send({ ...at, text: "Be careful and keep USDC" });
   assert.deepEqual(both.goal?.proposal, { lossLimit: 0.03, pace: "calm", endToken: "token0" });
 
-  // A chain whose token sides are unknown reads only "careful"; an end token alone is answered as a question.
+  // ETH is not in a Hedera pool: the end token is not read, and alone the line changes nothing.
+  const eth = await turns.send({ ...at, text: "Stack ETH" });
+  assert.deepEqual([eth.kind, eth.goal], ["goal", null]);
+  assert.match(eth.reply?.text ?? "", /not one this vault's pool holds/);
+  const carefulEth = await turns.send({ ...at, text: "Be careful and stack ETH" });
+  assert.deepEqual(carefulEth.goal?.proposal, { lossLimit: 0.03, pace: "calm", endToken: "any" });
+
+  // A chain whose token sides are unknown reads only "careful".
   const blind = setup({ goal: () => null });
-  const careful = await blind.turns.send({ chain: CHAIN, vault: VAULT, text: "Be careful and stack HBAR" });
+  const careful = await blind.turns.send({ chain: CHAIN, vault: VAULT, text: "Be careful and stack ETH" });
   assert.deepEqual(careful.goal?.proposal, { lossLimit: 0.03, pace: "calm", endToken: "any" });
-  const sent = await blind.turns.send({ chain: CHAIN, vault: VAULT, text: "Stack HBAR" });
-  assert.equal((await until(blind.turns, sent.id)).kind, "question");
+  const alone = await blind.turns.send({ chain: CHAIN, vault: VAULT, text: "Stack ETH" });
+  assert.equal(alone.goal, null);
 });
 
-test("chat turns: without the goal book a goal line is answered like a question and changes nothing", async () => {
-  const { turns, requests } = setup({ stackToken: () => "token1" });
-  const sent = await turns.send({ chain: CHAIN, vault: VAULT, text: "Stack HBAR" });
-  const turn = await until(turns, sent.id);
-  assert.deepEqual([turn.kind, turn.status, turn.goal], ["question", "done", null]);
-  assert.equal(requests.length, 1, "the council answers it");
-  assert.equal(requests[0]?.text, "Stack HBAR");
-  assert.equal(requests[0]?.context, undefined, "no meeting");
+test("chat turns: without the goal book a goal line says goals are not on yet and changes nothing", async () => {
+  const { turns, requests } = setup({ stackToken: () => "token0" });
+  const turn = await turns.send({ chain: CHAIN, vault: VAULT, text: "Be careful this week" });
+  assert.deepEqual([turn.kind, turn.status, turn.goal], ["goal", "done", null]);
+  assert.equal(turn.reply?.text, "Goals are not on for this vault yet, so nothing changed.");
+  assert.equal(requests.length, 0, "no model, no council");
 });
 
 test("goalFor only tightens: careful steps the limit down and calms the pace; an end token replaces the old one", () => {
