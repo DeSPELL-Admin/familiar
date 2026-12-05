@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentCards, beatHolding, pct, readScorerVault, resultCell, toneOf } from "./scorecard.ts";
+import { agentCards, agentMovesLine, beatHolding, pct, readScorerVault, resultCell, toneOf } from "./scorecard.ts";
 
 const feedback = (agentId: string) => ({
   agentId,
@@ -102,6 +102,26 @@ test("beatHolding counts scored moves only", () => {
   assert.equal(b.beat, 1);
   assert.ok(b.total !== null && Math.abs(b.total - 0.0021) < 1e-9);
   assert.deepEqual(beatHolding(null), { scored: 0, beat: 0, total: null });
+});
+
+test("agentMovesLine is the Track record's beat-holding numbers", () => {
+  // Same numbers as the Track record tile: 1 of 2 scored moves beat holding, +0.21% added up.
+  assert.deepEqual(agentMovesLine(beatHolding(readScorerVault(BODY))), {
+    value: "+0.21%",
+    count: "1 of 2 beat",
+    tone: "mint",
+  });
+  assert.deepEqual(agentMovesLine({ scored: 2, beat: 0, total: -0.0068 }), {
+    value: "−0.68%",
+    count: "0 of 2 beat",
+    tone: "coral",
+  });
+  assert.deepEqual(agentMovesLine({ scored: 1, beat: 0, total: 0.00001 }), {
+    value: "0.00%",
+    count: "0 of 1 beat",
+    tone: "dim",
+  });
+  assert.deepEqual(agentMovesLine(beatHolding(null)), { value: "No scored moves yet", count: null, tone: "dim" });
 });
 
 test("resultCell shows the score or why there is none", () => {

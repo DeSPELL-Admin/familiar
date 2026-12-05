@@ -14,6 +14,7 @@ import {
   VAULT_OWNER_ABI,
   type VaultHoldings,
 } from "./owner-liquidity.ts";
+import type { PriceRange } from "./range.ts";
 
 /**
  * The position card read from the chain (DES-900), for the owner and for anyone watching the vault: what it holds and
@@ -297,8 +298,13 @@ export interface PositionSummary {
   sinceDeposit: { value: number; percent: number } | null;
   /** Against keeping the deposited tokens (less the withdrawn ones) in the wallet, both at today's price. */
   vsHold: number | null;
-  /** `sinceDeposit` as a yearly rate; null in the first hour, when it would mean little. */
+  /**
+   * `sinceDeposit` as a yearly rate. Null in the first 7 days after the first deposit: a short stretch stretched to a
+   * year reads as thousands of percent either way (`aprWaiting` then says why it is missing).
+   */
   apr: number | null;
+  /** True while the first deposit is under 7 days old, so the card says when APR starts instead of a number. */
+  aprWaiting: boolean;
 }
 
 export interface TokenLine {
@@ -309,6 +315,8 @@ export interface TokenLine {
 
 const HOUR = 3_600_000;
 const YEAR = 365 * 24 * HOUR;
+/** APR is shown only once the first deposit is this old. */
+const APR_AFTER = 7 * 24 * HOUR;
 /** Within this share of the range's width from an edge, the range is "near edge". */
 const EDGE_SHARE = 0.1;
 
@@ -335,7 +343,16 @@ export function summarize(p: PositionRead, now: number): PositionSummary {
   ];
   const deposits = (p.flows ?? []).filter((f) => f.kind === "deposit");
   if (!p.flows || deposits.length === 0) {
-    return { value, tokens, fees, status: rangeStatus(p), sinceDeposit: null, vsHold: null, apr: null };
+    return {
+      value,
+      tokens,
+      fees,
+      status: rangeStatus(p),
+      sinceDeposit: null,
+      vsHold: null,
+      apr: null,
+      aprWaiting: false,
+    };
   }
   let inThen = 0;
   let outThen = 0;
@@ -356,7 +373,7 @@ export function summarize(p: PositionRead, now: number): PositionSummary {
   // lines that need it out instead. vs. holding values everything at today's price, so it stays.
   const vsHold = value + outNow - inNow;
   if (p.flows.some((f) => f.price === null)) {
-    return { value, tokens, fees, status: rangeStatus(p), sinceDeposit: null, vsHold, apr: null };
+    return { value, tokens, fees, status: rangeStatus(p), sinceDeposit: null, vsHold, apr: null, aprWaiting: false };
   }
   const made = value + outThen - inThen;
   const percent = inThen > 0 ? (made / inThen) * 100 : 0;
@@ -368,6 +385,28 @@ export function summarize(p: PositionRead, now: number): PositionSummary {
     status: rangeStatus(p),
     sinceDeposit: { value: made, percent },
     vsHold,
-    apr: elapsed >= HOUR ? percent * (YEAR / elapsed) : null,
+    apr: elapsed >= APR_AFTER ? percent * (YEAR / elapsed) : null,
+    aprWaiting: elapsed < APR_AFTER,
   };
+}
+
+/**
+ * A move the screen has seen (the council handed one over, a signed or shrunk move confirmed) that the card's range
+ * does not show yet: the range it showed then, and how long to keep looking.
+ */
+export interface MoveChase {
+  range: PriceRange;
+  until: number;
+}
+
+/** How long the card keeps looking for a seen move, and how often. */
+export const CHASE_MS = 120_000;
+export const CHASE_EVERY_MS = 5_000;
+
+/**
+ * Whether to read the range again soon: the move is seen but the chain (or a public RPC behind it) still answers the
+ * range from before it, and the look has not run out.
+ */
+export function keepChasing(chase: MoveChase | null, range: PriceRange, now: number): chase is MoveChase {
+  return chase !== null && now < chase.until && range.lo === chase.range.lo && range.hi === chase.range.hi;
 }

@@ -7,6 +7,7 @@ import {
   DEPOSITED_TOPIC,
   type Flow,
   flowsFrom,
+  keepChasing,
   MAX_WAIT_MS,
   missingTxs,
   type PositionRead,
@@ -181,10 +182,27 @@ test("a flow whose price was not read leaves since deposit and APR out; vs. hold
   assert.equal(s.vsHold, 505 - 450);
 });
 
-test("APR waits an hour", () => {
-  const s = summarize(position({ flows: [flow("deposit", [0.1, 200], 2000, 0)] }), 1000);
-  assert.ok(s.sinceDeposit);
-  assert.equal(s.apr, null);
+test("APR waits 7 days after the first deposit, and says so", () => {
+  const day = 86_400_000;
+  const flows = [flow("deposit", [0.1, 200], 2000, 0)];
+  for (const now of [1000, day, 7 * day - 1]) {
+    const s = summarize(position({ flows }), now);
+    assert.ok(s.sinceDeposit);
+    assert.equal(s.apr, null);
+    assert.equal(s.aprWaiting, true);
+  }
+  // From day 7 on, the same yearly rate as before: since deposit stretched to a year.
+  const s = summarize(position({ flows }), 7 * day);
+  assert.equal(s.aprWaiting, false);
+  assert.equal(
+    Math.round((s.apr ?? 0) * 100) / 100,
+    Math.round((s.sinceDeposit?.percent ?? 0) * (365 / 7) * 100) / 100,
+  );
+});
+
+test("APR is not waiting when there is no history to wait on", () => {
+  assert.equal(summarize(position({ flows: null }), 0).aprWaiting, false);
+  assert.equal(summarize(position({ flows: [flow("deposit", [0.1, 200], null, 0)] }), 1000).aprWaiting, false);
 });
 
 const noPrice: ReadCall = async () => {
@@ -304,4 +322,15 @@ test("the range pill: in range, near an edge, out of range, closed", () => {
     holdings: { amounts: [0, 0], price: null, agent: "0x0000000000000000000000000000000000000000" },
   });
   assert.equal(rangeStatus(closed), "closed");
+});
+
+test("after a seen move the card looks again while the chain still shows the old range, and stops once it moves", () => {
+  const chase = { range: { lo: 1690, hi: 1726 }, until: 1_000_000 };
+  // The RPC still answers the range from before the move: look again.
+  assert.equal(keepChasing(chase, { lo: 1690, hi: 1726 }, 10_000), true);
+  // The new range is in: stop.
+  assert.equal(keepChasing(chase, { lo: 1702, hi: 1738 }, 10_000), false);
+  // The move never showed (reverted, or still pending): stop when the look runs out.
+  assert.equal(keepChasing(chase, { lo: 1690, hi: 1726 }, 1_000_000), false);
+  assert.equal(keepChasing(null, { lo: 1690, hi: 1726 }, 10_000), false);
 });
