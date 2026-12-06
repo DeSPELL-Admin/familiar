@@ -163,7 +163,7 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 
 | Version | Narration words | Reading | With pauses |
 |---|---|---|---|
-| A | 337 | ~2:25 | ~3:30 |
+| A | 338 | ~2:25 | ~3:30 |
 | B | 308 | ~2:15 | ~3:20 |
 
 ## Before recording
