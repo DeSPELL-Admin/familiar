@@ -45,6 +45,22 @@ export const GOAL_WAKE_AT = 0.8;
 /** How much wider the range the council offers the owner at `GOAL_WAKE_AT` is: ±10% around the same center. */
 export const GOAL_WIDEN_TO = 0.1;
 
+/**
+ * The goal's widen offer: the same center at ±`GOAL_WIDEN_TO` in price, snapped outward to the tick spacing; null when
+ * the range is that wide already. A price ratio is the same number of ticks at any price, so the width does not depend
+ * on the pool. The council records it and the page works it out again from a hold summary's range.
+ */
+export function widenRange(
+  range: { tickLower: number; tickUpper: number },
+  tickSpacing: number,
+): { tickLower: number; tickUpper: number } | null {
+  const half = Math.ceil(Math.log(1 + GOAL_WIDEN_TO) / Math.log(1.0001));
+  const center = (range.tickLower + range.tickUpper) / 2;
+  const tickLower = Math.floor((center - half) / tickSpacing) * tickSpacing;
+  const tickUpper = Math.ceil((center + half) / tickSpacing) * tickSpacing;
+  return tickUpper - tickLower > range.tickUpper - range.tickLower ? { tickLower, tickUpper } : null;
+}
+
 /** What "just holding" means: the vault's tokens when the owner first set a goal. Raw amounts. */
 export interface GoalBaseline {
   amount0: BigIntString;

@@ -1970,3 +1970,49 @@ test("wake loop: a signal source that fails drops only its own signals, logged o
   await wake.tick();
   assert.equal(logs.filter((l) => l.includes("signal source 1 failed")).length, 2, "a new failure after it reported");
 });
+
+test("wake loop: the meeting gap is asked per vault at each check (the owner's calm goal: an hour)", async () => {
+  const source = new FakeSource();
+  const now = { t: T0 + 10 * MINUTE_MS };
+  const { collector, client } = makeCollector(source, now, { price: 2000, block: 100 });
+  source.queue.push([]);
+  await collector.start([WATCH]);
+  const jobs: MeetingJob[] = [];
+  const queue = new MeetingQueue({
+    concurrency: 1,
+    log: () => {},
+    now: () => now.t,
+    run: async (job) => {
+      jobs.push(job);
+    },
+  });
+  const asked: string[] = [];
+  const wake = new WakeLoop({
+    chains: [{ collector, client }],
+    queue,
+    now: () => now.t,
+    log: () => {},
+    readVault: async () => vaultView({ cooldownSec: 0 }),
+    // The last meeting at T0, before this process started.
+    lastMeeting: () => ({ at: T0, wake: "near-edge" }),
+    meetingGapMs: (chain, vault) => {
+      asked.push(`${chain} ${vault}`);
+      return 60 * MINUTE_MS;
+    },
+    signals: [() => [extraSignal("goal:80", true, { reason: "goal", ignoresCooldown: true })]],
+  });
+  for (const minute of [10, 30, 59]) {
+    now.t = T0 + minute * MINUTE_MS;
+    await wake.tick();
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.equal(jobs.length, 0, "30 minutes is not enough for this vault");
+  now.t = T0 + 60 * MINUTE_MS;
+  await wake.tick();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(
+    jobs.map((j) => j.reasons),
+    [["goal"]],
+  );
+  assert.ok(asked.length >= 4 && asked.every((a) => a === `unichain-sepolia ${VAULT_A}`));
+});

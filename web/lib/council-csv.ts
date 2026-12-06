@@ -1,4 +1,4 @@
-import { goalChips, type HcsEntry } from "@familiar/shared";
+import { type GoalSymbols, goalChips, type HcsEntry } from "@familiar/shared";
 import type { Logged, VaultLog } from "./council-log.ts";
 
 /**
@@ -33,7 +33,10 @@ export function csvCell(value: string | number | null): string {
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
-function fields(e: HcsEntry): Record<"tier" | "action" | "outcome" | "reason" | "tx_hash", string | number | null> {
+function fields(
+  e: HcsEntry,
+  symbols: GoalSymbols,
+): Record<"tier" | "action" | "outcome" | "reason" | "tx_hash", string | number | null> {
   switch (e.kind) {
     case "decision":
       return {
@@ -58,7 +61,7 @@ function fields(e: HcsEntry): Record<"tier" | "action" | "outcome" | "reason" | 
         tier: null,
         action: "goal",
         outcome: "owner",
-        reason: goalChips(e.goal.goal, { token0: "token0", token1: "token1" }).join(", "),
+        reason: goalChips(e.goal.goal, symbols).join(", "),
         tx_hash: null,
       };
     case "reverted":
@@ -72,11 +75,12 @@ function fields(e: HcsEntry): Record<"tier" | "action" | "outcome" | "reason" | 
   }
 }
 
-export function councilCsv(log: VaultLog): string {
+/** `symbols`: the pool's token0 and token1, in the pool's order, for a goal's end token ("Stack HBAR"). */
+export function councilCsv(log: VaultLog, symbols: GoalSymbols = { token0: "token0", token1: "token1" }): string {
   const all: Logged[] = [...log.decisions, ...log.holds, ...log.tierChanges, ...log.reverted];
   all.sort((a, b) => Number(a.consensusTimestamp) - Number(b.consensusTimestamp));
   const rows = all.map((l) => {
-    const f = fields(l.entry);
+    const f = fields(l.entry, symbols);
     return [
       consensusIso(l.consensusTimestamp),
       l.sequenceNumbers.join(" "),

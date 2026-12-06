@@ -14,6 +14,7 @@
 import {
   type ChainKey,
   type DecisionEntry,
+  type GoalRecord,
   type HcsEntry,
   type HoldEntry,
   isOutsideSignal,
@@ -254,6 +255,16 @@ export class MirrorTopicReader {
       tierChanges: mine.filter((e): e is LoggedEntry<TierChangeEntry> => e.entry.kind === "tier-change"),
       reverted: mine.filter((e): e is LoggedEntry<RevertedEntry> => e.entry.kind === "reverted"),
     };
+  }
+
+  /** A vault's last goal on the topic (DES-932), or null. Entries are in topic order, so the last one is the newest. */
+  lastGoal(chain: ChainKey, vault: string): GoalRecord | null {
+    const address = vault.toLowerCase();
+    for (let i = this.#entries.length - 1; i >= 0; i--) {
+      const e = this.#entries[i]?.entry;
+      if (e?.kind === "goal" && e.chain === chain && e.vault.toLowerCase() === address) return e.goal;
+    }
+    return null;
   }
 
   /** The latest tier change of a vault, or null. */

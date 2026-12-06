@@ -227,6 +227,8 @@ export interface EconomicsInput {
    * share check). Same direction; the token it falls short of limits the new position.
    */
   swap?: RebalanceSwap;
+  /** A move must gain this many times its cost over holding (`moveThreshold`). Default 2; the owner's calm goal 3. */
+  thresholdMultiple?: number;
 }
 
 export interface Economics {
@@ -308,8 +310,8 @@ export function scoreCandidate(input: EconomicsInput): Economics {
 }
 
 /** Minimum gain over hold for a move: max(2 x move cost, 0.1% of the vault value). */
-export function moveThreshold(moveCost: number, vaultValue: number): number {
-  return Math.max(2 * moveCost, 0.001 * vaultValue);
+export function moveThreshold(moveCost: number, vaultValue: number, multiple = 2): number {
+  return Math.max(multiple * moveCost, 0.001 * vaultValue);
 }
 
 /** Range of `widthTicks` centered on a (fractional) tick, snapped to the tick spacing. Width is kept exactly. */

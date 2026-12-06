@@ -10,6 +10,8 @@ import {
   chunkCount,
   type DecisionEntry,
   decisionEntry,
+  type GoalRecord,
+  goalEntry,
   HCS_MAX_CHUNKS,
   type HcsEntry,
   holdEntry,
@@ -97,6 +99,11 @@ export class HcsLog {
 
   logTierChange(change: TierChange): Promise<{ ref: string }> {
     return this.write(tierChangeEntry(change));
+  }
+
+  /** The owner's goal for a vault (DES-932); the server reads the last one back after a restart. */
+  logGoal(record: GoalRecord): Promise<{ ref: string }> {
+    return this.write(goalEntry(record));
   }
 
   /** A sent move the chain reverted (the executor's `watchReverted`), after the decision that sent it. */

@@ -27,6 +27,9 @@ import {
   type CouncilDecision,
   type Fact,
   type Gate,
+  type GoalRecord,
+  type GoalRules,
+  goalRules,
   type Hex,
   isTier,
   type MarketRead,
@@ -45,7 +48,7 @@ import { routeMessage } from "./chat.ts";
 import { formatValue, renderStatement, sourced, templateProblems } from "./facts.ts";
 import { centeredRange, priceToTick } from "./math.ts";
 import { type AgentModel, DEFAULT_MODELS, type ModelRequest, type ModelTask } from "./model.ts";
-import type { CouncilPorts } from "./ports.ts";
+import type { CouncilPorts, PoolInfo } from "./ports.ts";
 import { answerSystem, factsTable, SCHEMA, SYSTEM } from "./prompts.ts";
 import { errorSummary } from "./revert.ts";
 import {
@@ -54,6 +57,8 @@ import {
   type CandidateRange,
   checkLimits,
   executeMove,
+  type GoalCheck,
+  goalCheck,
   HandoffRefused,
   HandoffUnknown,
   type LimitCheck,
@@ -108,6 +113,11 @@ export interface MeetingRequest {
   /** Range width the owner chose, in ticks (a multiple of the pool's tick spacing). Every move keeps it. */
   widthTicks: number;
   userMessage?: string | null;
+  /**
+   * The owner's goal for the vault (DES-932), or null without one. It only makes the meeting more careful: a higher bar
+   * for a move, a hold from 80% of the loss limit, and a tie-break towards the token the owner wants.
+   */
+  goal?: GoalRecord | null;
   /** `MeetingRecord.wakeOn`: what woke it, in a few server-written words. */
   wakeOn?: string | null;
   /** `MeetingRecord.signals`: the extra wake signals on when it was called. */
@@ -287,10 +297,15 @@ export class Council {
     for (const c of ranges) backtests.set(c.id, await backtestRange(lumen, pool, history, market, c, H));
     const economics = new Map<CandidateId, CandidateEconomics>();
     const holdRange = ranges[0] as CandidateRange;
-    const hold = await moveEconomics(lumen, ports, pool, market, vault, holdRange, need(backtests, "hold"), H, null);
+    const goalRecord = request.goal ?? null;
+    const rules = goalRules(goalRecord?.goal ?? null);
+    const multiple = rules.thresholdMultiple;
+    const holdTest = need(backtests, "hold");
+    const hold = await moveEconomics(lumen, ports, pool, market, vault, holdRange, holdTest, H, null, multiple);
     economics.set("hold", hold);
     for (const c of moves) {
-      economics.set(c.id, await moveEconomics(lumen, ports, pool, market, vault, c, need(backtests, c.id), H, hold));
+      const e = await moveEconomics(lumen, ports, pool, market, vault, c, need(backtests, c.id), H, hold, multiple);
+      economics.set(c.id, e);
     }
 
     // Facts a later tool replaces (an estimate by a quote, a planned swap by the trimmed one, a limit by the vault's
@@ -305,6 +320,9 @@ export class Council {
     const reference = await referencePrice(nyx, ports, pool, this.#now, referenceLimits);
     gates.push(...reference.gates);
     const past = await trackRecord(nyx, ports, chain, vaultAddress);
+    // The owner's goal: from 80% of its loss limit the whole vault holds (a vault-wide gate, like the reference).
+    const goal = goalRecord ? await goalCheck(nyx, goalRecord, vault, pool, snapshot.hash, this.#now) : null;
+    if (goal) gates.push(goal.gate);
     const limits = new Map<CandidateId, LimitCheck>();
     for (const c of moves) limits.set(c.id, await checkLimits(nyx, vault, c, need(economics, c.id), this.#now()));
     const firstCheck = limits.values().next().value;
@@ -368,6 +386,7 @@ export class Council {
           });
         }
       }
+      // The goal's calm pace is already in the threshold (`thresholdMultiple`); an outside signal raises it further.
       const bar = careful ? careful.bar.value : 1;
       const passed = gain.value > bar * threshold.value;
       const gate: Gate = careful
@@ -378,7 +397,7 @@ export class Council {
             effect: "hold",
             reason: passed
               ? `Moving to ${c.id} gains ${fmt(gain)} over holding, above ${fmt(careful.bar)} the ${fmt(threshold)} threshold while an outside signal is on`
-              : `Moving to ${c.id} gains ${fmt(gain)} over holding, not above ${fmt(careful.bar)} the ${fmt(threshold)} threshold (an outside signal is on, so a move must clear a higher bar)`,
+              : `Moving to ${c.id} gains ${fmt(gain)} over holding, not above ${fmt(careful.bar)} the ${fmt(threshold)} threshold (an outside signal is on, so a move must clear a higher bar${multiple === 2 ? "" : `; the threshold is ${multiple} times the move cost by the owner's calm goal`})`,
             facts: [gain.id, threshold.id, careful.bar.id],
           }
         : {
@@ -388,7 +407,7 @@ export class Council {
             effect: "hold",
             reason: passed
               ? `Moving to ${c.id} gains ${fmt(gain)} over holding, above the ${fmt(threshold)} threshold`
-              : `Moving to ${c.id} gains ${fmt(gain)} over holding, not above the ${fmt(threshold)} threshold (the larger of twice the move cost and 0.1% of the vault)`,
+              : `Moving to ${c.id} gains ${fmt(gain)} over holding, not above the ${fmt(threshold)} threshold (the larger of ${multiple === 2 ? "twice" : `${multiple} times`} the move cost and 0.1% of the vault${multiple === 2 ? "" : ", by the owner's calm goal"})`,
             facts: [gain.id, threshold.id],
           };
       economicsGates.set(c.id, gate);
@@ -472,6 +491,7 @@ export class Council {
         ? `Outside signals on: ${careful.alerts.map((a) => `${a.id} {${a.fact}}`).join(", ")}. While one is on the council is more careful: the reference gap allowed is halved and a move must gain {${careful.bar.id}} its threshold.`
         : "",
       `Track record: {${past.count.id}} recent decisions scored${past.averageVsHold ? `, averaging {${past.averageVsHold.id}} vs holding` : ""}, {${past.worseThanHold.id}} worse than holding.`,
+      goal ? goalLine(goal, rules, pool.info) : "",
       `Candidates:\n${candidateLines.join("\n")}`,
       `Checks:\n${gateLines.join("\n")}`,
       factsTable(factsNow),
@@ -499,6 +519,16 @@ export class Council {
       const bestGain = gainOf(best.id).value;
       const margin = thresholdOf(best.id).value;
       options = ranked.filter((c) => gainOf(c.id).value >= bestGain - margin).map((c) => c.id);
+      // Close calls lean to the owner's end token: moves that buy it first, then those that swap nothing, then sells.
+      const prefer = rules.prefer;
+      if (prefer) {
+        const lean = (id: CandidateId) => {
+          const plan = need(economics, id).plan;
+          if (BigInt(plan.amountIn) === 0n) return 0;
+          return plan.zeroForOne === (prefer === "token1") ? 1 : -1;
+        };
+        options = [...options].sort((a, b) => lean(b) - lean(a));
+      }
       if (verdict === "oppose" && bestGain <= 2 * margin) options.push("hold");
       // An outside signal on: holding is always an option.
       if (careful && !options.includes("hold")) options.push("hold");
@@ -750,6 +780,7 @@ export class Council {
       superseded: [...superseded],
       decision,
       outcome,
+      ...(goalRecord && goal ? { goal: { goal: goalRecord.goal, status: goal.status, widen: goal.widen } } : {}),
     };
 
     await logDecision(
@@ -1007,6 +1038,16 @@ function economicsFacts(e: CandidateEconomics): Fact[] {
     e.threshold,
     e.exitHours,
   ];
+}
+
+/** The owner's goal as the agents read it: the loss limit and where the vault is against it, cited by fact id. */
+function goalLine(goal: GoalCheck, rules: GoalRules, info: PoolInfo): string {
+  const where = goal.loss && goal.used ? ` Now {${goal.loss.id}} behind holding, {${goal.used.id}} of the limit.` : "";
+  const prefer =
+    rules.prefer === null
+      ? ""
+      : ` When options are close, prefer ending with more ${rules.prefer === "token0" ? info.symbol0 : info.symbol1}.`;
+  return `The owner's goal: stay within {${goal.limit.id}} of just holding (the agents hold from 80% of it).${where} A move must gain ${rules.thresholdMultiple}x its cost over holding.${prefer}`;
 }
 
 function need<K, V>(map: Map<K, V>, key: K): V {

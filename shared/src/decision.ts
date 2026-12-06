@@ -24,7 +24,15 @@ export type AgentName = (typeof AGENT_NAMES)[number];
  */
 export const AGENT_TOOLS = {
   lumen: ["pool_state", "price_history", "market_stats", "outside_signals", "backtest_range", "move_economics"],
-  nyx: ["reference_price", "track_record", "check_limits", "quote_slippage", "preview_move", "simulate_move"],
+  nyx: [
+    "reference_price",
+    "track_record",
+    "goal_status",
+    "check_limits",
+    "quote_slippage",
+    "preview_move",
+    "simulate_move",
+  ],
   kit: ["execute_move", "request_signature", "log_decision", "lower_tier", "reply"],
 } as const satisfies Record<AgentName, readonly string[]>;
 
@@ -42,6 +50,7 @@ export const TOOL_KINDS: Record<ToolName, ToolKind> = {
   move_economics: "read",
   reference_price: "read",
   track_record: "read",
+  goal_status: "read",
   check_limits: "read",
   quote_slippage: "simulate",
   preview_move: "simulate",
@@ -176,7 +185,15 @@ export interface CandidateScore {
   threshold: SourcedNumber;
 }
 
-export type GateId = "reference-deviation" | "reference-missing" | "cooldown" | "economics" | "limits" | "simulation";
+/** `goal-loss`: the vault has fallen 80% of the way to the owner's goal loss limit (DES-932). */
+export type GateId =
+  | "reference-deviation"
+  | "reference-missing"
+  | "cooldown"
+  | "economics"
+  | "limits"
+  | "simulation"
+  | "goal-loss";
 
 /**
  * A deterministic check Nyx (or the meeting) ran. When it fails, `effect` says what it forces: keep the range
@@ -373,5 +390,13 @@ export interface MeetingRecord {
    * The owner's goal the meeting judged by (DES-932) and where the vault stood against it, or null without a goal.
    * Absent on meetings recorded before goals.
    */
-  goal?: { goal: VaultGoal; status: GoalStatus | null } | null;
+  goal?: {
+    goal: VaultGoal;
+    status: GoalStatus | null;
+    /**
+     * At 80% of the loss limit or past it: the same center at ±10% (`GOAL_WIDEN_TO`), offered to the owner to sign.
+     * The agents may not change the width alone. Null when the vault is not behind that far, or already that wide.
+     */
+    widen: TickRange | null;
+  } | null;
 }

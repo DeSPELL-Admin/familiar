@@ -42,6 +42,8 @@ export interface GoalConfirmCardProps {
   symbols: GoalSymbols;
   /** "New goal" by default. */
   title?: string;
+  /** A goal already applied (Change goal): the card shows it as applied, with its HCS link. */
+  applied?: GoalApplied;
   onApplied?: (set: GoalApplied) => void;
   onDismiss?: () => void;
 }
@@ -53,9 +55,20 @@ export interface GoalConfirmCardProps {
  * makes the council more careful. A goal that loosens the current one is not offered this round.
  */
 export function GoalConfirmCard(props: GoalConfirmCardProps) {
-  const { chain, vault, owner, wallet, proposal, previous, symbols, title, onApplied, onDismiss } = props;
-  const [step, setStep] = useState<Step>({ state: "idle" });
-  const lines = describeGoal(previous, proposal, symbols);
+  const {
+    chain,
+    vault,
+    owner,
+    wallet,
+    proposal,
+    previous,
+    symbols,
+    title,
+    applied: done,
+    onApplied,
+    onDismiss,
+  } = props;
+  const [step, setStep] = useState<Step>(done ? { state: "applied", set: done } : { state: "idle" });
   const loosens = goalLoosens(previous, proposal).length > 0;
   const same = previous !== null && sameGoal(previous, proposal);
   const busy = step.state === "signing" || step.state === "sending";
@@ -101,28 +114,7 @@ export function GoalConfirmCard(props: GoalConfirmCardProps) {
         {title ?? "New goal"}
         {pill}
       </div>
-      <div className="goal-chips">
-        {goalChips(proposal, symbols).map((c) => (
-          <span key={c} className="goal-chip">
-            {c}
-          </span>
-        ))}
-      </div>
-      <div>
-        {lines.map((l) => (
-          <div key={l.agent} className="goal-rule">
-            <Avatar agent={l.agent} size={32} />
-            <div>
-              <div className="nm">
-                <b style={{ color: AGENTS[l.agent].color }}>{AGENTS[l.agent].name}</b>
-                {AGENTS[l.agent].role}
-              </div>
-              <div className="now">{l.now}</div>
-              {l.was && <div className="was">{l.was}</div>}
-            </div>
-          </div>
-        ))}
-      </div>
+      <GoalRules proposal={proposal} previous={previous} symbols={symbols} />
       <div className="goal-note">
         <Icon.shield />
         <span>Only makes us more careful, so no transaction. Tier limits stay the same.</span>
@@ -182,5 +174,43 @@ export function GoalConfirmCard(props: GoalConfirmCardProps) {
         )
       )}
     </div>
+  );
+}
+
+/** The goal's chips and what each agent judges by under it, the rule before struck through (scenes 2 and 8). */
+export function GoalRules({
+  proposal,
+  previous,
+  symbols,
+}: {
+  proposal: VaultGoal;
+  previous: VaultGoal | null;
+  symbols: GoalSymbols;
+}) {
+  return (
+    <>
+      <div className="goal-chips">
+        {goalChips(proposal, symbols).map((c) => (
+          <span key={c} className="goal-chip">
+            {c}
+          </span>
+        ))}
+      </div>
+      <div>
+        {describeGoal(previous, proposal, symbols).map((l) => (
+          <div key={l.agent} className="goal-rule">
+            <Avatar agent={l.agent} size={32} />
+            <div>
+              <div className="nm">
+                <b style={{ color: AGENTS[l.agent].color }}>{AGENTS[l.agent].name}</b>
+                {AGENTS[l.agent].role}
+              </div>
+              <div className="now">{l.now}</div>
+              {l.was && <div className="was">{l.was}</div>}
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
   );
 }

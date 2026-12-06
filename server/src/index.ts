@@ -1,4 +1,4 @@
-import { OUTSIDE_CHAINS } from "@familiar/shared";
+import { goalRules, OUTSIDE_CHAINS } from "@familiar/shared";
 import type { ChatView } from "./agents/chat-routes.ts";
 import { ChatTurns } from "./agents/chat-turns.ts";
 import { councilModel, liveCouncil, loadCouncilSettings } from "./agents/live.ts";
@@ -7,6 +7,10 @@ import { loadConfig } from "./config.ts";
 import { loadReputationSettings } from "./erc8004/config.ts";
 import { loadExecutorSettingsOrOff } from "./executor/config.ts";
 import { Executor } from "./executor/executor.ts";
+import { GoalBook } from "./goals/book.ts";
+import { goalReading } from "./goals/reading.ts";
+import type { GoalView } from "./goals/routes.ts";
+import { goalSignalSource } from "./goals/signal.ts";
 import {
   type HcsLog,
   hcsLogFromEnv,
@@ -18,6 +22,7 @@ import {
 } from "./hcs/index.ts";
 import { createHttpServer } from "./http.ts";
 import { OutsideFeed, outsidePort, outsideSignalSource } from "./outside/feed.ts";
+import { runEvery } from "./replayer/followers.ts";
 import { loadReplayerSettingsOrOff, Replayer } from "./replayer/index.ts";
 import {
   ChainScoreEvidence,
@@ -69,6 +74,8 @@ const outsideBases = Object.fromEntries(outsideSpecs.map((c) => [c.chain, c.spec
 const outsideChains = outsideSpecs.map((c) => c.chain);
 if (outsideChains.length) console.log(`[outside] on for ${outsideChains.join(", ")} (Hyperliquid, Coinbase, calendar)`);
 const reference = replayerReference(replayer);
+// The owners' goals (DES-932), set below with the council: they wake it (`goalSignalSource`) and set each vault's gap.
+let goalBook: GoalBook | null = null;
 // Set below once the council is on (COUNCIL_MODEL); until then a woken vault's meeting is only logged.
 let meet: ReturnType<typeof liveCouncil>["run"] | null = null;
 const collector = new CollectorService({
@@ -89,7 +96,13 @@ const collector = new CollectorService({
     if (!hcs.reader.caughtUp) return undefined;
     return lastMeetingOn(hcs.reader.vault(chain, vault));
   },
-  signals: [outsideSignalSource(outsideFeed, outsideBases)],
+  signals: [
+    outsideSignalSource(outsideFeed, outsideBases),
+    // Nothing reported while the goals are off (no council): the wake check keeps what it had.
+    (chain, vault, snapshot) => (goalBook ? goalSignalSource(goalBook)(chain, vault, snapshot) : []),
+  ],
+  // An hour between automatic wakes on the owner's calm pace, 30 minutes otherwise.
+  meetingGapMs: (chain, vault) => (goalBook?.rules(chain, vault) ?? goalRules(null)).meetingGapMin * 60_000,
 });
 collector.start();
 let hcsLog: HcsLog | null = null;
@@ -153,6 +166,11 @@ const councilSettings = loadCouncilSettings();
 // checks the owner's session against the vault's on-chain owner, read through the executor.
 let chat: ChatTurns | null = null;
 let chatView: ChatView | null = null;
+// The owners' goals (DES-932), on with the council: set over POST /goal, written to HCS first and read back from it
+// after a restart; each vault with a goal is measured once a minute.
+let goalsView: GoalView | null = null;
+const goalsStop = new AbortController();
+let goalsLoop: Promise<void> | null = null;
 const chatOff = councilSettings.state === "off" ? councilSettings.reason : "the executor is off";
 if (councilSettings.state === "off") console.log(`[council] off: ${councilSettings.reason}`);
 else if (!executor || executorSettings.state === "off") console.log("[council] off: the executor is off");
@@ -167,8 +185,36 @@ else {
     hcs: hcsLog,
     scorer,
     outside: outsidePort(outsideFeed, outsideChains),
+    // Set just below: meetings start only after the server is up.
+    goal: (c, v) => goalBook?.current(c, v) ?? null,
   });
   meet = live.run;
+  const book = new GoalBook({
+    topic: hcs ? hcs.reader : null,
+    log: hcsLog,
+    reader: {
+      async read(chain, vault) {
+        const state = await live.ports.vaults.read(chain, vault);
+        const info = await live.ports.pools.info(chain, state.poolId);
+        const snapshot = collector.snapshot(chain, state.poolId);
+        if (!snapshot) throw new Error(`no ${chain} snapshot of the vault's pool yet`);
+        return goalReading(state, info, snapshot);
+      },
+    },
+  });
+  goalBook = book;
+  goalsView = {
+    get ready() {
+      return book.ready;
+    },
+    current: (c, v) => book.current(c, v),
+    status: (c, v) => book.status(c, v),
+    rules: (c, v) => book.rules(c, v),
+    set: (c, v, goal) => book.set(c, v, goal),
+    watches: (c, v) => collector.watches(c, v),
+    vaultOwner: (c, v) => executor.vaultOwner(c, v),
+  };
+  goalsLoop = runEvery(60_000, () => book.refreshAll(collector.watched()), goalsStop.signal);
   const turns = new ChatTurns({
     chat: live.chat,
     exclusive: live.exclusive,
@@ -177,6 +223,8 @@ else {
     watches: (c, v) => collector.watches(c, v),
     snapshot: (c, poolId) => collector.snapshot(c, poolId),
     stackToken: live.stackToken,
+    // The goal a line asks for is checked against the vault's goal now (DES-931 with DES-932).
+    goal: (c, v) => goalBook?.current(c, v) ?? null,
     // The owner's meeting starts the 30-minute gap for automatic wakes, as a woken one does.
     meetingStarted: (c, v) => collector.meetingStarted(c, v),
   });
@@ -206,11 +254,18 @@ const server = createHttpServer({
   scorerOff: scorerSettings.state === "off" ? scorerSettings.reason : "",
   chat: chatView,
   chatOff,
+  goals: goalsView,
+  goalsOff: chatOff,
 });
 
 server.listen(config.port, config.host, () => {
   console.log(`familiar-server listening on http://${config.host}:${config.port}`);
 });
+
+function stopGoals(): Promise<void> | null {
+  goalsStop.abort();
+  return goalsLoop;
+}
 
 async function shutdown(signal: string): Promise<void> {
   console.log(`familiar-server received ${signal}, closing`);
@@ -222,6 +277,7 @@ async function shutdown(signal: string): Promise<void> {
     Promise.all([collector.stop(), scorer?.stop(), chat?.close()]).then(() => hcsLog?.close()),
     hcs?.stop(),
     scorerRestore?.stop(),
+    stopGoals(),
     new Promise<void>((resolve) => server.close(() => resolve())),
   ]);
   process.exit(0);

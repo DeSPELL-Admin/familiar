@@ -275,6 +275,8 @@ export interface CollectorServiceOptions {
   lastMeeting?: WakeLoopOptions["lastMeeting"];
   /** Extra wake signal sources (`WakeLoopOptions.signals`). */
   signals?: WakeLoopOptions["signals"];
+  /** Least ms between a vault's meetings for automatic wakes (`WakeLoopOptions.meetingGapMs`). */
+  meetingGapMs?: WakeLoopOptions["meetingGapMs"];
   log?: (scope: string, message: string) => void;
 }
 
@@ -329,6 +331,7 @@ export class CollectorService implements CollectorView {
       log: (m) => this.#log("wake", m),
       ...(options.lastMeeting ? { lastMeeting: options.lastMeeting } : {}),
       ...(options.signals ? { signals: options.signals } : {}),
+      ...(options.meetingGapMs !== undefined ? { meetingGapMs: options.meetingGapMs } : {}),
     });
     this.#wake = wake;
   }
@@ -445,6 +448,11 @@ export class CollectorService implements CollectorView {
   watches(chain: ChainKey, vault: Hex): boolean {
     const collector = this.#collectors.find((c) => c.chain === chain);
     return collector?.vaults().some((v) => v.toLowerCase() === vault.toLowerCase()) ?? false;
+  }
+
+  /** Every vault watched, on every chain (the goals' measure, DES-932). */
+  watched(): { chain: ChainKey; vault: Hex }[] {
+    return this.#collectors.flatMap((c) => c.vaults().map((vault) => ({ chain: c.chain, vault: vault as Hex })));
   }
 
   /** A pool's swaps between two wall-clock times (the scorer's price path, DES-828). */

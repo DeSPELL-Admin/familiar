@@ -5,6 +5,7 @@ import {
   type ChainKey,
   encodeEntry,
   type Fact,
+  type GoalRecord,
   HCS_CHUNK_BYTES,
   HOLD_WHY_MIN,
   holdEntry,
@@ -16,6 +17,8 @@ import {
   tierPolicy,
 } from "@familiar/shared";
 import { encodeErrorResult } from "viem";
+import { toRaw } from "../goals/book.ts";
+import { goalReading } from "../goals/reading.ts";
 import type { OutsidePort } from "../outside/feed.ts";
 import { Council, meetingOutcome } from "./council.ts";
 import { templateProblems } from "./facts.ts";
@@ -1355,6 +1358,39 @@ test("outside: a signal past its alert line halves the reference gap, doubles th
   const quiet = hederaMove();
   const usual = await councilWith(quiet, outsideOn(outsideRead(false))).meet(request(quiet.world, quiet.poolId));
   for (const g of usual.nyx.gates.filter((x) => x.id === "economics")) assert.equal(g.facts.length, 2);
+});
+
+test("outside with a calm goal: the raised bar multiplies the calm threshold, and a held move's gate says both", async () => {
+  const s = hederaMove();
+  const req = request(s.world, s.poolId);
+  const { chain } = req.snapshot;
+  const ports = s.world.ports();
+  const vault = await ports.vaults.read(chain, req.vault);
+  const info = await ports.pools.info(chain, vault.poolId);
+  const now = goalReading(vault, info, req.snapshot);
+  const day = new Date(NOW - 86_400_000).toISOString();
+  const goal: GoalRecord = {
+    chain,
+    vault: req.vault,
+    goal: { lossLimit: 0.03, pace: "calm", endToken: "any" },
+    previous: null,
+    baseline: {
+      amount0: toRaw(now.amount0, info.decimals0),
+      amount1: toRaw(now.amount1, info.decimals1),
+      price: now.price,
+      at: day,
+    },
+    at: day,
+  };
+  const record = await councilWith(s, outsideOn(outsideRead(true))).meet({ ...req, goal });
+  const economics = record.nyx.gates.filter((g) => g.id === "economics");
+  assert.ok(economics.some((g) => !g.passed));
+  for (const g of economics) {
+    const [gain, threshold, bar] = g.facts.map((id) => record.facts.find((f) => f.id === id)?.value ?? Number.NaN);
+    assert.equal(bar, 2);
+    assert.equal(g.passed, (gain ?? 0) > 2 * (threshold ?? 0), g.reason);
+    if (!g.passed) assert.match(g.reason, /outside signal is on.*3 times the move cost by the owner's calm goal/);
+  }
 });
 
 test("outside: a read that fails is a failed call and the meeting goes on; the Unichain replay has no outside read", async () => {
