@@ -8,7 +8,7 @@ import { type StoredVault, useVaults } from "../lib/vault-store.ts";
 import { shownTier } from "../lib/vault-tier.ts";
 import { chainKeyOf, shortAddress, useWallet } from "../lib/wallet.tsx";
 import { LIVE_VAULTS, watchedVault, watchId, watchPath } from "../lib/watch-vault.ts";
-import { Fox } from "./characters.tsx";
+import { BrandMark } from "./brand-mark.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { ChainLogo, PairIcon } from "./tokens.tsx";
 
@@ -27,7 +27,7 @@ export function Side({ active }: { active: "new" | string | null }) {
   return (
     <aside className="side">
       <Link className="brand" href="/">
-        <Fox size={30} />
+        <BrandMark size={30} />
         <span className="word">Familiar</span>
       </Link>
       <Link className={`newv${active === "new" ? " on" : ""}${connected ? "" : " dis"}`} href="/new">

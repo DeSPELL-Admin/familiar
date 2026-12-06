@@ -5,7 +5,8 @@ import Link from "next/link";
 import { useVaults } from "../lib/vault-store.ts";
 import { shortAddress, useWallet } from "../lib/wallet.tsx";
 import { LIVE_VAULTS, watchedVault, watchPath } from "../lib/watch-vault.ts";
-import { AGENTS, type AgentKey, Avatar, Fox } from "./characters.tsx";
+import { BrandMark } from "./brand-mark.tsx";
+import { AGENTS, type AgentKey, Avatar } from "./characters.tsx";
 import { AgentMessage, CouncilDivider } from "./chat.tsx";
 import { Icon } from "./icons.tsx";
 import { Side } from "./side.tsx";
@@ -22,9 +23,7 @@ export function StartScreen() {
       <Side active={null} />
       <main className="main">
         <header className="top">
-          <span className="ava kit" style={{ width: 32, height: 32 }}>
-            <Fox size={28} mood={connected ? "happy" : "calm"} />
-          </span>
+          <BrandMark size={32} />
           <div>
             <div className="title">{connected ? "Welcome" : "Familiar"}</div>
             <div className="sub">Liquidity looked after by a council of three</div>
