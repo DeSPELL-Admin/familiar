@@ -31,11 +31,12 @@ HashScan.
 
 **Narration:**
 Three AI agents are arguing about my money. Lumen spotted the pool 1.7 percent above Coinbase. Nyx blocked the move.
-Kit decided to hold. They run my liquidity on Hedera, and every decision is on-chain.
+Kit decided to hold. They run my liquidity on Hedera, and every meeting's decision is on-chain.
 
 ## 2 · 0:17 — What Familiar is (≈20 s)
 
-*On screen:* The start screen with the three characters. Then the vault's Autonomy card (Tier), zoomed.
+*On screen:* The start screen, cropped to the three characters and the headline (its step cards still say the agents
+meet every hour, which the live server no longer does). Then the vault's Autonomy card (Tier), zoomed.
 
 **Narration:**
 Familiar is a team of AI agents that manages your Uniswap liquidity. Lumen reads the market, Nyx checks the risk, Kit
@@ -48,7 +49,8 @@ holding, and I can change it anytime.
 card as sample prices; never zoomed on Lumen's time-in-range line, which comes from that sample) → the deposit → the
 goal step, skipped (goals are scene 5) → the preset (how far the agents can climb) → Nyx's ladder (everyone starts at
 Tier 0) → Kit's sign card. The test wallet already owns a vault on this pool (one per owner per pool), so the take
-stops at the sign card; nothing is signed. "· cut ·" to the demo vault, created on Dec 4 by our deploy script.
+stops at the sign card; nothing is signed. "· cut ·" to the demo vault, created on Dec 4 by our deploy script, cropped to its meetings
+(the position column already shows the range scene 7 widens).
 
 **Tags:** Uniswap v4 pool + Familiar hook
 
@@ -97,7 +99,8 @@ transaction. Nyx's and Lumen's rules change, and the goal is recorded on Hedera.
 *On screen:* The Hedera demo vault (the owner's view). Type "@" — the agent picker → **Nyx** → "why did we hold?".
 Only Nyx answers ("answering you"), with the numbers behind its call; "Lumen and Kit saw this, but stay quiet unless
 you @ them." Then "Be more careful" → a **New goal** card (−3% vs. holding, Calm, Not applied yet) with **Apply** and
-**Not now**. The scene ends on the card; nothing is applied, and the Hedera vault keeps no goal.
+**Not now**. The scene ends on the card; nothing is applied, and the Hedera vault keeps no goal. Cropped to the
+thread: the position column and the result card of the scene 7 move (recorded first) stay out of frame.
 
 **Narration:**
 I can talk to any of them. Nyx answers with the numbers behind its call. And if I just say "be more careful", it
@@ -118,17 +121,18 @@ wider range (0.0438–0.0535).
 **Caption** (over HashScan): HashScan · Hedera Testnet · tx 0x22cd0781…
 
 *Proof:* HashScan transaction 0.0.7314364@1796544956.807642099 (hash 0x22cd0781…); the width check
-[`FamiliarLimits.sol#L99-L111`](../../contracts/src/libraries/FamiliarLimits.sol#L99-L111), run on every agent move
-inside the pool by [`FamiliarHook.sol#L119-L138`](../../contracts/src/FamiliarHook.sol#L119-L138). The repository is
+[`FamiliarLimits.sol#L99-L111`](../../contracts/src/libraries/FamiliarLimits.sol#L99-L111), run on every unsigned agent
+move inside the pool by [`FamiliarHook.sol#L119-L138`](../../contracts/src/FamiliarHook.sol#L119-L138). The repository is
 private, so the code is shown from the live commit (cc8e0c4) with its file path and line numbers, not on GitHub.
 
 **Narration:**
 Now I want a wider range. The agents can shift a range, but never change its width, at any Tier. If they tried alone,
-the Uniswap hook would revert it: WidthChanged. So it needs my signature. I sign, and the same move goes through.
+the vault and its Uniswap hook would refuse it: WidthChanged. So it needs my signature. I sign, and the same move goes through.
 
 ## 8 · 3:06 — Results set the Tier (≈22 s)
 
-*On screen:* Track record: each move scored against holding, the Tier ladder, the agents' ERC-8004 links. Then the
+*On screen:* Track record, zoomed: the Tiers table (4 of the last 5 beat holding raises it, one move more than 1%
+worse drops it), then each agent's score with its ERC-8004 link. Not the Tier-change chart, which is still empty. Then the
 scorer test on a local chain, its real output at real speed, zoomed on the result lines: one move 1.775% worse than
 holding, Tier 2 → Tier 1.
 
@@ -148,7 +152,7 @@ About half of Uniswap v3 LPs did worse than just holding. So every move is score
 raise the Tier. One move more than one percent worse drops it at once. Each score also goes to the agents' ERC-8004
 reputation.
 
-## 9 · 3:29 — Built on, and close (≈18 s)
+## 9 · 3:27 — Built on, and close (≈18 s)
 
 *On screen:* "Built on" in two columns (about 6 seconds):
 
@@ -170,7 +174,7 @@ At about 140 words a minute, with pauses for what is on screen. Count after edit
 
 | Narration words | Reading | With pauses |
 |---|---|---|
-| 378 | ~2:42 | ~3:47 |
+| 382 | ~2:44 | ~3:45 |
 
 ## Before recording
 
