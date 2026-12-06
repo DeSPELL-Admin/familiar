@@ -4,9 +4,11 @@ import { balanceFrom, depositValue, splitValue, token0Share } from "./deposit.ts
 import { sampleHistory } from "./price-history.ts";
 import {
   amountsPerLiquidity,
+  chartWindow,
   feeMultiplierVsWide,
   halfWidthOf,
   modeOf,
+  priceBars,
   priceHistogram,
   RANGE_PRESETS,
   rangeAround,
@@ -47,6 +49,29 @@ test("priceHistogram shares add up to 1 and clamp outliers to the edge bins", ()
   assert.equal(bins[9]?.share, 1 / 5);
   near(bins[0]?.from ?? 0, 90);
   near(bins[9]?.to ?? 0, 110);
+});
+
+test("priceBars spans the window, scales the busiest slice to the tallest bar, and gives none without prices", () => {
+  const bars = priceBars([95, 100, 100, 100, 101], 90, 110, 10, 100);
+  assert.equal(bars.length, 10);
+  near(bars[0]?.from ?? 0, 90);
+  near(bars[9]?.to ?? 0, 110);
+  // 100 and 101 share the slice [100, 102): four of five samples, the busiest.
+  assert.equal(bars[5]?.height, 100);
+  assert.equal(bars[2]?.height, 25);
+  assert.equal(bars[8]?.height, 2, "an empty slice keeps a 2-unit stub");
+  assert.deepEqual(priceBars([], 90, 110, 10, 100), []);
+  assert.deepEqual(priceBars([100], 110, 90, 10, 100), [], "an empty window");
+});
+
+test("chartWindow keeps ±12% around the price and room past both ranges", () => {
+  const tight = chartWindow(100, { lo: 98, hi: 102 });
+  near(tight.min, 88);
+  near(tight.max, 112);
+  const w = chartWindow(100, { lo: 80, hi: 120 }, { lo: 60, hi: 70 });
+  assert.equal(w.min, 50);
+  assert.equal(w.max, 130);
+  assert.equal(chartWindow(1, { lo: 0.1, hi: 3 }).min, 0, "never below zero");
 });
 
 test("amountsPerLiquidity: all token0 below the range, all token1 above it", () => {
