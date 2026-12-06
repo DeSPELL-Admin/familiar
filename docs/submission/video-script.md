@@ -40,7 +40,7 @@ Tier. It rises only with results, and you can drop it at any time.
 
 ### Version A
 
-*On screen:* The new-vault chat: pool → range card over the 7-day histogram (not signed; cut). Then the Unichain demo
+*On screen:* The new-vault chat: pool → range card over the 7-day histogram (cut). Then the Unichain demo
 vault, which the test wallet owns: **Set a goal** → loss limit −3% against holding, Normal pace, Stack ETH → **Apply
 now** (the owner's session, no transaction). Kit posts the "Goal changed" card: the rule each agent now follows,
 Applied, and its "HCS #N · goal" label, zoomed.
@@ -52,8 +52,8 @@ Chainlink HBAR/USD feed.
 
 **Narration:**
 I pick a pool and a range. On a vault I already own, I set a goal: never fall more than three percent behind just
-holding, and end with more ETH. A goal can only make them more careful, so it needs no transaction. I apply it. The
-card shows the rule each agent now follows, and the goal goes on Hedera.
+holding, and end with more ETH. A goal can only make them more careful. I apply it, with no transaction. The card
+shows the rule each agent now follows, and the goal goes on Hedera.
 
 ### Version B
 
@@ -163,7 +163,7 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 
 | Version | Narration words | Reading | With pauses |
 |---|---|---|---|
-| A | 340 | ~2:25 | ~3:30 |
+| A | 337 | ~2:25 | ~3:30 |
 | B | 308 | ~2:15 | ~3:20 |
 
 ## Before recording
@@ -178,6 +178,8 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
   are opened once before the take so they load at once.
 - Goals only tighten, and they survive restarts (they are read back from HCS). Shoot 0:40 (−3%, Normal) and then 1:55
   ("Be more careful" → −1%, Calm) once, in that order, on a vault with no goal yet. A retake needs another owned vault.
+- For "@Nyx why did we hold?" at 1:55, the Unichain vault's last meeting must be a hold; otherwise ask about that
+  meeting.
 - The full view behind **Show meeting** for a hold (Lumen's box, Nyx's checks) lasts only until the server restarts;
   after that a hold shows its HCS summary. Record 1:10 before any redeploy, or use a newer outside-signal meeting.
 - The shot list (vault, screen, state to prepare, clicks, transactions, fallback) is kept with the recordings, outside
