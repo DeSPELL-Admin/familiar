@@ -124,9 +124,10 @@ wider range (0.0438–0.0535).
 **Caption** (over HashScan): HashScan · Hedera Testnet · tx 0x22cd0781…
 
 *Proof:* HashScan transaction 0.0.7314364@1796544956.807642099 (hash 0x22cd0781…); the width check
-[`FamiliarLimits.sol#L99-L111`](../../contracts/src/libraries/FamiliarLimits.sol#L99-L111), run on every unsigned agent
-move inside the pool by [`FamiliarHook.sol#L119-L138`](../../contracts/src/FamiliarHook.sol#L119-L138). The repository is
-private, so the code is shown from the live commit (cc8e0c4) with its file path and line numbers, not on GitHub.
+[`FamiliarLimits.sol#L99-L111`](https://github.com/DeSPELL-Admin/familiar/blob/13f7c91/contracts/src/libraries/FamiliarLimits.sol#L99-L111), run on every unsigned agent
+move inside the pool by [`FamiliarHook.sol#L119-L138`](https://github.com/DeSPELL-Admin/familiar/blob/13f7c91/contracts/src/FamiliarHook.sol#L119-L138) (main 13f7c91;
+both files are the same as at the live commit cc8e0c4). The video shows lines 106–110 of the width check with that path
+and those line numbers.
 
 **Narration:**
 Now I want a wider range. The agents can shift a range, but never change its width, at any Tier. If they tried alone,
@@ -147,8 +148,10 @@ holding, Tier 2 → Tier 1.
 **Tags:** ERC-8004 reputation
 
 *Proof:* the study (Loesch, Hindman, Richardson, Welch, "Impermanent Loss in Uniswap v3", 2021); ERC-8004 identity on
-HashScan; `server/src/scorer/anvil.e2e.ts` test "one move more than 1% worse than holding drops Tier 2 to Tier 1 at
-once and tells the owner".
+HashScan; the scorer tests in [`server/src/scorer/anvil.e2e.ts`](https://github.com/DeSPELL-Admin/familiar/blob/13f7c91/server/src/scorer/anvil.e2e.ts):
+["4 of 5 moves beating holding raise Tier 1 to Tier 2"](https://github.com/DeSPELL-Admin/familiar/blob/13f7c91/server/src/scorer/anvil.e2e.ts#L636), ["one move more than
+1% worse than holding drops Tier 2 to Tier 1 at once and tells the owner"](https://github.com/DeSPELL-Admin/familiar/blob/13f7c91/server/src/scorer/anvil.e2e.ts#L672) and
+["every scored move is three ERC-8004 entries on the agent wallet's one identity"](https://github.com/DeSPELL-Admin/familiar/blob/13f7c91/server/src/scorer/anvil.e2e.ts#L730).
 
 **Narration:**
 About half of Uniswap v3 LPs did worse than just holding. So every move is scored against holding. Four wins in five
