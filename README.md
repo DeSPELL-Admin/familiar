@@ -412,15 +412,12 @@ them to a KMS or a TEE-based wallet provider.
 
 ETHGlobal asks for clear attribution. In short: **people made the decisions, AI wrote the code.**
 
-**Design and planning happened before the event; all code was written during it.** The repository's first commit is
-2026-12-04 02:00 KST, the start of hacking. The planning document, work breakdown and HTML design mockups were made
-before that. The mockups are not in this repository; the screens were rebuilt from scratch in Next.js
-(dec-2026-12-03-023).
+All code was written during the event; the repository's first commit is 2026-12-04 02:00 KST, the start of hacking.
 
 | Part | Who | Where |
 |---|---|---|
 | Product decisions: the idea, the name, Tier ladder and presets, prizes entered, reference prices, key handling, the LLM provider | The team (people). Each is quoted in the team's decision log | [docs/decisions.md](docs/decisions.md) |
-| Planning document and work breakdown (Korean original, before the event) | Drafted with an AI assistant in planning sessions; the team chose every direction in it | [docs/plan.md](docs/plan.md), [docs/issues.md](docs/issues.md) |
+| Planning document and work breakdown (Korean original) | Drafted with an AI assistant in planning sessions; the team chose every direction in it | [docs/plan.md](docs/plan.md), [docs/issues.md](docs/issues.md) |
 | Issues and task briefs | Written by people and an orchestrating AI agent from the plan | [docs/prompts/](docs/prompts/) |
 | All code: `contracts/`, `server/`, `web/`, `shared/`, `scripts/`, CI | Written by AI coding agents (Claude Code), one issue per agent, during the event. Reviewed by a second model (OpenAI Codex, Google Gemini or another Claude model) before each pull request; merges approved by a person | Each pull request names its issue (`DES-8xx`); see `git log` |
 | Research: v4 deployment addresses, whether v4 runs on Hedera, Pyth and price-history sources, ERC-8004 registries | AI agents, checked against official docs and on-chain reads; conclusions recorded on the issues | [FEEDBACK.md](FEEDBACK.md), [docs/decisions.md](docs/decisions.md) |
