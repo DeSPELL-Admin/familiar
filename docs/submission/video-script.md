@@ -41,14 +41,16 @@ Tier. It rises only with results, and you can drop it at any time.
 
 ### Version A
 
-*On screen:* New vault on Hedera: pool → range card → deposit → **Goal** step: loss limit −3% against holding, Stack
-HBAR. The confirm card shows one changed rule per agent; press **Apply**. Then the HCS line for the change.
+*On screen:* The new-vault chat: pool → range card over the 7-day histogram → deposit (not signed; cut). Then the
+Unichain demo vault, which the test wallet owns: **Set a goal** → loss limit −3% against holding, Normal pace, Stack
+ETH. The goal card shows what Lumen, Nyx and Kit each change; press **Apply** (the owner's session, no transaction).
+Then the goal card's HCS link.
 
 *Proof:* HCS message for the goal (topic 0.0.11718992).
 
 **Narration:**
 I pick a pool, a range, and deposit. Then I set a goal: never fall more than three percent behind just holding, and end
-with more HBAR. Each agent shows the rule it changes. A goal can only make them more careful, so it needs no signature.
+with more ETH. Each agent shows the rule it changes. A goal can only make them more careful, so it needs no transaction.
 I apply it, and it goes on Hedera.
 
 ### Version B
@@ -66,16 +68,18 @@ the highest Tier the agents can ever earn. The vault starts at Tier zero, so eve
 
 ### Version A
 
-*On screen:* A meeting divider with its **Woke on: funding spike** chip. The meeting plays as chat bubbles: Lumen's
-"What Lumen saw outside the pool" box with sources; Nyx objects with the −3% goal; Kit holds and checks earlier. Open
-the HCS link.
+*On screen:* The Hedera demo vault's Council #27 divider with its **Woke on: pool 1.7% above Coinbase** chip. Show
+meeting: Lumen's "What Lumen saw outside the pool" box (HBAR perp funding 2.9× its 7-day average on Hyperliquid, the
+pool 1.7% above Coinbase, an FOMC rate decision in 4 days), zoomed so the sources read; Nyx's checks with the price
+limit halved to 1% and the bar doubled while an outside signal is on; Kit holds. Open the HCS link (#361).
 
 *Proof:* the HCS record of that meeting; the signal sources named in the box.
 
 **Narration:**
-The council wakes for a reason, and says which. This time it is outside the pool: HBAR funding is spiking, and a CPI
-release is due. Lumen brings it, with sources. Nyx objects: a swing now would break my three percent goal. Kit agrees
-and holds. Outside signals can only wake them and make them more careful. Every word of the meeting is on Hedera.
+The council wakes for a reason, and says which. This time it is outside the pool: the pool is almost two percent above
+Coinbase. Lumen brings what it saw, with sources: funding, the gap, and a Fed decision in four days. With an outside
+signal on, Nyx halves the price limit and doubles the bar for a move. Kit holds. Outside signals can only wake them and
+make them more careful. Every word of the meeting is on Hedera.
 
 ### Version B
 
@@ -93,8 +97,8 @@ and simulates the exact transaction. Kit decides. The whole meeting is on Hedera
 
 ### Version A
 
-*On screen:* Type "@" — the agent picker. Send "@Nyx why did you oppose?". Only Nyx answers, with tool numbers. Then
-"Be careful this week" → a goal card → Apply.
+*On screen:* The Unichain demo vault (the owner's session). Type "@" — the agent picker. Send "@Nyx why did you
+oppose?". Only Nyx answers, with tool numbers. Then "Be careful this week" → a goal card with a tighter goal → Apply.
 
 **Narration:**
 I can ask one agent directly. Nyx answers with the numbers behind the no. And I can just say: be careful this week. It
@@ -156,7 +160,7 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 
 | Version | Narration words | Reading | With pauses |
 |---|---|---|---|
-| A | 339 | ~2:20 | ~3:30 |
+| A | 353 | ~2:30 | ~3:40 |
 | B | 317 | ~2:10 | ~3:20 |
 
 ## Before recording
