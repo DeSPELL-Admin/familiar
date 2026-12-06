@@ -1,11 +1,13 @@
 "use client";
 
 import { CHAINS, type ChainKey } from "@familiar/shared";
-import { type ReactNode, useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { createCardMemory } from "../lib/card-memory.ts";
 import { fmt, usd } from "../lib/format.ts";
 import { clearOwnerSession, ownerSessionHeader } from "../lib/owner-session.ts";
 import { ownerOn, signTypedData, WalletStep } from "../lib/owner-wallet.ts";
+import { sampleHistory } from "../lib/price-history.ts";
+import { chartWindow, priceBars } from "../lib/range.ts";
 import {
   type CardState,
   cardState,
@@ -22,6 +24,7 @@ import {
 } from "../lib/signatures.ts";
 import { useWallet } from "../lib/wallet.tsx";
 import { Icon } from "./icons.tsx";
+import { PRICE_BINS, PriceBars } from "./price-bars.tsx";
 import { ChainLogo } from "./tokens.tsx";
 import "./sign-card.css";
 
@@ -112,20 +115,55 @@ export function TxLink({ chain, url }: { chain: ChainKey; url: string }) {
 const W = 720;
 const H = 96;
 
-/** Today's range (dashed, "Now"), the plan on top of it, and the pool price. Read-only. */
-function RangeStrip({ view, plan, faded }: { view: MoveView; plan: { min: number; max: number }; faded: boolean }) {
-  const points = [view.from.min, view.from.max, plan.min, plan.max, view.price];
-  const lo0 = Math.min(...points);
-  const hi0 = Math.max(...points);
-  const pad = (hi0 - lo0) * 0.25 || view.price * 0.01;
-  const lo = lo0 - pad;
-  const hi = hi0 + pad;
+/**
+ * Today's range (dashed, "Now"), the plan on top of it, and the pool price. Read-only. Under them the 7-day
+ * time-at-price bars of the vault's "Set price range" card, from the same prices as the vault's "Adjust the range"
+ * (`historyKey`); without prices the strip is drawn as before, framed on the two ranges alone.
+ */
+export function RangeStrip({
+  view,
+  plan,
+  faded,
+  historyKey,
+}: {
+  view: MoveView;
+  plan: { min: number; max: number };
+  faded: boolean;
+  historyKey?: string;
+}) {
+  const prices = useMemo(
+    () => (historyKey && view.price > 0 ? sampleHistory(view.price, historyKey) : []),
+    [view.price, historyKey],
+  );
+  const target = { lo: plan.min, hi: plan.max };
+  let lo: number;
+  let hi: number;
+  if (prices.length > 0) {
+    ({ min: lo, max: hi } = chartWindow(view.price, target, { lo: view.from.min, hi: view.from.max }));
+  } else {
+    const points = [view.from.min, view.from.max, plan.min, plan.max, view.price];
+    const lo0 = Math.min(...points);
+    const hi0 = Math.max(...points);
+    const pad = (hi0 - lo0) * 0.25 || view.price * 0.01;
+    lo = lo0 - pad;
+    hi = hi0 + pad;
+  }
+  const bars = priceBars(prices, lo, hi, PRICE_BINS, H - 18);
   const x = (p: number) => ((p - lo) / (hi - lo)) * W;
   const box = (a: number, b: number) => ({ x: Math.min(x(a), x(b)), width: Math.abs(x(b) - x(a)) });
   const ticks = [0, 0.25, 0.5, 0.75, 1].map((t) => lo + t * (hi - lo));
   return (
     <div className="strip">
-      <svg width="100%" viewBox={`0 0 ${W} ${H + 22}`} role="img" aria-label="Today's range and the planned range">
+      <svg
+        width="100%"
+        viewBox={`0 0 ${W} ${H + 22}`}
+        role="img"
+        aria-label={
+          bars.length > 0
+            ? "Today's range and the planned range, over the time spent at each price in the last 7 days"
+            : "Today's range and the planned range"
+        }
+      >
         <rect
           {...box(view.from.min, view.from.max)}
           y={0}
@@ -142,12 +180,22 @@ function RangeStrip({ view, plan, faded }: { view: MoveView; plan: { min: number
           {...box(plan.min, plan.max)}
           y={0}
           height={H}
-          fill={faded ? "rgba(255,255,255,.03)" : "rgba(255,138,61,.14)"}
+          fill={faded ? "rgba(255,138,61,.04)" : bars.length > 0 ? "rgba(255,138,61,.07)" : "rgba(255,138,61,.14)"}
         />
-        {!faded &&
-          [plan.min, plan.max].map((p) => (
-            <line key={p} x1={x(p)} x2={x(p)} y1={0} y2={H} stroke="var(--ember)" strokeWidth={2} />
-          ))}
+        <PriceBars bars={bars} width={W} height={H} range={target} faded={faded} />
+        {[plan.min, plan.max].map((p) => (
+          <line
+            key={p}
+            x1={x(p)}
+            x2={x(p)}
+            y1={0}
+            y2={H}
+            stroke="var(--ember)"
+            strokeWidth={2}
+            strokeOpacity={faded ? 0.45 : 1}
+            data-edge
+          />
+        ))}
         <line x1={x(view.price)} x2={x(view.price)} y1={-4} y2={H} stroke="var(--text)" strokeDasharray="3 3" />
         <line x1={0} x2={W} y1={H} y2={H} stroke="var(--line)" />
         {ticks.map((t) => (
@@ -456,6 +504,7 @@ export function MoveSignCard({
             view={view}
             plan={plan}
             faded={state === "rejected" || state === "expired" || state === "replaced"}
+            historyKey={`${request.chain}:${request.vault}`}
           />
           <div className="mm">
             <div className="pricebox">

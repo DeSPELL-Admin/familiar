@@ -90,6 +90,47 @@ export function priceHistogram(prices: readonly number[], center: number, span: 
   return counts.map((c, i) => ({ from: min + i * step, to: min + (i + 1) * step, share: c / total }));
 }
 
+export interface PriceBar {
+  from: number;
+  to: number;
+  /** Bar height in chart units: the tallest bar is `tallest`, an empty slice still 2 so the row reads. */
+  height: number;
+}
+
+/**
+ * The range chart's time-at-price bars: `bins` equal slices of [min, max], each as high as its share of `prices`
+ * against the busiest slice. No prices or an empty window gives no bars.
+ */
+export function priceBars(
+  prices: readonly number[],
+  min: number,
+  max: number,
+  bins: number,
+  tallest: number,
+): PriceBar[] {
+  if (prices.length === 0 || !(max > min) || bins < 1) return [];
+  const centre = (min + max) / 2;
+  const histogram = priceHistogram(prices, centre, (max - min) / 2 / centre, bins);
+  const peak = Math.max(0.0001, ...histogram.map((b) => b.share));
+  return histogram.map((b) => ({
+    from: b.from,
+    to: b.to,
+    height: Math.max(2, Math.round((b.share / peak) * tallest)),
+  }));
+}
+
+/**
+ * The range chart's price window: at least ±12% around the price, and every range shown with a quarter of the drawn
+ * range's width as room past its edges (and past the other range's, when there is one).
+ */
+export function chartWindow(price: number, range: PriceRange, other?: PriceRange): { min: number; max: number } {
+  const pad = (range.hi - range.lo) * 0.25;
+  return {
+    min: Math.max(0, Math.min(price * 0.88, range.lo - pad, other ? other.lo - pad : Number.POSITIVE_INFINITY)),
+    max: Math.max(price * 1.12, range.hi + pad, other ? other.hi + pad : 0),
+  };
+}
+
 /**
  * Token amounts for one unit of Uniswap v3/v4 liquidity at `price` in [lo, hi].
  * x = token0, y = token1. Outside the range the position is all one token.

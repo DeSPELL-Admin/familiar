@@ -5,9 +5,10 @@ import { pct } from "../lib/format.ts";
 import type { PoolOption } from "../lib/pools.ts";
 import { priceFromShown, priceUnit, shownEdges, shownPrice } from "../lib/price-unit.ts";
 import {
+  chartWindow,
   MIN_HALF_WIDTH,
   type PriceRange,
-  priceHistogram,
+  priceBars,
   RANGE_PRESETS,
   type RangeMode,
   rangeAround,
@@ -17,11 +18,11 @@ import {
   widthAllowed,
 } from "../lib/range.ts";
 import { Icon } from "./icons.tsx";
+import { PRICE_BINS as BINS, PriceBars } from "./price-bars.tsx";
 import { PairIcon } from "./tokens.tsx";
 
 const W = 720;
 const H = 120;
-const BINS = 72;
 
 const MODES: [RangeMode, string][] = [
   ["wide", RANGE_PRESETS.wide.label],
@@ -72,19 +73,14 @@ export function RangeCard({
   // Same width the chat reports: around the range's own centre (a preset reports its exact width).
   const halfWidth = relativeHalfWidth(range, price, mode);
   // The chart shows at least ±12% around the price and always both edges, with some room past them.
-  const pad = (range.hi - range.lo) * 0.25;
-  const min = Math.max(0, Math.min(price * 0.88, range.lo - pad, now ? now.lo - pad : Number.POSITIVE_INFINITY));
-  const max = Math.max(price * 1.12, range.hi + pad, now ? now.hi + pad : 0);
-  const centre = (min + max) / 2;
-  const span = (max - min) / 2 / centre;
+  const { min, max } = chartWindow(price, range, now);
   const x = (p: number) => Math.max(0, Math.min(W, ((p - min) / (max - min)) * W));
   // ⇄ flips the shown unit: the chart runs the other way (higher token0-per-token1 to the right) and the boxes swap.
   const [flipped, setFlipped] = useState(false);
   const xv = (p: number) => (flipped ? W - x(p) : x(p));
   const priceAt = (px: number) => min + (px / W) * (max - min);
 
-  const bins = useMemo(() => (prices ? priceHistogram(prices, centre, span, BINS) : []), [prices, centre, span]);
-  const peak = Math.max(0.0001, ...bins.map((b) => b.share));
+  const bars = useMemo(() => (prices ? priceBars(prices, min, max, BINS, H - 18) : []), [prices, min, max]);
   const stats = prices ? rangeStats(prices, price, range, dp) : null;
   const unit = priceUnit(pool.token0, pool.token1, flipped);
   const minGap = price * MIN_HALF_WIDTH * 2;
@@ -210,24 +206,7 @@ export function RangeCard({
             height={H}
             fill="rgba(255,138,61,.07)"
           />
-          {bins.map((b, i) => {
-            const mid = (b.from + b.to) / 2;
-            const on = mid >= range.lo && mid < range.hi;
-            const h = Math.max(2, Math.round((b.share / peak) * (H - 18)));
-            return (
-              <rect
-                // biome-ignore lint/suspicious/noArrayIndexKey: bins are positional
-                key={i}
-                x={(((flipped ? BINS - 1 - i : i) * W) / BINS + 1).toFixed(1)}
-                y={H - h}
-                width={(W / BINS - 2).toFixed(1)}
-                height={h}
-                rx={2}
-                fill={on ? "var(--ember)" : "var(--line2)"}
-                opacity={on ? 0.9 : 1}
-              />
-            );
-          })}
+          <PriceBars bars={bars} width={W} height={H} range={range} flipped={flipped} />
           {(
             [
               ["lo", range.lo],
