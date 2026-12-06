@@ -102,11 +102,11 @@ and simulates the exact transaction. Kit decides. The whole meeting is on Hedera
 
 *On screen:* The Unichain demo vault (the owner's session). Type "@" — the agent picker. Send "@Nyx why did we hold?".
 Only Nyx answers, from the vault's last meeting, with tool numbers. Then "Be more careful" → a goal card with a tighter
-goal (−1%, Calm) → Apply.
+goal (−1%, Calm) and its **Apply** and **Not now** buttons. The scene ends on the card; nothing is applied.
 
 **Narration:**
 I can ask one agent directly. Nyx answers with the numbers behind its checks. And I can just say: be more careful. It
-becomes a goal card.
+becomes a goal card, for me to apply or not.
 
 ### Version B
 
@@ -163,7 +163,7 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 
 | Version | Narration words | Reading | With pauses |
 |---|---|---|---|
-| A | 338 | ~2:25 | ~3:30 |
+| A | 344 | ~2:30 | ~3:30 |
 | B | 308 | ~2:15 | ~3:20 |
 
 ## Before recording
@@ -176,8 +176,9 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 - Everything but the closing slide is the live app, an explorer, GitHub, or the one scorer test line, recorded at real
   speed (over two minutes of live demo). Waiting for a wallet or a transaction is cut, never sped up. Explorer pages
   are opened once before the take so they load at once.
-- Goals only tighten, and they survive restarts (they are read back from HCS). Shoot 0:40 (−3%, Normal) and then 1:55
-  ("Be more careful" → −1%, Calm) once, in that order, on a vault with no goal yet. A retake needs another owned vault.
+- Goals only tighten, and they survive restarts (they are read back from HCS). Apply only once, at 0:40 (−3%, Normal),
+  on a vault with no goal yet; a retake of that Apply needs another owned vault. At 1:55, "Be more careful" stops at the
+  goal card (−1%, Calm): never press Apply there, so that scene can be retaken.
 - For "@Nyx why did we hold?" at 1:55, the Unichain vault's last meeting must be a hold; otherwise ask about that
   meeting.
 - The full view behind **Show meeting** for a hold (Lumen's box, Nyx's checks) lasts only until the server restarts;
