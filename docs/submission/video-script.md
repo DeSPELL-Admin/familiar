@@ -1,4 +1,4 @@
-# Demo video script v3 (cut runs 3:38, under 4:00)
+# Demo video script v3 (cut runs 3:36, under 4:00)
 
 A person records the English narration in their own voice; the screen recording and the edit are done separately and
 the voice is laid over them. Voice only: no music, no text-to-speech or AI voice (ElevenLabs included). No video
@@ -97,17 +97,19 @@ transaction. Nyx's and Lumen's rules change, and the goal is recorded on Hedera.
 ## 6 · 1:53 — Talk to them (≈21 s)
 
 *On screen:* The Hedera demo vault (the owner's view), cropped to the thread. Type "@" — the agent picker → **Nyx** →
-"why did we hold?". The take holds on Nyx's "answering you" and "Lumen and Kit saw this, but stay quiet unless you @
-them." "· cut ·" to "Be more careful", cropped to the input → a **New goal** card (−3% vs. holding, Calm, Not applied
+"why did we hold?". "· cut ·" past the send to Nyx's "answering you" and "Lumen and Kit saw this, but stay quiet
+unless you @ them.", with the band above the question left dark (it holds the scene 7 move's result card). "· cut ·"
+to "Be more careful", cropped to the input → a **New goal** card (−3% vs. holding, Calm, Not applied
 yet) with **Apply** and **Not now**. The scene ends on the card; nothing is applied, and the Hedera vault keeps no goal.
-Nyx's answer itself is not shown: in all three takes its first sentence gave the meeting's price gap as 1.0% instead of
-the 1.3% its own check shows in scene 4.
+Nyx's answer itself is not shown. It is about the vault's latest meeting (12-06 13:55, a gap of 0.049780 against
+0.049268, about 1.04%), not Council #27 from scenes 1 and 4 (1.3%), and it reads "1.0% away … past the tighter limit of
+1.0%" because both are rounded to one decimal.
 
 **Narration:**
 I can talk to any of them. Only Nyx answers; the others stay quiet unless I ask. And if I just say "be more careful",
 it becomes a goal card I can apply or ignore.
 
-## 7 · 2:14 — The same move: refused alone, through with my signature (≈45 s)
+## 7 · 2:12 — The same move: refused alone, through with my signature (≈45 s)
 
 *On screen:* The Hedera demo vault. **Adjust the range** → **Wide ±10%**. The card's `simulate_move` row: "Without
 your signature it reverts:" **WidthChanged** — "The new range is 2010 ticks wide but must stay 1000; the agents keep
@@ -130,7 +132,7 @@ private, so the code is shown from the live commit (cc8e0c4) with its file path 
 Now I want a wider range. The agents can shift a range, but never change its width, at any Tier. If they tried alone,
 the vault and its Uniswap hook would refuse it: WidthChanged. So it needs my signature. I sign, and the same move goes through.
 
-## 8 · 2:59 — Results set the Tier (≈22 s)
+## 8 · 2:57 — Results set the Tier (≈22 s)
 
 *On screen:* Track record, zoomed: the Tiers table (4 of the last 5 beat holding raises it, one move more than 1%
 worse drops it), then each agent's score with its ERC-8004 link. Not the Tier-change chart, which is still empty. Then the
@@ -153,7 +155,7 @@ About half of Uniswap v3 LPs did worse than just holding. So every move is score
 raise the Tier. One move more than one percent worse drops it at once. Each score also goes to the agents' ERC-8004
 reputation.
 
-## 9 · 3:20 — Built on, and close (≈18 s)
+## 9 · 3:18 — Built on, and close (≈18 s)
 
 *On screen:* "Built on" in two columns (about 6 seconds):
 
@@ -175,7 +177,7 @@ At about 140 words a minute, with pauses for what is on screen. Count after edit
 
 | Narration words | Reading | With pauses |
 |---|---|---|
-| 384 | ~2:44 | ~3:38 |
+| 384 | ~2:44 | ~3:36 |
 
 ## Before recording
 
@@ -185,9 +187,9 @@ At about 140 words a minute, with pauses for what is on screen. Count after edit
   changes.
 - Everything but the two slides (Built on, close) and the code view is the live app, an explorer, or the scorer test
   output, recorded at real speed. Waiting for a wallet, a reply or a transaction is cut, never sped up.
-- Every transaction on screen (the meeting record at 0:00 and 0:59, the signed move at 2:14) is opened on HashScan and
+- Every transaction on screen (the meeting record at 0:00 and 0:59, the signed move at 2:12) is opened on HashScan and
   held for a few seconds, with the first characters of its hash or id in a caption.
-- At 2:14 the vault must be at Tier 1 or higher, past its cooldown (Tier 3: 5 minutes after the last move) and with no
+- At 2:12 the vault must be at Tier 1 or higher, past its cooldown (Tier 3: 5 minutes after the last move) and with no
   meeting running. The vault checks Tier 0 and the cooldown before the width, so otherwise the row names
   `SignatureRequired` or `CooldownActive` instead of `WidthChanged`. A retake can pick Balanced ±5% on the now wider
   range: that is also a width change.
