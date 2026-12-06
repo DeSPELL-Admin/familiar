@@ -47,12 +47,12 @@ Tier. It rises only with results, and you can drop it at any time.
 *On screen:* The Hedera demo vault's Council #27 divider with its **Woke on: pool 1.7% above Coinbase** chip. Show
 meeting: Lumen's "What Lumen saw outside the pool" box (HBAR perp funding 2.9× its 7-day average on Hyperliquid, the
 pool 1.7% above Coinbase, an FOMC rate decision in 4 days), zoomed so the sources read; Nyx's checks with the price
-gap it allows halved to 1% and the gain it asks for doubled while an outside signal is on; Kit holds. Open its **HCS
-#361 · hold** link: the HashScan transaction that put the meeting on Hedera, held for a few seconds and zoomed on its
-status (SUCCESS), the topic and the message. A hold is kept on HCS as one summary message (wake reason, checks, Kit's
-reason, the outside signals).
+gap it allows halved to 1% and the gain it asks for doubled while an outside signal is on; Nyx blocks the move and Kit
+keeps the range. Open the meeting's **HCS #361 · decision** link: the HashScan transaction that put the meeting record
+(Lumen's read, Nyx's checks, Kit's reasons, the outside signals) on Hedera, held for a few seconds and zoomed on its
+status (SUCCESS), type (SUBMIT MESSAGE) and topic.
 
-**Caption** (over HashScan): HCS topic 0.0.11718992 · message #361 · tx 0.0.1234@… (the first characters of its id).
+**Caption** (over HashScan): HCS topic 0.0.11718992 · message #361 · tx 0.0.11716147@1796525736…
 
 *Proof:* the HCS record of that meeting; the signal sources named in the box.
 
@@ -129,10 +129,10 @@ the track record, against simply holding.
 
 *On screen:* **Adjust the range** from ±1% to a wider width. The card's `simulate_move` row: "Without your signature it
 reverts:" **WidthChanged**, with its reason (the new width, the width it must keep, "the agents keep the owner's
-width"), zoomed so the error name reads; the badge reads "Needs your signature". Then the signature card for the same
-move, with the reason and the deadline. Sign (the wait for the transaction is cut; the recording signs with a test
-wallet in the browser, so no MetaMask window appears and the card goes straight to its result). The result card, then
-the Uniscan transaction, held for a few seconds and zoomed on its status (Success) and hash. Then, on GitHub, the width
+width"), zoomed so the error name reads; the badge reads "Needs your signature". **Sign in MetaMask** on the same card
+signs that same move (same ticks). The recording signs with a test wallet in the browser, so no MetaMask window
+appears and the signature card only flashes past; the wait for the transaction is cut. The result card, then the
+Uniscan transaction, held for a few seconds and zoomed on its status (Success) and hash. Then, on GitHub, the width
 check and the hook line that runs it, zoomed.
 
 **Caption** (over Uniscan): Uniscan · Unichain Sepolia · tx 0x1234abcd… (the first characters of its hash).
@@ -143,8 +143,7 @@ check and the hook line that runs it, zoomed.
 
 **Narration:**
 Now I want a wider range. The agents may shift a range, but never change its width, at any Tier. Sent by the agents
-alone, this move would revert: WidthChanged. So it comes to me, with the reason and a deadline. I sign, and the same
-move goes through.
+alone, this move would revert: WidthChanged. So it needs my signature. I sign, and the same move goes through.
 
 ## 3:00 — Results set the Tier (≈25 s)
 
@@ -176,8 +175,8 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 
 | Version | Narration words | Reading | With pauses |
 |---|---|---|---|
-| A | 341 | ~2:25 | ~3:40 |
-| B | 313 | ~2:15 | ~3:25 |
+| A | 335 | ~2:25 | ~3:40 |
+| B | 307 | ~2:15 | ~3:25 |
 
 ## Before recording
 
@@ -191,8 +190,9 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
   cut, never sped up. Explorer pages are opened once before the take so they load at once.
 - Every transaction on screen (the agents' move at 0:00, the meeting at 0:40, the signed move at 2:20) is opened on its
   explorer and held for a few seconds, with the first characters of its hash or id in a caption.
-- At 2:20 the vault's last move must be more than 30 minutes old (the Tier 1 cooldown). The vault checks the cooldown
-  before the width, so inside it the row names `CooldownActive` instead of `WidthChanged`.
+- At 2:20 the vault must be at Tier 1 or higher, and its last move more than 30 minutes old (the Tier 1 cooldown). The
+  vault checks Tier 0 and the cooldown before the width, so otherwise the row names `SignatureRequired` or
+  `CooldownActive` instead of `WidthChanged`. Both versions use the Unichain demo vault (Tier 1) here, not a new vault.
 - Goals only tighten, and they survive restarts (they are read back from HCS). Apply only once, at 1:30 (−3%, Normal),
   on a vault with no goal yet; a retake of that Apply needs another owned vault. At 1:55, "Be more careful" stops at the
   goal card (−1%, Calm): never press Apply there, so that scene can be retaken.
