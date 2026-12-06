@@ -25,9 +25,8 @@ zoomed so the status and the hash read.
 *Proof:* HashScan transaction of the agent wallet's move.
 
 **Narration:**
-On Uniswap you earn fees only while the price stays in your range. Someone has to watch all day and decide when to move.
-Familiar is a council of AI agents that does the watching, within limits the chain enforces. Here, it moved a range
-alone, on Hedera.
+On Uniswap you earn fees only while the price stays in your range, so someone has to watch it all day. Familiar is a
+council of AI agents that does the watching, within limits the chain enforces. Here, it moved a range alone, on Hedera.
 
 ## 0:20 — The council and the Tier (≈20 s)
 
@@ -41,17 +40,20 @@ Tier. It rises only with results, and you can drop it at any time.
 
 ### Version A
 
-*On screen:* The new-vault chat: pool → range card over the 7-day histogram → deposit (not signed; cut). Then the
-Unichain demo vault, which the test wallet owns: **Set a goal** → loss limit −3% against holding, Normal pace, Stack
-ETH. The goal card shows what Lumen, Nyx and Kit each change; press **Apply** (the owner's session, no transaction).
-Then the goal card's HCS link.
+*On screen:* The new-vault chat: pool → range card over the 7-day histogram (not signed; cut). Then the Unichain demo
+vault, which the test wallet owns: **Set a goal** → loss limit −3% against holding, Normal pace, Stack ETH → **Apply
+now** (the owner's session, no transaction). Kit posts the "Goal changed" card: the rule each agent now follows,
+Applied, and its "HCS #N · goal" label, zoomed.
+
+**Caption:** Testnet pools have no outside traders. Unichain replays mainnet trades; the Hedera pool follows the live
+Chainlink HBAR/USD feed.
 
 *Proof:* HCS message for the goal (topic 0.0.11718992).
 
 **Narration:**
-I pick a pool, a range, and deposit. Then I set a goal: never fall more than three percent behind just holding, and end
-with more ETH. Each agent shows the rule it changes. A goal can only make them more careful, so it needs no transaction.
-I apply it, and it goes on Hedera.
+I pick a pool and a range. On a vault I already own, I set a goal: never fall more than three percent behind just
+holding, and end with more ETH. A goal can only make them more careful, so it needs no transaction. I apply it. The
+card shows the rule each agent now follows, and the goal goes on Hedera.
 
 ### Version B
 
@@ -71,15 +73,16 @@ the highest Tier the agents can ever earn. The vault starts at Tier zero, so eve
 *On screen:* The Hedera demo vault's Council #27 divider with its **Woke on: pool 1.7% above Coinbase** chip. Show
 meeting: Lumen's "What Lumen saw outside the pool" box (HBAR perp funding 2.9× its 7-day average on Hyperliquid, the
 pool 1.7% above Coinbase, an FOMC rate decision in 4 days), zoomed so the sources read; Nyx's checks with the price
-limit halved to 1% and the bar doubled while an outside signal is on; Kit holds. Open the HCS link (#361).
+gap it allows halved to 1% and the gain it asks for doubled while an outside signal is on; Kit holds. Open the HCS link
+(#361): a hold is kept on HCS as one summary message (wake reason, checks, Kit's reason, the outside signals).
 
 *Proof:* the HCS record of that meeting; the signal sources named in the box.
 
 **Narration:**
-The council wakes for a reason, and says which. This time it is outside the pool: the pool is almost two percent above
-Coinbase. Lumen brings what it saw, with sources: funding, the gap, and a Fed decision in four days. With an outside
-signal on, Nyx halves the price limit and doubles the bar for a move. Kit holds. Outside signals can only wake them and
-make them more careful. Every word of the meeting is on Hedera.
+The council wakes for a reason. This time it comes from outside: the pool is 1.7 percent above Coinbase. Lumen brings
+what it saw, with sources. With an outside signal on, Nyx halves the price gap it allows, and asks twice the gain before
+a move. Kit holds. Outside signals can only wake them and make them more careful. What they saw, and why they held, is
+on Hedera.
 
 ### Version B
 
@@ -97,11 +100,12 @@ and simulates the exact transaction. Kit decides. The whole meeting is on Hedera
 
 ### Version A
 
-*On screen:* The Unichain demo vault (the owner's session). Type "@" — the agent picker. Send "@Nyx why did you
-oppose?". Only Nyx answers, with tool numbers. Then "Be careful this week" → a goal card with a tighter goal → Apply.
+*On screen:* The Unichain demo vault (the owner's session). Type "@" — the agent picker. Send "@Nyx why did we hold?".
+Only Nyx answers, from the vault's last meeting, with tool numbers. Then "Be more careful" → a goal card with a tighter
+goal (−1%, Calm) → Apply.
 
 **Narration:**
-I can ask one agent directly. Nyx answers with the numbers behind the no. And I can just say: be careful this week. It
+I can ask one agent directly. Nyx answers with the numbers behind its checks. And I can just say: be more careful. It
 becomes a goal card.
 
 ### Version B
@@ -116,10 +120,10 @@ the track record, against simply holding.
 ## 2:20 — A wider range: I sign (≈30 s)
 
 *On screen:* **Adjust the range** to a wider width. Nyx's simulation shows the width check (`WidthChanged`), zoomed so
-the reason reads; the signature card shows the reason and the deadline. Sign (the wait for the transaction is cut; the recording signs with a
-test wallet in the browser, so no MetaMask window appears and the card goes straight to its result). The
-result card, then the Uniscan transaction zoomed on its status and hash, then the width check and the hook line on
-GitHub (zoomed).
+the reason reads; the signature card shows the reason and the deadline. Sign (the wait for the transaction is cut; the
+recording signs with a test wallet in the browser, so no MetaMask window appears and the card goes straight to its
+result). The result card, then the Uniscan transaction zoomed on its status and hash, then the width check and the hook
+line on GitHub (zoomed).
 
 *Proof:* Uniscan transaction; the width check
 [`FamiliarLimits.sol#L99-L119`](../../contracts/src/libraries/FamiliarLimits.sol#L99-L119), run on every agent move by
@@ -127,8 +131,7 @@ GitHub (zoomed).
 
 **Narration:**
 Now I want a wider range. The agents may shift a range, but never change its width, at any Tier. So a wider range
-always needs my signature. The card shows why, and a deadline. I sign, and the hook lets my move through. Without my
-signature, it cannot happen.
+always needs my signature. The card shows why, and a deadline. I sign, and the hook lets my move through.
 
 ## 2:50 — Results set the Tier (≈25 s)
 
@@ -138,7 +141,7 @@ seconds of the scorer test on a local chain, zoomed on its one result line: Tier
 **Caption** (over the test line): Test environment: real contracts on a local anvil chain.
 
 *Proof:* ERC-8004 identity on HashScan; `server/src/scorer/anvil.e2e.ts` test "one move more than 1% worse than holding
-drops Tier 2 to Tier 1 at once".
+drops Tier 2 to Tier 1 at once and tells the owner".
 
 **Narration:**
 Every move is scored against simply holding. Four wins out of five raise the Tier. One move more than one percent worse
@@ -160,8 +163,8 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 
 | Version | Narration words | Reading | With pauses |
 |---|---|---|---|
-| A | 353 | ~2:30 | ~3:40 |
-| B | 317 | ~2:10 | ~3:20 |
+| A | 340 | ~2:25 | ~3:30 |
+| B | 308 | ~2:15 | ~3:20 |
 
 ## Before recording
 
@@ -170,8 +173,12 @@ At about 140 words a minute, with pauses for what is on screen. Count each versi
 - Show the testnet caption whenever replayed prices are on screen.
 - Never describe a Tier change as the agents getting smarter. The agents stay the same; only what they may do alone
   changes.
-- Everything but the closing slide is the live app or an explorer, recorded at real speed (over two minutes of live
-  demo). Waiting for a wallet or a transaction is cut, never sped up. Explorer pages are opened once before the take so
-  they load at once.
+- Everything but the closing slide is the live app, an explorer, GitHub, or the one scorer test line, recorded at real
+  speed (over two minutes of live demo). Waiting for a wallet or a transaction is cut, never sped up. Explorer pages
+  are opened once before the take so they load at once.
+- Goals only tighten, and they survive restarts (they are read back from HCS). Shoot 0:40 (−3%, Normal) and then 1:55
+  ("Be more careful" → −1%, Calm) once, in that order, on a vault with no goal yet. A retake needs another owned vault.
+- The full view behind **Show meeting** for a hold (Lumen's box, Nyx's checks) lasts only until the server restarts;
+  after that a hold shows its HCS summary. Record 1:10 before any redeploy, or use a newer outside-signal meeting.
 - The shot list (vault, screen, state to prepare, clicks, transactions, fallback) is kept with the recordings, outside
   the repository.
