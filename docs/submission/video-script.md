@@ -1,4 +1,4 @@
-# Demo video script v3 (target ~3:45)
+# Demo video script v3 (target ~3:45, under 4:00)
 
 A person records the English narration in their own voice; the screen recording and the edit are done separately and
 the voice is laid over them. Voice only: no music, no text-to-speech or AI voice (ElevenLabs included). No video
@@ -18,7 +18,7 @@ Vaults: the Hedera demo vault `0x92c8…B0BC` (HBAR/USDC, Tier 3, owned by the t
 
 ---
 
-## 1 · 0:00 — Hook: a real meeting (≈20 s)
+## 1 · 0:00 — Hook: a real meeting (≈17 s)
 
 *On screen:* Straight into the Hedera demo vault's Council #27: its **Woke on: pool 1.7% above Coinbase** and
 **Blocked** chips, zoomed. Kit's reply (we are keeping your range; the outside price gap of 1.7%), the **Range held**
@@ -33,31 +33,32 @@ HashScan.
 Three AI agents are arguing about my money. Lumen spotted the pool 1.7 percent above Coinbase. Nyx blocked the move.
 Kit decided to hold. They run my liquidity on Hedera, and every decision is on-chain.
 
-## 2 · 0:20 — What Familiar is (≈20 s)
+## 2 · 0:17 — What Familiar is (≈20 s)
 
 *On screen:* The start screen with the three characters. Then the vault's Autonomy card (Tier), zoomed.
 
 **Narration:**
 Familiar is a team of AI agents that manages your Uniswap liquidity. Lumen reads the market, Nyx checks the risk, Kit
-decides. Like a new hire, they start with little freedom. Their Tier rises only when their moves beat just holding,
-and I can drop it anytime.
+decides. Like a new hire, they start with little freedom. Their Tier rises by itself only when their moves beat just
+holding, and I can change it anytime.
 
-## 3 · 0:40 — Create a vault (≈20 s)
+## 3 · 0:38 — Create a vault (≈20 s)
 
-*On screen:* **New vault** on Hedera: the HBAR/USDC pool → the range card over the 7-day histogram → the deposit →
-the preset (how far the agents can climb) → Nyx's ladder (everyone starts at Tier 0) → Kit's sign card. The test
-wallet already owns a vault on this pool (one per owner per pool), so the take stops at the sign card; nothing is
-signed. "· cut ·" to the demo vault this flow created.
+*On screen:* **New vault** on Hedera: the HBAR/USDC pool → the range card over the 7-day histogram (labelled on the
+card as sample prices; never zoomed on Lumen's time-in-range line, which comes from that sample) → the deposit → the
+goal step, skipped (goals are scene 5) → the preset (how far the agents can climb) → Nyx's ladder (everyone starts at
+Tier 0) → Kit's sign card. The test wallet already owns a vault on this pool (one per owner per pool), so the take
+stops at the sign card; nothing is signed. "· cut ·" to the demo vault, created on Dec 4 by our deploy script.
 
 **Tags:** Uniswap v4 pool + Familiar hook
 
-**Caption** (over the demo vault): Our demo vault, created with this flow on Dec 4, 2026
+**Caption** (over the demo vault): Our demo vault, created Dec 4, 2026
 
 **Narration:**
 I create the vault myself: the pool, the range, the deposit, and how far the agents can climb. Every vault starts at
 Tier zero. It's a Uniswap v4 position with our hook attached.
 
-## 4 · 1:00 — Back to that meeting (≈35 s)
+## 4 · 0:59 — Back to that meeting (≈35 s)
 
 *On screen:* Council #27 again: **Show meeting** → Lumen's "What Lumen saw outside the pool" box (HBAR perp funding
 2.9× its 7-day average on Hyperliquid, the pool 1.7% above Coinbase, an FOMC rate decision in 4 days), zoomed so the
@@ -72,16 +73,16 @@ Hedera, held for a few seconds and zoomed on its status (SUCCESS), type (SUBMIT 
 *Proof:* the HCS record of that meeting; the signal sources named in the box.
 
 **Narration:**
-Let's go back to that meeting. Every meeting shows why the agents met, and this one came from outside the pool. Lumen
-brings what it saw, with sources. With an outside signal on, Nyx halves the price gap it allows and asks twice the
+Let's go back to that meeting. The agents only meet when there's a reason, and this one came from outside the pool.
+Lumen brings what it saw, with sources. With an outside signal on, Nyx halves the price gap it allows and asks twice the
 gain before any move. So Kit holds. Outside signals can only make them more careful. What they saw, and why they held,
 is on Hedera.
 
-## 5 · 1:35 — Set a goal (≈25 s)
+## 5 · 1:32 — Set a goal (≈20 s)
 
 *On screen:* The Unichain demo vault (the owner's view). **Set a goal** → −3% against holding · Normal · Stack ETH →
-**Apply now** (the owner's session, no transaction) → Kit's **Goal changed** card: Applied, the rule each agent now
-follows, and its **HCS #389 · goal** label, zoomed.
+**Apply now** (the owner's session, no transaction) → Kit's **Goal changed** card: Applied, the rules Nyx and Lumen now
+follow (Kit's is unchanged at Normal), and its **HCS #389 · goal** label, zoomed.
 
 **Tags:** Unichain · Uniswap v4
 
@@ -89,9 +90,9 @@ follows, and its **HCS #389 · goal** label, zoomed.
 
 **Narration:**
 On a vault I own, I set a goal: never fall more than three percent behind just holding, and end with more ETH. No
-transaction. Each agent's rule changes, and the goal is recorded on Hedera.
+transaction. Nyx's and Lumen's rules change, and the goal is recorded on Hedera.
 
-## 6 · 2:00 — Talk to them (≈25 s)
+## 6 · 1:53 — Talk to them (≈30 s)
 
 *On screen:* The Hedera demo vault (the owner's view). Type "@" — the agent picker → **Nyx** → "why did we hold?".
 Only Nyx answers ("answering you"), with the numbers behind its call; "Lumen and Kit saw this, but stay quiet unless
@@ -102,7 +103,7 @@ you @ them." Then "Be more careful" → a **New goal** card (−3% vs. holding, 
 I can talk to any of them. Nyx answers with the numbers behind its call. And if I just say "be more careful", it
 becomes a goal card I can apply or ignore.
 
-## 7 · 2:25 — The same move: refused alone, through with my signature (≈45 s)
+## 7 · 2:21 — The same move: refused alone, through with my signature (≈45 s)
 
 *On screen:* The Hedera demo vault. **Adjust the range** → **Wide ±10%**. The card's `simulate_move` row: "Without
 your signature it reverts:" **WidthChanged** — "The new range is 2010 ticks wide but must stay 1000; the agents keep
@@ -125,7 +126,7 @@ private, so the code is shown from the live commit (cc8e0c4) with its file path 
 Now I want a wider range. The agents can shift a range, but never change its width, at any Tier. If they tried alone,
 the Uniswap hook would revert it: WidthChanged. So it needs my signature. I sign, and the same move goes through.
 
-## 8 · 3:10 — Results set the Tier (≈25 s)
+## 8 · 3:06 — Results set the Tier (≈22 s)
 
 *On screen:* Track record: each move scored against holding, the Tier ladder, the agents' ERC-8004 links. Then the
 scorer test on a local chain, its real output at real speed, zoomed on the result lines: one move 1.775% worse than
@@ -147,7 +148,7 @@ About half of Uniswap v3 LPs did worse than just holding. So every move is score
 raise the Tier. One move more than one percent worse drops it at once. Each score also goes to the agents' ERC-8004
 reputation.
 
-## 9 · 3:35 — Built on, and close (≈20 s)
+## 9 · 3:29 — Built on, and close (≈18 s)
 
 *On screen:* "Built on" in two columns (about 6 seconds):
 
@@ -169,7 +170,7 @@ At about 140 words a minute, with pauses for what is on screen. Count after edit
 
 | Narration words | Reading | With pauses |
 |---|---|---|
-| 374 | ~2:40 | ~3:45 |
+| 378 | ~2:42 | ~3:47 |
 
 ## Before recording
 
@@ -179,16 +180,16 @@ At about 140 words a minute, with pauses for what is on screen. Count after edit
   changes.
 - Everything but the two slides (Built on, close) and the code view is the live app, an explorer, or the scorer test
   output, recorded at real speed. Waiting for a wallet, a reply or a transaction is cut, never sped up.
-- Every transaction on screen (the meeting record at 0:00 and 1:00, the signed move at 2:25) is opened on HashScan and
+- Every transaction on screen (the meeting record at 0:00 and 0:59, the signed move at 2:21) is opened on HashScan and
   held for a few seconds, with the first characters of its hash or id in a caption.
-- At 2:25 the vault must be at Tier 1 or higher, past its cooldown (Tier 3: 5 minutes after the last move) and with no
+- At 2:21 the vault must be at Tier 1 or higher, past its cooldown (Tier 3: 5 minutes after the last move) and with no
   meeting running. The vault checks Tier 0 and the cooldown before the width, so otherwise the row names
   `SignatureRequired` or `CooldownActive` instead of `WidthChanged`. A retake can pick Balanced ±5% on the now wider
   range: that is also a width change.
 - Goals only tighten, and they survive restarts (they are read back from HCS). The Unichain vault's goal was applied
-  once, at 1:35; a retake of that Apply needs another owned vault. The Hedera vault gets no goal: at 2:00, "Be more
+  once, at 1:32; a retake of that Apply needs another owned vault. The Hedera vault gets no goal: at 1:53, "Be more
   careful" stops at the card, so that scene can be retaken.
 - The full view behind **Show meeting** for a hold (Lumen's box, Nyx's checks) lasts only until the server restarts;
-  after that a hold shows its HCS summary. The 0:00 and 1:00 footage was recorded before any redeploy.
+  after that a hold shows its HCS summary. The 0:00 and 0:59 footage was recorded before any redeploy.
 - The shot list (vault, screen, state to prepare, clicks, transactions, fallback) is kept with the recordings, outside
   the repository.
