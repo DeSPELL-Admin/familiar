@@ -18,14 +18,15 @@ import {
   rebalanceEconomicsOf,
   type ScoringContext,
 } from "@familiar/sol-data";
-import type {
-  HedgeInput,
-  HedgePaper,
-  LstEconomics,
-  RangeCandidate,
-  RebalanceEconomics,
-  Sourced,
-  VaultState,
+import {
+  type HedgeInput,
+  type HedgePaper,
+  hasRange,
+  type LstEconomics,
+  type RangeCandidate,
+  type RebalanceEconomics,
+  type Sourced,
+  type VaultState,
 } from "./ports.ts";
 
 /** The vault as sol/data's scorer reads it. */
@@ -35,7 +36,10 @@ export function positionOf(vault: Pick<VaultState, "price" | "range" | "holdings
   const h = vault.holdings;
   const per = positionAmounts(1, P, Pa, Pb);
   let lpUsdc: number;
-  if (per.amountA > 0 && h.lpSol > 0) {
+  if (!hasRange(vault.range)) {
+    // No position yet: every token is idle.
+    lpUsdc = 0;
+  } else if (per.amountA > 0 && h.lpSol > 0) {
     // The LP's SOL fixes its liquidity, and the liquidity its USDC (none below the range).
     lpUsdc = Math.min(h.usdc, (h.lpSol / per.amountA) * per.amountB);
   } else {
@@ -145,7 +149,7 @@ export async function lstEconomics(contexts: ScoringContexts, vault: VaultState)
 
 /**
  * The paper hedge (DES-967): sol/data sizes the short against the LP's SOL and replays the last 24 h on the mainnet
- * path. The council applies its own triggers to these numbers; risk signals are the council's (from derivatives), so
+ * path. The council applies its own triggers to these numbers; risk signals are the council's (from the outside signals), so
  * none is passed here. The envelope says "paper": nothing is traded.
  */
 export function hedgePaper(

@@ -7,8 +7,8 @@
  * with a fresh ledger in sol/agent/test-ledger, makes a throwaway in-memory key, airdrops it local SOL and runs:
  *   meeting 1: the range moves and a Tier goes up (rebalance 1 -> 2), each logged as a Memo
  *   meeting 2: a loss over 1% drops LP one step (2 -> 1), logged as a Memo
- * Then it reads every Memo back from the validator. The vault program and data are still the in-memory fakes
- * (DES-961/963 are not in the repository yet); only the Memo log is on-chain here.
+ * Then it reads every Memo back from the validator. The vault program and data are the in-memory fakes here; only the
+ * Memo log is on-chain (chain.validator.ts runs the council on the real vault program).
  *
  * Set EVIDENCE_FILE to write the meetings, tier changes and Explorer links as JSON.
  */

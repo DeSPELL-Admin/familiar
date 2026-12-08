@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEMO_VAULT, demoModel, FakeData } from "./fake.ts";
+import { DEMO_VAULT, demoModel, demoSignals, FakeData } from "./fake.ts";
 import { recordHash } from "./memo.ts";
 import { ScriptedModel } from "./model.ts";
 import { setup } from "./test-helpers.ts";
@@ -166,9 +166,9 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.equal(t.program.sent.length, 0);
   });
 
-  it("a missing derivatives sample is no risk signal and no fact", async () => {
+  it("a signal without enough history is no risk signal and no fact", async () => {
     const t = setup();
-    t.data.derivativesNow = { openInterestChange1h: null, fundingHourly: -0.00004, funding7dAvgHourly: null };
+    t.data.outsideNow = demoSignals({ oi: null, fundingVs: null });
     t.data.hedge = { ...t.data.hedge, justMoved: false, shortSol: 0.88 };
     t.agent.store.hedge(DEMO_VAULT).shortSol = 0.88;
     const m = await t.meet();
@@ -195,6 +195,24 @@ describe("council meeting #14 (SPEC numbers)", () => {
     t.data.poolRatioNow = null;
     const lst = decision(await t.meet(), "lst");
     assert.equal(lst.choice.kind, "hold");
+  });
+
+  it("a new vault with no range yet holds the LP job instead of scoring moves against a 0..0 range", async () => {
+    const t = setup();
+    t.vault().range = { lower: 0, upper: 0 };
+    t.vault().holdings.lpSol = 0;
+    const m = await t.meet();
+    const lp = decision(m, "lp");
+    assert.ok(lp.outcome.status === "held" && /No range yet/.test(lp.outcome.reason), JSON.stringify(lp.outcome));
+    assert.ok(m.facts.every((f) => Number.isFinite(f.value)));
+  });
+
+  it("a vault with no stake pool chosen holds the LST job instead of proposing a stake the program refuses", async () => {
+    const t = setup();
+    t.vault().mints.jitoSol = null;
+    const lst = decision(await t.meet(), "lst");
+    assert.ok(lst.outcome.status === "held" && /No stake pool chosen/.test(lst.outcome.reason));
+    assert.equal(t.agent.store.signatures.filter((s) => s.job === "lst").length, 0);
   });
 
   it("with no pool ratio, holds JitoSOL as it is: no new staking and no depeg request", async () => {

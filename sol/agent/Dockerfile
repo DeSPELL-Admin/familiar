@@ -1,5 +1,5 @@
-# Familiar on Solana: the agent API (council, tiers, Memo log). Build from the repository root so sol/data and sol/devnet are in
-# context:
+# Familiar on Solana: the agent API (council, tiers, Memo log). Build from the repository root so sol/data, sol/devnet
+# and sol/program are in context:
 #   docker build -f sol/agent/Dockerfile -t familiar-sol-agent .
 #   docker run --rm -p 3431:3431 --env-file <your env file> familiar-sol-agent
 # Keys (agent key, model and CoinGecko keys, admin token) come only at run time; none is in the image.
@@ -13,6 +13,7 @@ WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY sol/data/package.json sol/data/
 COPY sol/devnet/package.json sol/devnet/
+COPY sol/program/package.json sol/program/
 COPY sol/agent/package.json sol/agent/
 RUN pnpm install --frozen-lockfile --prod --filter @familiar/sol-agent...
 
@@ -20,6 +21,8 @@ COPY sol/data/ sol/data/
 # sol/devnet: the devnet pool and stake pool records (deployments/) and their readers; read only, no keys.
 COPY sol/devnet/src/ sol/devnet/src/
 COPY sol/devnet/deployments/ sol/devnet/deployments/
+# sol/program: the vault program's client and its RPC adapter (SOL_AGENT_PROGRAM=chain); the Rust program is not needed.
+COPY sol/program/client/ sol/program/client/
 COPY sol/agent/ sol/agent/
 
 ENV NODE_ENV=production \

@@ -20,6 +20,17 @@ describe("scoring tools over sol/data", () => {
     assert.equal(positionOf(demoVault()).lp.amountB, demoVault().holdings.usdc);
   });
 
+  it("a new vault with no range yet has no LP: all its tokens are idle", () => {
+    const vault = demoVault();
+    const p = positionOf({
+      ...vault,
+      range: { lower: 0, upper: 0 },
+      holdings: { ...vault.holdings, lpSol: 0, idleSol: 4, usdc: 600 },
+    });
+    assert.deepEqual(p.lp, { amountA: 0, amountB: 0 });
+    assert.deepEqual(p.idle, { amountA: 4, amountB: 600 });
+  });
+
   it("above the range the LP is all USDC; below it the LP has none", () => {
     const vault = demoVault();
     const above = positionOf({ ...vault, price: vault.range.upper + 1, holdings: { ...vault.holdings, lpSol: 0 } });

@@ -61,6 +61,22 @@ export const PROGRAM_ERRORS = [
   "AgentPaused",
   "TierRaiseNotAllowed",
   "CapRaiseNeedsOwner",
+  // The rest of the program's errors (sol/program's ProgramErrorName; chain.ts checks the two lists agree).
+  "Unauthorized",
+  "OwnerOnly",
+  "InvalidTier",
+  "InvalidJob",
+  "InvalidSettings",
+  "PositionAlreadyOpen",
+  "NoOpenPosition",
+  "WrongPosition",
+  "WrongPool",
+  "WrongTokenAccount",
+  "NotSolPool",
+  "StakePoolNotSet",
+  "SlippageExceeded",
+  "MathOverflow",
+  "LpSwapOutsideMove",
 ] as const;
 export type ProgramErrorName = (typeof PROGRAM_ERRORS)[number];
 
@@ -101,7 +117,7 @@ export type FactUnit = "usd" | "price" | "ratio" | "sol" | "count" | "minutes" |
 export const TOOL_NAMES = [
   "token_safety",
   "simple_price",
-  "derivatives",
+  "outside_signals",
   "pool_ohlcv",
   "pool_trades",
   "vault_state",
@@ -187,7 +203,8 @@ export interface MeetingRecord {
   vault: string;
   /** 1, 2, 3 … per vault. */
   number: number;
-  wake: { reason: WakeReason; detail: string };
+  /** What woke it. `details` lists every outside signal that went off when there was more than the first. */
+  wake: { reason: WakeReason; detail: string; details?: string[] };
   startedAt: string;
   endedAt: string;
   /** Token safety and reference checks that ran first. */
@@ -265,8 +282,16 @@ export interface SignatureRequest {
   detail: string;
   sizeUsd: number;
   limitUsd: number;
-  /** The unsigned transaction for the owner's wallet (base64), when the program client could build one. */
+  /**
+   * The unsigned transaction for the owner's wallet (base64), when the program client could build one. Its blockhash
+   * runs out after about a minute: the sign screen asks for a fresh one (POST /signatures/:id/tx) when it opens.
+   */
   transaction: string | null;
+  /**
+   * About when `transaction` stops being accepted; null when unknown. The agent always sends it; optional only so a
+   * client written before it still compiles.
+   */
+  transactionExpiresAt?: string | null;
   status: "pending" | "signed" | "rejected" | "expired";
   createdAt: string;
   /** After the owner signed: their transaction signature. */
@@ -351,17 +376,35 @@ export interface SignalsView {
   vault: string;
   at: string;
   /**
-   * CoinGecko derivatives: open interest change in the last hour, as a ratio (+0.24 = +24%). null until the data
-   * layer has an hour of samples (CoinGecko keeps no history); a null signal never wakes the council.
+   * SOL perp open interest change in the last hour, as a ratio (+0.24 = +24%). CoinGecko keeps no history, so sol/data's
+   * collector samples it; null until an hour of samples matches. A null signal never wakes the council.
    */
   openInterestChange1h: number | null;
   /** Funding per hour as a ratio (−0.00004 = −0.004%/h; negative = shorts pay longs); null when no venue reported. */
   fundingHourly: number | null;
-  /** Funding now over its 7-day average; null until there are seven days of samples. */
+  /** Funding now over its 7-day average; null until the average covers seven days (see `fundingVsAverage`). */
   fundingVs7d: number | null;
+  /*
+   * The fields below are newer (DES-970). The agent always sends them; they are optional only so a client written
+   * before them still compiles.
+   */
+  /** Funding now over its average so far, and the hours that average covers (24 at least, 168 = 7 days). */
+  fundingVsAverage?: number | null;
+  fundingAverageHours?: number | null;
+  /** The pool's last-hour volatility over the day's; null when its candles could not be read. */
+  volatilityVsDay?: number | null;
+  /** Each signal as sol/data judges it, with why it has no value yet ("needs an hour of samples: 35 min so far"). */
+  signals?: {
+    kind: "open-interest" | "funding" | "volatility";
+    on: boolean;
+    value: number | null;
+    threshold: number;
+    text: string | null;
+    waiting: string | null;
+  }[];
   /** A risk signal is on: it wakes the council and makes it more careful, never raises a limit. */
   risk: boolean;
-  /** The line that woke the council, if a signal did ("open interest +24% in 1h"). */
+  /** The first signal that is on, in the chip's words ("open interest +24% in 1h"); null when none is. */
   wakeOn: string | null;
   source: "mainnet-data";
   provider: Provider;

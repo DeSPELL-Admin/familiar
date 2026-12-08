@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
-import { DEMO_VAULT } from "./fake.ts";
+import { DEMO_VAULT, demoSignals } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
 import { setup } from "./test-helpers.ts";
 import type { MeetingRecord, MeetingSummary, SignatureRequest, VaultView } from "./types.ts";
@@ -86,7 +86,7 @@ describe("http api", () => {
     const signals = (await get(`/vaults/${DEMO_VAULT}/signals`)).body as { risk: boolean; wakeOn: string };
     assert.equal(signals.risk, true);
     assert.equal(signals.wakeOn, "open interest +24% in 1h");
-    t.data.derivativesNow = { openInterestChange1h: null, fundingHourly: -0.00004, funding7dAvgHourly: null };
+    t.data.outsideNow = demoSignals({ oi: null, fundingVs: null });
     const quiet = (await get(`/vaults/${DEMO_VAULT}/signals`)).body as {
       risk: boolean;
       wakeOn: null;
@@ -103,9 +103,15 @@ describe("http api", () => {
     const request = pending.find((s) => s.status === "pending");
     assert.ok(request);
     assert.equal((await get(`/signatures/${request.id}`)).status, 200);
+    // The sign screen asks for a fresh owner transaction when it opens.
+    const fresh = await post(`/signatures/${request.id}/tx`, {});
+    assert.equal(fresh.status, 200);
+    assert.ok((fresh.body as SignatureRequest).transaction);
+    assert.equal((await post("/signatures/nope/tx", {})).status, 404);
     const rejected = await post(`/signatures/${request.id}`, { status: "rejected" });
     assert.equal((rejected.body as SignatureRequest).status, "rejected");
     assert.equal((await post(`/signatures/${request.id}`, { status: "rejected" })).status, 409);
+    assert.equal((await post(`/signatures/${request.id}/tx`, {})).status, 409);
   });
 
   it("answers unknown paths and vaults with 404", async () => {

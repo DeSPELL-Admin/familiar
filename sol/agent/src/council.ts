@@ -16,11 +16,11 @@ import type { MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type {
   Clock,
-  Derivatives,
   HedgeInput,
   HedgePaper,
   LstEconomics,
   MarketData,
+  OutsideSignals,
   RangeCandidate,
   RebalanceEconomics,
   ReferenceQuote,
@@ -31,6 +31,7 @@ import type {
   VaultState,
   VaultTokenSafety,
 } from "./ports.ts";
+import { hasRange } from "./ports.ts";
 import { kitSchema, LUMEN_SCHEMA, nyxSchema, SYSTEM } from "./prompts.ts";
 import type { Scorer } from "./scorer.ts";
 import type { AgentStore } from "./store.ts";
@@ -59,9 +60,6 @@ export const REFERENCE_MAX_AGE_SEC = 120;
  */
 export const REFERENCE_MAX_GAP = 0.02;
 export const REFERENCE_RETRY_GAP = 0.005;
-/** Open interest up this much in an hour, or funding this many times its 7-day average, is a risk signal. */
-export const RISK_OI_CHANGE = 0.2;
-export const RISK_FUNDING_MULTIPLE = 3;
 /** The paper short is re-sized when it is this far off its target. */
 export const HEDGE_DRIFT = 0.1;
 /** Funding against the short above this per day halves the hedge. */
@@ -72,25 +70,6 @@ export const DEPEG = 0.005;
 export const MIN_SOL = 0.01;
 
 export class MeetingBusyError extends Error {}
-
-/**
- * Whether the derivatives data is a risk signal. A missing sample (null: the data layer has no hour or week of
- * history yet) is no signal: it never wakes the council or makes it more careful.
- */
-export function riskSignal(d: Derivatives): {
-  risk: boolean;
-  oi: boolean;
-  funding: boolean;
-  fundingVs7d: number | null;
-} {
-  const fundingVs7d =
-    d.fundingHourly === null || d.funding7dAvgHourly === null || d.funding7dAvgHourly === 0
-      ? null
-      : Math.abs(d.fundingHourly / d.funding7dAvgHourly);
-  const oi = d.openInterestChange1h !== null && d.openInterestChange1h >= RISK_OI_CHANGE;
-  const funding = fundingVs7d !== null && fundingVs7d >= RISK_FUNDING_MULTIPLE;
-  return { risk: oi || funding, oi, funding, fundingVs7d };
-}
 
 export interface CouncilOptions {
   data: MarketData;
@@ -108,6 +87,8 @@ export interface CouncilOptions {
 interface Wake {
   reason: WakeReason;
   detail: string;
+  /** Every outside signal that woke it, when more than the first. */
+  details?: string[];
 }
 
 /** What one job brings to Nyx and Kit. */
@@ -245,7 +226,7 @@ export class Council {
 
     // ---- tools
     const settled = await Promise.allSettled([
-      data.derivatives(),
+      data.outsideSignals(),
       data.moveEconomics(vault),
       data.rebalanceEconomics(vault),
       data.hedgePaper(vault, this.#hedgeInput(vault)),
@@ -253,7 +234,7 @@ export class Council {
       this.#o.stakePool.poolRatio(),
     ] as const);
     const names = [
-      "derivatives",
+      "outside_signals",
       "move_economics",
       "rebalance_economics",
       "hedge_paper",
@@ -268,38 +249,57 @@ export class Council {
       const decisions = JOBS.map((job) => blocked(job, vault, reason));
       return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges, scored });
     }
-    const [derivativesEnv, candidatesEnv, rebalanceEnv, hedgeEnv, lstEnv, poolEnv] = settled.map(
+    const [signalsEnv, candidatesEnv, rebalanceEnv, hedgeEnv, lstEnv, poolEnv] = settled.map(
       (r) => (r as PromiseFulfilledResult<unknown>).value,
     ) as [
-      Sourced<Derivatives>,
+      Sourced<OutsideSignals>,
       Sourced<RangeCandidate[]>,
       Sourced<RebalanceEconomics>,
       Sourced<HedgePaper>,
       Sourced<LstEconomics>,
       Sourced<number | null>,
     ];
-    facts.stamp("derivatives", derivativesEnv);
+    facts.stamp("outside_signals", signalsEnv);
     facts.stamp("move_economics", candidatesEnv);
     facts.stamp("rebalance_economics", rebalanceEnv);
     facts.stamp("hedge_paper", hedgeEnv);
     facts.stamp("lst_economics", lstEnv);
     facts.stamp("stake_pool", poolEnv);
-    const derivatives = derivativesEnv.data;
-    const candidates = candidatesEnv.data;
+    const outside = signalsEnv.data;
+    // A vault with no range yet has nothing to move (its candidates would be scored against a 0..0 range): LP holds.
+    const ranged = hasRange(vault.range);
+    const candidates = ranged ? candidatesEnv.data : [];
     const rebalance = rebalanceEnv.data;
     const hedge = hedgeEnv.data;
     const lst = lstEnv.data;
-    const signal = riskSignal(derivatives);
-    const risk = signal.risk;
-    if (derivatives.openInterestChange1h !== null) {
-      facts.add("Open interest change, 1 h", derivatives.openInterestChange1h, "ratio", "derivatives", "mainnet-data");
+    // sol/data judges the signals (thresholds in one place); a missing value never counts.
+    const risk = outside.risk;
+    if (outside.openInterestChange1h !== null) {
+      facts.add("Open interest change, 1 h", outside.openInterestChange1h, "ratio", "outside_signals", "mainnet-data");
     }
-    if (derivatives.fundingHourly !== null) {
-      facts.add("Funding per hour", derivatives.fundingHourly, "ratio", "derivatives", "mainnet-data");
+    if (outside.fundingHourly !== null) {
+      facts.add("Funding per hour", outside.fundingHourly, "ratio", "outside_signals", "mainnet-data");
     }
-    if (signal.fundingVs7d !== null) {
-      facts.add("Funding vs its 7-day average", signal.fundingVs7d, "multiple", "derivatives", "mainnet-data");
+    if (outside.fundingVsAverage !== null && outside.fundingAverage !== null) {
+      const window = averageWindow(outside.fundingAverage.windowHours);
+      facts.add(
+        `Funding vs its ${window} average`,
+        outside.fundingVsAverage,
+        "multiple",
+        "outside_signals",
+        "mainnet-data",
+      );
     }
+    if (outside.volatilityVsDay !== null) {
+      facts.add(
+        "Volatility, last hour vs the day",
+        outside.volatilityVsDay,
+        "multiple",
+        "outside_signals",
+        "mainnet-data",
+      );
+    }
+    const riskLines = outside.signals.flatMap((sig) => (sig.on && sig.text !== null ? [sig.text] : []));
 
     // ---- Lumen
     const lp = this.#lpFacts(facts, vault, candidates);
@@ -310,10 +310,10 @@ export class Council {
 
     // ---- formula gates per job
     const plans: JobPlan[] = [
-      this.#lpPlan(lp, proposed),
+      this.#lpPlan(lp, proposed, ranged),
       this.#rebalancePlan(facts, rebalance),
       this.#hedgePlan(facts, vault, hedge, risk),
-      this.#lstPlan(facts, lst, poolEnv.data),
+      this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null),
     ];
 
     // ---- Nyx
@@ -336,7 +336,7 @@ export class Council {
       const nyx = await this.#ask(
         "nyx",
         SYSTEM.nyx,
-        this.#nyxPrompt(vault, active, facts, checks, risk),
+        this.#nyxPrompt(vault, active, facts, checks, riskLines),
         nyxSchema(active.map((p) => p.job)),
         facts,
         (answer) =>
@@ -463,7 +463,7 @@ export class Council {
     return { rows, movable };
   }
 
-  #lpPlan(lp: LpFacts, proposed: readonly string[]): JobPlan {
+  #lpPlan(lp: LpFacts, proposed: readonly string[], ranged: boolean): JobPlan {
     const passing = lp.rows
       .filter((r) => lp.movable.includes(r.c) && proposed.includes(r.c.id))
       .sort((a, b) => b.gain - a.gain);
@@ -485,8 +485,11 @@ export class Council {
       close: best ? best.gain < 2 * best.threshold : false,
       forced: false,
       facts: lp.rows.flatMap((r) => r.ids),
-      holdReason:
-        passing.length > 0 ? "Kit kept the range" : "No candidate range gains more than its bar over keeping the range",
+      holdReason: !ranged
+        ? "No range yet: the owner places the vault's first range"
+        : passing.length > 0
+          ? "Kit kept the range"
+          : "No candidate range gains more than its bar over keeping the range",
     };
   }
 
@@ -623,7 +626,8 @@ export class Council {
     };
   }
 
-  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null): JobPlan {
+  /** `stakePoolSet`: the owner has picked the vault's stake pool (the program refuses stake and unstake without one). */
+  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null, stakePoolSet: boolean): JobPlan {
     const poolRatio = pool ?? 0;
     // The APY compounds; the daily rate that earns it is ln(1 + apy) / 365.
     const daily = lst.apy > 0 ? Math.log1p(lst.apy) / 365 : 0;
@@ -669,6 +673,8 @@ export class Council {
     // What the LP needs back, rounded down; under 0.0001 SOL there is nothing to unstake.
     const needSol = lst.needSol > 0 ? floor4(Math.min(lst.needSol, heldSol)) : 0;
     const unstakeNeed = () => plan(["unstake"], { unstake: { kind: "unstake", sol: needSol } }, "", true);
+    // Without a stake pool the vault holds no JitoSOL and has nothing to stake into.
+    if (!stakePoolSet) return plan(["hold"], {}, "No stake pool chosen for this vault yet: nothing to stake into");
     if (depeg === null) {
       // No pool ratio to compare with is not a depeg: nothing new is staked, and only the LP's need unstakes.
       if (needSol > 0) return unstakeNeed();
@@ -803,14 +809,14 @@ export class Council {
 
   #lumenPrompt(vault: VaultState, wake: Wake, facts: FactTable): string {
     return [
-      `Vault ${vault.name}. Woke on: ${wake.detail}.`,
+      `Vault ${vault.name}. Woke on: ${(wake.details?.length ? wake.details : [wake.detail]).join("; ")}.`,
       `Range now ${vault.range.lower} to ${vault.range.upper}.`,
       facts.render(),
       "Which re-centered ranges are worth scoring?",
     ].join("\n\n");
   }
 
-  #nyxPrompt(vault: VaultState, plans: JobPlan[], facts: FactTable, checks: SafetyCheck[], risk: boolean): string {
+  #nyxPrompt(vault: VaultState, plans: JobPlan[], facts: FactTable, checks: SafetyCheck[], risk: string[]): string {
     const lines = plans.map((p) => {
       const tier = vault.tiers[p.job].tier;
       return `- ${p.job} (Tier ${tier}): options ${p.options.join(", ")}`;
@@ -819,7 +825,7 @@ export class Council {
     return [
       `Vault ${vault.name}. Jobs with an action on the table:`,
       ...lines,
-      risk ? "An outside risk signal is on." : "No outside risk signal.",
+      risk.length > 0 ? `An outside risk signal is on: ${risk.join("; ")}.` : "No outside risk signal.",
       ...failed,
       facts.render(),
       "Give a verdict for each job.",
@@ -974,4 +980,9 @@ function message(error: unknown): string {
 function tokenLabel(t: TokenCheck): string {
   const name = t.symbol ?? `${t.mint.slice(0, 4)}…${t.mint.slice(-4)}`;
   return t.tag ? `${name} (${t.tag})` : name;
+}
+
+/** "7-day" once the average covers a week, "26-hour" before (sol/data averages what it has, 24 h at least). */
+function averageWindow(hours: number): string {
+  return hours >= 7 * 24 - 1 ? "7-day" : `${Math.round(hours)}-hour`;
 }

@@ -59,19 +59,46 @@ export interface ReferenceQuote {
   at: string;
 }
 
-export interface Derivatives {
-  /**
-   * Open interest change over the last hour, ratio. CoinGecko keeps no history, so this is null until the data layer
-   * has collected an hour of samples (DES-970); a null signal never wakes the council or counts as a risk.
-   */
+export type SignalKind = "open-interest" | "funding" | "volatility";
+
+/** One outside signal as sol/data judges it (DES-970). */
+export interface OutsideSignal {
+  kind: SignalKind;
+  on: boolean;
+  /** OI change (ratio), funding multiple or volatility multiple; null without enough history, which never counts. */
+  value: number | null;
+  threshold: number;
+  /** The chip's words when there is a value: "open interest +24% in 1h". */
+  text: string | null;
+  /** Why there is no value yet, in plain words; null when there is one. */
+  waiting: string | null;
+}
+
+/**
+ * outside_signals: SOL perp open interest and funding (CoinGecko, sampled into history by sol/data's collector) and the
+ * pool's volatility, judged by sol/data's SignalWatcher. The thresholds live there, in one place: open interest ±20%
+ * in an hour, funding 3× its average (with floors so near-zero funding is not a multiple), volatility 2× the day's.
+ * A signal only wakes the council and makes it more careful; it never raises a limit.
+ */
+export interface OutsideSignals {
+  /** Open interest change over the last hour, ratio; null until an hour of samples matches. */
   openInterestChange1h: number | null;
-  /**
-   * Funding per hour now and its 7-day average, as ratios (0.00004 = 0.004%/h; positive = longs pay shorts). CoinGecko
-   * gives percent per funding period: sol/data divides by 100 and by the period's hours. Now is null when no venue with
-   * a known period answered; the average is null until seven days of samples exist.
-   */
+  /** Funding per hour now, ratio (0.00004 = 0.004%/h; positive = longs pay shorts); null when no venue answered. */
   fundingHourly: number | null;
-  funding7dAvgHourly: number | null;
+  /** Funding per hour averaged over the samples: 7 days once there are, the hours collected before that (24 at least). */
+  fundingAverage: { hourly: number; windowHours: number } | null;
+  /** |funding now| / |average|; null without an average. */
+  fundingVsAverage: number | null;
+  /** The pool's last-hour volatility over the day's; null when the candles could not be read or are stale. */
+  volatilityVsDay: number | null;
+  signals: OutsideSignal[];
+  /** A signal is on: the council is more careful (Nyx, the hedge goes to its tier cap). */
+  risk: boolean;
+  /**
+   * Whether this reading wakes the council. A signal that stays on wakes again only after an hour; one that went off
+   * and came back wakes at once (sol/data's re-wake rule). `detail` is the first waking signal's words, `details` all.
+   */
+  wake: { on: boolean; detail: string | null; details: string[] };
 }
 
 /** move_economics: one range candidate over the next 24 h, priced from 30 days of mainnet Orca trades. */
@@ -159,7 +186,12 @@ export interface MarketData {
   /** Every token the vault holds, checked before each meeting (sol/data checkVaultTokens). */
   tokenSafety(vault: VaultState): Promise<Sourced<VaultTokenSafety>>;
   reference(): Promise<Sourced<ReferenceQuote>>;
-  derivatives(): Promise<Sourced<Derivatives>>;
+  /**
+   * The outside signals for a meeting: the watch loop's latest reading while it is fresh, otherwise a new check.
+   * Reading it in a meeting counts as having woken on it (the council is meeting anyway). With `view` (the API) it
+   * returns the latest reading without checking, so a page load never uses up a wake.
+   */
+  outsideSignals(options?: { view?: boolean }): Promise<Sourced<OutsideSignals>>;
   moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>>;
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>>;
   hedgePaper(vault: VaultState, hedge: HedgeInput): Promise<Sourced<HedgePaper>>;
@@ -169,6 +201,13 @@ export interface MarketData {
    * passed. Results at exactly `since` come again; the agent drops the ones it already took in by id.
    */
   scored(vault: string, since: string | null): Promise<ScoredResult[]>;
+}
+
+/** The watch loop's side of the outside signals: sample and judge now, updating the re-wake state. */
+export interface SignalFeed {
+  check(): Promise<Sourced<OutsideSignals>>;
+  /** A wake decided outside the loop (by a meeting's own check), for the loop to meet every vault on. */
+  takeMissedWake?(): { detail: string; details: string[] } | null;
 }
 
 export interface StakePool {
@@ -182,6 +221,11 @@ export interface StakePool {
 // ------------------------------------------------------------------------------------------------------ program
 
 /** The vault as the program holds it, plus prices for valuing it. */
+/** Whether the vault has a range: a new vault has none ({0, 0}) until the owner places the first one. */
+export function hasRange(range: { lower: number; upper: number }): boolean {
+  return range.lower > 0 && range.upper > range.lower;
+}
+
 export interface VaultState {
   address: string;
   name: string;
@@ -189,7 +233,8 @@ export interface VaultState {
   agent: string;
   program: string;
   pool: string;
-  mints: { sol: string; usdc: string; jitoSol: string };
+  /** sol = the native mint, usdc = the pool's other token, jitoSol = the stake pool's token (null: none chosen yet). */
+  mints: { sol: string; usdc: string; jitoSol: string | null };
   feeBps: number;
   price: number;
   valueUsd: number;
@@ -202,8 +247,13 @@ export interface VaultState {
   goal: { maxBehindHold: number; vsHold: number };
   tiers: Record<Job, { tier: Tier; cap: Tier }>;
   paused: boolean;
-  /** Last agent action per job (the program's cooldown clock). */
+  /** Last agent action per job (the program's cooldown clock; a raise restarts it). */
   lastActionAt: Record<Job, string | null>;
+  /**
+   * When the agent may act alone again per job: lastActionAt plus the wait the vault stores for the current tier (the
+   * owner can change it). null: no wait. The executor and the scorer go by this, as the program does.
+   */
+  readyAt: Record<Job, string | null>;
   /** Who read this state and when (the vault's numbers are "devnet" in the record). */
   provider: Provider;
   readAt: string;
@@ -223,6 +273,8 @@ export interface PreparedTx {
   action: ProgramAction;
   signer: "agent" | "owner";
   base64: string;
+  /** About when its blockhash runs out (~60 s after it was built): an owner's transaction is rebuilt after that. */
+  expiresAt?: string;
 }
 
 export type SimulationResult =
@@ -236,6 +288,8 @@ export interface VaultProgram {
    * not take the vault page down.
    */
   read(vault: string, options?: { view?: boolean }): Promise<VaultState>;
+  /** The vaults this agent key runs (the vault's agent field), sorted by address. */
+  list(): Promise<string[]>;
   /**
    * Builds the transaction for the vault. The agent's transaction is signed by the agent key when sent.
    *
@@ -260,11 +314,12 @@ export interface VaultProgram {
   /**
    * Checks the owner's transaction for a signature request: it must be confirmed, call this program on this vault with
    * the requested instruction (`expected`), and be signed by the vault's owner. Anything else is "mismatch", so a
-   * caller cannot mark a request signed with an unrelated transaction.
+   * caller cannot mark a request signed with an unrelated transaction. `after` (the request's creation time) also
+   * refuses a transaction from before the request, so an older one with the same instruction cannot answer it.
    */
   confirmOwnerTx(
     signature: string,
-    expected: { vault: string; owner: string; action: ProgramAction },
+    expected: { vault: string; owner: string; action: ProgramAction; after?: string },
   ): Promise<"confirmed" | "mismatch" | "failed" | "not-found">;
 }
 

@@ -8,6 +8,8 @@
 !sol/devnet/package.json
 !sol/devnet/src
 !sol/devnet/deployments
+!sol/program/package.json
+!sol/program/client
 !sol/agent
 sol/data/src/fixtures
 sol/**/*.test.ts

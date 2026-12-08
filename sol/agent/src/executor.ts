@@ -102,7 +102,7 @@ export class Executor {
       paused: vault.paused,
       base: input.base,
       size: input.size,
-      lastActionAt: vault.lastActionAt.hedge,
+      readyAt: vault.readyAt.hedge,
       now: this.#clock.now(),
       reducesOnly: input.reducesOnly ?? false,
     });
@@ -131,23 +131,24 @@ export class Executor {
       narrowsWidth: input.narrowsWidth ?? false,
       referenceStale: input.referenceStale ?? false,
       reducesOnly: input.reducesOnly ?? false,
-      lastActionAt: vault.lastActionAt[input.job],
+      readyAt: vault.readyAt[input.job],
       now: this.#clock.now(),
     });
-    if (input.ownerOnly) {
+    // To the owner: a signature request with their transaction, or held when it cannot be built.
+    const askOwner = async (reason: SignatureRequest["reason"], detail: string): Promise<ActResult> => {
       const owner = await this.#ownerTx(input.vault, action);
-      return {
-        outcome: this.#request(input, vault, input.ownerOnly.reason, input.ownerOnly.detail, check.limit, owner),
-        limit: check.limit,
-      };
-    }
+      if ("error" in owner) {
+        return {
+          outcome: { status: "blocked", reason: `The owner's transaction could not be built: ${owner.error}` },
+          limit: check.limit,
+        };
+      }
+      return { outcome: this.#request(input, vault, reason, detail, check.limit, owner), limit: check.limit };
+    };
+    if (input.ownerOnly) return askOwner(input.ownerOnly.reason, input.ownerOnly.detail);
     if (!check.ok) {
       if (check.error === "CooldownActive") return { outcome: waiting(check.waitUntil), limit: check.limit };
-      const owner = await this.#ownerTx(input.vault, action);
-      return {
-        outcome: this.#request(input, vault, check.error, check.detail, check.limit, owner),
-        limit: check.limit,
-      };
+      return askOwner(check.error, check.detail);
     }
 
     const tx = await this.#program.prepare(input.vault, action, "agent", input.reference ?? null);
@@ -161,9 +162,7 @@ export class Executor {
         return { outcome: { status: "blocked", reason }, limit: check.limit };
       }
       if (error && OWNER_CAN_SIGN.includes(error)) {
-        const owner = await this.#ownerTx(input.vault, action);
-        const detail = `The program refused the agent: ${simulation.message}`;
-        return { outcome: this.#request(input, vault, error, detail, check.limit, owner), limit: check.limit };
+        return askOwner(error, `The program refused the agent: ${simulation.message}`);
       }
       return {
         outcome: { status: "failed", reason: `simulation failed: ${error ?? simulation.message}` },
@@ -183,13 +182,36 @@ export class Executor {
     }
   }
 
-  async #ownerTx(vault: string, action: ProgramAction): Promise<PreparedTx | null> {
+  /**
+   * The owner's transaction. The adapter refuses a vault this agent key does not run, and a read can fail: either way
+   * no request goes out without a transaction the owner could sign (the job holds and the next meeting tries again).
+   */
+  async #ownerTx(vault: string, action: ProgramAction): Promise<PreparedTx | { error: string }> {
     try {
       return await this.#program.prepare(vault, action, "owner", null);
-    } catch {
-      // The sign screen can still build it from the request's choice.
-      return null;
+    } catch (error) {
+      return { error: message(error) };
     }
+  }
+
+  /**
+   * A fresh owner transaction for a pending request: its blockhash runs out about a minute after it was built, so the
+   * sign screen asks for one when it opens (POST /signatures/:id/tx).
+   */
+  async refreshTransaction(id: string): Promise<SignatureRequest> {
+    const request = this.#store.signature(id);
+    if (!request) throw new ResolveError(404, `no signature request ${id}`);
+    if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
+    if (request.job === "hedge" || request.choice.kind === "hold" || request.choice.kind === "hedge_resize") {
+      throw new ResolveError(409, `request ${id} is a paper hedge: it has no transaction`);
+    }
+    const owner = await this.#ownerTx(request.vault, toAction(request.choice));
+    if ("error" in owner) throw new ResolveError(502, `the owner's transaction could not be built: ${owner.error}`);
+    // Re-checked after the await: an answer may have landed meanwhile.
+    if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
+    request.transaction = owner.base64;
+    request.transactionExpiresAt = owner.expiresAt ?? null;
+    return request;
   }
 
   #request(
@@ -211,6 +233,7 @@ export class Executor {
       sizeUsd: input.job === "hedge" ? input.size * vault.price : input.size,
       limitUsd: input.job === "hedge" ? limit * vault.price : limit,
       transaction: tx?.base64 ?? null,
+      transactionExpiresAt: tx?.expiresAt ?? null,
       status: "pending",
       createdAt: this.#clock.now(),
       signature: null,
@@ -254,6 +277,8 @@ export class Executor {
       vault: request.vault,
       owner: vault.owner,
       action: toAction(request.choice as Exclude<JobChoice, { kind: "hold" }>),
+      // An owner's older transaction with the same instruction cannot answer a newer request.
+      after: request.createdAt,
     });
     // Re-checked after the awaits: another answer may have landed meanwhile.
     if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);

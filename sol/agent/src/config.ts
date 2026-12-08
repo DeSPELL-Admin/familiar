@@ -16,8 +16,18 @@
  *                                    COINGECKO_API_KEY / COINGECKO_PLAN; keyless when no key): CoinGecko reads, the
  *                                    scoring tools, our devnet pool's price and stake pool ratio (SOLANA_DEVNET_RPC_URL,
  *                                    default the public devnet RPC; reads only)
+ *   SOL_AGENT_PROGRAM                demo (default: the in-memory demo vault) or chain: the vault program on chain
+ *                                    (sol/program, DES-961) over SOL_AGENT_RPC_URL with the agent key. The vaults are
+ *                                    the ones whose agent is this key. Needs SOL_AGENT_DATA=coingecko (the token check
+ *                                    reads the vault's real mints)
  *   SOL_AGENT_SCORE_HOURS            hours after an action before it is scored against its baseline (default 24)
+ *   SOL_AGENT_WATCH_MINUTES          with coingecko data, how often the outside signals are checked between meetings
+ *                                    (default 5; 0 turns the watch loop off). The derivatives history is sol/data's
+ *                                    collector file (SOL_SIGNALS_SAMPLES, default ~/.familiar/sol-data/
+ *                                    derivatives-samples.jsonl), read only
  */
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { Cluster } from "./memo.ts";
 import { wsUrlFor } from "./solana.ts";
 
@@ -27,7 +37,11 @@ export interface AgentConfig {
   adminToken: string | null;
   model: "claude" | "scripted";
   data: "demo" | "coingecko";
+  program: "demo" | "chain";
   scoreHours: number;
+  watchMinutes: number;
+  /** sol/data's collector file of derivatives samples. */
+  samplesFile: string;
   solana: { http: string; ws: string; cluster: Cluster; secret: string } | null;
   /** Why the Memo log is off-chain, when it is. */
   memoOff: string | null;
@@ -48,8 +62,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     throw new Error("SOL_AGENT_CLUSTER must be devnet or localnet");
   const data = env.SOL_AGENT_DATA?.trim().toLowerCase() || "demo";
   if (data !== "demo" && data !== "coingecko") throw new Error("SOL_AGENT_DATA must be demo or coingecko");
+  const program = env.SOL_AGENT_PROGRAM?.trim().toLowerCase() || "demo";
+  if (program !== "demo" && program !== "chain") throw new Error("SOL_AGENT_PROGRAM must be demo or chain");
+  if (program === "chain" && data !== "coingecko")
+    throw new Error("SOL_AGENT_PROGRAM=chain needs SOL_AGENT_DATA=coingecko");
+  if (program === "chain" && !(rpc && secret)) {
+    throw new Error(
+      "SOL_AGENT_PROGRAM=chain needs an RPC (SOL_AGENT_RPC_URL) and the agent key (SOL_AGENT_PRIVATE_KEY)",
+    );
+  }
   const scoreHours = Number(env.SOL_AGENT_SCORE_HOURS?.trim() || 24);
   if (!(scoreHours > 0) || scoreHours > 24 * 30) throw new Error("SOL_AGENT_SCORE_HOURS must be hours, up to 720");
+  const watchMinutes = Number(env.SOL_AGENT_WATCH_MINUTES?.trim() || 5);
+  if (!Number.isInteger(watchMinutes) || watchMinutes < 0 || watchMinutes > 60)
+    throw new Error("SOL_AGENT_WATCH_MINUTES must be whole minutes, 0 to 60");
+  const samplesFile =
+    env.SOL_SIGNALS_SAMPLES?.trim() || join(homedir(), ".familiar", "sol-data", "derivatives-samples.jsonl");
   let solana: AgentConfig["solana"] = null;
   let memoOff: string | null = null;
   if (rpc && secret) {
@@ -70,7 +98,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     adminToken: env.SOL_AGENT_ADMIN_TOKEN?.trim() || null,
     model: rawModel,
     data,
+    program,
     scoreHours,
+    watchMinutes,
+    samplesFile,
     solana,
     memoOff,
   };
