@@ -1,13 +1,21 @@
 import type {
+  AgentScores,
+  Breakdown,
+  HedgeDay,
+  HedgeSummary,
   Job,
+  LvrDay,
   MeetingSummary,
   MemoRef,
+  RangeHistory,
   ScoredResult,
   Source,
   Stamp,
+  Stamped,
   Tier,
   TierChange,
   TrackRecord,
+  ValueSeries,
   VaultView,
 } from "./api-types.ts";
 import { DEMO_STAMP } from "./demo.ts";
@@ -51,63 +59,19 @@ export interface LogRow {
   memo: MemoRef | null;
 }
 
-/** Where the gap to just holding came from, in USD. The paper hedge (hedgePnl) is shown beside it, never added. */
-export interface Breakdown {
-  fees: number;
-  lvr: number;
-  rebalance: number;
-  lstYield: number;
-  costs: number;
-}
+// The history shapes are the agent's (TrackRecord.ledger, DES-965); the demo fills the same ones.
+export type { AgentScores, Breakdown, HedgeDay, LvrDay, RangeHistory, ValueSeries } from "./api-types.ts";
 
-/** The vault's value path and the price path it is compared on (one point per step, oldest first). */
-export interface ValueSeries {
-  start: string;
-  /** Days the series covers. */
-  days: number;
-  /** SOL/USD at each point. */
-  price: number[];
-  /** Vault value at each point, USD. */
-  vaultUsd: number[];
-  /** SOL share of value when the vault started: "just holding" keeps this mix. */
-  startSolShare: number;
-}
+/** The Track record sections whose data comes stamped with its own source and provider. */
+export type LedgerSection = "startUsd" | "series" | "breakdown" | "hedge" | "range" | "lvr" | "hedgePnl" | "agents";
 
-export interface RangeHistory {
-  start: string;
-  hours: number;
-  /** Price of our pool at each point (evenly spaced over `hours`). */
-  price: number[];
-  /** Range from each hour on, with the memo that moved it. */
-  ranges: { h: number; lower: number; upper: number; memo: number | null }[];
-  events: { h: number; kind: "failed" | "held"; memo: number; text: string }[];
-  /** Paper short size from each hour on; "shadow" while the hedge is at Tier 0 (scored only). */
-  shorts: { h: number; sol: number; shadow: boolean }[];
-}
-
-export interface LvrDay {
-  day: string;
-  expected: number;
-  realized: number;
-}
-
-export interface HedgeDay {
-  day: string;
-  shortSol: number;
-  price: number;
-  funding: number;
-  cost: number;
-  /** Swing change against the unhedged LP (−0.23 = 23% less swing). */
-  swing: number;
-}
-
-export interface AgentScores {
-  lumen: { said: number; was: number };
-  nyx: { right: number; of: number; savedUsd: number };
-}
+/** Each section's tag: where its numbers came from. A section without one uses the screen's default tag. */
+export type LedgerTags = Partial<Record<LedgerSection, { source: Source; stamp: Stamp }>>;
 
 export interface LedgerView {
   stamp: Stamp;
+  /** Per-section tags from the agent; empty for the demo (the screen's defaults are the design's). */
+  tags: LedgerTags;
   startedAt: string;
   /** Scored results, oldest first. */
   results: ScoredResult[];
@@ -119,7 +83,7 @@ export interface LedgerView {
   series: ValueSeries | null;
   breakdown: Breakdown | null;
   /** Hedge (paper): swing cut over the period and the max drawdown without and with it. */
-  hedge: { swingCut: number; ddFrom: number; ddTo: number } | null;
+  hedge: HedgeSummary | null;
   range: RangeHistory | null;
   lvr: LvrDay[] | null;
   hedgePnl: HedgeDay[] | null;
@@ -130,6 +94,14 @@ export interface LedgerView {
 }
 
 // ------------------------------------------------------------------------------------------------- arithmetic
+
+/** A span for a card title: "7 days", "38 hours", "12 min" (a new vault's history is minutes long). */
+export function spanText(days: number): string {
+  const hours = days * 24;
+  if (hours >= 48) return `${Math.round(days)} days`;
+  if (hours >= 2) return `${Math.round(hours)} hours`;
+  return `${Math.max(1, Math.round(hours * 60))} min`;
+}
 
 /** The gap to just holding that the breakdown explains: everything but the paper hedge. */
 export function breakdownTotal(b: Breakdown): number {
@@ -320,6 +292,14 @@ export function ledgerFromRecord(
     ),
   ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   const demo = view.reference.provider === "demo";
+  // The history sections: each with its own tag, null (shown as "—") until the agent's history can fill it.
+  const l = record.ledger;
+  const tags: LedgerTags = {};
+  const take = <T>(key: LedgerSection, field: Stamped<T> | undefined): T | null => {
+    if (!field) return null;
+    tags[key] = { source: field.source, stamp: { provider: field.provider, fetchedAt: field.fetchedAt } };
+    return field.data;
+  };
   return {
     stamp: demo ? DEMO_STAMP : { provider: "solana", fetchedAt: new Date().toISOString() },
     startedAt,
@@ -332,14 +312,15 @@ export function ledgerFromRecord(
       lst: { tier: view.tiers.lst.tier, cap: view.tiers.lst.cap },
     },
     log,
-    startUsd: view.depositUsd || null,
-    series: null,
-    breakdown: null,
-    hedge: null,
-    range: null,
-    lvr: null,
-    hedgePnl: null,
-    agents: null,
+    tags,
+    startUsd: take("startUsd", l?.startUsd) ?? (view.depositUsd || null),
+    series: take("series", l?.series),
+    breakdown: take("breakdown", l?.breakdown),
+    hedge: take("hedge", l?.hedge),
+    range: take("range", l?.range),
+    lvr: take("lvr", l?.lvr),
+    hedgePnl: take("hedgePnl", l?.hedgePnl),
+    agents: take("agents", l?.agents),
     lst: null,
     programExplorer: `https://explorer.solana.com/address/${view.program}?cluster=devnet`,
   };
@@ -657,6 +638,7 @@ const DEMO_HEDGE: HedgeDay[] = [
 export function demoLedger(): LedgerView {
   return {
     stamp: DEMO_STAMP,
+    tags: {},
     startedAt: D0,
     results: demoResults(),
     tierChanges: DEMO_TIERS,

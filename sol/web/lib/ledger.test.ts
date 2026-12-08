@@ -14,6 +14,7 @@ import {
   lstTotalSol,
   scoredCounts,
   scoreText,
+  spanText,
   tierSteps,
 } from "./ledger.ts";
 
@@ -99,6 +100,15 @@ describe("demo track record", () => {
       [[2], [1], [1], [2]],
     );
     assert.equal(tierSteps(demo.tierChanges, demo.startedAt, now).lp[0]?.tier, 0, "a change's `from` wins");
+  });
+});
+
+describe("spanText", () => {
+  it("names a week, a day and a half, and a fresh vault's minutes", () => {
+    assert.equal(spanText(7), "7 days");
+    assert.equal(spanText(38 / 24), "38 hours");
+    assert.equal(spanText(12 / 1440), "12 min");
+    assert.equal(spanText(0), "1 min");
   });
 });
 
@@ -207,6 +217,53 @@ describe("ledgerFromRecord", () => {
     assert.equal(l.stamp.provider, "solana");
     for (const k of ["series", "breakdown", "hedge", "range", "lvr", "hedgePnl", "agents", "lst"] as const)
       assert.equal(l[k], null, k);
+  });
+
+  it("fills the history sections from the agent's ledger, each with its own tag", () => {
+    const t = {
+      lp: { tier: 0, cap: 2 },
+      rebalance: { tier: 0, cap: 2 },
+      hedge: { tier: 0, cap: 1 },
+      lst: { tier: 0, cap: 2 },
+    };
+    const view = {
+      reference: { provider: "coingecko" },
+      depositUsd: 12,
+      program: "P",
+      tiers: t,
+    } as unknown as VaultView;
+    const at = "2026-12-08T15:00:00.000Z";
+    const stamped = <T>(data: T, source: "devnet" | "paper") => ({
+      data,
+      source,
+      provider: "solana" as const,
+      fetchedAt: at,
+    });
+    const record = {
+      vault: "V",
+      results: [],
+      byJob: {},
+      tierChanges: [],
+      memos: [],
+      ledger: {
+        startUsd: stamped(12, "devnet"),
+        series: stamped({ start: at, days: 1, price: [60, 61], vaultUsd: [12, 12.1], startSolShare: 0.9 }, "devnet"),
+        breakdown: stamped({ fees: 0.1, lvr: -0.02, rebalance: 0, lstYield: 0, costs: 0 }, "devnet"),
+        hedge: null,
+        range: null,
+        lvr: stamped([{ day: "12-08", expected: 0.01, realized: 0.02 }], "devnet"),
+        hedgePnl: stamped([{ day: "12-08", shortSol: 0.1, price: 0.01, funding: 0, cost: 0, swing: -0.1 }], "paper"),
+        agents: null,
+      },
+    } as unknown as TrackRecord;
+    const l = ledgerFromRecord(record, view, []);
+    assert.equal(l.series?.vaultUsd.length, 2);
+    assert.equal(l.breakdown?.fees, 0.1);
+    assert.equal(l.hedge, null);
+    assert.equal(l.agents, null);
+    assert.deepEqual(l.tags.lvr, { source: "devnet", stamp: { provider: "solana", fetchedAt: at } });
+    assert.equal(l.tags.hedgePnl?.source, "paper");
+    assert.equal(l.tags.hedge, undefined, "a null section keeps the screen's default tag");
   });
 
   it("logs the council's holds and stops, unscored, with the meeting's Memo", () => {
