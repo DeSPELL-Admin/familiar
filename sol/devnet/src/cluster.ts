@@ -42,6 +42,15 @@ export function resolveCluster(name: ClusterName, env: NodeJS.ProcessEnv = proce
   return { name, rpcUrl, wsUrl };
 }
 
+/** The URL's origin only: an RPC URL may carry an API key in its path, query or userinfo, so never log more. */
+export function safeUrl(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "(invalid URL)";
+  }
+}
+
 /** Reads `--name value` flags. A flag given without a value reads as "true". */
 export function readFlags(argv: readonly string[]): Map<string, string> {
   const flags = new Map<string, string>();

@@ -25,7 +25,7 @@ import {
   TOKEN_PROGRAM_ADDRESS,
 } from "@solana-program/token";
 import { type Chain, connect, describeError, explorerLink, loadSigner, sendInstructions } from "./chain.ts";
-import { NATIVE_MINT, ORCA_DEVNET, parseClusterName, readFlags, resolveCluster } from "./cluster.ts";
+import { NATIVE_MINT, ORCA_DEVNET, parseClusterName, readFlags, resolveCluster, safeUrl } from "./cluster.ts";
 import { deploymentPath, type PoolDeployment, readDeployment, writeDeployment } from "./deployment.ts";
 import { coinGeckoOptionsFromEnv, fetchSolUsd } from "./reference.ts";
 
@@ -194,7 +194,7 @@ async function main(): Promise<void> {
   const liquiditySol = Number(flags.get("sol") ?? (cluster.name === "localnet" ? 100 : 2));
   const rangeFactor = Number(flags.get("range") ?? 1.5);
   if (!(liquiditySol > 0) || !(rangeFactor > 1)) throw new Error("--sol must be > 0 and --range > 1");
-  log("cluster", `${cluster.name} ${cluster.rpcUrl} · authority ${authority.address}`);
+  log("cluster", `${cluster.name} ${safeUrl(cluster.rpcUrl)} · authority ${authority.address}`);
 
   // Pool creation, the mint and the position cost about 0.1 SOL of rent on top of the liquidity.
   const needSol = BigInt(Math.ceil(liquiditySol + 0.5));
@@ -215,7 +215,10 @@ async function main(): Promise<void> {
   const balanceBefore = (await chain.rpc.getBalance(authority.address).send()).value;
   const deployment = await createPool({ chain, authority, initialPrice, liquiditySol, rangeFactor });
   const balanceAfter = (await chain.rpc.getBalance(authority.address).send()).value;
-  log("SOL spent", `${(Number(balanceBefore - balanceAfter) / 1e9).toFixed(6)} (liquidity ${liquiditySol} + rent + fees)`);
+  log(
+    "SOL spent",
+    `${(Number(balanceBefore - balanceAfter) / 1e9).toFixed(6)} (liquidity ${liquiditySol} + rent + fees)`,
+  );
   writeDeployment(deployment);
   log("record", deploymentPath(cluster.name));
   log("explorer", explorerLink(cluster, "address", deployment.pool));
