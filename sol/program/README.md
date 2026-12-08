@@ -55,7 +55,8 @@ owner's. The cooldown runs from the last `open_position` (and the agent's `incre
 
 What the agent puts into the pool is limited too. Its close records the value it took out (`move_budget`); its next
 `open_position` may deposit that plus the LP share of the vault's idle value, and `increase_liquidity` only the LP share
-of the vault. After the owner's close the budget is 0, so the agent cannot put the whole vault back into the pool.
+of the vault. The owner stepping in ends the move and clears the budget: closing, withdrawing, or changing the agent, a
+tier, a cap, the limits or the pause. So the agent cannot put the whole vault, or the owner's new deposit, into the pool.
 
 The vault is valued in token B raw units at the pool price: idle A and B, the position's amounts (pass `position`),
 and LST at the stake pool's own ratio (pass `vault_lst` and `stake_pool`). Leaving optional accounts out only makes the

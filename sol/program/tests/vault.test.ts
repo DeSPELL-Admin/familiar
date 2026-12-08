@@ -238,6 +238,21 @@ async function increaseLiquidityIx(authority: Keypair, share: number): Promise<T
     .instruction();
 }
 
+function withdrawIx(signer: PublicKey, from: PublicKey, to: PublicKey, amount: bigint) {
+  return program.methods
+    .withdraw(new BN(amount.toString()))
+    .accountsPartial({
+      owner: signer,
+      vault,
+      solVault,
+      from,
+      to,
+      tokenProgram: TOKEN_PROGRAM_ID,
+      systemProgram: SystemProgram.programId,
+    })
+    .instruction();
+}
+
 interface SwapOptions {
   authority: Keypair;
   amount: bigint;
@@ -815,7 +830,7 @@ test("a paused agent can do nothing until the owner resumes it", async () => {
   await send(connection, owner, [await pause(owner, false)]);
 });
 
-test("the agent's deposits into the pool stay within the LP share, on top of what a move's close took out", async () => {
+test("the agent's deposits into the pool stay within the LP share, on top of what its own move's close took out", async () => {
   const { tickLower, tickUpper } = await vaultState();
   // After the owner's close there is nothing to put back: the agent may add only its LP share (10% of ~$3,300).
   await send(connection, owner, [await closePositionIx(owner, false)]);
@@ -838,23 +853,31 @@ test("the agent's deposits into the pool stay within the LP share, on top of wha
   const usdcBefore = await balance(vaultTokenB);
   await send(connection, agent, [await increaseLiquidityIx(agent, 0.05)]);
   assert.ok((await balance(vaultTokenB)) < usdcBefore);
+
+  // The owner stepping in between the agent's close and its open ends the move: a withdrawal, or a change of agent,
+  // tier, cap, limits or pause. The agent then may put back only its LP share.
+  await send(connection, agent, [await closePositionIx(agent, true)]);
+  assert.ok((await vaultState()).moveBudget > 0n);
+  await send(connection, owner, [await withdrawIx(owner.publicKey, vaultTokenB, ownerUsdc, 1n)]);
+  assert.equal((await vaultState()).moveBudget, 0n);
+  mint = Keypair.generate();
+  await expectProgramError(
+    connection,
+    "OverTierLimit",
+    send(connection, agent, [await openPositionIx(agent, mint, tickLower, tickUpper, 0.9)], [mint]),
+  );
+  mint = Keypair.generate();
+  await send(connection, agent, [await openPositionIx(agent, mint, tickLower, tickUpper, 0.05)], [mint]);
+
+  await send(connection, agent, [await closePositionIx(agent, true)]);
+  assert.ok((await vaultState()).moveBudget > 0n);
+  await send(connection, owner, [await setTierIx(owner, "lp", 1)]);
+  assert.equal((await vaultState()).moveBudget, 0n, "an owner's tier change ends the move too");
+  mint = Keypair.generate();
+  await send(connection, agent, [await openPositionIx(agent, mint, tickLower, tickUpper, 0.05)], [mint]);
 });
 
 test("withdrawals go only to the owner", async () => {
-  const withdrawIx = (signer: PublicKey, from: PublicKey, to: PublicKey, amount: bigint) =>
-    program.methods
-      .withdraw(new BN(amount.toString()))
-      .accountsPartial({
-        owner: signer,
-        vault,
-        solVault,
-        from,
-        to,
-        tokenProgram: TOKEN_PROGRAM_ID,
-        systemProgram: SystemProgram.programId,
-      })
-      .instruction();
-
   const agentUsdc = getAssociatedTokenAddressSync(usdc, agent.publicKey);
   await send(connection, agent, [
     createAssociatedTokenAccountIdempotentInstruction(agent.publicKey, agentUsdc, agent.publicKey, usdc),

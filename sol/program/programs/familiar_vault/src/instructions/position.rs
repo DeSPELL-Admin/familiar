@@ -492,10 +492,12 @@ pub fn handle_close_position(
     vault.position_funder = Pubkey::default();
     vault.lp_swap_used = false;
     // The agent may put back what its close took out; after the owner's close, only its share.
-    vault.move_budget = match actor {
-        Actor::Agent => valuation::tokens_value(&pool, amount_a, amount_b, false)?,
-        Actor::Owner => 0,
-    };
+    match actor {
+        Actor::Agent => {
+            vault.move_budget = valuation::tokens_value(&pool, amount_a, amount_b, false)?
+        }
+        Actor::Owner => vault.end_agent_move(),
+    }
 
     emit!(PositionClosed {
         vault: vault.key(),

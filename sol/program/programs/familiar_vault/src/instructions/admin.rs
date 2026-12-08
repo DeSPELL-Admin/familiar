@@ -312,6 +312,7 @@ pub fn handle_withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {
     // Taking the position NFT out hands the position to the owner: the vault forgets it.
     let mint = ctx.accounts.from.mint;
     let vault = &mut ctx.accounts.vault;
+    vault.end_agent_move();
     if vault.has_position() && mint == vault.position_mint && amount > 0 {
         vault.position = Pubkey::default();
         vault.position_mint = Pubkey::default();
@@ -365,6 +366,7 @@ pub fn handle_set_agent(ctx: Context<OwnerSetting>, agent: Pubkey) -> Result<()>
     require!(agent != vault.owner, FamiliarError::InvalidSettings);
     let from = vault.agent;
     vault.agent = agent;
+    vault.end_agent_move();
     emit!(AgentChanged {
         vault: vault.key(),
         from,
@@ -387,6 +389,7 @@ pub fn handle_update_limits(
     }
     vault.max_reference_age_secs = max_reference_age_secs;
     vault.max_reference_deviation_bps = max_reference_deviation_bps;
+    vault.end_agent_move();
     emit!(LimitsChanged {
         vault: vault.key(),
         cooldowns,
@@ -414,8 +417,10 @@ pub struct AuthoritySetting<'info> {
 pub fn handle_set_paused(ctx: Context<AuthoritySetting>, paused: bool) -> Result<()> {
     let vault = &mut ctx.accounts.vault;
     let actor = vault.actor(ctx.accounts.authority.key)?;
-    if actor == Actor::Agent && !paused {
-        return err!(FamiliarError::OwnerOnly);
+    match actor {
+        Actor::Agent if !paused => return err!(FamiliarError::OwnerOnly),
+        Actor::Agent => {}
+        Actor::Owner => vault.end_agent_move(),
     }
     vault.paused = paused;
     emit!(PausedChanged {
@@ -433,7 +438,10 @@ pub fn handle_set_tier(ctx: Context<AuthoritySetting>, job: Job, tier: u8) -> Re
     let actor = vault.actor(ctx.accounts.authority.key)?;
     let state = *vault.job(job);
     match actor {
-        Actor::Owner => require!(tier <= MAX_TIER, FamiliarError::InvalidTier),
+        Actor::Owner => {
+            require!(tier <= MAX_TIER, FamiliarError::InvalidTier);
+            vault.end_agent_move();
+        }
         Actor::Agent => {
             if vault.paused && tier > state.tier {
                 return err!(FamiliarError::AgentPaused);
@@ -458,8 +466,10 @@ pub fn handle_set_cap(ctx: Context<AuthoritySetting>, job: Job, cap: u8) -> Resu
     let vault = &mut ctx.accounts.vault;
     let actor = vault.actor(ctx.accounts.authority.key)?;
     let state = *vault.job(job);
-    if actor == Actor::Agent && cap > state.cap {
-        return err!(FamiliarError::CapRaiseNeedsOwner);
+    match actor {
+        Actor::Agent if cap > state.cap => return err!(FamiliarError::CapRaiseNeedsOwner),
+        Actor::Agent => {}
+        Actor::Owner => vault.end_agent_move(),
     }
     let vault_key = vault.key();
     let slot = vault.job_mut(job);

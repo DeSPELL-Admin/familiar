@@ -130,7 +130,8 @@ pub struct Vault {
     pub bump: u8,
     pub sol_bump: u8,
     /// Value (token B raw units) the agent's last close took out of the pool. The agent's next open may put that back
-    /// plus its LP tier share; any open clears it, and an owner's close sets it to 0.
+    /// plus its LP tier share. Any open clears it, and so does the owner closing, withdrawing, or changing the agent,
+    /// a tier, a cap, the limits or the pause.
     pub move_budget: u128,
     pub reserved: [u8; 48],
 }
@@ -142,6 +143,11 @@ impl Vault {
 
     pub fn job_mut(&mut self, job: Job) -> &mut JobState {
         &mut self.jobs[job.index()]
+    }
+
+    /// The owner stepped in: the agent's next open no longer puts back what its last close took out.
+    pub fn end_agent_move(&mut self) {
+        self.move_budget = 0;
     }
 
     pub fn has_position(&self) -> bool {

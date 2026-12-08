@@ -2240,7 +2240,8 @@ export type FamiliarVault = {
             name: "moveBudget";
             docs: [
               "Value (token B raw units) the agent's last close took out of the pool. The agent's next open may put that back",
-              "plus its LP tier share; any open clears it, and an owner's close sets it to 0.",
+              "plus its LP tier share. Any open clears it, and so does the owner closing, withdrawing, or changing the agent,",
+              "a tier, a cap, the limits or the pause.",
             ];
             type: "u128";
           },
