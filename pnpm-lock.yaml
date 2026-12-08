@@ -62,6 +62,12 @@ importers:
         specifier: 24.19.4
         version: 24.19.4
 
+  sol/data:
+    devDependencies:
+      '@types/node':
+        specifier: 24.19.4
+        version: 24.19.4
+
   web:
     dependencies:
       '@familiar/shared':
