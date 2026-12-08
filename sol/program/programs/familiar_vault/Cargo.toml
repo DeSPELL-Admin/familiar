@@ -1,0 +1,31 @@
+[package]
+name = "familiar_vault"
+version = "0.1.0"
+description = "Familiar vault: an agent manages an Orca Whirlpool position and idle SOL within per-job tier limits; funds only ever go to the owner."
+license = "MIT"
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "familiar_vault"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+anchor-debug = []
+custom-heap = []
+custom-panic = []
+
+[dependencies]
+anchor-lang = { version = "1.2.2", features = ["init-if-needed"] }
+anchor-spl = { version = "1.2.2", default-features = false, features = ["token", "token_2022", "associated_token", "solana-v3"] }
+uint = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
