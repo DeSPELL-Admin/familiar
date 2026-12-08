@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { ORCA_SOL_USDC } from "../pools.ts";
 import { recording, routeFor, testClient } from "../test-helpers.ts";
 import { getPoolTrades, type PoolTrade } from "../trades.ts";
-import { type RpcFetch, readWhirlpool, rpcBody, WHIRLPOOL_PROGRAM_ID } from "../whirlpool.ts";
-import { loadScoringContext, lstEconomicsOf, markoutOf, moveEconomicsOf, rebalanceEconomicsOf } from "./context.ts";
-import { backtestRange, type FlowBar, marketStats, overlap } from "./flow.ts";
+import { getWhirlpoolState, type RpcFetch, readWhirlpool, rpcBody, WHIRLPOOL_PROGRAM_ID } from "../whirlpool.ts";
+import {
+  idleDaysFromRange,
+  loadScoringContext,
+  lstEconomicsOf,
+  markoutOf,
+  moveEconomicsOf,
+  rebalanceEconomicsOf,
+} from "./context.ts";
+import { backtestRange, type FlowBar, hourlyVolatility, marketStats, overlap } from "./flow.ts";
 import { lstEconomics } from "./lst-economics.ts";
 import { markout } from "./markout.ts";
 import {
@@ -131,6 +139,30 @@ describe("flow backtest", () => {
     close(bt.volumeInRangeUsd, bt.timeInRange * 24_000);
   });
 
+  it("takes candles only: a bar with no length (a trade) is refused", () => {
+    const bars = flatBars(48);
+    const trade = { ...bars[0], seconds: 0 } as FlowBar;
+    assert.throws(() => marketStats([trade, ...bars]), /candles/);
+    assert.throws(() => backtestRange([...bars, trade], 0.95, 1.05, 24, marketStats(bars)), /candles/);
+  });
+
+  it("volatility scales each return by its own gap, so missing candles do not count a long move as one bar", () => {
+    // A random walk of +-1% an hour (fixed seed), then every other candle dropped: all gaps are 2 hours.
+    let seed = 7;
+    let logP = Math.log(100);
+    const hourly = flatBars(2_000).map((b) => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
+      logP += (seed >> 16) % 2 === 0 ? 0.01 : -0.01;
+      const p = Math.exp(logP);
+      return { ...b, low: p, high: p, close: p };
+    });
+    const full = hourlyVolatility(hourly);
+    const gappy = hourlyVolatility(hourly.filter((_, i) => i % 2 === 0));
+    assert.ok(Math.abs(full - 0.01) < 0.0005, `${full}`);
+    // Counting each 2-hour move as one hour would give about 1.41%; per root hour it stays about 1%.
+    assert.ok(Math.abs(gappy - 0.01) < 0.001, `${gappy}`);
+  });
+
   it("falls back to the exit-time approximation on a short history", () => {
     const bars = flatBars(30).map((b, i) => ({ ...b, close: 100 * (1 + 0.01 * Math.sin(i)) }));
     const stats = marketStats(bars);
@@ -174,7 +206,8 @@ describe("move_economics", () => {
     const twap = t.rows.find((r) => r.id === "twap");
     assert.ok(twap !== undefined);
     close(twap.costUsd, twap.swapFeeUsd + twap.slippageUsd + 0.001);
-    close(twap.swapFeeUsd, twap.swapUsd * 0.0004);
+    // The swap runs in our own pool and pays our 0.20%; fee income is at the mainnet pool's 0.04%.
+    close(twap.swapFeeUsd, twap.swapUsd * 0.002);
     close(twap.thresholdUsd, Math.max(2 * twap.costUsd, 0.001 * t.vaultValueUsd));
     assert.equal(twap.passes, twap.gainOverHoldUsd > twap.thresholdUsd);
     // On a flat price every range holds it the whole time, so no move beats holding by enough: pick hold.
@@ -242,9 +275,7 @@ describe("rebalance_economics", () => {
     assert.equal(r.worthIt, r.gainUsd > 2 * r.costUsd);
     close(
       r.costUsd,
-      r.swapUsd * 0.0004 +
-        slippageUsd({ amountUsd: r.swapUsd, amountIn: r.swapUsd / 60, sellA: true }, 60, 1e6) +
-        0.001,
+      r.swapUsd * 0.002 + slippageUsd({ amountUsd: r.swapUsd, amountIn: r.swapUsd / 60, sellA: true }, 60, 1e6) + 0.001,
     );
   });
 
@@ -267,6 +298,25 @@ describe("rebalance_economics", () => {
 });
 
 describe("lst_economics", () => {
+  it("stakes only what the LP does not need back now", () => {
+    const base = {
+      idleSol: 1,
+      jitoSolHeld: 0,
+      apy: 0.037,
+      marketRatio: 1.31,
+      poolRatio: 1.31,
+      expectedIdleDays: 30,
+      solPriceUsd: 60,
+    };
+    const all = lstEconomics({ ...base, needSol: 1 });
+    assert.equal(all.stakeableSol, 0);
+    assert.equal(all.yieldSol, 0);
+    assert.equal(all.worthIt, false);
+    const part = lstEconomics({ ...base, needSol: 0.25 });
+    assert.equal(part.stakeableSol, 0.75);
+    close(part.unstakeCostSol, 0.75 * 0.001);
+  });
+
   it("break-even = unstake cost / (ln(1 + APY) / 365): 3.7% a year is about ten days", () => {
     const l = lstEconomics({
       idleSol: 0.5706,
@@ -379,6 +429,14 @@ describe("whirlpool account (mainnet RPC, recorded)", () => {
     assert.equal(w.slot, 478967869);
   });
 
+  it("refuses a pool whose token A/B are the other way round", async () => {
+    const rpcFetch: RpcFetch = async () => ({ status: 200, text: async () => JSON.stringify(rec.body) });
+    const flipped = { ...ORCA_SOL_USDC, base: ORCA_SOL_USDC.quote, quote: ORCA_SOL_USDC.base };
+    await assert.rejects(getWhirlpoolState({ pool: flipped, fetch: rpcFetch }), /expected/);
+    const ok = await getWhirlpoolState({ pool: ORCA_SOL_USDC, fetch: rpcFetch });
+    assert.equal(ok.tickSpacing, 4);
+  });
+
   it("refuses an account another program owns", () => {
     const body = structuredClone(rec.body) as { result: { value: { owner: string } } };
     body.result.value.owner = "11111111111111111111111111111111";
@@ -444,11 +502,12 @@ describe("scoring on recorded mainnet data (numbers reproduce)", () => {
     assert.equal(hold.backtest.samples, 217);
     assert.equal(twap.tickLower, -28736);
     assert.equal(twap.tickUpper, -27584);
-    close(twap.feeUsd, 8.264577577507868);
-    close(twap.lvrUsd, 11.557015419282408);
-    close(twap.costUsd, 0.0014599745821661037);
-    close(twap.swapUsd, 0.6597196543474979);
-    close(twap.gainOverHoldUsd, -0.26833307465291645);
+    close(twap.feeUsd, 8.014447376257863);
+    close(twap.lvrUsd, 11.207160200279812);
+    close(twap.costUsd, 0.031510682694072666);
+    // Only the LP's tokens move: the swap squares 8 SOL + 480 USDC to the new range.
+    close(twap.swapUsd, 15.155775203203689);
+    close(twap.gainOverHoldUsd, -0.19865876501223312);
     close(twap.thresholdUsd, 0.987875);
     // At the pool's own 0.04% the LVR outweighs the fees, so re-centering gains nothing over holding.
     assert.equal(twap.passes, false);
@@ -466,8 +525,8 @@ describe("scoring on recorded mainnet data (numbers reproduce)", () => {
     assert.equal(rb.tool, "rebalance_economics");
     assert.equal(rb.data.side, "sell_sol");
     close(rb.data.swapUsd, 13.9375);
-    close(rb.data.gainUsd, -0.09591094853109894);
-    close(rb.data.costUsd, 0.006773667061761262);
+    close(rb.data.gainUsd, -0.09575742700198919);
+    close(rb.data.costUsd, 0.029073667061761264);
     assert.equal(rb.data.worthIt, false);
     const lst = lstEconomicsOf(ctx, { ...vault, jitoSolHeld: 0, needSol: 0 }, 1.3135);
     assert.equal(lst.tool, "lst_economics");
@@ -476,6 +535,24 @@ describe("scoring on recorded mainnet data (numbers reproduce)", () => {
     close(lst.data.expectedIdleDays, 1.0811491640906408);
     close(lst.data.depeg ?? 0, 0.002006877945067726);
     assert.equal(lst.data.worthIt, false);
+    assert.deepEqual(
+      [rb.fetchedAt, lst.fetchedAt],
+      [ctx.ohlcv.fetchedAt, ctx.ohlcv.fetchedAt].map((f) =>
+        Date.parse(ctx.reference.fetchedAt) < Date.parse(f) ? ctx.reference.fetchedAt : f,
+      ),
+    );
+  });
+
+  it("idle days: time to leave the range, or with the price already outside, how long a re-centered range lasts", async () => {
+    const { ctx } = await context();
+    const inside = idleDaysFromRange(ctx, vault);
+    close(inside, 1.0811491640906408);
+    const below = idleDaysFromRange(ctx, {
+      ...vault,
+      range: { lower: 62, upper: 68 },
+      lp: { amountA: 16, amountB: 0 },
+    });
+    assert.ok(below > 0, `${below}`);
   });
 
   it("markout on the recorded 300 trades", async () => {

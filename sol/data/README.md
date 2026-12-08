@@ -59,21 +59,31 @@ What is approximated, and how:
   in Orca's main SOL/USDC pool. That volume is the flow a 0.04% fee drew, so it is priced at 0.04%. Our devnet pool
   charges 0.20%, a tier mainnet does not have; the same flow at 0.20% would be five times the fees (on 2026-12-08,
   $28.66 a day on $1,000, over 1,000% a year), which no pool would earn. That figure is kept as `feeUsdAtOurRate`
-  for reference and is not shown. Swaps in a move are priced at 0.04% too. Screen line: "Fees as if this position sat
+  for reference and is not shown. Screen line: "Fees as if this position sat
   in Orca's main SOL/USDC pool (0.04%) · Mainnet data" (`feeNote`).
 - **Active liquidity.** Read from the Whirlpool account now and held for the whole history. Our position is added on
   top (`share = L / (active L + L)`).
 - **Backtest.** From every hour of the history, the range is placed the same way relative to that hour's price and run
   over the next 24 hours. Inside a 15-minute candle, price and volume are taken as spread evenly over its low–high
   span. With fewer than 24 start points it falls back to the expected exit time (`(x − a)(b − x) / σ²`).
-- **Volatility.** Standard deviation of 15-minute log returns, scaled to an hour. Hourly and 15-minute sampling agree
-  within 1% on the recorded data.
-- **Move cost.** Swap fee at our rate + slippage against the mainnet pool's active liquidity + Solana network fees
-  (0.00002 SOL). Position rent is left out: the old position's rent comes back when it closes.
+  The history is candles only: a trade has no length to weigh time in range by, so the functions refuse bars without
+  one.
+- **Volatility.** Standard deviation of log returns between closes, each divided by the square root of its time gap
+  in hours, so candles CoinGecko leaves out (no trades) do not count a long gap's move as one bar's. Hourly and
+  15-minute sampling agree within 1% on the recorded data.
+- **Same capital in every row.** Hold and each move work with the LP's tokens only, so a move's gain over hold is the
+  better range and nothing else. Idle tokens are the rebalance job's. The bar is still 0.1% of the whole vault.
+- **Move cost.** Swap fee at our pool's 0.20% (the swap runs there, so that is what the vault pays) + slippage against
+  the mainnet pool's active liquidity + Solana network fees (0.00002 SOL). Slippage uses mainnet liquidity because the
+  devnet pool's depth is whatever we seeded it with and says nothing about the product. Position rent is left out:
+  the old position's rent comes back when it closes.
 - **Rebalance gain.** Price drift is taken as zero, so a swap has no expected gain of its own. Its gain is the LP
   income (fees − LVR) of the idle tokens it lets the current range take. It sells idle tokens only, never the LP's.
+  Its swap fee is our pool's 0.20%, like a move's.
 - **LST.** The yield is the 30-day JitoSOL/SOL trend (about 3.7% a year, break-even about 10 days at 0.1%). The
-  idle days are the expected time until the price leaves the current range. The depeg loss needs the stake pool's own
+  idle days are the expected time until the price leaves the current range; with the price already outside, how long
+  a range re-centered on the price lasts (the next move takes it back). SOL the LP needs back now (`needSol`) is not
+  staked. The depeg loss needs the stake pool's own
   ratio, which the caller reads on devnet; without it the loss is 0 and `depegKnown` is false.
 - **Markout.** For each mainnet trade, the LPs' loss against the last price at or before five minutes later (a trade
   or a one-minute candle close), with the mainnet pool's fee taken out of the trade price. Our share counts the trades

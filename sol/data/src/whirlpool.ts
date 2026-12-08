@@ -65,7 +65,15 @@ export async function getWhirlpoolState(options: WhirlpoolOptions = {}): Promise
   const text = await res.text();
   if (res.status !== 200) throw new Error(`Solana RPC ${res.status}: ${text.slice(0, 200)}`);
   const readAt = new Date((options.now ?? Date.now)()).toISOString();
-  return readWhirlpool(JSON.parse(text), address, readAt, options.decimals);
+  const state = readWhirlpool(JSON.parse(text), address, readAt, options.decimals);
+  // Price and liquidity are read as base per quote with the base's decimals first: a pool the other way round would
+  // come out inverted and mis-scaled.
+  if (state.mintA !== pool.base.mint || state.mintB !== pool.quote.mint) {
+    throw new CoinGeckoShapeError(
+      `${address}: token A/B are ${state.mintA}/${state.mintB}, expected ${pool.base.mint}/${pool.quote.mint}`,
+    );
+  }
+  return state;
 }
 
 export function rpcBody(address: string): string {

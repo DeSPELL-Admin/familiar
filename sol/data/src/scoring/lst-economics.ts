@@ -42,7 +42,9 @@ export interface LstEconomics {
   dailyYield: number;
   /** unstakeCost / dailyYield; Infinity when the yield is not positive. */
   breakevenDays: number;
-  /** Over the expected idle days, in SOL, for staking all idle SOL. */
+  /** SOL that can be staked: idle SOL minus what the LP needs back now. */
+  stakeableSol: number;
+  /** Over the expected idle days, in SOL, for staking `stakeableSol`. */
   yieldSol: number;
   unstakeCostSol: number;
   depegLossSol: number;
@@ -63,7 +65,8 @@ export function lstEconomics(input: LstInput): LstEconomics {
   const dailyYield = input.apy > 0 ? Math.log1p(input.apy) / 365 : 0;
   const breakevenDays = dailyYield > 0 ? unstakeCost / dailyYield : Number.POSITIVE_INFINITY;
   const days = Math.max(0, input.expectedIdleDays);
-  const sol = Math.max(0, input.idleSol);
+  // SOL the LP needs back now is not idle: only the rest can be staked.
+  const sol = Math.max(0, input.idleSol - Math.max(0, input.needSol));
   const yieldSol = sol * Math.expm1(dailyYield * days);
   const unstakeCostSol = sol * unstakeCost;
   const depeg =
@@ -80,6 +83,7 @@ export function lstEconomics(input: LstInput): LstEconomics {
     marketRatio: input.marketRatio,
     dailyYield,
     breakevenDays,
+    stakeableSol: sol,
     yieldSol,
     unstakeCostSol,
     depegLossSol,

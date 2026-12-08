@@ -28,7 +28,8 @@ import {
  * Fees are an estimate: as if this position sat in Orca's main SOL/USDC pool. The pool's flow in range, at that
  * pool's own fee rate (0.04%), times our share of its active liquidity (read from the Whirlpool account now and held
  * for the whole history). The pool's volume is the flow its own fee drew, so it is priced at that fee; our devnet
- * pool's 0.20% would price the same flow five times higher, and is kept only as a reference field.
+ * pool's 0.20% would price the same flow five times higher, and is kept only as a reference field. Swaps in a move run
+ * in our pool, so they pay its 0.20%. Every row works with the LP's tokens only; idle tokens are the rebalance job's.
  */
 
 export type CandidateId = "hold" | "twap" | "price" | "reference";
@@ -52,11 +53,11 @@ export interface VaultPosition {
 }
 
 export interface ScoringParams {
-  /** The fee rate fees and swaps are scored at: the mainnet pool's own (0.0004). */
+  /** The fee rate fee income is scored at: the mainnet pool's own (0.0004). */
   feeRate: number;
   /** Our pool's tick spacing (64). */
   tickSpacing: number;
-  /** Our devnet pool's fee rate (0.002, DES-962), for the reference field only. */
+  /** Our devnet pool's fee rate (0.002, DES-962): what the vault's own swaps pay, and the reference fee field. */
   ourFeeRate: number;
   /** The mainnet pool's active liquidity in human units (whirlpool.ts). */
   activeLiquidity: number;
@@ -148,12 +149,11 @@ export function scoreRanges(vault: VaultPosition, market: Market, params: Scorin
   const { lower: Pa, upper: Pb } = vault.range;
   const width = widthInTicks(Pa, Pb, params.tickSpacing);
   const currentL = liquidityForAmounts(vault.lp, P, Pa, Pb);
-  const holdings: Amounts = {
-    amountA: vault.lp.amountA + vault.idle.amountA,
-    amountB: vault.lp.amountB + vault.idle.amountB,
-  };
-  // Like the vault: the position's tokens plus idle balances, at today's price.
-  const vaultValue = holdings.amountA * P + holdings.amountB;
+  // Every row works with the LP's tokens only, so a move's gain over hold is the better range and nothing else. Idle
+  // tokens are the rebalance job's (rebalance.ts prices putting them to work).
+  const lpValue = vault.lp.amountA * P + vault.lp.amountB;
+  // The bar is measured against the whole vault: the position's tokens plus idle balances, at today's price.
+  const vaultValue = lpValue + vault.idle.amountA * P + vault.idle.amountB;
 
   const centers: [CandidateId, number][] = [
     ["twap", market.stats.twap1h],
@@ -216,12 +216,13 @@ export function scoreRanges(vault: VaultPosition, market: Market, params: Scorin
     let network = 0;
     let L = currentL;
     if (!isHold) {
-      swap = rebalanceSwap(holdings, P, lower, upper);
-      swapFee = swap.amountUsd * params.feeRate;
+      swap = rebalanceSwap(vault.lp, P, lower, upper);
+      // The swap runs in our own pool, so it pays our fee: cost is what the vault really pays.
+      swapFee = swap.amountUsd * params.ourFeeRate;
       slippage = slippageUsd(swap, P, params.activeLiquidity);
       network = params.networkCostUsd;
       const perL = valuePerLiquidity(P, lower, upper);
-      L = perL > 0 ? Math.max(0, vaultValue - swapFee - slippage) / perL : 0;
+      L = perL > 0 ? Math.max(0, lpValue - swapFee - slippage) / perL : 0;
     }
     const share = poolShare(L, params.activeLiquidity);
     const fee = bt.volumeInRangeUsd * params.feeRate * share;

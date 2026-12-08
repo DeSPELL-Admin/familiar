@@ -1,10 +1,9 @@
 import type { Candle } from "../ohlcv.ts";
-import type { PoolTrade } from "../trades.ts";
-import { expectedExitHours, geometricTwap, stepVolatility } from "./math.ts";
+import { expectedExitHours, geometricTwap } from "./math.ts";
 
 /**
  * The mainnet flow the scores replay (DES-964): bars of price and USD volume from the Orca SOL/USDC pool, oldest first.
- * A bar is either a candle (low..high over `seconds`) or one trade (a point: low = high = its price, `seconds` 0).
+ * A bar is a candle: low..high over `seconds`. Trades are not bars: they have no length to weigh time in range by.
  *
  * Without an Analyst key the 30-day history is 15-minute candles (3 calls); 30 days of trades on this pool are
  * millions of trades, so even with a key the 30-day backtest reads candles and trades serve the markout (markout.ts).
@@ -13,7 +12,7 @@ import { expectedExitHours, geometricTwap, stepVolatility } from "./math.ts";
 export interface FlowBar {
   /** Unix seconds at the start of the bar. */
   t: number;
-  /** Bar length in seconds; 0 for a single trade. */
+  /** Bar length in seconds, above 0. */
   seconds: number;
   low: number;
   high: number;
@@ -32,19 +31,11 @@ export function barsFromCandles(candles: readonly Candle[], stepSec: number): Fl
   }));
 }
 
-export function barsFromTrades(trades: readonly PoolTrade[]): FlowBar[] {
-  return trades.map((t) => ({
-    t: t.atSec,
-    seconds: 0,
-    low: t.price,
-    high: t.price,
-    close: t.price,
-    volumeUsd: t.volumeUsd,
-  }));
-}
-
 export interface MarketStats {
-  /** Hourly volatility of log price: the per-bar volatility scaled by sqrt(bars per hour). */
+  /**
+   * Hourly volatility of log price. Each log return between closes is divided by the square root of its time gap in
+   * hours, so candles CoinGecko leaves out (no trades) do not count a long gap's move as one bar's.
+   */
   hourlyVol: number;
   /** Mean USD volume per hour over the bars. */
   volumePerHourUsd: number;
@@ -57,25 +48,45 @@ export interface MarketStats {
   bars: number;
 }
 
-/** Volatility, volume and the 1h TWAP of candle bars of equal length. */
+/** Volatility, volume and the 1h TWAP of candle bars, oldest first. */
 export function marketStats(bars: readonly FlowBar[]): MarketStats {
+  assertCandles(bars);
   const first = bars[0];
   const last = bars.at(-1);
   if (first === undefined || last === undefined) throw new RangeError("no bars");
-  const step = first.seconds > 0 ? first.seconds : 3_600;
-  const closes = bars.map((b) => b.close);
   const hours = (last.t + last.seconds - first.t) / 3_600;
   const volume = bars.reduce((s, b) => s + b.volumeUsd, 0);
   const endSec = last.t + last.seconds;
   const lastHour = bars.filter((b) => b.t + b.seconds > endSec - 3_600).map((b) => b.close);
   return {
-    hourlyVol: stepVolatility(closes) * Math.sqrt(3_600 / step),
+    hourlyVol: hourlyVolatility(bars),
     volumePerHourUsd: hours > 0 ? volume / hours : 0,
     twap1h: geometricTwap(lastHour),
     lastPrice: last.close,
     hours,
     bars: bars.length,
   };
+}
+
+/** Sample standard deviation of log returns per root hour: r / sqrt(gap in hours) between consecutive closes. */
+export function hourlyVolatility(bars: readonly FlowBar[]): number {
+  const scaled: number[] = [];
+  for (let i = 1; i < bars.length; i++) {
+    const prev = bars[i - 1] as FlowBar;
+    const cur = bars[i] as FlowBar;
+    const gapHours = (cur.t - prev.t) / 3_600;
+    if (prev.close > 0 && cur.close > 0 && gapHours > 0)
+      scaled.push(Math.log(cur.close / prev.close) / Math.sqrt(gapHours));
+  }
+  if (scaled.length < 2) return 0;
+  const mean = scaled.reduce((s, r) => s + r, 0) / scaled.length;
+  return Math.sqrt(scaled.reduce((s, r) => s + (r - mean) ** 2, 0) / (scaled.length - 1));
+}
+
+function assertCandles(bars: readonly FlowBar[]): void {
+  for (const b of bars) {
+    if (!(b.seconds > 0)) throw new RangeError("flow bars must be candles with a length (seconds > 0)");
+  }
 }
 
 /** Share of a bar inside [lo, hi]: the overlap of its low..high span (spread evenly), or 0/1 for a point. */
@@ -121,6 +132,7 @@ export function backtestRange(
   const horizonSec = horizonHours * 3_600;
   const everySec = (options.everyHours ?? 1) * 3_600;
   const minSamples = options.minSamples ?? 24;
+  assertCandles(bars);
   const endSec = bars.length > 0 ? (bars.at(-1) as FlowBar).t + (bars.at(-1) as FlowBar).seconds : 0;
 
   let samples = 0;

@@ -60,7 +60,8 @@ export function rebalanceEconomics(vault: RebalanceVault, market: Market, params
   const swapUsd = Math.max(0, Math.min(Math.abs(offTarget), available));
   const swap: RebalanceSwap = { amountUsd: swapUsd, amountIn: sellSol ? swapUsd / P : swapUsd, sellA: sellSol };
 
-  const swapFee = swapUsd * params.feeRate;
+  // The swap runs in our own pool and pays our fee.
+  const swapFee = swapUsd * params.ourFeeRate;
   const slippage = slippageUsd(swap, P, params.activeLiquidity);
   const cost = swapUsd > 0 ? swapFee + slippage + params.networkCostUsd : 0;
 

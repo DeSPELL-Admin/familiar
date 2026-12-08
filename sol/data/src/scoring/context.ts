@@ -18,8 +18,8 @@ import { type RebalanceEconomics, type RebalanceVault, rebalanceEconomics } from
  */
 
 /**
- * Our devnet pool (DES-962): 0.20% fee, tick spacing 64. Its own volume is never scored, and its fee rate only fills
- * the reference field: fees are scored at the mainnet pool's own rate.
+ * Our devnet pool (DES-962): 0.20% fee, tick spacing 64. Its own volume is never scored. Its fee rate prices the vault's
+ * own swaps and fills the reference fee field; fee income is scored at the mainnet pool's own rate.
  */
 export const DEVNET_POOL = { feeRate: 0.002, tickSpacing: 64 } as const;
 
@@ -42,7 +42,7 @@ export interface ContextOptions {
   pool?: PoolRef;
   days?: number;
   horizonHours?: number;
-  /** Our devnet pool's fee rate, for the reference field. Default 0.002. */
+  /** Our devnet pool's fee rate: what the vault's swaps pay, and the reference fee field. Default 0.002. */
   ourFeeRate?: number;
   tickSpacing?: number;
   networkFeeSol?: number;
@@ -77,7 +77,7 @@ export async function loadScoringContext(
     lst,
     whirlpool,
     params: {
-      // Fees are scored at the mainnet pool's own rate (as if the position sat there); ours is a reference field.
+      // Fee income at the mainnet pool's own rate (as if the position sat there); our rate prices our own swaps.
       feeRate: whirlpool.feeRate > 0 ? whirlpool.feeRate : pool.feeRate,
       ourFeeRate: options.ourFeeRate ?? DEVNET_POOL.feeRate,
       tickSpacing: options.tickSpacing ?? DEVNET_POOL.tickSpacing,
@@ -112,12 +112,12 @@ export function moveEconomicsOf(ctx: ScoringContext, vault: VaultPosition): Sour
 
 /** rebalance_economics: the swap back to the target ratio against not swapping. */
 export function rebalanceEconomicsOf(ctx: ScoringContext, vault: RebalanceVault): Sourced<RebalanceEconomics> {
-  return scored("rebalance_economics", [ctx.ohlcv], rebalanceEconomics(vault, ctx.market, ctx.params));
+  return scored("rebalance_economics", [ctx.ohlcv, ctx.reference], rebalanceEconomics(vault, ctx.market, ctx.params));
 }
 
 /**
  * lst_economics. The idle days default to the expected time until the price leaves the current range (formula 5),
- * capped at the 30 days the yield is measured over.
+ * capped at the 30 days the yield is measured over. SOL the vault needs back (`needSol`) is not staked.
  */
 export function lstEconomicsOf(
   ctx: ScoringContext,
@@ -136,13 +136,19 @@ export function lstEconomicsOf(
     expectedIdleDays: idleDays,
     solPriceUsd: ctx.market.reference ?? ctx.market.stats.lastPrice,
   };
-  return scored("lst_economics", [ctx.lst, ctx.ohlcv], lstEconomics(input));
+  return scored("lst_economics", [ctx.lst, ctx.ohlcv, ctx.reference], lstEconomics(input));
 }
 
+/**
+ * Expected days until the price leaves the current range. With the price already outside, the next move re-centers
+ * it, so the idle time is how long a range centered on the price lasts.
+ */
 export function idleDaysFromRange(ctx: ScoringContext, vault: VaultPosition): number {
-  const hold = scoreRanges(vault, ctx.market, ctx.params).rows.find((r) => r.id === "hold");
-  const hours = hold?.exitHours ?? 0;
-  return Math.min(30, hours / 24);
+  const rows = scoreRanges(vault, ctx.market, ctx.params).rows;
+  const hold = rows.find((r) => r.id === "hold");
+  const inRange = vault.price > vault.range.lower && vault.price < vault.range.upper;
+  const row = inRange ? hold : rows.find((r) => r.id === "price");
+  return Math.min(30, (row?.exitHours ?? 0) / 24);
 }
 
 /** markout: realized LVR on recent mainnet trades next to the expected LVR. */
@@ -160,7 +166,7 @@ export function markoutOf(
     ...(ours === undefined ? {} : { ours }),
     ...(candles === undefined ? {} : { candles: candles.data.candles, candleSeconds: candleSeconds(candles.data) }),
   };
-  return scored("markout", candles ? [trades, candles] : [trades], markout(input));
+  return scored("markout", candles ? [trades, ctx.ohlcv, candles] : [trades, ctx.ohlcv], markout(input));
 }
 
 function candleSeconds(o: PoolOhlcv): number {
