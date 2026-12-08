@@ -27,7 +27,9 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
    cannot run, blocks every job. Also checks that the CoinGecko reference is at most 120 s old and the pool within 2%
    of it (else the on-chain jobs hold).
 3. Tools fill a facts table. Agents cite facts as `{F3}` and never write digits; an answer that does falls back to
-   cautious rules. Every fact keeps its source, provider and fetch time for the screen's tags.
+   cautious rules. Every fact keeps its source, provider and fetch time for the screen's tags. The outside signals
+   come judged from sol/data (below); one that is on makes Nyx more careful and sends the hedge to its tier cap, and
+   never raises a limit.
 4. Formula gates per job. LP: gain over keeping the range must beat max(2 × cost, 0.1% of value). Rebalance
    (DES-966): when the vault is off its target SOL share, a swap in the same pool only when its gain over not swapping
    beats 2 × its cost; the held card says why (gain too small, no idle token to swap, at target). Nyx reviews each
@@ -35,6 +37,19 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
 5. The executor reads the vault again, checks the Tier limit, simulates and sends with the agent key. Otherwise it
    files a signature request with the owner's unsigned transaction. A running wait (CooldownActive) is a waiting
    card, not a request. The hedge is paper only: nothing is sent.
+
+## Outside signals
+
+sol/data (DES-970) judges SOL perp open interest (±20% within an hour), funding (3× its average, with floors so
+near-zero funding is no multiple) and the pool's volatility (2× the day's). CoinGecko keeps no history, so sol/data's
+collector (`pnpm -C sol/data sample`) writes samples to a file (`SOL_SIGNALS_SAMPLES`, default
+`~/.familiar/sol-data/derivatives-samples.jsonl`); the agent reads that file and never writes it. A value without
+enough history is null and counts as no signal.
+
+With live data a watch loop checks every `SOL_AGENT_WATCH_MINUTES` (default 5; 0 = off). When a signal goes off it
+holds a meeting for every vault, woken by "outside" with the first signal's words and the meeting record listing all
+of them. The same signal wakes again only after an hour, or at once if it went off and came back. A meeting uses the
+loop's reading while it is under 10 minutes old and checks itself otherwise.
 
 ## Scored results
 
@@ -52,7 +67,7 @@ scored.
 
 | Port | Owner | Now |
 |---|---|---|
-| `MarketData` | sol/data (DES-963/964/967/969) | `coingecko.ts` over `@familiar/sol-data`: token safety, reference, derivatives, the scoring tools (move, rebalance, LST), the paper hedge and scored results (`scoring.ts`, `results.ts`) |
+| `MarketData` | sol/data (DES-963/964/967/969) | `coingecko.ts` over `@familiar/sol-data`: token safety, reference, outside signals (`signals.ts`), the scoring tools (move, rebalance, LST), the paper hedge and scored results (`scoring.ts`, `results.ts`) |
 | `StakePool` | sol/devnet (DES-962/968) | live data: our devnet test JitoSOL stake pool's ratio, read from the chain; demo: a fixed ratio |
 | `VaultProgram` | sol/program (DES-961) | in-memory demo vault that checks the same Tier rules and, like the program, refuses an agent instruction without a fresh reference near the pool price. With live data it holds our devnet test tokens and takes the devnet pool's price on every read (`devnet.ts`) |
 

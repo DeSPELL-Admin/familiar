@@ -7,16 +7,22 @@ import {
   CoinGeckoClient,
   DEVNET_TEST_JITOSOL_MINT,
   DEVNET_TEST_USDC_MINT,
+  type DerivativeSample,
   type FetchLike,
+  getDerivatives,
   JITOSOL_MINT,
   keylessConfig,
+  MemorySampleStore,
   type RpcFetch,
+  SignalWatcher,
+  sampleFrom,
   USDC_MINT,
   WSOL_MINT,
 } from "@familiar/sol-data";
 import { Agent } from "./app.ts";
 import { CoinGeckoData } from "./coingecko.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
+import { SignalWatch, WatcherSignals } from "./signals.ts";
 
 /** sol/data's recorded CoinGecko answers and mint accounts from 2026-12-08, served by fake fetches (no network). */
 const fixtures = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../data/src/fixtures");
@@ -65,7 +71,7 @@ function routes(edit?: Edit): FetchLike {
   };
 }
 
-function setup(edit?: Edit, editMint?: Edit) {
+function setup(edit?: Edit, editMint?: Edit, samples: DerivativeSample[] = []) {
   const clock = fixedClock("2026-12-08T10:39:30.000Z");
   const client = new CoinGeckoClient({
     config: keylessConfig(),
@@ -81,9 +87,12 @@ function setup(edit?: Edit, editMint?: Edit) {
     price: (recording("simple-price.json").body as { solana: { usd: number } }).solana.usd,
     mints: { sol: WSOL_MINT, usdc: DEVNET_TEST_USDC_MINT, jitoSol: DEVNET_TEST_JITOSOL_MINT },
   };
+  // sol/data's watcher over the recorded derivatives; no minute candles are recorded, so volatility waits.
+  const signals = new WatcherSignals({ watcher: new SignalWatcher(client, new MemorySampleStore(samples)), clock });
   const data = new CoinGeckoData({
     client,
     tokenSafety: { rpcFetch: rpc(editMint), retryDelayMs: 0 },
+    signals,
     rest: demo,
   });
   const program = new FakeProgram(clock, [vault]);
@@ -97,7 +106,18 @@ function setup(edit?: Edit, editMint?: Edit) {
     clock,
     vaults: [DEMO_VAULT],
   });
-  return { agent, data, demo };
+  return { agent, data, demo, client, clock, signals };
+}
+
+/** The recorded derivatives an hour earlier, with open interest `1 / (1 + change)` of now's. */
+async function hourAgo(change: number): Promise<DerivativeSample> {
+  const { client } = setup();
+  const now = await getDerivatives(client);
+  const sample = sampleFrom("2026-12-08T09:39:30.000Z", now.data);
+  for (const m of Object.values(sample.markets)) {
+    if (m.openInterestUsd !== null) m.openInterestUsd /= 1 + change;
+  }
+  return sample;
 }
 
 const meet = (agent: Agent) => agent.council.meet(DEMO_VAULT, { reason: "scheduled", detail: "hourly" });
@@ -128,9 +148,36 @@ describe("CoinGecko adapter (sol/data recordings)", () => {
     const view = await agent.vaultView(DEMO_VAULT);
     assert.equal(view.reference.label, "CoinGecko ref · 16s ago");
     assert.equal(view.reference.provider, "coingecko");
-    // No open-interest history yet: no OI fact, no 7-day multiple.
+    // No open-interest history yet: no OI fact, no funding multiple, no risk.
     assert.ok(!m.facts.some((f) => f.label.startsWith("Open interest") || f.label.startsWith("Funding vs")));
     assert.equal(m.facts.find((f) => f.label === "Funding per hour")?.provider, "coingecko");
+    assert.equal(m.facts.find((f) => f.label === "Funding per hour")?.tool, "outside_signals");
+    const signals = await agent.signals(DEMO_VAULT);
+    assert.equal(signals.risk, false);
+    assert.match(signals.signals.find((x) => x.kind === "open-interest")?.waiting ?? "", /needs an hour of samples/);
+  });
+
+  it("an hour of samples with open interest down 25% is a risk signal sol/data judged; the watch loop wakes the council", async () => {
+    // A drop counts as much as a rise (sol/data's ±20%); the agent's own +20%-only rule is gone.
+    const { agent, signals } = setup(undefined, undefined, [await hourAgo(-0.25)]);
+    const watch = new SignalWatch({
+      feed: signals,
+      vaults: () => agent.vaults,
+      meet: (vault, wake) => agent.council.meet(vault, wake),
+      everyMinutes: 5,
+    });
+    const tick = await watch.tick();
+    assert.deepEqual([tick.woke, tick.met, tick.error], [true, [DEMO_VAULT], null]);
+    const m = agent.store.meetingsOf(DEMO_VAULT)[0];
+    assert.equal(m?.wake.reason, "outside");
+    assert.match(m?.wake.detail ?? "", /^open interest −2[45](\.\d)?% in 1h$/);
+    const oi = m?.facts.find((f) => f.label === "Open interest change, 1 h");
+    assert.ok(oi && Math.abs(oi.value + 0.25) < 1e-9);
+    // The same signal does not wake again within the hour.
+    assert.equal((await watch.tick()).woke, false);
+    const view = await agent.signals(DEMO_VAULT);
+    assert.equal(view.risk, true);
+    assert.equal(view.wakeOn, m?.wake.detail);
   });
 
   it("uses CoinGecko's JitoSOL yield: about 3.7% a year, so idle SOL must sit about 10 days to beat the unstake cost", async () => {

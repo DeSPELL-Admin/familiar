@@ -1,14 +1,14 @@
 /**
- * The MarketData port over @familiar/sol-data: the token safety check (DES-969), CoinGecko reads for the reference
- * price and the derivatives signals (DES-963), and with `scoring` the scoring tools (DES-964: move, rebalance and LST
+ * The MarketData port over @familiar/sol-data: the token safety check (DES-969), CoinGecko's reference price (DES-963),
+ * the outside signals (DES-970, `signals.ts`), and with `scoring` the scoring tools (DES-964: move, rebalance and LST
  * economics, scoring.ts), the paper hedge (DES-967) and the scored results (results.ts). Without `scoring` those come from `rest`
  * (the in-memory demo).
  *
  * Shape differences this adapter absorbs (DES-965 adapts to sol/data, not the other way round):
  *   - token safety reads each mint account from the chain (the authority) and asks CoinGecko for a second opinion; a
  *     devnet test token is checked on devnet and as the mainnet token it stands for (sol/data's DEVNET_TOKENS).
- *   - CoinGecko keeps no open-interest history, so the 1 h change and the 7-day funding average are null until the
- *     data layer collects samples (DES-970). A null signal never wakes the council.
+ *   - CoinGecko keeps no open-interest history: sol/data's collector samples it into a file the watcher reads, so the
+ *     1 h change and the funding average stay null until enough samples exist. A null signal never wakes the council.
  *   - funding is already a ratio per hour in sol/data (percent per the venue's period / 100 / period hours).
  *   - the JitoSOL yield is sol/data's APY (log-fit over 30 days); the market ratio is its last point. The pool's own
  *     ratio is a chain read (the StakePool port), not CoinGecko.
@@ -22,11 +22,11 @@ import {
   type VaultSafetyOptions,
 } from "@familiar/sol-data";
 import type {
-  Derivatives,
   HedgeInput,
   HedgePaper,
   LstEconomics,
   MarketData,
+  OutsideSignals,
   RangeCandidate,
   RebalanceEconomics,
   ReferenceQuote,
@@ -36,6 +36,7 @@ import type {
 } from "./ports.ts";
 import * as scoring from "./scoring.ts";
 import { envelope, type ScoringContexts } from "./scoring.ts";
+import type { WatcherSignals } from "./signals.ts";
 import type { ScoredResult } from "./types.ts";
 
 /** Instant unstake through the pool costs about 0.1% (lst_economics in the SPEC). */
@@ -47,6 +48,8 @@ export interface CoinGeckoDataOptions {
   tokenSafety?: VaultSafetyOptions;
   /** The scoring context (DES-964). Without it the scoring tools come from `rest`. */
   scoring?: ScoringContexts;
+  /** The outside signals (DES-970). Without it they come from `rest`. */
+  signals?: Pick<WatcherSignals, "latest">;
   /** Scored results (results.ts). Without it they come from `rest`. */
   results?: Pick<MarketData, "scored">;
   /** The scoring tools and the paper hedge when `scoring` is not given. */
@@ -87,13 +90,8 @@ export class CoinGeckoData implements MarketData {
     return envelope(answer, { price: answer.data.price, at: answer.data.priceAt });
   }
 
-  async derivatives(): Promise<Sourced<Derivatives>> {
-    const answer = await getDerivatives(this.#o.client);
-    return envelope(answer, {
-      openInterestChange1h: null,
-      fundingHourly: answer.data.fundingHourly,
-      funding7dAvgHourly: null,
-    });
+  outsideSignals(): Promise<Sourced<OutsideSignals>> {
+    return this.#o.signals ? this.#o.signals.latest() : this.#o.rest.outsideSignals();
   }
 
   async lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>> {

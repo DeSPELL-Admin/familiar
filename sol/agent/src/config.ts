@@ -17,7 +17,13 @@
  *                                    scoring tools, our devnet pool's price and stake pool ratio (SOLANA_DEVNET_RPC_URL,
  *                                    default the public devnet RPC; reads only)
  *   SOL_AGENT_SCORE_HOURS            hours after an action before it is scored against its baseline (default 24)
+ *   SOL_AGENT_WATCH_MINUTES          with coingecko data, how often the outside signals are checked between meetings
+ *                                    (default 5; 0 turns the watch loop off). The derivatives history is sol/data's
+ *                                    collector file (SOL_SIGNALS_SAMPLES, default ~/.familiar/sol-data/
+ *                                    derivatives-samples.jsonl), read only
  */
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { Cluster } from "./memo.ts";
 import { wsUrlFor } from "./solana.ts";
 
@@ -28,6 +34,9 @@ export interface AgentConfig {
   model: "claude" | "scripted";
   data: "demo" | "coingecko";
   scoreHours: number;
+  watchMinutes: number;
+  /** sol/data's collector file of derivatives samples. */
+  samplesFile: string;
   solana: { http: string; ws: string; cluster: Cluster; secret: string } | null;
   /** Why the Memo log is off-chain, when it is. */
   memoOff: string | null;
@@ -50,6 +59,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
   if (data !== "demo" && data !== "coingecko") throw new Error("SOL_AGENT_DATA must be demo or coingecko");
   const scoreHours = Number(env.SOL_AGENT_SCORE_HOURS?.trim() || 24);
   if (!(scoreHours > 0) || scoreHours > 24 * 30) throw new Error("SOL_AGENT_SCORE_HOURS must be hours, up to 720");
+  const watchMinutes = Number(env.SOL_AGENT_WATCH_MINUTES?.trim() || 5);
+  if (!(watchMinutes >= 0) || watchMinutes > 60) throw new Error("SOL_AGENT_WATCH_MINUTES must be minutes, 0 to 60");
+  const samplesFile =
+    env.SOL_SIGNALS_SAMPLES?.trim() || join(homedir(), ".familiar", "sol-data", "derivatives-samples.jsonl");
   let solana: AgentConfig["solana"] = null;
   let memoOff: string | null = null;
   if (rpc && secret) {
@@ -71,6 +84,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     model: rawModel,
     data,
     scoreHours,
+    watchMinutes,
+    samplesFile,
     solana,
     memoOff,
   };

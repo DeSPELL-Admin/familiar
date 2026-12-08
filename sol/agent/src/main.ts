@@ -1,12 +1,22 @@
 /**
  * The agent server. The vault program client (DES-961) is not in the repository yet, so the vault is the in-memory
  * demo vault (`fake.ts`). SOL_AGENT_DATA=coingecko runs it on real data: the token safety check on the devnet mints
- * (sol/data, DES-969), CoinGecko's reference price and derivatives, the scoring tools, paper hedge and scored results
+ * (sol/data, DES-969), CoinGecko's reference price, the outside signals with a watch loop that wakes the council
+ * (sol/data, DES-970), the scoring tools, paper hedge and scored results
  * (sol/data, DES-964/967), our devnet pool's price and mints for the vault and the test JitoSOL stake pool's ratio
  * (sol/devnet, DES-962/968). The Memo
  * log goes to Solana when an RPC and the agent key are configured, after checking the RPC is not mainnet.
  */
-import { CoinGeckoClient, configFromEnv, loadScoringContext } from "@familiar/sol-data";
+
+import { homedir } from "node:os";
+import {
+  CoinGeckoClient,
+  configFromEnv,
+  FileSampleStore,
+  loadScoringContext,
+  ReadOnlySampleStore,
+  SignalWatcher,
+} from "@familiar/sol-data";
 import { resolveCluster } from "@familiar/sol-devnet";
 import { Agent } from "./app.ts";
 import { CoinGeckoData } from "./coingecko.ts";
@@ -19,6 +29,7 @@ import type { MarketData, StakePool, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
 import { ResultBook } from "./results.ts";
 import { ScoringContexts } from "./scoring.ts";
+import { SignalWatch, WatcherSignals } from "./signals.ts";
 import { agentSigner, assertNotMainnet, kitMemoWriter } from "./solana.ts";
 
 const config = loadConfig();
@@ -31,6 +42,7 @@ let stakePool: StakePool = demo;
 let program: VaultProgram;
 let vaultLine = "demo vault (in memory) until DES-961 lands";
 // The meetings, for scoring past actions; filled once the agent exists.
+let signals: WatcherSignals | null = null;
 let meetingsOf: (vault: string) => ReturnType<Agent["store"]["meetingsOf"]> = () => [];
 
 if (live) {
@@ -49,11 +61,17 @@ if (live) {
   vaultLine = `demo vault on the devnet pool's price (${pool.address.slice(0, 4)}…${pool.address.slice(-4)})`;
   program = new FakeProgram(clock, [vault], poolPriceReader({ pool }), vaultAtPrice);
   const contexts = new ScoringContexts(() => loadScoringContext(client));
+  // The collector (sol/data `pnpm sample`) owns the file; the agent only reads it and judges with the newest sample.
+  signals = new WatcherSignals({
+    watcher: new SignalWatcher(client, new ReadOnlySampleStore(new FileSampleStore(config.samplesFile))),
+    clock,
+  });
   data = new CoinGeckoData({
     client,
     // The same devnet RPC as the pool and stake pool reads (SOLANA_DEVNET_RPC_URL when set).
     tokenSafety: { cluster: "devnet", rpcUrl: resolveCluster("devnet").rpcUrl },
     scoring: contexts,
+    signals,
     results: new ResultBook({ contexts, meetings: (v) => meetingsOf(v), clock, windowHours: config.scoreHours }),
     rest: demo,
   });
@@ -81,6 +99,16 @@ const agent = new Agent({
 });
 meetingsOf = (vault) => agent.store.meetingsOf(vault);
 
+const watch = signals
+  ? new SignalWatch({
+      feed: signals,
+      vaults: () => agent.vaults,
+      meet: (vault, wake) => agent.council.meet(vault, wake),
+      everyMinutes: config.watchMinutes,
+      log: (line) => console.log(`[watch] ${line}`),
+    })
+  : null;
+
 const server = createHttpServer({ agent, adminToken: config.adminToken });
 server.listen(config.port, config.host, () => {
   console.log(`sol-agent on http://${config.host}:${config.port}`);
@@ -96,9 +124,23 @@ server.listen(config.port, config.host, () => {
   console.log(
     `  memo log: ${config.solana ? `on-chain (${hostOf(config.solana.http)})` : `off-chain, ${config.memoOff}`}`,
   );
+  console.log(
+    `  outside signals: ${
+      watch && config.watchMinutes > 0
+        ? `checked every ${config.watchMinutes} min; history from ${config.samplesFile.replace(homedir(), "~")} (read only)`
+        : live
+          ? "checked at each meeting (watch loop off)"
+          : "demo"
+    }`,
+  );
   console.log(`  writes: ${config.adminToken ? "on (SOL_AGENT_ADMIN_TOKEN)" : "off (no SOL_AGENT_ADMIN_TOKEN)"}`);
 });
 
+watch?.start();
+
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => server.close(() => process.exit(0)));
+  process.on(signal, () => {
+    watch?.stop();
+    server.close(() => process.exit(0));
+  });
 }

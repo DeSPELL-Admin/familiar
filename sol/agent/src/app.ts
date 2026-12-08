@@ -2,7 +2,7 @@
  * Wires the agent's parts together: store, Memo log, executor, scorer and council over the given ports, plus the views
  * the HTTP API serves.
  */
-import { Council, REFERENCE_MAX_AGE_SEC, riskSignal } from "./council.ts";
+import { Council, REFERENCE_MAX_AGE_SEC } from "./council.ts";
 import { Executor } from "./executor.ts";
 import { shareAt } from "./jobs.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
@@ -171,23 +171,21 @@ export class Agent {
   }
 
   async signals(vault: string): Promise<SignalsView> {
-    const envelope = await this.#o.data.derivatives();
+    const envelope = await this.#o.data.outsideSignals();
     const d = envelope.data;
-    const signal = riskSignal(d);
-    const pct = (r: number) => `${r >= 0 ? "+" : "−"}${Math.round(Math.abs(r) * 100)}%`;
+    const avg = d.fundingAverage;
     return {
       vault,
       at: this.#o.clock.now(),
       openInterestChange1h: d.openInterestChange1h,
       fundingHourly: d.fundingHourly,
-      fundingVs7d: signal.fundingVs7d,
-      risk: signal.risk,
-      wakeOn:
-        signal.oi && d.openInterestChange1h !== null
-          ? `open interest ${pct(d.openInterestChange1h)} in 1h`
-          : signal.funding && signal.fundingVs7d !== null
-            ? `funding ${signal.fundingVs7d.toFixed(1)}× its 7-day average`
-            : null,
+      fundingVs7d: avg !== null && avg.windowHours >= 7 * 24 - 1 ? d.fundingVsAverage : null,
+      fundingVsAverage: d.fundingVsAverage,
+      fundingAverageHours: avg?.windowHours ?? null,
+      volatilityVsDay: d.volatilityVsDay,
+      signals: d.signals.map((s) => ({ ...s })),
+      risk: d.risk,
+      wakeOn: d.signals.find((s) => s.on && s.text !== null)?.text ?? null,
       source: "mainnet-data",
       provider: envelope.provider,
       fetchedAt: envelope.fetchedAt,

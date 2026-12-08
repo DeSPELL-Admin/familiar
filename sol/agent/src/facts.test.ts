@@ -5,9 +5,9 @@ import { FactTable, fillStatement } from "./facts.ts";
 describe("facts", () => {
   const table = new FactTable();
   table.stamp("move_economics", { provider: "coingecko", fetchedAt: "2026-12-08T13:00:00.000Z" });
-  table.stamp("derivatives", { provider: "coingecko", fetchedAt: "2026-12-08T12:59:50.000Z" });
+  table.stamp("outside_signals", { provider: "coingecko", fetchedAt: "2026-12-08T12:59:50.000Z" });
   table.add("Gain", 1.24, "usd", "move_economics", "mainnet-data");
-  table.add("OI", 0.24, "ratio", "derivatives", "mainnet-data");
+  table.add("OI", 0.24, "ratio", "outside_signals", "mainnet-data");
 
   it("fills citations with formatted values", () => {
     const r = fillStatement("Open interest rose {F2}; moving gains {F1}. Tier 2 allows it.", table);

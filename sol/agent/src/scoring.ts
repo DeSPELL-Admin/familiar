@@ -145,7 +145,7 @@ export async function lstEconomics(contexts: ScoringContexts, vault: VaultState)
 
 /**
  * The paper hedge (DES-967): sol/data sizes the short against the LP's SOL and replays the last 24 h on the mainnet
- * path. The council applies its own triggers to these numbers; risk signals are the council's (from derivatives), so
+ * path. The council applies its own triggers to these numbers; risk signals are the council's (from the outside signals), so
  * none is passed here. The envelope says "paper": nothing is traded.
  */
 export function hedgePaper(

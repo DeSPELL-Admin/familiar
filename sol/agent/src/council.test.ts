@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEMO_VAULT, demoModel, FakeData } from "./fake.ts";
+import { DEMO_VAULT, demoModel, demoSignals, FakeData } from "./fake.ts";
 import { recordHash } from "./memo.ts";
 import { ScriptedModel } from "./model.ts";
 import { setup } from "./test-helpers.ts";
@@ -166,9 +166,9 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.equal(t.program.sent.length, 0);
   });
 
-  it("a missing derivatives sample is no risk signal and no fact", async () => {
+  it("a signal without enough history is no risk signal and no fact", async () => {
     const t = setup();
-    t.data.derivativesNow = { openInterestChange1h: null, fundingHourly: -0.00004, funding7dAvgHourly: null };
+    t.data.outsideNow = demoSignals({ oi: null, fundingVs: null });
     t.data.hedge = { ...t.data.hedge, justMoved: false, shortSol: 0.88 };
     t.agent.store.hedge(DEMO_VAULT).shortSol = 0.88;
     const m = await t.meet();

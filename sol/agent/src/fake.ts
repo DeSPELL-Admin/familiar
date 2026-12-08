@@ -8,16 +8,17 @@ import type { ModelRequest } from "./model.ts";
 import { ScriptedModel } from "./model.ts";
 import type {
   Clock,
-  Derivatives,
   HedgeInput,
   HedgePaper,
   LstEconomics,
   MarketData,
+  OutsideSignals,
   PreparedTx,
   ProgramAction,
   RangeCandidate,
   RebalanceEconomics,
   ReferenceQuote,
+  SignalFeed,
   SimulationResult,
   Sourced,
   StakePool,
@@ -45,7 +46,8 @@ export function demoVault(): VaultState {
     program: "FamiLiarVau1tProgram11111111111111111111111",
     pool: "OrcaWhirlpoolDevnetSoLUsDc111111111111111111",
     mints: { ...DEMO_MINTS },
-    feeBps: 30,
+    // Our devnet pool charges 0.20% (sol/devnet); the live mode takes it from the pool record.
+    feeBps: 20,
     price: 142.38,
     valueUsd: 1021.8,
     depositUsd: 1000,
@@ -263,8 +265,57 @@ function passing(mint: string, symbol: string): TokenCheck {
   return { mint, symbol, tag: null, cluster: "devnet", ok: true, blocks: [], notes: [] };
 }
 
+/**
+ * Outside signals as sol/data reports them. Default: the SPEC's meeting, open interest +24% in an hour (on, waking),
+ * funding 3.1× its 7-day average under the 3× floor rules (on too), volatility not readable.
+ */
+export function demoSignals(
+  over: { oi?: number | null; fundingVs?: number | null; wake?: boolean } = {},
+): OutsideSignals {
+  const oi = over.oi === undefined ? 0.24 : over.oi;
+  const fundingVs = over.fundingVs === undefined ? 3.1 : over.fundingVs;
+  const signals: OutsideSignals["signals"] = [
+    {
+      kind: "open-interest",
+      on: oi !== null && Math.abs(oi) >= 0.2,
+      value: oi,
+      threshold: 0.2,
+      text: oi === null ? null : `open interest ${oi >= 0 ? "+" : "−"}${Math.trunc(Math.abs(oi) * 100)}% in 1h`,
+      waiting: oi === null ? "Open interest change needs an hour of samples: 35 min so far." : null,
+    },
+    {
+      kind: "funding",
+      on: fundingVs !== null && fundingVs >= 3,
+      value: fundingVs,
+      threshold: 3,
+      text: fundingVs === null ? null : `funding ${fundingVs.toFixed(1)}× its 7-day average`,
+      waiting: fundingVs === null ? "Funding average needs 24 h of unbroken samples: 0.6 h so far." : null,
+    },
+    {
+      kind: "volatility",
+      on: false,
+      value: null,
+      threshold: 2,
+      text: null,
+      waiting: "The pool's candles could not be read.",
+    },
+  ];
+  const on = signals.filter((x) => x.on && x.text !== null).map((x) => x.text as string);
+  const wake = over.wake ?? on.length > 0;
+  return {
+    openInterestChange1h: oi,
+    fundingHourly: -0.00004,
+    fundingAverage: fundingVs === null ? null : { hourly: -0.0000129, windowHours: 168 },
+    fundingVsAverage: fundingVs,
+    volatilityVsDay: null,
+    signals,
+    risk: on.length > 0,
+    wake: { on: wake && on.length > 0, detail: wake ? (on[0] ?? null) : null, details: wake ? on : [] },
+  };
+}
+
 /** CoinGecko data and scoring tools with the SPEC's meeting #14 numbers. Tests change fields directly. */
-export class FakeData implements MarketData, StakePool {
+export class FakeData implements MarketData, StakePool, SignalFeed {
   /** sol/data's verdict per mint; a test blocks a token by setting `ok: false` and a sentence in `blocks`. */
   tokens: Record<string, TokenCheck> = {
     [DEMO_MINTS.sol]: passing(DEMO_MINTS.sol, "SOL"),
@@ -273,7 +324,10 @@ export class FakeData implements MarketData, StakePool {
   };
   referenceAgeSec = 12;
   referencePrice = 142.95;
-  derivativesNow: Derivatives = { openInterestChange1h: 0.24, fundingHourly: -0.00004, funding7dAvgHourly: -0.0000129 };
+  /** sol/data's judged reading (the SPEC's meeting: open interest +24% in an hour). `check()` returns it as is. */
+  outsideNow: OutsideSignals = demoSignals();
+  /** How many times the watch loop checked. */
+  checks = 0;
   candidates: RangeCandidate[] = [
     {
       id: "hold",
@@ -370,8 +424,12 @@ export class FakeData implements MarketData, StakePool {
     const at = new Date(Date.parse(this.#clock.now()) - this.referenceAgeSec * 1000).toISOString();
     return demo({ price: this.referencePrice, at }, "mainnet-data", "coingecko.simple_price", at);
   }
-  async derivatives(): Promise<Sourced<Derivatives>> {
-    return demo(this.derivativesNow, "mainnet-data", "coingecko.derivatives", this.#clock.now());
+  async outsideSignals(): Promise<Sourced<OutsideSignals>> {
+    return demo(this.outsideNow, "mainnet-data", "outside_signals", this.#clock.now());
+  }
+  async check(): Promise<Sourced<OutsideSignals>> {
+    this.checks += 1;
+    return this.outsideSignals();
   }
   async moveEconomics(): Promise<Sourced<RangeCandidate[]>> {
     return demo(this.candidates, "mainnet-data", "move_economics", this.#clock.now());

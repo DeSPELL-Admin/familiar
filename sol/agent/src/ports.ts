@@ -59,19 +59,46 @@ export interface ReferenceQuote {
   at: string;
 }
 
-export interface Derivatives {
-  /**
-   * Open interest change over the last hour, ratio. CoinGecko keeps no history, so this is null until the data layer
-   * has collected an hour of samples (DES-970); a null signal never wakes the council or counts as a risk.
-   */
+export type SignalKind = "open-interest" | "funding" | "volatility";
+
+/** One outside signal as sol/data judges it (DES-970). */
+export interface OutsideSignal {
+  kind: SignalKind;
+  on: boolean;
+  /** OI change (ratio), funding multiple or volatility multiple; null without enough history, which never counts. */
+  value: number | null;
+  threshold: number;
+  /** The chip's words when there is a value: "open interest +24% in 1h". */
+  text: string | null;
+  /** Why there is no value yet, in plain words; null when there is one. */
+  waiting: string | null;
+}
+
+/**
+ * outside_signals: SOL perp open interest and funding (CoinGecko, sampled into history by sol/data's collector) and the
+ * pool's volatility, judged by sol/data's SignalWatcher. The thresholds live there, in one place: open interest ±20%
+ * in an hour, funding 3× its average (with floors so near-zero funding is not a multiple), volatility 2× the day's.
+ * A signal only wakes the council and makes it more careful; it never raises a limit.
+ */
+export interface OutsideSignals {
+  /** Open interest change over the last hour, ratio; null until an hour of samples matches. */
   openInterestChange1h: number | null;
-  /**
-   * Funding per hour now and its 7-day average, as ratios (0.00004 = 0.004%/h; positive = longs pay shorts). CoinGecko
-   * gives percent per funding period: sol/data divides by 100 and by the period's hours. Now is null when no venue with
-   * a known period answered; the average is null until seven days of samples exist.
-   */
+  /** Funding per hour now, ratio (0.00004 = 0.004%/h; positive = longs pay shorts); null when no venue answered. */
   fundingHourly: number | null;
-  funding7dAvgHourly: number | null;
+  /** Funding per hour averaged over the samples: 7 days once there are, the hours collected before that (24 at least). */
+  fundingAverage: { hourly: number; windowHours: number } | null;
+  /** |funding now| / |average|; null without an average. */
+  fundingVsAverage: number | null;
+  /** The pool's last-hour volatility over the day's; null when the candles could not be read or are stale. */
+  volatilityVsDay: number | null;
+  signals: OutsideSignal[];
+  /** A signal is on: the council is more careful (Nyx, the hedge goes to its tier cap). */
+  risk: boolean;
+  /**
+   * Whether this reading wakes the council. A signal that stays on wakes again only after an hour; one that went off
+   * and came back wakes at once (sol/data's re-wake rule). `detail` is the first waking signal's words, `details` all.
+   */
+  wake: { on: boolean; detail: string | null; details: string[] };
 }
 
 /** move_economics: one range candidate over the next 24 h, priced from 30 days of mainnet Orca trades. */
@@ -159,7 +186,11 @@ export interface MarketData {
   /** Every token the vault holds, checked before each meeting (sol/data checkVaultTokens). */
   tokenSafety(vault: VaultState): Promise<Sourced<VaultTokenSafety>>;
   reference(): Promise<Sourced<ReferenceQuote>>;
-  derivatives(): Promise<Sourced<Derivatives>>;
+  /**
+   * The outside signals for a meeting: the watch loop's latest reading while it is fresh, otherwise a new check.
+   * Reading it in a meeting counts as having woken on it (the council is meeting anyway).
+   */
+  outsideSignals(): Promise<Sourced<OutsideSignals>>;
   moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>>;
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>>;
   hedgePaper(vault: VaultState, hedge: HedgeInput): Promise<Sourced<HedgePaper>>;
@@ -169,6 +200,11 @@ export interface MarketData {
    * passed. Results at exactly `since` come again; the agent drops the ones it already took in by id.
    */
   scored(vault: string, since: string | null): Promise<ScoredResult[]>;
+}
+
+/** The watch loop's side of the outside signals: sample and judge now, updating the re-wake state. */
+export interface SignalFeed {
+  check(): Promise<Sourced<OutsideSignals>>;
 }
 
 export interface StakePool {
