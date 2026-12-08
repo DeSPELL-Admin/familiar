@@ -49,7 +49,7 @@ export interface PoolOption {
   devnetPool: string | null;
   /** Devnet test-token balances shown until the wallet's balances are read. */
   sampleBalances: Amounts;
-  /** The vault screen this pool opens into once it is live; null until that screen exists (DES-972). */
+  /** The vault screen this pool opens into (DES-972; the demo vault until the agent API serves the owner's own). */
   vaultPath: string | null;
 }
 
@@ -74,7 +74,7 @@ export const POOLS: readonly PoolOption[] = [
     },
     devnetPool: "J4oNgtxVZCJHpwnbFGb1AGqPN9CikWovhw9HbTgAQv5Y",
     sampleBalances: [6.2, 1200],
-    vaultPath: null,
+    vaultPath: "/vaults/sol-usdc",
   },
   {
     id: "jup-usdc",
@@ -96,7 +96,7 @@ export const POOLS: readonly PoolOption[] = [
     // DES-962 recorded only the SOL/USDC pool so far.
     devnetPool: null,
     sampleBalances: [1400, 1200],
-    vaultPath: null,
+    vaultPath: "/vaults/jup-usdc",
   },
 ];
 

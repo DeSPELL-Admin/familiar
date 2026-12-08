@@ -875,7 +875,8 @@ export function PhantomConfirm({
   simulated,
   onAnswer,
 }: {
-  step: SignStep;
+  /** What to sign: the setup's steps, or a move or tier change in the vault. */
+  step: Pick<SignStep, "title" | "rows">;
   address: string;
   simulated: boolean;
   onAnswer(ok: boolean): void;
