@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { CouncilScreen } from "../../../components/council-screen.tsx";
 import { isScene } from "../../../components/council-script.tsx";
+import { LiveVaultScreen } from "../../../components/live-vault-screen.tsx";
 import { SignScreen } from "../../../components/sign-screen.tsx";
 
 const TITLES: Record<string, string> = {
@@ -17,7 +18,8 @@ export async function generateMetadata({ params }: { params: Promise<{ id: strin
 /**
  * A vault: SOL/USDC plays the council (`?scene=` picks an exception scene: hedge-up, safety, stale, drift, fail,
  * funding, depeg); JUP/USDC is the request waiting for the owner's signature (`?expire=` sets the seconds left).
- * `?fast=1` plays the typing quickly (screenshots and tests).
+ * `?fast=1` plays the typing quickly (screenshots and tests). Any other id is a vault account address: its screen reads
+ * the agent API (components/live-vault-screen.tsx).
  */
 export default async function VaultPage({
   params,
@@ -34,5 +36,7 @@ export default async function VaultPage({
     const n = Number(q.expire);
     return <SignScreen speed={speed} expireIn={Number.isFinite(n) && n >= 0 && q.expire ? Math.floor(n) : null} />;
   }
+  // Any other id is a real vault's account address, read from the agent API.
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(id)) return <LiveVaultScreen id={id} />;
   notFound();
 }

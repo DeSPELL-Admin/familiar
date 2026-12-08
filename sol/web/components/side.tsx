@@ -61,11 +61,13 @@ export function Side({ active, demo = false }: { active: "new" | string | null; 
                 </span>
               </>
             );
-            return pool.vaultPath ? (
+            // A real vault opens its own screen (read from the agent); a simulated one the pool's demo screen.
+            const href = v.simulated ? pool.vaultPath : `/vaults/${v.id}`;
+            return href ? (
               <Link
                 key={v.id}
                 className={`vitem${active === v.id || (demo && active === v.poolId && isFirstOnPool(vaults, v)) ? " on" : ""}`}
-                href={pool.vaultPath}
+                href={href}
               >
                 {body}
               </Link>

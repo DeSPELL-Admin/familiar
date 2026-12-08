@@ -822,8 +822,12 @@ export function LiveCard({
           <TxLabel href={created.explorerUrl}>Solana Explorer · devnet tx</TxLabel>
           <TxLabel href={created.memo.explorer}>Memo log #{created.memo.seq}</TxLabel>
         </span>
-        {pool.vaultPath ? (
-          <a className="btn primary sm" style={{ marginLeft: "auto" }} href={pool.vaultPath}>
+        {created.address || pool.vaultPath ? (
+          <a
+            className="btn primary sm"
+            style={{ marginLeft: "auto" }}
+            href={created.address ? `/vaults/${created.address}` : (pool.vaultPath ?? "")}
+          >
             Open vault
           </a>
         ) : (
