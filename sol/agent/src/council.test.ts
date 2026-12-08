@@ -182,6 +182,15 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.equal(lst.choice.kind, "hold");
   });
 
+  it("with no pool ratio, holds JitoSOL as it is: no new staking and no depeg request", async () => {
+    const t = setup();
+    t.data.poolRatioNow = null;
+    t.data.lst = { ...t.data.lst, jitoSolHeld: 0.5333 };
+    const lst = decision(await t.meet(), "lst");
+    assert.ok(lst.outcome.status === "held" && /No stake pool ratio/.test(lst.outcome.reason));
+    assert.equal(t.agent.store.signatures.filter((s) => s.job === "lst").length, 0);
+  });
+
   it("on a JitoSOL depeg, stakes nothing new and asks the owner about unstaking", async () => {
     const t = setup();
     t.data.lst = { ...t.data.lst, marketRatio: 1.0614, jitoSolHeld: 0.5333 };

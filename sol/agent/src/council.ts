@@ -626,6 +626,18 @@ export class Council {
       ...(ownerOnly ? { ownerOnly } : {}),
     });
     const heldSol = lst.jitoSolHeld * (poolRatio > 0 ? poolRatio : lst.marketRatio);
+    if (!(poolRatio > 0)) {
+      // No pool ratio to compare with is not a depeg: nothing new is staked, and only the LP's need unstakes.
+      if (lst.needSol > 0 && heldSol > 0) {
+        return plan(
+          ["unstake"],
+          { unstake: { kind: "unstake", sol: floor4(Math.min(lst.needSol, heldSol)) } },
+          "",
+          true,
+        );
+      }
+      return plan(["hold"], {}, "No stake pool ratio to check JitoSOL against yet: no new staking");
+    }
     if (depeg > DEPEG) {
       if (heldSol <= 0) return plan(["hold"], {}, "JitoSOL trades under its pool ratio: no new staking");
       return plan(["unstake"], { unstake: { kind: "unstake", sol: floor4(heldSol) } }, "", true, {
