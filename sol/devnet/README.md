@@ -38,7 +38,10 @@ node --env-file=<file with SOLANA_PRIVATE_KEY> sol/devnet/src/setup.ts --cluster
 node --env-file=<file with SOLANA_PRIVATE_KEY> sol/devnet/src/bot.ts --cluster devnet
 ```
 
-Setup writes `deployments/devnet.json`, which is committed so the other packages find the pool. Not created yet.
+Setup writes `deployments/devnet.json`, which is committed so the other packages find the pool.
+**The devnet addresses come after deployment:** the pool is created on devnet once, together with the vault program's
+devnet deploy (DES-961), so devnet SOL is spent only when it is needed. Until then `requireDeployment("devnet")` throws
+and the other packages use the local record.
 
 SOL it needs: the background liquidity (`--sol`, default 2) plus about 0.03 SOL of rent and fees (mint, pool, vaults,
 tick arrays, position): 0.031 SOL measured on the local validator (`SOL spent` line). The balance check asks for
