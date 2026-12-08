@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentReadPath, agentUrl, agentWritePath, forwardRead, forwardWrite } from "./agent-proxy.ts";
+import {
+  agentReadPath,
+  agentUrl,
+  agentWritePath,
+  forwardRead,
+  forwardWrite,
+  OWNER_CHECK_MISSING,
+} from "./agent-proxy.ts";
 
 test("only the agent's read routes pass", () => {
   const vault = "J4oNgtxVZCJHpwnbFGb1AGqPN9CikWovhw9HbTgAQv5Y";
@@ -50,7 +57,8 @@ test("writes: only the agent's two POSTs, with the admin token added on the serv
   }) as unknown as typeof fetch;
   const env = { SOL_AGENT_ADMIN_TOKEN: "t0k3n", SOL_AGENT_URL: "http://sol-agent:3431" };
 
-  const ok = await forwardWrite("/signatures/s-1", page(json, '{"status":"signed"}'), env, agent);
+  const owner = async () => true;
+  const ok = await forwardWrite("/signatures/s-1", page(json, '{"status":"signed"}'), env, agent, owner);
   assert.equal(ok.status, 200);
   assert.equal(seen[0]?.url, "http://sol-agent:3431/signatures/s-1");
   assert.equal(seen[0]?.auth, "Bearer t0k3n");
@@ -58,7 +66,8 @@ test("writes: only the agent's two POSTs, with the admin token added on the serv
   assert.ok(!(await ok.text()).includes("t0k3n"));
 
   assert.equal(
-    (await forwardWrite("/signatures/s-1", page({ ...json, origin: "https://evil.example" }), env, agent)).status,
+    (await forwardWrite("/signatures/s-1", page({ ...json, origin: "https://evil.example" }), env, agent, owner))
+      .status,
     403,
   );
   assert.equal(
@@ -72,7 +81,40 @@ test("writes: only the agent's two POSTs, with the admin token added on the serv
     ).status,
     415,
   );
-  assert.equal((await forwardWrite("/signatures/s-1", page(json, "x".repeat(5000)), env, agent)).status, 413);
-  assert.equal((await forwardWrite("/signatures/s-1", page(json), {}, agent)).status, 503);
+  assert.equal((await forwardWrite("/signatures/s-1", page(json, "x".repeat(5000)), env, agent, owner)).status, 413);
+  assert.equal((await forwardWrite("/signatures/s-1", page(json), {}, agent, owner)).status, 503);
   assert.equal(seen.length, 1);
+});
+
+test("writes wait for the owner check: refused without one, and for anyone who is not the owner", async () => {
+  const page = () =>
+    new Request("http://sol.localhost/api/agent/vaults/v1/meetings", {
+      method: "POST",
+      headers: { origin: "http://sol.localhost", host: "sol.localhost", "content-type": "application/json" },
+      body: "{}",
+    });
+  let sent = 0;
+  const agent = (async () => {
+    sent++;
+    return Response.json({});
+  }) as unknown as typeof fetch;
+  const env = { SOL_AGENT_ADMIN_TOKEN: "t0k3n" };
+  // A token on the web server alone does not open writes.
+  const none = await forwardWrite("/vaults/v1/meetings", page(), env, agent);
+  assert.equal(none.status, 501);
+  assert.equal((await forwardWrite("/vaults/v1/meetings", page(), env, agent, OWNER_CHECK_MISSING)).status, 403);
+  assert.equal((await forwardWrite("/vaults/v1/meetings", page(), env, agent, async () => false)).status, 403);
+  assert.equal(sent, 0);
+  // X-Forwarded-Host is not trusted for the origin test.
+  const spoofed = new Request("http://sol.localhost/api/agent/vaults/v1/meetings", {
+    method: "POST",
+    headers: {
+      origin: "https://evil.example",
+      host: "sol.localhost",
+      "x-forwarded-host": "evil.example",
+      "content-type": "application/json",
+    },
+    body: "{}",
+  });
+  assert.equal((await forwardWrite("/vaults/v1/meetings", spoofed, env, agent, async () => true)).status, 403);
 });

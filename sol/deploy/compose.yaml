@@ -42,7 +42,7 @@ services:
     image: familiar-sol-web
     restart: unless-stopped
     env_file:
-      # SOL_AGENT_ADMIN_TOKEN for the web's two writes, only once the owner check (DES-972) is in; absent = read-only.
+      # SOL_AGENT_ADMIN_TOKEN for the web's two writes; they also need the owner check (DES-972), refused until then.
       - path: ../../../sol-web.env
         required: false
     environment:

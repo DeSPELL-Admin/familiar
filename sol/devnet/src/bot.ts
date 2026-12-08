@@ -86,7 +86,23 @@ async function main(): Promise<void> {
   );
 
   let server: Server | null = null;
+  const startedMs = Date.now();
   let lastTickMs: number | null = null;
+  let errorsInARow = 0;
+  /** Late when no tick has finished for three intervals (plus slack for a slow RPC). */
+  const lateAfterMs = intervalMs * 3 + 30_000;
+  /** Healthy while ticks keep finishing (the first one within `lateAfterMs` of start) and not every one fails. */
+  const healthy = (now: number) => now - (lastTickMs ?? startedMs) <= lateAfterMs && errorsInARow < 6;
+  // A tick stuck on a hung request never returns to the loop, and compose does not restart an unhealthy container.
+  // So past twice the late limit the bot exits, and the restart policy starts a fresh one.
+  const watchdog = setInterval(() => {
+    const quietMs = Date.now() - (lastTickMs ?? startedMs);
+    if (quietMs > lateAfterMs * 2) {
+      console.error(`[bot] no tick for ${Math.round(quietMs / 1000)} s: exiting`);
+      process.exit(1);
+    }
+  }, 10_000);
+  watchdog.unref();
   if (flags.has("http")) {
     const port = Number(flags.get("http"));
     if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -94,14 +110,14 @@ async function main(): Promise<void> {
     const host = flags.get("http-host") ?? "127.0.0.1";
     server = createServer((request, response) => {
       if (request.method === "GET" && request.url === "/health") {
-        // Healthy while ticks keep coming: the last one is at most three intervals old.
-        const fresh = lastTickMs !== null && Date.now() - lastTickMs <= intervalMs * 3 + 30_000;
-        response.writeHead(fresh || lastTickMs === null ? 200 : 503, { "content-type": "application/json" }).end(
+        const ok = healthy(Date.now());
+        response.writeHead(ok ? 200 : 503, { "content-type": "application/json" }).end(
           JSON.stringify({
-            ok: fresh || lastTickMs === null,
+            ok,
             cluster: cluster.name,
             dryRun,
             lastTick: lastTickMs && new Date(lastTickMs).toISOString(),
+            errorsInARow,
           }),
         );
         return;
@@ -135,11 +151,13 @@ async function main(): Promise<void> {
     const started = Date.now();
     const record = await bot.tick();
     lastTickMs = Date.now();
+    errorsInARow = record.action === "error" ? errorsInARow + 1 : 0;
     appendFileSync(logPath, `${JSON.stringify(record)}\n`);
     console.log(describe(record));
     const wait = intervalMs - (Date.now() - started);
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(wait, Math.max(0, stopAt - Date.now()))));
   }
+  clearInterval(watchdog);
   server?.close();
   console.log("[bot] stopped");
 }
