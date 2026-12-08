@@ -98,17 +98,22 @@ export class FakeProgram implements VaultProgram {
   /** When each vault's price was last read from the pool. */
   readonly #pricedAt = new Map<string, string>();
 
+  readonly #rescale: ((vault: VaultState, price: number) => VaultState) | null;
+
   /**
    * `price`, when given, is read on every `read`: the vault takes that pool price and is valued at it (the demo vault
    * on our devnet pool's real price). A failed read fails the vault read: the council never acts on an old price.
+   * `rescale`, when given, reshapes a vault the first time its price is read (the demo holdings scaled to that price).
    */
   constructor(
     clock: Clock,
     vaults: VaultState[] = [demoVault()],
     price: (() => Promise<{ price: number; readAt: string }>) | null = null,
+    rescale: ((vault: VaultState, price: number) => VaultState) | null = null,
   ) {
     this.#clock = clock;
     this.#price = price;
+    this.#rescale = rescale;
     for (const v of vaults) this.vaults.set(v.address, v);
   }
 
@@ -119,6 +124,7 @@ export class FakeProgram implements VaultProgram {
       try {
         const { price } = await this.#price();
         if (!(price > 0)) throw new Error(`the pool price ${price} is not a price`);
+        if (this.#rescale && !this.#pricedAt.has(address)) Object.assign(vault, this.#rescale(vault, price));
         vault.price = price;
         const h = vault.holdings;
         vault.valueUsd = (h.lpSol + h.idleSol + h.jitoSolInSol) * price + h.usdc;

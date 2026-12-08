@@ -37,15 +37,11 @@ if (live) {
   const pool = devnetPoolRef();
   // Without our devnet pool there are no devnet test tokens to check: every meeting would be blocked.
   if (!pool) throw new Error("SOL_AGENT_DATA=coingecko needs sol/devnet's devnet deployment record (the devnet pool)");
-  const price = poolPriceReader({ pool });
-  const first = await price().catch((error: unknown) => {
-    console.warn(`devnet pool price not read at start (${error instanceof Error ? error.message : "error"})`);
-    return null;
-  });
-  // The demo holdings are scaled once to the pool's price; reads take the live price after that.
-  const vault = { ...(first ? vaultAtPrice(demoVault(), first.price) : demoVault()), mints: devnetMints(pool) };
+  // The demo holdings are scaled to the pool's price the first time it is read; reads take the live price after that.
+  // Nothing is read at start, so an RPC outage there does not stop the server.
+  const vault = { ...demoVault(), mints: devnetMints(pool) };
   vaultLine = `demo vault on the devnet pool's price (${pool.address.slice(0, 4)}…${pool.address.slice(-4)})`;
-  program = new FakeProgram(clock, [vault], price);
+  program = new FakeProgram(clock, [vault], poolPriceReader({ pool }), vaultAtPrice);
   const contexts = new ScoringContexts(() => loadScoringContext(client));
   data = new CoinGeckoData({
     client,

@@ -64,6 +64,32 @@ describe("devnet pieces (read only)", () => {
     await assert.rejects(program.read(DEMO_VAULT));
   });
 
+  it("the demo vault is scaled to the pool's price at its first read, not at start, and only once", async () => {
+    const clock = fixedClock("2026-12-08T11:00:00.000Z");
+    let price = 60;
+    let down = true;
+    const demo = demoVault();
+    const program = new FakeProgram(
+      clock,
+      [demo],
+      async () => {
+        if (down) throw new Error("429");
+        return { price, readAt: clock.now() };
+      },
+      vaultAtPrice,
+    );
+    // The screens still get the vault while the pool cannot be read.
+    assert.equal((await program.read(DEMO_VAULT, { view: true })).price, demo.price);
+    down = false;
+    const first = await program.read(DEMO_VAULT);
+    assert.deepEqual(first.range, vaultAtPrice(demo, 60).range);
+    assert.equal(first.holdings.usdc, vaultAtPrice(demo, 60).holdings.usdc);
+    price = 61;
+    const second = await program.read(DEMO_VAULT);
+    assert.equal(second.price, 61);
+    assert.equal(second.holdings.usdc, first.holdings.usdc);
+  });
+
   it("a failed pool read fails the council's read, but the screens get the last state, dated when it was read", async () => {
     const clock = fixedClock("2026-12-08T11:00:00.000Z");
     let down = false;
