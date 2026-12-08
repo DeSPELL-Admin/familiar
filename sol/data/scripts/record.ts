@@ -42,6 +42,13 @@ const recordings: Array<{
     query: { aggregate: 15, currency: "usd", limit: 1000, token: WSOL_MINT },
   },
   {
+    // The last 1,000 minutes (about 17 hours) of 1-minute candles: the outside volatility signal (DES-970).
+    file: "pool-ohlcv-1m.json",
+    kind: "onchain",
+    path: `${pool}/ohlcv/minute`,
+    query: { aggregate: 1, currency: "usd", limit: 1000, token: WSOL_MINT },
+  },
+  {
     file: "derivatives-sol.json",
     kind: "core",
     path: "/derivatives",
