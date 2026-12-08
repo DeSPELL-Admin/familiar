@@ -1,0 +1,164 @@
+import type { CoinGeckoClient } from "../client.ts";
+import { getLstRatio, type LstRatio } from "../lst.ts";
+import { getPoolOhlcv, type PoolOhlcv } from "../ohlcv.ts";
+import { COIN_IDS, ORCA_SOL_USDC, type PoolRef } from "../pools.ts";
+import { getSimplePrice, type SimplePrice } from "../price.ts";
+import type { ScoringTool, Sourced } from "../sourced.ts";
+import { getWhirlpoolState, type RpcFetch, type WhirlpoolState } from "../whirlpool.ts";
+import { barsFromCandles, marketStats } from "./flow.ts";
+import { type LstEconomics, type LstInput, lstEconomics } from "./lst-economics.ts";
+import { type Markout, type MarkoutInput, markout } from "./markout.ts";
+import { type Market, type RangeTable, type ScoringParams, scoreRanges, type VaultPosition } from "./ranges.ts";
+import { type RebalanceEconomics, type RebalanceVault, rebalanceEconomics } from "./rebalance.ts";
+
+/**
+ * One meeting's scoring inputs, loaded once (DES-964): 30 days of 15-minute candles from the mainnet pool, CoinGecko's
+ * SOL price (the reference), the JitoSOL/SOL ratio and the mainnet pool's active liquidity. The score functions are
+ * pure; these wrappers put each result in the same `Sourced` envelope as the data, stamped with the oldest input.
+ */
+
+/** Our devnet pool (DES-962): 0.20% fee, tick spacing 64. Its own volume is never scored. */
+export const DEVNET_POOL = { feeRate: 0.002, tickSpacing: 64 } as const;
+
+/** Network fees for one move, SOL: a few transactions at the 5,000-lamport base fee plus a small priority fee. */
+export const MOVE_NETWORK_FEE_SOL = 0.00002;
+
+export const DEFAULT_HORIZON_HOURS = 24;
+
+export interface ScoringContext {
+  pool: PoolRef;
+  market: Market;
+  ohlcv: Sourced<PoolOhlcv>;
+  reference: Sourced<SimplePrice>;
+  lst: Sourced<LstRatio>;
+  whirlpool: WhirlpoolState;
+  params: ScoringParams;
+}
+
+export interface ContextOptions {
+  pool?: PoolRef;
+  days?: number;
+  horizonHours?: number;
+  feeRate?: number;
+  tickSpacing?: number;
+  networkFeeSol?: number;
+  thresholdMultiple?: number;
+  rpcUrl?: string;
+  rpcFetch?: RpcFetch;
+}
+
+export async function loadScoringContext(
+  client: CoinGeckoClient,
+  options: ContextOptions = {},
+): Promise<ScoringContext> {
+  const pool = options.pool ?? ORCA_SOL_USDC;
+  const ohlcv = await getPoolOhlcv(client, { pool, timeframe: "minute", aggregate: 15, days: options.days ?? 30 });
+  const price = await getSimplePrice(client, COIN_IDS.sol, "usd");
+  const lst = await getLstRatio(client);
+  const whirlpool = await getWhirlpoolState({
+    pool,
+    now: client.now,
+    ...(options.rpcUrl === undefined ? {} : { rpcUrl: options.rpcUrl }),
+    ...(options.rpcFetch === undefined ? {} : { fetch: options.rpcFetch }),
+  });
+  const bars = barsFromCandles(ohlcv.data.candles, 15 * 60);
+  const stats = marketStats(bars);
+  const reference = price.data.price > 0 ? price.data.price : null;
+  const solPrice = reference ?? stats.lastPrice;
+  return {
+    pool,
+    market: { bars, stats, reference },
+    ohlcv,
+    reference: price,
+    lst,
+    whirlpool,
+    params: {
+      feeRate: options.feeRate ?? DEVNET_POOL.feeRate,
+      tickSpacing: options.tickSpacing ?? DEVNET_POOL.tickSpacing,
+      sourceFeeRate: whirlpool.feeRate > 0 ? whirlpool.feeRate : pool.feeRate,
+      activeLiquidity: whirlpool.liquidity,
+      networkCostUsd: (options.networkFeeSol ?? MOVE_NETWORK_FEE_SOL) * solPrice,
+      horizonHours: options.horizonHours ?? DEFAULT_HORIZON_HOURS,
+      ...(options.thresholdMultiple === undefined ? {} : { thresholdMultiple: options.thresholdMultiple }),
+    },
+  };
+}
+
+/** Wraps a score in the envelope of its inputs: oldest fetch time, cached only if every input was. */
+export function scored<T>(tool: ScoringTool, inputs: readonly Sourced<unknown>[], data: T): Sourced<T> {
+  const first = inputs[0];
+  if (first === undefined) throw new RangeError("a score needs at least one input");
+  const oldest = inputs.reduce((a, b) => (Date.parse(b.fetchedAt) < Date.parse(a.fetchedAt) ? b : a));
+  return {
+    source: first.source,
+    provider: first.provider,
+    tool,
+    plan: first.plan,
+    fetchedAt: oldest.fetchedAt,
+    cached: inputs.every((i) => i.cached),
+    data,
+  };
+}
+
+/** move_economics: the four-row range table. */
+export function moveEconomicsOf(ctx: ScoringContext, vault: VaultPosition): Sourced<RangeTable> {
+  return scored("move_economics", [ctx.ohlcv, ctx.reference], scoreRanges(vault, ctx.market, ctx.params));
+}
+
+/** rebalance_economics: the swap back to the target ratio against not swapping. */
+export function rebalanceEconomicsOf(ctx: ScoringContext, vault: RebalanceVault): Sourced<RebalanceEconomics> {
+  return scored("rebalance_economics", [ctx.ohlcv], rebalanceEconomics(vault, ctx.market, ctx.params));
+}
+
+/**
+ * lst_economics. The idle days default to the expected time until the price leaves the current range (formula 5),
+ * capped at the 30 days the yield is measured over.
+ */
+export function lstEconomicsOf(
+  ctx: ScoringContext,
+  vault: VaultPosition & { jitoSolHeld: number; needSol: number },
+  poolRatio: number | null,
+  expectedIdleDays?: number,
+): Sourced<LstEconomics> {
+  const idleDays = expectedIdleDays ?? idleDaysFromRange(ctx, vault);
+  const input: LstInput = {
+    idleSol: vault.idle.amountA,
+    jitoSolHeld: vault.jitoSolHeld,
+    needSol: vault.needSol,
+    apy: ctx.lst.data.apy,
+    marketRatio: ctx.lst.data.last.ratio,
+    poolRatio,
+    expectedIdleDays: idleDays,
+    solPriceUsd: ctx.market.reference ?? ctx.market.stats.lastPrice,
+  };
+  return scored("lst_economics", [ctx.lst, ctx.ohlcv], lstEconomics(input));
+}
+
+export function idleDaysFromRange(ctx: ScoringContext, vault: VaultPosition): number {
+  const hold = scoreRanges(vault, ctx.market, ctx.params).rows.find((r) => r.id === "hold");
+  const hours = hold?.exitHours ?? 0;
+  return Math.min(30, hours / 24);
+}
+
+/** markout: realized LVR on recent mainnet trades next to the expected LVR. */
+export function markoutOf(
+  ctx: ScoringContext,
+  trades: Sourced<{ trades: MarkoutInput["trades"] }>,
+  ours: MarkoutInput["ours"],
+  candles?: Sourced<PoolOhlcv>,
+): Sourced<Markout> {
+  const input: MarkoutInput = {
+    trades: trades.data.trades,
+    sourceFeeRate: ctx.params.sourceFeeRate,
+    activeLiquidity: ctx.params.activeLiquidity,
+    hourlyVol: ctx.market.stats.hourlyVol,
+    ...(ours === undefined ? {} : { ours }),
+    ...(candles === undefined ? {} : { candles: candles.data.candles, candleSeconds: candleSeconds(candles.data) }),
+  };
+  return scored("markout", candles ? [trades, candles] : [trades], markout(input));
+}
+
+function candleSeconds(o: PoolOhlcv): number {
+  const unit = { day: 86_400, hour: 3_600, minute: 60, second: 1 }[o.timeframe];
+  return unit * o.aggregate;
+}

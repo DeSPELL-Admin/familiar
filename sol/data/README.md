@@ -33,6 +33,51 @@ tick-spacing-64 pools charge 0.30% and are thin (`ORCA_SOL_USDC_TS64`, about $55
 pool's flow and price path, and the scorer (DES-964) applies our own fee rate. Fee numbers are therefore labelled as
 an estimate: mainnet trade flow with our pool's fee rate applied.
 
+## Scoring (DES-964)
+
+`src/scoring` turns the data above into the numbers a meeting decides on. The LLM only reads and picks; every number
+comes from here, with the same `Sourced` envelope (tool tag, source `mainnet-data`, the oldest input's fetch time).
+
+`loadScoringContext(client)` reads one meeting's inputs: 30 days of 15-minute candles from the mainnet pool (3 calls),
+CoinGecko's SOL price (the reference), the 30-day JitoSOL/SOL ratio, and the mainnet Whirlpool account (one read-only
+`getAccountInfo` on a public mainnet RPC; nothing is sent). Then:
+
+| Function | Tool tag | What it returns |
+|---|---|---|
+| `moveEconomicsOf(ctx, vault)` | `move_economics` | Four rows (Hold, Center on 1h TWAP, Center on price, Center on reference) at the vault's width: fees, LVR, move cost, score, gain over hold, the bar `max(2 × cost, 0.1% of value)`, and the pick |
+| `rebalanceEconomicsOf(ctx, vault)` | `rebalance_economics` | The swap back to the owner's target SOL share, its gain over not swapping and its cost; swap only if gain > 2 × cost |
+| `lstEconomicsOf(ctx, vault, poolRatio)` | `lst_economics` | Staking yield over the expected idle days − 0.1% unstake cost − depeg loss, and the break-even days |
+| `markoutOf(ctx, trades, ours)` | `markout` | Realized LVR (five-minute markout) next to the expected LVR for the same window |
+
+Same formula as the ETH version (`server/src/agents/math.ts`, DES-819):
+`score = expected fees − expected LVR − move cost`, with LVR = (σ²/4) · L√P · time in range · hours (Milionis et al.).
+
+What is approximated, and how:
+
+- **Fees.** CoinGecko has no pool fees or liquidity. Fees = volume traded inside the range (from the mainnet pool's
+  candles) × **our** pool's fee rate (0.20%) × our share of the mainnet pool's active liquidity. Our devnet pool's fee
+  tier does not exist on mainnet, so this is an estimate: mainnet trade flow with our pool's fee rate applied. Each row
+  also gives `feeUsdAtSourceRate`, the same flow at the mainnet pool's own 0.04%, which is five times lower.
+- **Active liquidity.** Read from the Whirlpool account now and held for the whole history. Our position is added on
+  top (`share = L / (active L + L)`).
+- **Backtest.** From every hour of the history, the range is placed the same way relative to that hour's price and run
+  over the next 24 hours. Inside a 15-minute candle, price and volume are taken as spread evenly over its low–high
+  span. With fewer than 24 start points it falls back to the expected exit time (`(x − a)(b − x) / σ²`).
+- **Volatility.** Standard deviation of 15-minute log returns, scaled to an hour. Hourly and 15-minute sampling agree
+  within 1% on the recorded data.
+- **Move cost.** Swap fee at our rate + slippage against the mainnet pool's active liquidity + Solana network fees
+  (0.00002 SOL). Position rent is left out: the old position's rent comes back when it closes.
+- **Rebalance gain.** Price drift is taken as zero, so a swap has no expected gain of its own. Its gain is the LP
+  income (fees − LVR) of the idle tokens it lets the current range take. It sells idle tokens only, never the LP's.
+- **LST.** The yield is the 30-day JitoSOL/SOL trend (about 3.7% a year, break-even about 10 days at 0.1%). The
+  idle days are the expected time until the price leaves the current range. The depeg loss needs the stake pool's own
+  ratio, which the caller reads on devnet; without it the loss is 0 and `depegKnown` is false.
+- **Markout.** For each mainnet trade, the LPs' loss against the last price at or before five minutes later (a trade
+  or a one-minute candle close), with the mainnet pool's fee taken out of the trade price. Our share counts the trades
+  inside our range. Without an Analyst key the trades are the last ten minutes, so about half are too recent to mark.
+
+All of it is labelled `estimate: true`.
+
 ## Plans and keys
 
 Set `COINGECKO_API_KEY` (and optionally `COINGECKO_PLAN`) in the environment; see `.env.example`. Never commit a key.
@@ -68,6 +113,7 @@ some Orca SOL/USDC pools. Trades CoinGecko flags as anomalous, and trades with a
 pnpm -C sol/data test     # offline: recorded responses in src/fixtures, no network
 pnpm -C sol/data live     # one real call per function, printed as a summary
 pnpm -C sol/data record   # re-record src/fixtures from the live keyless API
+pnpm -C sol/data score    # one live scoring run on 30 days of mainnet data, for a demo vault around today's price
 ```
 
 The Analyst trades range endpoint cannot be recorded without a key; its test splits the recorded keyless page into
