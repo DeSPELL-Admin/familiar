@@ -22,6 +22,16 @@ describe("SOL_AGENT_FORCE_ACTION (rehearsal)", () => {
     assert.equal(loadConfig({}).forceAction, null);
     assert.equal(loadConfig({ SOL_AGENT_FORCE_ACTION: " Range_Move " }).forceAction, "range_move");
     assert.throws(() => loadConfig({ SOL_AGENT_FORCE_ACTION: "swap" }), /must be range_move/);
+    // On chain the agent may run other people's vaults: the rehearsal vault must be named.
+    const chain = {
+      SOL_AGENT_FORCE_ACTION: "range_move",
+      SOL_AGENT_PROGRAM: "chain",
+      SOL_AGENT_DATA: "coingecko",
+      SOL_AGENT_RPC_URL: "http://127.0.0.1:8899",
+      SOL_AGENT_PRIVATE_KEY: "not-read-here",
+    };
+    assert.throws(() => loadConfig(chain), /needs SOL_AGENT_FORCE_VAULT/);
+    assert.equal(loadConfig({ ...chain, SOL_AGENT_FORCE_VAULT: "V1" }).forceVault, "V1");
   });
 
   it("without it, the formula keeps the range when no move clears its bar", async () => {
@@ -77,13 +87,17 @@ describe("SOL_AGENT_FORCE_ACTION (rehearsal)", () => {
     assert.equal(t.agent.force.pending, null);
   });
 
-  it("waits while the pool is off CoinGecko: Nyx holds it, and the next meeting makes it", async () => {
+  it("waits while the pool is off CoinGecko: not forced at all that meeting, and the next meeting makes it", async () => {
     const t = setup({ forceAction: "range_move" });
     noWinningMove(t);
     t.data.referencePrice = 145.4; // pool 142.38: 2.08% apart
-    const held = decision(await t.meet(), "lp");
-    assert.ok(held.outcome.status === "held" && /off CoinGecko/.test(held.outcome.reason));
+    const m = await t.meet();
+    const held = decision(m, "lp");
+    assert.equal(held.choice.kind, "hold");
     assert.equal(held.forced, undefined);
+    // The meeting says nothing of a forced move it did not make.
+    assert.ok(!m.facts.some((f) => f.forced));
+    assert.ok(!m.turns.some((x) => /Forced \(rehearsal\)/.test(x.text)));
     assert.equal(t.agent.force.pending, "range_move");
 
     t.clock.advance(60);
@@ -108,6 +122,50 @@ describe("SOL_AGENT_FORCE_ACTION (rehearsal)", () => {
     assert.equal(lp.forced, true);
     assert.equal(lp.outcome.status, "executed");
     assert.equal(t.agent.force.pending, null);
+  });
+
+  it("is for one vault: another vault's meeting leaves it alone", async () => {
+    const t = setup({ forceAction: "range_move", forceVault: "SomeOtherVault" });
+    noWinningMove(t);
+    const lp = decision(await t.meet(), "lp");
+    assert.equal(lp.choice.kind, "hold");
+    assert.equal(t.agent.force.pending, "range_move");
+  });
+
+  it("an owner-signed forced move keeps the tag: on the request, the Memo line and the range history", async () => {
+    const memos: string[] = [];
+    const t = setup({
+      forceAction: "range_move",
+      memoWriter: {
+        write: async (text: string) => {
+          memos.push(text);
+          return { signature: `memo-${memos.length}` };
+        },
+      },
+    });
+    noWinningMove(t);
+    t.vault().tiers.lp.tier = 1;
+    for (const c of t.data.candidates) if (c.id !== "hold") c.swapUsd = 200;
+    const m = await t.meet();
+    const lp = decision(m, "lp");
+    assert.ok(lp.outcome.status === "needs-signature" && lp.choice.kind === "move_range");
+    const request = t.agent.store.signatures[0];
+    assert.equal(request?.forced, true);
+    assert.ok(
+      memos.some((x) => / lp move_range forced needs-signature/.test(x)),
+      memos.join("\n"),
+    );
+
+    // The owner signs; the vault is seen in the new range at the next read.
+    if (!request) throw new Error("no request");
+    request.status = "signed";
+    t.vault().range = { lower: lp.choice.lower, upper: lp.choice.upper };
+    t.clock.advance(60);
+    const record = await t.agent.record(DEMO_VAULT);
+    const ranges = record.ledger?.range?.data.ranges ?? [];
+    assert.equal(ranges.length, 2);
+    assert.equal(ranges[1]?.forced, true);
+    assert.equal(ranges[1]?.memo, null, "the owner's move has no agent Memo");
   });
 
   it("waits for a vault with no range yet", async () => {

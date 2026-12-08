@@ -96,13 +96,21 @@ export interface CouncilOptions {
  */
 export class ForceOnce {
   #action: ForceAction | null;
+  /** The vault it is for; null = any (the demo agent runs one vault). */
+  readonly vault: string | null;
 
-  constructor(action: ForceAction | null) {
+  constructor(action: ForceAction | null, vault: string | null = null) {
     this.#action = action;
+    this.vault = vault;
   }
 
   get pending(): ForceAction | null {
     return this.#action;
+  }
+
+  /** The action still to be forced on this vault's meeting, if any. */
+  pendingFor(vault: string): ForceAction | null {
+    return this.vault === null || this.vault === vault ? this.#action : null;
   }
 
   claim(): ForceAction | null {
@@ -370,8 +378,10 @@ export class Council {
 
     // ---- formula gates per job
     // A rehearsal's forced range move takes the LP job's choosing, once, when there is a move to make.
-    if (ranged && lp.moves.length > 0 && this.#o.force?.pending === "range_move")
+    // Not while the pool is off CoinGecko: Nyx holds every on-chain job, so the move waits for the next meeting.
+    if (ranged && !drift && lp.moves.length > 0 && this.#o.force?.pendingFor(address) === "range_move") {
       ticket.claimed = this.#o.force.claim();
+    }
     const lpPlan =
       ticket.claimed === "range_move" ? this.#forcedLpPlan(facts, lp, say) : this.#lpPlan(lp, proposed, ranged);
     const plans: JobPlan[] = [
@@ -905,6 +915,7 @@ export class Council {
       reference: reference.quote,
       reducesOnly,
       ...(ownerOnly ? { ownerOnly } : {}),
+      ...(plan.forcedBy ? { forced: true as const } : {}),
     });
     const toUsd = (n: number) => (job === "hedge" ? n * vault.price : n);
     return decision(result.outcome, toUsd(size), toUsd(result.limit));
@@ -1044,7 +1055,7 @@ export class Council {
     const line = `${m.vault.name} meeting ${m.number} (${m.wake.reason}): ${m.decisions
       .map((d) => {
         const sig = d.outcome.status === "executed" && d.outcome.signature ? ` ${d.outcome.signature.slice(0, 8)}` : "";
-        return `${d.job} ${d.choice.kind} ${d.outcome.status}${sig}`;
+        return `${d.job} ${d.choice.kind}${d.forced ? " forced" : ""} ${d.outcome.status}${sig}`;
       })
       .join(", ")}`;
     const memo = await this.#o.memo.write("meeting", m.vault.address, { ...record, memo: undefined }, line);

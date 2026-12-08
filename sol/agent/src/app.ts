@@ -44,6 +44,8 @@ export interface AgentOptions {
   listVaults?: () => Promise<string[]>;
   /** A rehearsal's one forced choice (`SOL_AGENT_FORCE_ACTION`); none by default. */
   forceAction?: ForceAction | null;
+  /** The vault it is for (`SOL_AGENT_FORCE_VAULT`); unset = any vault (the demo agent runs one). */
+  forceVault?: string | null;
 }
 
 /** The shortest gap between two reads of the vault list. */
@@ -65,7 +67,7 @@ export class Agent {
   constructor(options: AgentOptions) {
     this.#o = options;
     this.#vaults = [...options.vaults];
-    this.force = new ForceOnce(options.forceAction ?? null);
+    this.force = new ForceOnce(options.forceAction ?? null, options.forceVault ?? null);
     this.memo = new MemoLog({ writer: options.memoWriter, cluster: options.cluster, now: () => options.clock.now() });
     this.executor = new Executor({
       program: options.program,
@@ -208,7 +210,7 @@ export class Agent {
       byJob,
       tierChanges: this.store.tierChangesOf(vault),
       memos: this.memo.forVault(vault),
-      ledger: trackLedger(this.store.meetingsOf(vault), results, last),
+      ledger: trackLedger(this.store.meetingsOf(vault), results, last, this.store.signaturesOf(vault)),
     };
   }
 

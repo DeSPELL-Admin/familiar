@@ -8,7 +8,12 @@ import type { ForceAction } from "./types.ts";
 export const START = "2026-12-08T13:00:00.000Z";
 
 export function setup(
-  options: { model?: AgentModel; memoWriter?: MemoWriter | null; forceAction?: ForceAction | null } = {},
+  options: {
+    model?: AgentModel;
+    memoWriter?: MemoWriter | null;
+    forceAction?: ForceAction | null;
+    forceVault?: string;
+  } = {},
 ) {
   const clock = fixedClock(START);
   const data = new FakeData(clock);
@@ -24,6 +29,7 @@ export function setup(
     clock,
     vaults: [DEMO_VAULT],
     forceAction: options.forceAction ?? null,
+    ...(options.forceVault ? { forceVault: options.forceVault } : {}),
   });
   // The SPEC's paper short before meeting #14.
   agent.store.hedge(DEMO_VAULT).shortSol = 0.78;

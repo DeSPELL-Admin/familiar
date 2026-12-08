@@ -25,6 +25,7 @@ import type {
   Provider,
   RangeHistory,
   ScoredResult,
+  SignatureRequest,
   Source,
   Stamped,
   TrackLedger,
@@ -73,10 +74,14 @@ interface Stretch {
   hedgeFunding: number;
 }
 
+/** A signature request, as far as the range history needs it (an owner-signed forced move keeps its tag). */
+type SignedRequest = Pick<SignatureRequest, "job" | "status" | "createdAt" | "forced">;
+
 export function trackLedger(
   meetings: readonly MeetingRecord[],
   results: readonly ScoredResult[],
   last: VaultState | null,
+  requests: readonly SignedRequest[] = [],
 ): TrackLedger {
   const points = pointsOf(meetings, last);
   const empty: TrackLedger = {
@@ -107,7 +112,7 @@ export function trackLedger(
 
   ledger.series = stamp(seriesOf(points, s0), "devnet");
   ledger.breakdown = stamp(breakdownOf(stretches), "devnet");
-  const range = rangeOf(points);
+  const range = rangeOf(points, requests);
   ledger.range = range ? stamp(range, "devnet") : null;
   const lvr = lvrDays(stretches);
   ledger.lvr = lvr.length > 0 ? stamp(lvr, "devnet") : null;
@@ -327,7 +332,12 @@ function breakdownOf(stretches: Stretch[]): Breakdown {
 }
 
 /** The last week's ranges; null while the vault has never had one (a new vault before its first range). */
-function rangeOf(points: Point[]): RangeHistory | null {
+function rangeOf(points: Point[], requests: readonly SignedRequest[]): RangeHistory | null {
+  // The owner-signed forced LP moves, oldest first: each tags the first range the owner moved to after it was asked.
+  const forcedAsks = requests
+    .filter((r) => r.job === "lp" && r.forced && r.status === "signed")
+    .map((r) => Date.parse(r.createdAt))
+    .sort((a, b) => a - b);
   const end = points.at(-1) as Point;
   const start = Math.max((points[0] as Point).at, end.at - RANGE_HOURS * HOUR);
   const hours = (end.at - start) / HOUR;
@@ -354,12 +364,16 @@ function rangeOf(points: Point[]): RangeHistory | null {
     const m = before.meeting;
     const move = m?.decisions.find((d) => d.job === "lp" && d.outcome.status === "executed");
     const moved = move !== undefined;
+    // An owner's move: forced when it answers a forced request asked before the vault was seen in the new range.
+    const ask = moved ? -1 : forcedAsks.findIndex((t) => t <= after.at);
+    const ownerForced = ask >= 0;
+    if (ownerForced) forcedAsks.splice(ask, 1);
     const entry: RangeHistory["ranges"][number] = {
       h: moved && m ? h(Date.parse(m.endedAt)) : h(after.at),
       lower: after.range.lower,
       upper: after.range.upper,
       memo: moved ? (m?.memo?.seq ?? null) : null,
-      ...(move?.forced ? { forced: true as const } : {}),
+      ...(move?.forced || ownerForced ? { forced: true as const } : {}),
     };
     // A move that ended before the window shows as the range at its start, not a second entry at hour 0.
     if (entry.h === 0) ranges.splice(0, ranges.length, entry);

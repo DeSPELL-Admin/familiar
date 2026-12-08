@@ -29,6 +29,8 @@
  *                                    move the range choose a move instead of the formula, once. Tagged "forced
  *                                    (rehearsal)" everywhere and never scored; the tier, limits and owner's signature
  *                                    still apply. Unset (default) for none
+ *   SOL_AGENT_FORCE_VAULT            the vault the forced choice is for; needed with SOL_AGENT_PROGRAM=chain (the agent
+ *                                    may run vaults other people made), optional with the one demo vault
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -52,6 +54,8 @@ export interface AgentConfig {
   memoOff: string | null;
   /** A rehearsal's one forced choice, or null (the default). */
   forceAction: ForceAction | null;
+  /** The vault it is for; null = any (only with the demo vault). */
+  forceVault: string | null;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
@@ -88,6 +92,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     throw new Error(`SOL_AGENT_FORCE_ACTION must be ${FORCE_ACTIONS.join(" or ")}, or unset`);
   }
   const forceAction = rawForce as ForceAction | null;
+  const forceVault = env.SOL_AGENT_FORCE_VAULT?.trim() || null;
+  if (forceAction && program === "chain" && !forceVault) {
+    throw new Error(
+      "SOL_AGENT_FORCE_ACTION with SOL_AGENT_PROGRAM=chain needs SOL_AGENT_FORCE_VAULT (the rehearsal vault)",
+    );
+  }
   const samplesFile =
     env.SOL_SIGNALS_SAMPLES?.trim() || join(homedir(), ".familiar", "sol-data", "derivatives-samples.jsonl");
   let solana: AgentConfig["solana"] = null;
@@ -117,6 +127,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     solana,
     memoOff,
     forceAction,
+    forceVault,
   };
 }
 
