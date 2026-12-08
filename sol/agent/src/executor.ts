@@ -1,0 +1,303 @@
+/**
+ * The executor: turns a council choice into a transaction or a signature request.
+ *
+ *   inside the job's tier  -> the agent key sends the program instruction (simulated first)
+ *   over it, a narrower width, a stale reference, paused, a depeg -> a signature request for the owner's wallet
+ *   the job's wait not over -> nothing is sent; the outcome says until when
+ *   hedge (paper)          -> nothing is ever sent; the paper short is recorded inside the tier, or asked for over it
+ *
+ * The vault is read again right before sending: the owner can lower a tier or pause at any time. The program enforces
+ * the same limits on-chain; this check only decides who should sign. Each `<vault>:<meeting>:<job>` is handled once,
+ * so a retried meeting never sends twice. A newer request or an executed action for a job expires that job's older
+ * pending requests: the owner only ever signs the latest need.
+ */
+import { checkLimits } from "./jobs.ts";
+import type { Clock, PreparedTx, ProgramAction, ReferenceQuote, VaultProgram, VaultState } from "./ports.ts";
+import type { AgentStore } from "./store.ts";
+import type { Job, JobChoice, Outcome, ProgramErrorName, SignatureRequest, Source } from "./types.ts";
+
+export interface ActInput {
+  vault: string;
+  meeting: string;
+  job: Job;
+  choice: Exclude<JobChoice, { kind: "hold" }>;
+  /** Size in the job's limit unit: USD of the vault, or SOL of LP delta for the hedge. */
+  size: number;
+  /** The base the tier share applies to, in the same unit. */
+  base: number;
+  narrowsWidth?: boolean;
+  referenceStale?: boolean;
+  /** Smaller hedge, unstake back to SOL: allowed at any tier. */
+  reducesOnly?: boolean;
+  /** The CoinGecko quote the meeting checked; the program needs it on every agent instruction. */
+  reference?: ReferenceQuote | null;
+  /** Always ask the owner (a depeg), whatever the tier says. */
+  ownerOnly?: { reason: "Depeg"; detail: string };
+}
+
+export interface ActResult {
+  outcome: Outcome;
+  limit: number;
+}
+
+/** Errors a simulation can return that mean "the owner can still sign this". */
+const OWNER_CAN_SIGN: readonly ProgramErrorName[] = [
+  "OverTierLimit",
+  "WidthNeedsOwner",
+  "StaleReference",
+  "AgentPaused",
+];
+
+export class Executor {
+  readonly #program: VaultProgram;
+  readonly #store: AgentStore;
+  readonly #clock: Clock;
+  readonly #explorer: (signature: string) => string;
+  #requestSeq = 0;
+
+  constructor(options: {
+    program: VaultProgram;
+    store: AgentStore;
+    clock: Clock;
+    explorer: (signature: string) => string;
+  }) {
+    this.#program = options.program;
+    this.#store = options.store;
+    this.#clock = options.clock;
+    this.#explorer = options.explorer;
+  }
+
+  async act(input: ActInput): Promise<ActResult> {
+    const key = `${input.vault}:${input.meeting}:${input.job}`;
+    const done = this.#store.handled.get(key);
+    if (done) return done;
+    // Claim the key before any await: a second call for the same meeting and job sees it and sends nothing.
+    this.#store.handled.set(key, { outcome: { status: "failed", reason: "in progress" }, limit: Number.NaN });
+    let result: ActResult;
+    try {
+      result = input.job === "hedge" ? await this.#paper(input) : await this.#onChain(input);
+    } catch (error) {
+      result = { outcome: { status: "failed", reason: `executor error: ${message(error)}` }, limit: NaN };
+    }
+    this.#store.handled.set(key, result);
+    const outcome = result.outcome;
+    if (outcome.status === "executed" || outcome.status === "needs-signature") {
+      const keep = outcome.status === "needs-signature" ? outcome.request : null;
+      for (const s of this.#store.signatures) {
+        if (s.vault === input.vault && s.job === input.job && s.status === "pending" && s.id !== keep) {
+          s.status = "expired";
+        }
+      }
+    }
+    return result;
+  }
+
+  async #paper(input: ActInput): Promise<ActResult> {
+    if (input.choice.kind !== "hedge_resize") throw new Error(`hedge cannot ${input.choice.kind}`);
+    const vault = await this.#program.read(input.vault);
+    const tier = vault.tiers.hedge.tier;
+    const check = checkLimits({
+      job: "hedge",
+      tier,
+      paused: vault.paused,
+      base: input.base,
+      size: input.size,
+      lastActionAt: vault.lastActionAt.hedge,
+      now: this.#clock.now(),
+      reducesOnly: input.reducesOnly ?? false,
+    });
+    if (!check.ok) {
+      if (check.error === "CooldownActive") return { outcome: waiting(check.waitUntil), limit: check.limit };
+      return { outcome: this.#request(input, vault, check.error, check.detail, check.limit, null), limit: check.limit };
+    }
+    const hedge = this.#store.hedge(input.vault);
+    hedge.shortSol = input.choice.toSol;
+    hedge.updatedAt = this.#clock.now();
+    return { outcome: { status: "executed", source: "paper", signature: null, explorer: null }, limit: check.limit };
+  }
+
+  async #onChain(input: ActInput): Promise<ActResult> {
+    const action = toAction(input.choice);
+    const vault = await this.#program.read(input.vault);
+    const tier = vault.tiers[input.job].tier;
+    // The share applies to the vault's value now, like the program's check, not the value the meeting started with.
+    const base = vault.valueUsd;
+    const check = checkLimits({
+      job: input.job,
+      tier,
+      paused: vault.paused,
+      base,
+      size: input.size,
+      narrowsWidth: input.narrowsWidth ?? false,
+      referenceStale: input.referenceStale ?? false,
+      reducesOnly: input.reducesOnly ?? false,
+      lastActionAt: vault.lastActionAt[input.job],
+      now: this.#clock.now(),
+    });
+    if (input.ownerOnly) {
+      const owner = await this.#ownerTx(input.vault, action);
+      return {
+        outcome: this.#request(input, vault, input.ownerOnly.reason, input.ownerOnly.detail, check.limit, owner),
+        limit: check.limit,
+      };
+    }
+    if (!check.ok) {
+      if (check.error === "CooldownActive") return { outcome: waiting(check.waitUntil), limit: check.limit };
+      const owner = await this.#ownerTx(input.vault, action);
+      return {
+        outcome: this.#request(input, vault, check.error, check.detail, check.limit, owner),
+        limit: check.limit,
+      };
+    }
+
+    const tx = await this.#program.prepare(input.vault, action, "agent", input.reference ?? null);
+    const simulation = await this.#program.simulate(tx);
+    if (!simulation.ok) {
+      const error = simulation.programError;
+      if (error === "CooldownActive") return { outcome: waiting(null), limit: check.limit };
+      if (error === "ReferenceMismatch") {
+        // Never sent to the owner: signing would trade at the pool's off price. The next meeting tries again.
+        const reason = `The pool is off the CoinGecko reference (ReferenceMismatch): held until the next meeting`;
+        return { outcome: { status: "blocked", reason }, limit: check.limit };
+      }
+      if (error && OWNER_CAN_SIGN.includes(error)) {
+        const owner = await this.#ownerTx(input.vault, action);
+        const detail = `The program refused the agent: ${simulation.message}`;
+        return { outcome: this.#request(input, vault, error, detail, check.limit, owner), limit: check.limit };
+      }
+      return {
+        outcome: { status: "failed", reason: `simulation failed: ${error ?? simulation.message}` },
+        limit: check.limit,
+      };
+    }
+    try {
+      const { signature } = await this.#program.send(tx);
+      return { outcome: executed("devnet", signature, this.#explorer(signature)), limit: check.limit };
+    } catch (error) {
+      // The answer was lost, not necessarily the transaction. The key stays claimed, so it is never sent again.
+      return {
+        outcome: { status: "failed", reason: `send failed, not retried: ${message(error)}` },
+        limit: check.limit,
+      };
+    }
+  }
+
+  async #ownerTx(vault: string, action: ProgramAction): Promise<PreparedTx | null> {
+    try {
+      return await this.#program.prepare(vault, action, "owner", null);
+    } catch {
+      // The sign screen can still build it from the request's choice.
+      return null;
+    }
+  }
+
+  #request(
+    input: ActInput,
+    vault: VaultState,
+    reason: SignatureRequest["reason"],
+    detail: string,
+    limit: number,
+    tx: PreparedTx | null,
+  ): Outcome {
+    const request: SignatureRequest = {
+      id: `sig-${vault.address.slice(0, 6)}-${++this.#requestSeq}-${input.job}`,
+      vault: vault.address,
+      meeting: input.meeting,
+      job: input.job,
+      choice: input.choice,
+      reason,
+      detail,
+      sizeUsd: input.job === "hedge" ? input.size * vault.price : input.size,
+      limitUsd: input.job === "hedge" ? limit * vault.price : limit,
+      transaction: tx?.base64 ?? null,
+      status: "pending",
+      createdAt: this.#clock.now(),
+      signature: null,
+    };
+    this.#store.signatures.push(request);
+    return { status: "needs-signature", request: request.id, reason };
+  }
+
+  /**
+   * The owner's answer from the sign screen. A signed request is only marked signed once its transaction is confirmed
+   * on-chain; a paper hedge request has no transaction and is applied as signed.
+   */
+  async resolve(
+    id: string,
+    answer: { status: "signed"; signature: string | null } | { status: "rejected" },
+  ): Promise<SignatureRequest> {
+    const request = this.#store.signature(id);
+    if (!request) throw new ResolveError(404, `no signature request ${id}`);
+    if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
+    if (answer.status === "rejected") {
+      request.status = "rejected";
+      return request;
+    }
+    if (request.job === "hedge") {
+      if (request.choice.kind === "hedge_resize") {
+        const hedge = this.#store.hedge(request.vault);
+        hedge.shortSol = request.choice.toSol;
+        hedge.updatedAt = this.#clock.now();
+      }
+      request.status = "signed";
+      return request;
+    }
+    const signature = answer.signature?.trim() || null;
+    if (!signature) throw new ResolveError(400, "a signed request needs the transaction signature");
+    if (this.#store.signatures.some((s) => s.signature === signature)) {
+      throw new ResolveError(409, `transaction ${signature} already answers another request`);
+    }
+    // The transaction must be the one asked for: this vault, this instruction, signed by the vault's owner.
+    const vault = await this.#program.read(request.vault);
+    const status = await this.#program.confirmOwnerTx(signature, {
+      vault: request.vault,
+      owner: vault.owner,
+      action: toAction(request.choice as Exclude<JobChoice, { kind: "hold" }>),
+    });
+    // Re-checked after the awaits: another answer may have landed meanwhile.
+    if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
+    if (this.#store.signatures.some((s) => s.signature === signature)) {
+      throw new ResolveError(409, `transaction ${signature} already answers another request`);
+    }
+    if (status !== "confirmed") throw new ResolveError(409, `transaction ${signature} is ${status}`);
+    request.status = "signed";
+    request.signature = signature;
+    return request;
+  }
+}
+
+export class ResolveError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function toAction(choice: Exclude<JobChoice, { kind: "hold" }>): ProgramAction {
+  switch (choice.kind) {
+    case "move_range":
+      return { kind: "move_range", lower: choice.lower, upper: choice.upper };
+    case "swap":
+      return { kind: "swap", side: choice.side, amountUsd: choice.amountUsd };
+    case "stake":
+      return { kind: "stake", sol: choice.sol };
+    case "unstake":
+      return { kind: "unstake", sol: choice.sol };
+    case "hedge_resize":
+      throw new Error("the hedge is paper: it has no program instruction");
+  }
+}
+
+function executed(source: Source, signature: string | null, explorer: string | null): Outcome {
+  return { status: "executed", source, signature, explorer };
+}
+
+function waiting(until: string | null | undefined): Outcome {
+  return { status: "waiting", until: until ?? "unknown" };
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

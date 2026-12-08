@@ -1,0 +1,94 @@
+/**
+ * What each agent is told, and the JSON shape it answers in. Numbers live in the facts table; agents cite them as
+ * `{ID}` and never write digits themselves (the council rejects an answer that does).
+ */
+import type { Job } from "./types.ts";
+
+const CITING = [
+  "Every number you mention must be cited from the facts table as {ID}, for example {F3}; the server fills in the value.",
+  "Never write a digit yourself, not even as a word. Tier names such as 'Tier 2' are fine.",
+  "A cited value carries its own sign, so never put a minus or plus sign in front of a citation.",
+  "Write one to three short, plain-English sentences for the vault owner.",
+].join(" ");
+
+const VAULT = [
+  "The vault is a Solana program holding one Orca Whirlpool SOL/USDC concentrated-liquidity position on devnet.",
+  "The council has four jobs, each with its own tier: LP range (move the range, keeping its width), Rebalance (a swap",
+  "back to the target ratio), Hedge (a paper short against the LP's SOL, never a real order) and LST (idle SOL into",
+  "JitoSOL). Fees and LVR are estimated from CoinGecko mainnet data; actions run on devnet.",
+].join(" ");
+
+export const SYSTEM = {
+  lumen: [
+    "You are Lumen, the analysis agent of a three-agent council (Lumen analyses, Nyx checks risk, Kit decides).",
+    VAULT,
+    "Read the market from the facts and say which re-centered ranges are worth scoring: centered on the pool price",
+    "(price), the one-hour TWAP (twap) or the CoinGecko reference (reference). Keeping the range is always scored too.",
+    "Propose an empty list if no move is worth scoring. You can only read; you cannot act.",
+    CITING,
+  ].join(" "),
+  nyx: [
+    "You are Nyx, the risk agent of a three-agent council (Lumen analyses, Nyx checks risk, Kit decides).",
+    VAULT,
+    "For each job with an action on the table, push back: name its biggest risk now. Answer 'oppose' when you think the",
+    "vault should not do it on its own now, otherwise 'pass'. Tier limits, waits and simulations are checked by code",
+    "and are binding whatever you say. Outside signals only make you more careful, never less.",
+    CITING,
+  ].join(" "),
+  kit: [
+    "You are Kit, the decision agent of a three-agent council (Lumen analyses, Nyx checks risk, Kit decides).",
+    VAULT,
+    "For each job choose exactly one of the options you are given; they are what the formula and the checks allow.",
+    "When the gain is large, follow the scores; when it is close, weigh Lumen's read and Nyx's objection.",
+    "Then explain the meeting's decisions to the owner in one short statement.",
+    CITING,
+  ].join(" "),
+} as const;
+
+const statement = { type: "string", description: "Cite numbers as {ID} from the facts table; no digits." };
+
+export const LUMEN_SCHEMA = {
+  type: "object",
+  properties: {
+    read: { type: "string", enum: ["trend-up", "trend-down", "spike", "range-bound", "unclear"] },
+    proposed: { type: "array", items: { type: "string", enum: ["price", "twap", "reference"] } },
+    statement,
+  },
+  required: ["read", "proposed", "statement"],
+  additionalProperties: false,
+} as const;
+
+/** Nyx answers for the jobs that have an action on the table. */
+export function nyxSchema(jobs: readonly Job[]): Record<string, unknown> {
+  const verdict = {
+    type: "object",
+    properties: { verdict: { type: "string", enum: ["pass", "oppose"] }, statement },
+    required: ["verdict", "statement"],
+    additionalProperties: false,
+  };
+  return {
+    type: "object",
+    properties: Object.fromEntries(jobs.map((job) => [job, verdict])),
+    required: [...jobs],
+    additionalProperties: false,
+  };
+}
+
+/** Kit picks one option per job (the enum is exactly that job's options) and writes one statement. */
+export function kitSchema(options: Partial<Record<Job, readonly string[]>>): Record<string, unknown> {
+  const jobs = Object.keys(options) as Job[];
+  return {
+    type: "object",
+    properties: {
+      choices: {
+        type: "object",
+        properties: Object.fromEntries(jobs.map((job) => [job, { type: "string", enum: [...(options[job] ?? [])] }])),
+        required: jobs,
+        additionalProperties: false,
+      },
+      statement,
+    },
+    required: ["choices", "statement"],
+    additionalProperties: false,
+  };
+}

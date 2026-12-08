@@ -1,0 +1,354 @@
+/**
+ * The shapes the agent's HTTP API serves (`sol/web` reads these). Plain JSON only: numbers, strings, booleans, arrays
+ * and objects, so a record can go into a Memo hash, the API and a CSV unchanged.
+ *
+ * Every number the council shows carries where it came from (`Source`): Devnet (a transaction really ran on Solana
+ * devnet), Mainnet data (computed from CoinGecko's mainnet data) or Paper (computed only, nothing sent).
+ */
+
+/** The jobs the council does for a vault. Each has its own tier, cap and track record. */
+export const JOBS = ["lp", "rebalance", "hedge", "lst"] as const;
+export type Job = (typeof JOBS)[number];
+
+export const JOB_NAMES: Record<Job, string> = {
+  lp: "LP range",
+  rebalance: "Rebalance",
+  hedge: "Hedge",
+  lst: "Idle SOL → JitoSOL",
+};
+
+export type Tier = 0 | 1 | 2 | 3;
+export const TIERS: readonly Tier[] = [0, 1, 2, 3];
+
+export function isTier(value: unknown): value is Tier {
+  return value === 0 || value === 1 || value === 2 || value === 3;
+}
+
+/** Devnet: really executed on devnet. Mainnet data: computed from CoinGecko mainnet data. Paper: computed only. */
+export type Source = "devnet" | "mainnet-data" | "paper";
+
+/**
+ * Who supplied a number: CoinGecko (mainnet data), a Solana RPC read, or the in-memory demo (`fake.ts`) while the
+ * data layer and the program client are not wired in. The web shows "demo" numbers with a demo tag, never as mainnet.
+ */
+export type Provider = "coingecko" | "solana" | "demo";
+
+/** Where and when a value came from: what the "Mainnet data" tag and the "CoinGecko ref · 12s ago" chip show. */
+export interface Stamp {
+  provider: Provider;
+  /** ISO time of the response this value came from (a cached value keeps its first fetch time). */
+  fetchedAt: string;
+}
+
+export const AGENTS = ["lumen", "nyx", "kit"] as const;
+export type AgentName = (typeof AGENTS)[number];
+
+/** Why the council met. `outside` = a CoinGecko signal (open interest, funding); `owner` = the owner asked. */
+export type WakeReason = "near-edge" | "out-of-range" | "outside" | "scheduled" | "new-vault" | "owner";
+
+/** Errors the vault program can return; the executor maps a failed simulation onto these. */
+/**
+ * The vault program's errors the agent acts on (sol/program, DES-961: codes 6000-6004 are the five the screen names,
+ * then 6005 ReferenceMismatch, 6008 AgentPaused, 6010 TierRaiseNotAllowed, 6011 CapRaiseNeedsOwner).
+ */
+export const PROGRAM_ERRORS = [
+  "OverTierLimit",
+  "CooldownActive",
+  "ProgramNotAllowed",
+  "StaleReference",
+  "WidthNeedsOwner",
+  "ReferenceMismatch",
+  "AgentPaused",
+  "TierRaiseNotAllowed",
+  "CapRaiseNeedsOwner",
+] as const;
+export type ProgramErrorName = (typeof PROGRAM_ERRORS)[number];
+
+// ------------------------------------------------------------------------------------------------------ tiers
+
+export interface JobTier {
+  job: Job;
+  tier: Tier;
+  /** The owner's ceiling: results never raise the tier above it. */
+  cap: Tier;
+  /** Who set the current tier: the track record, or the owner. */
+  setBy: "results" | "owner";
+  /** ISO time of the last change. */
+  changedAt: string;
+}
+
+export type JobTiers = Record<Job, JobTier>;
+
+export interface TierChange {
+  id: string;
+  vault: string;
+  job: Job;
+  from: Tier;
+  to: Tier;
+  by: "results" | "owner";
+  reason: string;
+  /** Scored results that caused it (meeting id + job), oldest first. */
+  results: string[];
+  at: string;
+  memo: MemoRef | null;
+}
+
+// ------------------------------------------------------------------------------------------------------ facts
+
+export type FactUnit = "usd" | "price" | "ratio" | "sol" | "count" | "minutes" | "days" | "multiple";
+
+/** Tools that produce numbers. CoinGecko tools read mainnet data; the rest compute from them or read the vault. */
+export const TOOL_NAMES = [
+  "token_info",
+  "simple_price",
+  "derivatives",
+  "pool_ohlcv",
+  "pool_trades",
+  "vault_state",
+  "move_economics",
+  "rebalance_economics",
+  "hedge_paper",
+  "lst_economics",
+  "stake_pool",
+  "check_limits",
+  "simulate",
+] as const;
+export type ToolName = (typeof TOOL_NAMES)[number];
+
+/** One number a tool produced. Agents cite facts by id (`{F3}`) and never write digits themselves. */
+export interface Fact {
+  id: string;
+  label: string;
+  value: number;
+  unit: FactUnit;
+  tool: ToolName;
+  source: Source;
+  provider: Provider;
+  fetchedAt: string;
+}
+
+// ------------------------------------------------------------------------------------------------------ meetings
+
+/** What an agent said, with citations already filled in (`text`) and as written (`template`). */
+export interface AgentTurn {
+  agent: AgentName;
+  /** Which job the turn is about, or null for the whole meeting. */
+  job: Job | null;
+  text: string;
+  template: string;
+  /** The model that wrote it, or "rules" when the turn came from code (a model failed, or a fixed check). */
+  model: string;
+}
+
+/** The council's choice for one job. */
+export type JobChoice =
+  | { kind: "hold" }
+  | { kind: "move_range"; candidate: string; lower: number; upper: number; widthChange: boolean }
+  | { kind: "swap"; side: "sell_sol" | "buy_sol"; amountUsd: number }
+  | { kind: "hedge_resize"; fromSol: number; toSol: number; trigger: HedgeTrigger }
+  | { kind: "stake"; sol: number }
+  | { kind: "unstake"; sol: number };
+
+export type HedgeTrigger = "after-move" | "drift" | "out-of-range" | "funding" | "risk-signal" | "unwind";
+
+/** What became of a choice. */
+export type Outcome =
+  /** Nothing to do. */
+  | { status: "held"; reason: string }
+  /** Inside the tier: the agent key sent it (Devnet), or it was recorded (Paper). */
+  | { status: "executed"; source: Source; signature: string | null; explorer: string | null }
+  /** Over the tier, a narrower width, a stale reference or a depeg: it waits for the owner. */
+  | { status: "needs-signature"; request: string; reason: ProgramErrorName | "Depeg" }
+  /** The tier allows it but the job's wait has not passed. */
+  | { status: "waiting"; until: string }
+  /** Nothing was sent: a simulation or send failed. */
+  | { status: "failed"; reason: string }
+  /** A check before the meeting stopped it (token safety, stale data). */
+  | { status: "blocked"; reason: string };
+
+export interface JobDecision {
+  job: Job;
+  tier: Tier;
+  /** The options the formula and the binding checks allowed Kit to choose from. */
+  options: string[];
+  choice: JobChoice;
+  /** Size of the action in USD (or SOL for the hedge, in `sizeSol`), and what the tier allows alone. */
+  sizeUsd: number;
+  limitUsd: number;
+  /** Nyx's verdict for this job. */
+  nyx: "pass" | "oppose" | "skip";
+  outcome: Outcome;
+  /** Fact ids behind the decision. */
+  facts: string[];
+}
+
+export interface MeetingRecord {
+  id: string;
+  vault: string;
+  /** 1, 2, 3 … per vault. */
+  number: number;
+  wake: { reason: WakeReason; detail: string };
+  startedAt: string;
+  endedAt: string;
+  /** Token safety and reference checks that ran first. */
+  checks: SafetyCheck[];
+  facts: Fact[];
+  turns: AgentTurn[];
+  decisions: JobDecision[];
+  /** Tier changes the scorer made at the start of this meeting from newly scored results. */
+  tierChanges: TierChange[];
+  memo: MemoRef | null;
+}
+
+export interface MeetingSummary {
+  id: string;
+  number: number;
+  wake: { reason: WakeReason; detail: string };
+  endedAt: string;
+  /** One line per job: "LP move · executed". */
+  lines: { job: Job; choice: JobChoice["kind"]; status: Outcome["status"] }[];
+  memo: MemoRef | null;
+}
+
+export interface SafetyCheck {
+  name: "mint-authority" | "freeze-authority" | "reference-fresh" | "reference-near-pool" | "depeg";
+  subject: string;
+  ok: boolean;
+  detail: string;
+}
+
+// ------------------------------------------------------------------------------------------------------ memo log
+
+export interface MemoRef {
+  /** Sequence number in this agent's Memo log (#214). */
+  seq: number;
+  /** Transaction signature, or null when the memo is kept off-chain (no RPC configured). */
+  signature: string | null;
+  explorer: string | null;
+  /** SHA-256 (hex, first 16 bytes) of the full record the memo stands for; the API serves the record. */
+  hash: string;
+  at: string;
+}
+
+export interface MemoEntry extends MemoRef {
+  kind: "meeting" | "tier" | "signature";
+  vault: string;
+  /** The memo text as sent. */
+  text: string;
+}
+
+// ------------------------------------------------------------------------------------------------------ signatures
+
+export interface SignatureRequest {
+  id: string;
+  vault: string;
+  meeting: string;
+  job: Job;
+  choice: JobChoice;
+  /** Why the agent cannot do it alone, in program terms (shown as the red line on the sign screen). */
+  reason: ProgramErrorName | "Depeg";
+  detail: string;
+  sizeUsd: number;
+  limitUsd: number;
+  /** The unsigned transaction for the owner's wallet (base64), when the program client could build one. */
+  transaction: string | null;
+  status: "pending" | "signed" | "rejected" | "expired";
+  createdAt: string;
+  /** After the owner signed: their transaction signature. */
+  signature: string | null;
+}
+
+// ------------------------------------------------------------------------------------------------------ vaults
+
+export interface Holdings {
+  /** SOL in the LP position. */
+  lpSol: number;
+  /** USDC in the LP position plus idle USDC. */
+  usdc: number;
+  /** JitoSOL held for idle SOL, and its value in SOL. */
+  jitoSol: number;
+  jitoSolInSol: number;
+  /** SOL outside the position and not staked. */
+  idleSol: number;
+}
+
+export interface VaultView {
+  id: string;
+  name: string;
+  owner: string;
+  /** The agent key: fee payer only, can't withdraw. */
+  agent: string;
+  program: string;
+  pool: string;
+  feeBps: number;
+  price: number;
+  /** CoinGecko SOL/USD and its chip: "CoinGecko ref · 12s ago", or "CoinGecko stale · 3m" past two minutes. */
+  /** `price` and `at` are null when CoinGecko could not be read; the chip then says so and counts as stale. */
+  reference: { price: number | null; at: string | null; stale: boolean; ageSec: number | null; label: string } & Stamp;
+  valueUsd: number;
+  depositUsd: number;
+  feesUsd: number;
+  range: { lower: number; upper: number };
+  holdings: Holdings;
+  /** Target SOL share of value (0.5 = 50/50). */
+  targetSolShare: number;
+  tiers: JobTiers;
+  hedge: { deltaSol: number; paperShortSol: number; targetRatio: number; on: boolean };
+  goal: { maxBehindHold: number; vsHold: number };
+  paused: boolean;
+  lastMoveAt: string | null;
+  pendingSignatures: number;
+}
+
+export interface VaultSummary {
+  id: string;
+  name: string;
+  valueUsd: number;
+  tiers: Record<Job, Tier>;
+  pendingSignatures: number;
+  lastMeetingAt: string | null;
+}
+
+// ------------------------------------------------------------------------------------------------------ record
+
+/** One scored action: how it did against the job's baseline (LP = hold, Rebalance = no swap, Hedge = unhedged LP, LST = plain SOL). */
+export interface ScoredResult {
+  vault: string;
+  meeting: string;
+  job: Job;
+  /** Result minus baseline, as a share of vault value (+0.0031 = +0.31%). */
+  vsBaseline: number;
+  source: Source;
+  at: string;
+}
+
+export interface TrackRecord {
+  vault: string;
+  results: ScoredResult[];
+  byJob: Record<Job, { scored: number; beat: number }>;
+  tierChanges: TierChange[];
+  memos: MemoEntry[];
+}
+
+// ------------------------------------------------------------------------------------------------------ signals
+
+export interface SignalsView {
+  vault: string;
+  at: string;
+  /**
+   * CoinGecko derivatives: open interest change in the last hour, as a ratio (+0.24 = +24%). null until the data
+   * layer has an hour of samples (CoinGecko keeps no history); a null signal never wakes the council.
+   */
+  openInterestChange1h: number | null;
+  /** Funding per hour as a ratio (−0.00004 = −0.004%/h; negative = shorts pay longs); null when no venue reported. */
+  fundingHourly: number | null;
+  /** Funding now over its 7-day average; null until there are seven days of samples. */
+  fundingVs7d: number | null;
+  /** A risk signal is on: it wakes the council and makes it more careful, never raises a limit. */
+  risk: boolean;
+  /** The line that woke the council, if a signal did ("open interest +24% in 1h"). */
+  wakeOn: string | null;
+  source: "mainnet-data";
+  provider: Provider;
+  fetchedAt: string;
+}
