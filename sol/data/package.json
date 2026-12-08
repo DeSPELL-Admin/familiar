@@ -11,7 +11,8 @@
     "test": "node --test \"src/**/*.test.ts\"",
     "build": "tsc -p tsconfig.json",
     "live": "node --env-file-if-exists=.env.local --env-file-if-exists=../../.env.local scripts/live.ts",
-    "record": "node scripts/record.ts"
+    "record": "node scripts/record.ts",
+    "score": "node --env-file-if-exists=.env.local --env-file-if-exists=../../.env.local scripts/score.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.4"

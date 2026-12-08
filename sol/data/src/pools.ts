@@ -38,7 +38,7 @@ export interface PoolRef {
  * It does not share a fee tier with our devnet pool (0.20%, tick spacing 64, DES-962), and none can: on 2026-12-08
  * mainnet had 33 Orca SOL/USDC Whirlpools and none at 0.20%. The tick-spacing-64 ones charge 0.30% and are thin
  * (ORCA_SOL_USDC_TS64 below: $55k a day). Scores need the real flow and price path, so they read this pool and the
- * scorer applies our own fee rate to the volume (DES-964).
+ * scorer prices that flow at this pool's own fee: fees as if our position sat here (DES-964).
  */
 export const ORCA_SOL_USDC: PoolRef = {
   network: SOLANA_NETWORK,

@@ -23,12 +23,19 @@ export const COINGECKO_TOOLS = [
 ] as const;
 export type CoinGeckoTool = (typeof COINGECKO_TOOLS)[number];
 
+/** The scoring tools (DES-964): numbers computed from the CoinGecko data above, never fetched themselves. */
+export const SCORING_TOOLS = ["move_economics", "rebalance_economics", "lst_economics", "markout"] as const;
+export type ScoringTool = (typeof SCORING_TOOLS)[number];
+
 export interface Sourced<T> {
   source: MainnetData;
   provider: "coingecko";
-  tool: CoinGeckoTool;
+  tool: CoinGeckoTool | ScoringTool;
   plan: CoinGeckoPlan;
-  /** ISO time of the HTTP response this value came from. A cached value keeps its first fetch time. */
+  /**
+   * ISO time of the HTTP response this value came from. A cached value keeps its first fetch time. A score carries the
+   * oldest fetch time among its inputs.
+   */
   fetchedAt: string;
   /** True when this call was answered from the cache without a request. */
   cached: boolean;
