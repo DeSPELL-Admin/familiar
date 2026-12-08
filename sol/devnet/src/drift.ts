@@ -41,10 +41,12 @@ export interface DriftReading {
   followPct: number;
   guardPct: number;
   /**
-   * in-sync: within followPct · drifting: over followPct, the bot should pull it back ·
-   * blocked: over guardPct, moves made alone must wait · stale-reference: the reference is too old to compare.
+   * blocked: over guardPct, whatever the reference's age · stale-reference: within guardPct but the reference is
+   * too old to trust the gap · drifting: over followPct, the bot should pull it back · in-sync: within followPct.
    */
   status: DriftStatus;
+  /** True when moves made alone must wait: the pool is off by more than guardPct, or the reference is stale. */
+  guardBlocks: boolean;
   bot: {
     lastTickAt: string;
     ageSec: number;
@@ -56,8 +58,8 @@ export interface DriftReading {
 }
 
 export function driftStatus(absDrift: number, referenceAgeSec: number): DriftStatus {
-  if (referenceAgeSec > REFERENCE_STALE_SEC) return "stale-reference";
   if (absDrift > GUARD_PCT) return "blocked";
+  if (referenceAgeSec > REFERENCE_STALE_SEC) return "stale-reference";
   if (absDrift > FOLLOW_PCT) return "drifting";
   return "in-sync";
 }
@@ -102,6 +104,7 @@ export function computeDrift(inputs: DriftInputs): DriftReading {
   const poolPrice = sqrtPriceX64ToPrice(poolState.sqrtPriceX64, poolState.decimalsA, poolState.decimalsB);
   const signed = driftPct(poolPrice, reference.price);
   const referenceAgeSec = Math.max(0, (now - reference.updatedAtMs) / 1000);
+  const status = driftStatus(Math.abs(signed), referenceAgeSec);
   const last = botRecords.at(-1);
   const lastSwap = botRecords.findLast((record) => record.action === "swap");
   const botAge = last ? (now - Date.parse(last.t)) / 1000 : 0;
@@ -117,7 +120,8 @@ export function computeDrift(inputs: DriftInputs): DriftReading {
     absDriftPct: Number(Math.abs(signed).toFixed(4)),
     followPct: FOLLOW_PCT,
     guardPct: GUARD_PCT,
-    status: driftStatus(Math.abs(signed), referenceAgeSec),
+    status,
+    guardBlocks: status === "blocked" || status === "stale-reference",
     bot: last
       ? {
           lastTickAt: last.t,
@@ -131,13 +135,16 @@ export function computeDrift(inputs: DriftInputs): DriftReading {
   };
 }
 
-/** The bot's latest reference, if it is younger than the stale limit. */
-function referenceFromBot(records: readonly FollowRecord[], now: number): ReferencePrice | null {
+/** The bot's latest reference, whatever its age (the reading's referenceAgeSec shows it). */
+function referenceFromBot(records: readonly FollowRecord[]): ReferencePrice | null {
   const last = records.findLast((record) => record.referencePrice !== null && record.referenceUpdatedAt !== null);
   if (!last?.referencePrice || !last.referenceUpdatedAt) return null;
-  const updatedAtMs = Date.parse(last.referenceUpdatedAt);
-  if (now - updatedAtMs > REFERENCE_STALE_SEC * 1000) return null;
-  return { price: last.referencePrice, updatedAtMs, fetchedAtMs: Date.parse(last.t), source: "coingecko" };
+  return {
+    price: last.referencePrice,
+    updatedAtMs: Date.parse(last.referenceUpdatedAt),
+    fetchedAtMs: Date.parse(last.t),
+    source: "coingecko",
+  };
 }
 
 export interface ReadDriftOptions {
@@ -152,18 +159,38 @@ export interface ReadDriftOptions {
   now?: () => number;
 }
 
-/** One live reading: what sol/agent calls before a council acts alone. */
+/**
+ * One live reading: what sol/agent calls before a council acts alone.
+ * The reference is the caller's, else the bot's if fresh, else a CoinGecko fetch; if that fetch fails, the bot's
+ * older one (the reading then says stale-reference). Throws only when the pool cannot be read or no reference
+ * exists at all; callers should treat a throw as guardBlocks.
+ */
 export async function readDrift(options: ReadDriftOptions): Promise<DriftReading> {
   const { deployment } = options;
   const now = options.now ?? Date.now;
-  const records = readLastRecords(options.logPath ?? followLogPath(deployment.cluster));
+  // Only this pool's records: a log can outlive a pool (setup --force) while an old bot still ticks on it.
+  const records = readLastRecords(options.logPath ?? followLogPath(deployment.cluster)).filter(
+    (record) => record.pool === deployment.pool,
+  );
   const readPool = options.readPool ?? (() => readPoolState(connect(resolveCluster(deployment.cluster)), deployment));
   const poolState = await readPool();
-  const reference =
-    options.reference ??
-    referenceFromBot(records, now()) ??
-    (await (options.fetchReference ?? (() => fetchSolUsd(coinGeckoOptionsFromEnv())))());
+  const reference = options.reference ?? (await pickReference(records, now(), options.fetchReference));
   return computeDrift({ pool: deployment.pool, poolState, reference, botRecords: records, now: now() });
+}
+
+async function pickReference(
+  records: readonly FollowRecord[],
+  now: number,
+  fetchReference: (() => Promise<ReferencePrice>) | undefined,
+): Promise<ReferencePrice> {
+  const fromBot = referenceFromBot(records);
+  if (fromBot && now - fromBot.updatedAtMs <= REFERENCE_STALE_SEC * 1000) return fromBot;
+  try {
+    return await (fetchReference ?? (() => fetchSolUsd(coinGeckoOptionsFromEnv())))();
+  } catch (error) {
+    if (fromBot) return fromBot;
+    throw error;
+  }
 }
 
 async function main(): Promise<void> {

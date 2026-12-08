@@ -125,3 +125,73 @@ test("readDrift uses the bot's fresh reference before fetching one", async () =>
   assert.equal(fetchedReading.referencePrice, 150);
   assert.equal(fetched, 1);
 });
+
+test("a gap over the guard reads blocked even when the reference is stale; a stale reference alone also blocks", () => {
+  assert.equal(driftStatus(10, 600), "blocked");
+  const stale = computeDrift({
+    pool: "P",
+    poolState: poolAt(142.4),
+    reference: reference(142.4, 300),
+    botRecords: [],
+    now,
+  });
+  assert.equal(stale.status, "stale-reference");
+  assert.equal(stale.guardBlocks, true);
+  const far = computeDrift({
+    pool: "P",
+    poolState: poolAt(160),
+    reference: reference(142.4, 300),
+    botRecords: [],
+    now,
+  });
+  assert.equal(far.status, "blocked");
+  assert.equal(far.guardBlocks, true);
+  const fine = computeDrift({ pool: "P", poolState: poolAt(142.9), reference: reference(142.4), botRecords: [], now });
+  assert.equal(fine.guardBlocks, false);
+});
+
+test("readDrift falls back to the bot's stale reference when CoinGecko fails, and throws only with none at all", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "drift-"));
+  const logPath = join(dir, "follow.log");
+  writeFileSync(
+    logPath,
+    `${JSON.stringify(record("2026-12-08T13:50:00.000Z", "hold", { referenceUpdatedAt: "2026-12-08T13:49:50.000Z" }))}\n`,
+  );
+  const deployment = { cluster: "localnet", pool: "Pool111" } as PoolDeployment;
+  const failing = async () => {
+    throw new Error("HTTP 429");
+  };
+  const reading = await readDrift({
+    deployment,
+    logPath,
+    readPool: async () => poolAt(142.4),
+    fetchReference: failing,
+    now: () => now,
+  });
+  assert.equal(reading.referencePrice, 142.4);
+  assert.equal(reading.status, "stale-reference");
+  assert.equal(reading.guardBlocks, true);
+  await assert.rejects(
+    readDrift({
+      deployment,
+      logPath: join(dir, "none.log"),
+      readPool: async () => poolAt(142.4),
+      fetchReference: failing,
+    }),
+    /HTTP 429/,
+  );
+});
+
+test("readDrift ignores another pool's records in the same log", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "drift-"));
+  const logPath = join(dir, "follow.log");
+  writeFileSync(logPath, `${JSON.stringify(record("2026-12-08T13:59:55.000Z", "hold", { pool: "OldPool" }))}\n`);
+  const reading = await readDrift({
+    deployment: { cluster: "localnet", pool: "Pool111" } as PoolDeployment,
+    logPath,
+    readPool: async () => poolAt(142.4),
+    fetchReference: async () => reference(142.4),
+    now: () => now,
+  });
+  assert.equal(reading.bot, null);
+});

@@ -47,9 +47,11 @@ export interface FollowDeps {
 }
 
 const round = (value: number, digits: number): number => Number(value.toFixed(digits));
+const appendError = (existing: string | undefined, next: string): string => (existing ? `${existing}; ${next}` : next);
 
 export class FollowBot {
   private reference: ReferencePrice | null = null;
+  private lastAttemptMs: number | null = null;
   private readonly settings: FollowSettings;
   private readonly deps: FollowDeps;
 
@@ -58,10 +60,15 @@ export class FollowBot {
     this.deps = deps;
   }
 
-  /** The cached reference, refreshed when due. A failed refresh keeps the old one (its age then shows staleness). */
+  /**
+   * The cached reference, refreshed when due. A failed refresh keeps the old one (its age then shows staleness)
+   * and waits the same refresh time before trying again, so a rate-limited API is not hit every tick.
+   */
   private async currentReference(): Promise<{ reference: ReferencePrice | null; fetchError?: string }> {
-    const due = !this.reference || this.deps.now() - this.reference.fetchedAtMs >= this.settings.referenceRefreshMs;
+    const now = this.deps.now();
+    const due = this.lastAttemptMs === null || now - this.lastAttemptMs >= this.settings.referenceRefreshMs;
     if (!due) return { reference: this.reference };
+    this.lastAttemptMs = now;
     try {
       this.reference = await this.deps.fetchReference();
       return { reference: this.reference };
@@ -112,23 +119,33 @@ export class FollowBot {
     });
     if (!plan) return record;
 
+    let signature: string;
     try {
-      const signature = await this.deps.executeSwap(plan);
-      const decimals = plan.input === "a" ? pool.decimalsA : pool.decimalsB;
-      record.action = "swap";
-      record.swap = {
-        input: plan.input === "a" ? "SOL" : "USDC",
-        amount: round(Number(plan.amount) / 10 ** decimals, decimals),
-        capped: plan.capped,
-        signature,
-      };
+      signature = await this.deps.executeSwap(plan);
+    } catch (error) {
+      record.action = "error";
+      record.error = appendError(record.error, `swap: ${error instanceof Error ? error.message : String(error)}`);
+      return record;
+    }
+    const decimals = plan.input === "a" ? pool.decimalsA : pool.decimalsB;
+    record.action = "swap";
+    record.swap = {
+      input: plan.input === "a" ? "SOL" : "USDC",
+      amount: round(Number(plan.amount) / 10 ** decimals, decimals),
+      capped: plan.capped,
+      signature,
+    };
+    // The swap landed; a failed read afterwards only leaves the after-price out.
+    try {
       const after = await this.deps.readPool();
       const poolPriceAfter = sqrtPriceX64ToPrice(after.sqrtPriceX64, after.decimalsA, after.decimalsB);
       record.poolPriceAfter = round(poolPriceAfter, 6);
       record.driftAfterPct = round(driftPct(poolPriceAfter, reference.price), 4);
     } catch (error) {
-      record.action = "error";
-      record.error = `swap: ${error instanceof Error ? error.message : String(error)}`;
+      record.error = appendError(
+        record.error,
+        `read pool after swap: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
     return record;
   }

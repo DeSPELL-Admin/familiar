@@ -39,15 +39,17 @@ export const USDC_DECIMALS = 6;
 /** One billion test USDC, minted once to the authority. The mint authority is then revoked. */
 const USDC_SUPPLY = 1_000_000_000n * 10n ** BigInt(USDC_DECIMALS);
 const LAMPORTS_PER_SOL = 1_000_000_000n;
+/** SOL setup needs beyond the liquidity: rent (about 0.35 measured) plus a margin for fees. */
+const SETUP_RENT_SOL = 0.4;
 
 function log(step: string, detail = ""): void {
   console.log(`[setup] ${step}${detail ? `  ${detail}` : ""}`);
 }
 
-async function ensureLocalBalance(chain: Chain, signer: KeyPairSigner, minSol: bigint): Promise<void> {
+async function ensureLocalBalance(chain: Chain, signer: KeyPairSigner, minLamports: bigint): Promise<void> {
   const { value } = await chain.rpc.getBalance(signer.address).send();
-  if (value >= minSol * LAMPORTS_PER_SOL) return;
-  const want = minSol * LAMPORTS_PER_SOL - value + LAMPORTS_PER_SOL;
+  if (value >= minLamports) return;
+  const want = minLamports - value + LAMPORTS_PER_SOL;
   const signature = await chain.rpc.requestAirdrop(signer.address, lamports(want)).send();
   for (let i = 0; i < 60; i++) {
     const { value: statuses } = await chain.rpc.getSignatureStatuses([signature]).send();
@@ -196,14 +198,17 @@ async function main(): Promise<void> {
   if (!(liquiditySol > 0) || !(rangeFactor > 1)) throw new Error("--sol must be > 0 and --range > 1");
   log("cluster", `${cluster.name} ${safeUrl(cluster.rpcUrl)} · authority ${authority.address}`);
 
-  // Pool creation, the mint and the position cost about 0.1 SOL of rent on top of the liquidity.
-  const needSol = BigInt(Math.ceil(liquiditySol + 0.5));
+  // On top of the liquidity, rent for the mint, pool, vaults, tick arrays and position (about 0.35 SOL measured on
+  // the local validator, see README) and fees.
+  const needLamports = BigInt(Math.round((liquiditySol + SETUP_RENT_SOL) * 1e9));
   if (cluster.name === "localnet") {
-    await ensureLocalBalance(chain, authority, needSol + 100n);
+    await ensureLocalBalance(chain, authority, needLamports + 100n * LAMPORTS_PER_SOL);
   } else {
     const { value } = await chain.rpc.getBalance(authority.address).send();
-    if (value < needSol * LAMPORTS_PER_SOL) {
-      throw new Error(`${authority.address} has ${Number(value) / 1e9} SOL; setup needs about ${needSol} SOL`);
+    if (value < needLamports) {
+      throw new Error(
+        `${authority.address} has ${Number(value) / 1e9} SOL; setup needs about ${Number(needLamports) / 1e9} SOL`,
+      );
     }
   }
 

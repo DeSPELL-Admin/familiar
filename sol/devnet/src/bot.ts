@@ -77,6 +77,8 @@ async function main(): Promise<void> {
   let server: Server | null = null;
   if (flags.has("http")) {
     const port = Number(flags.get("http"));
+    if (!Number.isInteger(port) || port < 1 || port > 65535)
+      throw new Error(`--http needs a port, got "${flags.get("http")}"`);
     server = createServer((request, response) => {
       if (request.method !== "GET" || request.url !== "/drift") {
         response.writeHead(404).end();
@@ -85,8 +87,10 @@ async function main(): Promise<void> {
       readDrift({ deployment, logPath, readPool: () => readPoolState(chain, deployment) })
         .then((reading) => response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reading)))
         .catch((error: unknown) => response.writeHead(502).end(JSON.stringify({ error: describeError(error) })));
-    }).listen(port, "127.0.0.1");
-    console.log(`[bot] GET http://127.0.0.1:${port}/drift`);
+    });
+    // A busy port must not stop the bot: it keeps following the price, only without the HTTP reading.
+    server.on("error", (error) => console.error(`[bot] GET /drift not served: ${describeError(error)}`));
+    server.listen(port, "127.0.0.1", () => console.log(`[bot] GET http://127.0.0.1:${port}/drift`));
   }
 
   console.log(`[bot] ${cluster.name} pool ${deployment.pool} · log ${logPath}`);

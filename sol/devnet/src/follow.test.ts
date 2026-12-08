@@ -136,3 +136,44 @@ test("a failed swap is an error record, not a crash", async () => {
   assert.match(record.error ?? "", /blockhash not found/);
   assert.equal(h.swaps.length, 0);
 });
+
+test("a failed reference fetch waits the refresh time before trying again", async () => {
+  const h = harness(100, 100);
+  await h.bot.tick();
+  h.setFailFetch(true);
+  h.advance(30_000);
+  await h.bot.tick(); // due: tries and fails
+  h.advance(10_000);
+  await h.bot.tick(); // not due yet
+  h.advance(10_000);
+  await h.bot.tick();
+  assert.equal(h.fetches(), 2);
+  h.advance(10_000);
+  await h.bot.tick(); // 30 s after the failed try
+  assert.equal(h.fetches(), 3);
+});
+
+test("a swap that landed stays a swap when the read after it fails", async () => {
+  let reads = 0;
+  const bot = new FollowBot(settings, {
+    readPool: async () => {
+      reads++;
+      if (reads > 1) throw new Error("RPC timeout");
+      return {
+        sqrtPriceX64: priceToSqrtPriceX64(103, 9, 6),
+        liquidity: 10n ** 11n,
+        feeRate: 2000,
+        decimalsA: 9,
+        decimalsB: 6,
+      };
+    },
+    fetchReference: async () => ({ price: 100, updatedAtMs: Date.now(), fetchedAtMs: Date.now(), source: "coingecko" }),
+    executeSwap: async () => "sigLanded",
+    now: Date.now,
+  });
+  const record = await bot.tick();
+  assert.equal(record.action, "swap");
+  assert.equal(record.swap?.signature, "sigLanded");
+  assert.equal(record.poolPriceAfter, undefined);
+  assert.match(record.error ?? "", /read pool after swap: RPC timeout/);
+});

@@ -17,11 +17,14 @@ SPL_STAKE_POOL_PROGRAM=SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy
 ORCA_DEVNET_CONFIG=FcrweFY1G9HJAHG5inkGB6pKg1HZ6x9UC2WioAfWrGkR
 ORCA_DEVNET_FEE_TIER_64=nhg1SS1hNFnJKZrJ9FBf3L6SxTjwEnkehN7dmAbg25t
 
-reset=()
-if [[ "${1:-}" == "--reset" ]]; then reset=(--reset); fi
+# Any argument may be --reset (pnpm passes a leading "--" through). No empty-array expansion: macOS bash 3.2
+# treats "${a[@]}" of an empty array as unbound under set -u.
+args=(--ledger "$ledger")
+for arg in "$@"; do
+  if [[ "$arg" == "--reset" ]]; then args+=(--reset); fi
+done
 
-exec solana-test-validator "${reset[@]}" \
-  --ledger "$ledger" \
+exec solana-test-validator "${args[@]}" \
   --rpc-port "${SOL_RPC_PORT:-8921}" \
   --faucet-port "${SOL_FAUCET_PORT:-9921}" \
   --gossip-port "${SOL_GOSSIP_PORT:-8021}" \

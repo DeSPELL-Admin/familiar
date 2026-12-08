@@ -60,13 +60,16 @@ position), measured on the local validator (`SOL spent` line). The bot also need
 ## For the council (sol/agent)
 
 ```ts
-import { readDrift, requireDeployment, GUARD_PCT } from "@familiar/sol-devnet";
+import { readDrift, requireDeployment } from "@familiar/sol-devnet";
 
 const reading = await readDrift({ deployment: requireDeployment("devnet"), reference /* optional: sol/data's price */ });
-// reading.driftPct (signed, %), reading.status: "in-sync" | "drifting" | "blocked" | "stale-reference",
-// reading.bot: { lastTickAt, ageSec, late, lastSwapAt, lastSwapSignature } | null
-if (reading.status === "blocked") { /* Nyx: our devnet pool is off the reference, nothing moves alone */ }
+// reading.driftPct (signed, %), reading.status: "blocked" (over 2%) | "stale-reference" | "drifting" | "in-sync",
+// reading.guardBlocks (blocked or stale-reference), reading.bot: { lastTickAt, ageSec, late, lastSwapAt, ... } | null
+if (reading.guardBlocks) { /* Nyx: our devnet pool is off the reference (or we can't tell), nothing moves alone */ }
 ```
+
+`readDrift` throws only when the pool can't be read or there is no reference at all (no fresh bot price and
+CoinGecko fails with no older bot price to fall back on). Treat a throw as `guardBlocks`.
 
 `bot.ts --http <port>` serves the same reading at `GET /drift`. `readDrift` reads the bot's log from this machine, so
 the agent and the bot should run on the same host; elsewhere `bot` is just `null` and the gap is still read live.
