@@ -97,7 +97,7 @@ Idle vault SOL goes into JitoSOL. Devnet has no Jito pool, so we run our own SPL
 node sol/devnet/src/stake-setup.ts --cluster localnet          # STAKE_POOL=...
 node sol/devnet/src/stake.ts deposit --cluster localnet --sol 0.5
 node sol/devnet/src/stake.ts withdraw --cluster localnet --jitosol 0.2
-node sol/devnet/src/stake.ts ratio --cluster localnet
+node sol/devnet/src/stake.ts ratio --cluster localnet   # tool "solana.stake_pool.localnet" on a local validator
 ```
 
 - **The ratio copies Jito's.** Setup reads Jito's mainnet pool account (`Jito4APy…Awbb`, a read, no transaction) and
@@ -109,8 +109,9 @@ node sol/devnet/src/stake.ts ratio --cluster localnet
   always pay out (the vault can take SOL back when the LP needs it). Mainnet Jito's ratio grows about 0.02% a day;
   ours stays where setup put it, far under the 0.5% depeg line for the length of the hackathon.
 - **Update once per epoch.** `DepositSol` and `WithdrawSol` fail with `StakeListAndPoolOutOfDate` until
-  `UpdateStakePoolBalance` has run in the current epoch. `stake.ts` adds it when due; the vault program has to do the
-  same before its CPI (it needs no signer), or something runs `stake.ts update` each epoch.
+  `UpdateStakePoolBalance` has run in the current epoch. `stake.ts` always puts it first (no signer, no fee, harmless
+  to repeat, and an epoch can turn while a transaction is in flight); the vault program should do the same before
+  its CPI, or something runs `stake.ts update` each epoch.
 - Instructions are encoded in `src/stake-pool.ts` from the program's source: the JS client `@solana/spl-stake-pool` has
   no Initialize and is built on web3.js v1. The program on devnet leaves `pool_token_supply` at 0 after Initialize and
   fills it from the mint on the next update, so setup runs one update before topping up.

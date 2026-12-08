@@ -43,6 +43,7 @@ import {
   STAKE_POOL_SIZE,
   STAKE_PROGRAM,
   stakeInitializeInstruction,
+  topUpLamports,
   updateStakePoolBalanceInstruction,
   validatorListSize,
 } from "./stake-pool.ts";
@@ -50,29 +51,12 @@ import { readMainnetJitoRatio, readStakePool } from "./stake-ratio.ts";
 
 /** Room for a few validators later; none are added now. */
 const MAX_VALIDATORS = 4;
+const MIN_SEED_SOL = 0.01;
 /** Rent and fees on top of seed × ratio (about 0.012 SOL of rent for five accounts) plus a margin. */
 const SETUP_RENT_SOL = 0.03;
 
 function log(step: string, detail = ""): void {
   console.log(`[stake-setup] ${step}${detail ? `  ${detail}` : ""}`);
-}
-
-export function poolAccountsOf(deployment: StakePoolDeployment): PoolAccounts {
-  return {
-    stakePool: address(deployment.stakePool),
-    withdrawAuthority: address(deployment.withdrawAuthority),
-    validatorList: address(deployment.validatorList),
-    reserveStake: address(deployment.reserveStake),
-    poolMint: address(deployment.poolMint),
-    managerFeeAccount: address(deployment.managerFeeAccount),
-  };
-}
-
-/** Lamports to send to the reserve so total / supply reaches `ratio`. 0 when the pool is already there. */
-export function topUpLamports(totalLamports: bigint, poolTokenSupply: bigint, ratio: number): bigint {
-  const scale = 1_000_000_000_000n;
-  const target = (poolTokenSupply * BigInt(Math.round(ratio * 1e12)) + scale - 1n) / scale;
-  return target > totalLamports ? target - totalLamports : 0n;
 }
 
 export interface StakeSetupOptions {
@@ -178,6 +162,9 @@ export async function createStakePool(options: StakeSetupOptions): Promise<Stake
   const after = await readStakePool(chain.rpc, stakePool.address);
   const reached = after && ratioOf(after);
   if (!reached) throw new Error("Could not read the pool ratio after the top-up");
+  if (Math.abs(reached / ratio - 1) > 1e-6) {
+    throw new Error(`The pool ratio is ${reached} after the top-up, not the target ${ratio}`);
+  }
   log("ratio", `${reached} SOL per test JitoSOL (target ${ratio}, +${Number(topUp) / 1e9} SOL) · ${ratioSignature}`);
 
   return {
@@ -212,7 +199,8 @@ async function main(): Promise<void> {
 
   const manager = await loadSigner(cluster);
   const seedSol = Number(flags.get("seed") ?? (cluster.name === "localnet" ? 1 : 0.05));
-  if (!(seedSol > 0)) throw new Error("--seed must be > 0");
+  // At least 0.01 SOL, so the seed's pool tokens make the ratio precise and rounding stays far under 1e-6.
+  if (!(seedSol >= MIN_SEED_SOL)) throw new Error(`--seed must be at least ${MIN_SEED_SOL} SOL`);
   log("cluster", `${cluster.name} ${safeUrl(cluster.rpcUrl)} · manager ${manager.address}`);
 
   const ratioFlag = flags.get("ratio");

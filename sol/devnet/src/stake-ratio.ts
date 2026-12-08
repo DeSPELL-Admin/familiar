@@ -9,7 +9,10 @@ import { type ClusterName, resolveCluster } from "./cluster.ts";
 import { readStakeDeployment } from "./deployment.ts";
 import { decodeStakePool, JITO_MAINNET_STAKE_POOL, ratioOf, type StakePoolState } from "./stake-pool.ts";
 
-/** Same shape as `Sourced<T>` in sol/agent's ports.ts (kept structural so this package does not import the agent). */
+/**
+ * Same shape as `Sourced<T>` in sol/agent's ports.ts (DES-965), kept structural so this package does not import the
+ * agent. Not sol/data's `Sourced<T>`: that one is CoinGecko-only and carries the API plan.
+ */
 export interface Sourced<T> {
   source: "devnet" | "mainnet-data" | "paper";
   provider: "coingecko" | "solana" | "demo";
@@ -58,7 +61,8 @@ export function createStakePoolReader(options: StakePoolReaderOptions = {}): {
       const sourced = (data: number | null): Sourced<number | null> => ({
         source: "devnet",
         provider: "solana",
-        tool: "solana.stake_pool",
+        // The port's sources have no localnet; a local validator stands in for devnet, and the tool says so.
+        tool: cluster === "localnet" ? "solana.stake_pool.localnet" : "solana.stake_pool",
         fetchedAt,
         cached: false,
         data,

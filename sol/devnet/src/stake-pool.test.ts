@@ -9,10 +9,10 @@ import {
   encodeWithdrawSol,
   ratioOf,
   STAKE_POOL_SIZE,
+  topUpLamports,
   validatorListSize,
 } from "./stake-pool.ts";
 import { createStakePoolReader, type readStakePool } from "./stake-ratio.ts";
-import { topUpLamports } from "./stake-setup.ts";
 
 const MINT = address("J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn");
 const POOL = address("Jito4APyf642JPZPx3hGc6WWJ8zPKtRbRs4P815Awbb");

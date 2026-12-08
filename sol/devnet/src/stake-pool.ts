@@ -16,6 +16,7 @@ import {
   type Instruction,
   type KeyPairSigner,
 } from "@solana/kit";
+import type { StakePoolDeployment } from "./deployment.ts";
 
 export const STAKE_POOL_PROGRAM: Address = address("SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy");
 export const STAKE_PROGRAM: Address = address("Stake11111111111111111111111111111111111111");
@@ -267,4 +268,22 @@ export function ratioOf(state: Pick<StakePoolState, "totalLamports" | "poolToken
   if (state.poolTokenSupply === 0n) return null;
   const scale = 10n ** 12n;
   return Number((state.totalLamports * scale) / state.poolTokenSupply) / 1e12;
+}
+
+export function poolAccountsOf(deployment: StakePoolDeployment): PoolAccounts {
+  return {
+    stakePool: address(deployment.stakePool),
+    withdrawAuthority: address(deployment.withdrawAuthority),
+    validatorList: address(deployment.validatorList),
+    reserveStake: address(deployment.reserveStake),
+    poolMint: address(deployment.poolMint),
+    managerFeeAccount: address(deployment.managerFeeAccount),
+  };
+}
+
+/** Lamports to send to the reserve so total / supply reaches `ratio`. 0 when the pool is already there. */
+export function topUpLamports(totalLamports: bigint, poolTokenSupply: bigint, ratio: number): bigint {
+  const scale = 1_000_000_000_000n;
+  const target = (poolTokenSupply * BigInt(Math.round(ratio * 1e12)) + scale - 1n) / scale;
+  return target > totalLamports ? target - totalLamports : 0n;
 }

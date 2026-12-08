@@ -35,6 +35,7 @@ export {
   findWithdrawAuthority,
   JITO_MAINNET_STAKE_POOL,
   type PoolAccounts,
+  poolAccountsOf,
   ratioOf,
   STAKE_POOL_PROGRAM,
   type StakePoolState,
@@ -48,4 +49,3 @@ export {
   type Sourced,
   type StakePoolReaderOptions,
 } from "./stake-ratio.ts";
-export { poolAccountsOf } from "./stake-setup.ts";
