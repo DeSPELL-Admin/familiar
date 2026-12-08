@@ -340,7 +340,8 @@ export class Council {
         plan.holdReason = "The range move re-centered the ratio, so no separate swap";
       }
       const choice = plan.choices[option] ?? { kind: "hold" };
-      decisions.push(await this.#act(id, vault, plan, choice, verdicts.get(plan.job) ?? "skip", stale, lp, hedge));
+      const nyx = verdicts.get(plan.job) ?? "skip";
+      decisions.push(await this.#act(id, vault, plan, choice, nyx, { stale, quote: reference }, lp, hedge));
     }
     return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });
   }
@@ -611,7 +612,7 @@ export class Council {
     plan: JobPlan,
     choice: JobChoice,
     nyx: JobDecision["nyx"],
-    stale: boolean,
+    reference: { stale: boolean; quote: ReferenceQuote | null },
     lp: LpFacts,
     hp: HedgePaper,
   ): Promise<JobDecision> {
@@ -672,7 +673,8 @@ export class Council {
       size,
       base,
       narrowsWidth,
-      referenceStale: stale,
+      referenceStale: reference.stale,
+      reference: reference.quote,
       reducesOnly,
       ...(ownerOnly ? { ownerOnly } : {}),
     });

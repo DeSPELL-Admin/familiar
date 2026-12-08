@@ -12,7 +12,7 @@
  * pending requests: the owner only ever signs the latest need.
  */
 import { checkLimits } from "./jobs.ts";
-import type { Clock, PreparedTx, ProgramAction, VaultProgram, VaultState } from "./ports.ts";
+import type { Clock, PreparedTx, ProgramAction, ReferenceQuote, VaultProgram, VaultState } from "./ports.ts";
 import type { AgentStore } from "./store.ts";
 import type { Job, JobChoice, Outcome, ProgramErrorName, SignatureRequest, Source } from "./types.ts";
 
@@ -29,6 +29,8 @@ export interface ActInput {
   referenceStale?: boolean;
   /** Smaller hedge, unstake back to SOL: allowed at any tier. */
   reducesOnly?: boolean;
+  /** The CoinGecko quote the meeting checked; the program needs it on every agent instruction. */
+  reference?: ReferenceQuote | null;
   /** Always ask the owner (a depeg), whatever the tier says. */
   ownerOnly?: { reason: "Depeg"; detail: string };
 }
@@ -39,7 +41,14 @@ export interface ActResult {
 }
 
 /** Errors a simulation can return that mean "the owner can still sign this". */
-const OWNER_CAN_SIGN: readonly ProgramErrorName[] = ["OverTierLimit", "WidthNeedsOwner", "StaleReference"];
+const OWNER_CAN_SIGN: readonly ProgramErrorName[] = [
+  "OverTierLimit",
+  "WidthNeedsOwner",
+  "StaleReference",
+  // The pool is more than the vault's deviation off CoinGecko: the owner's own instruction skips the reference.
+  "ReferenceMismatch",
+  "AgentPaused",
+];
 
 export class Executor {
   readonly #program: VaultProgram;
@@ -141,7 +150,7 @@ export class Executor {
       };
     }
 
-    const tx = await this.#program.prepare(input.vault, action, "agent");
+    const tx = await this.#program.prepare(input.vault, action, "agent", input.reference ?? null);
     const simulation = await this.#program.simulate(tx);
     if (!simulation.ok) {
       const error = simulation.programError;
@@ -170,7 +179,7 @@ export class Executor {
 
   async #ownerTx(vault: string, action: ProgramAction): Promise<PreparedTx | null> {
     try {
-      return await this.#program.prepare(vault, action, "owner");
+      return await this.#program.prepare(vault, action, "owner", null);
     } catch {
       // The sign screen can still build it from the request's choice.
       return null;

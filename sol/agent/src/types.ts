@@ -47,12 +47,20 @@ export type AgentName = (typeof AGENTS)[number];
 export type WakeReason = "near-edge" | "out-of-range" | "outside" | "scheduled" | "new-vault" | "owner";
 
 /** Errors the vault program can return; the executor maps a failed simulation onto these. */
+/**
+ * The vault program's errors the agent acts on (sol/program, DES-961: codes 6000-6004 are the five the screen names,
+ * then 6005 ReferenceMismatch, 6008 AgentPaused, 6010 TierRaiseNotAllowed, 6011 CapRaiseNeedsOwner).
+ */
 export const PROGRAM_ERRORS = [
   "OverTierLimit",
   "CooldownActive",
   "ProgramNotAllowed",
   "StaleReference",
   "WidthNeedsOwner",
+  "ReferenceMismatch",
+  "AgentPaused",
+  "TierRaiseNotAllowed",
+  "CapRaiseNeedsOwner",
 ] as const;
 export type ProgramErrorName = (typeof PROGRAM_ERRORS)[number];
 
@@ -150,7 +158,7 @@ export type Outcome =
   /** Inside the tier: the agent key sent it (Devnet), or it was recorded (Paper). */
   | { status: "executed"; source: Source; signature: string | null; explorer: string | null }
   /** Over the tier, a narrower width, a stale reference or a depeg: it waits for the owner. */
-  | { status: "needs-signature"; request: string; reason: ProgramErrorName | "Depeg" | "Paused" }
+  | { status: "needs-signature"; request: string; reason: ProgramErrorName | "Depeg" }
   /** The tier allows it but the job's wait has not passed. */
   | { status: "waiting"; until: string }
   /** Nothing was sent: a simulation or send failed. */
@@ -238,7 +246,7 @@ export interface SignatureRequest {
   job: Job;
   choice: JobChoice;
   /** Why the agent cannot do it alone, in program terms (shown as the red line on the sign screen). */
-  reason: ProgramErrorName | "Depeg" | "Paused";
+  reason: ProgramErrorName | "Depeg";
   detail: string;
   sizeUsd: number;
   limitUsd: number;

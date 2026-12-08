@@ -201,8 +201,24 @@ export type SimulationResult =
 
 export interface VaultProgram {
   read(vault: string): Promise<VaultState>;
-  /** Builds the instruction for the vault. The agent's transaction is signed by the agent key when sent. */
-  prepare(vault: string, action: ProgramAction, signer: "agent" | "owner"): Promise<PreparedTx>;
+  /**
+   * Builds the transaction for the vault. The agent's transaction is signed by the agent key when sent.
+   *
+   * `reference` is the CoinGecko quote the meeting checked. The program (DES-961) takes it on every agent instruction
+   * except set_tier as `{ sqrtPriceX64, observedAt }` (its `reference()` helper) and refuses it when old
+   * (StaleReference) or more than the vault's deviation off the pool (ReferenceMismatch). The owner passes null.
+   *
+   * The adapter over the IDL maps these actions: move_range is close_position -> swap (job lp) -> open_position with
+   * the same width, in one transaction when it fits (several transactions otherwise, still one meeting Memo); swap is
+   * a raw token amount with a_to_b and job rebalance; stake/unstake are lamports and pool tokens; set_tier raises one
+   * step at a time up to the cap.
+   */
+  prepare(
+    vault: string,
+    action: ProgramAction,
+    signer: "agent" | "owner",
+    reference: ReferenceQuote | null,
+  ): Promise<PreparedTx>;
   simulate(tx: PreparedTx): Promise<SimulationResult>;
   /** Signs with the agent key (fee payer only; the program lets it act inside the tier, never withdraw) and sends. */
   send(tx: PreparedTx): Promise<{ signature: string }>;

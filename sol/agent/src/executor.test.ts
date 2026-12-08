@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DEMO_VAULT } from "./fake.ts";
-import { setup } from "./test-helpers.ts";
+import { START, setup } from "./test-helpers.ts";
 
+/** The CoinGecko quote the meeting checked: at the pool price, fresh. */
+const ref = { price: 142.38, at: START };
 const move = { kind: "move_range" as const, candidate: "price", lower: 138.1, upper: 151.2, widthChange: false };
 
 describe("executor", () => {
@@ -11,7 +13,15 @@ describe("executor", () => {
     t.vault().tiers.lp.tier = 1;
     t.vault().tiers.rebalance.tier = 0;
     const swap = { kind: "swap" as const, side: "sell_sol" as const, amountUsd: 70 };
-    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-1", job: "lp", choice: move, size: 500, base: 1021.8 });
+    await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp",
+      choice: move,
+      size: 500,
+      base: 1021.8,
+      reference: ref,
+    });
     await t.agent.executor.act({
       vault: DEMO_VAULT,
       meeting: "m-1",
@@ -19,6 +29,7 @@ describe("executor", () => {
       choice: swap,
       size: 70,
       base: 1021.8,
+      reference: ref,
     });
     const [first, second] = t.agent.store.signatures;
     assert.ok(first && second && first.status === "pending" && second.status === "pending");
@@ -38,8 +49,24 @@ describe("executor", () => {
   it("expires a job's older request when a newer one is filed, so the owner signs only the latest need", async () => {
     const t = setup();
     t.vault().tiers.lp.tier = 1;
-    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-1", job: "lp", choice: move, size: 500, base: 1021.8 });
-    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-2", job: "lp", choice: move, size: 500, base: 1021.8 });
+    await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp",
+      choice: move,
+      size: 500,
+      base: 1021.8,
+      reference: ref,
+    });
+    await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-2",
+      job: "lp",
+      choice: move,
+      size: 500,
+      base: 1021.8,
+      reference: ref,
+    });
     const [first, second] = t.agent.store.signatures;
     assert.equal(first?.status, "expired");
     assert.equal(second?.status, "pending");
@@ -48,15 +75,41 @@ describe("executor", () => {
 
   it("keeps vaults apart: the same meeting id on two vaults is two actions", async () => {
     const t = setup();
-    const input = { vault: DEMO_VAULT, meeting: "m-1", job: "lp" as const, choice: move, size: 96.4, base: 1021.8 };
+    const input = {
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp" as const,
+      choice: move,
+      size: 96.4,
+      base: 1021.8,
+      reference: ref,
+    };
     await t.agent.executor.act(input);
     const other = await t.agent.executor.act({ ...input, vault: "OtherVault1111111111111111111111111111111111" });
     assert.notEqual(other.outcome.status, "executed", "the second vault is not answered from the first one's record");
   });
 
-  it("sends an in-tier action once per meeting and job, even when called twice at the same time", async () => {
+  it("passes the meeting's reference with every agent instruction; a pool off it goes to the owner", async () => {
     const t = setup();
     const input = { vault: DEMO_VAULT, meeting: "m-1", job: "lp" as const, choice: move, size: 96.4, base: 1021.8 };
+    const none = await t.agent.executor.act(input);
+    assert.ok(none.outcome.status === "needs-signature" && none.outcome.reason === "StaleReference");
+    const off = await t.agent.executor.act({ ...input, meeting: "m-2", reference: { ...ref, price: 150 } });
+    assert.ok(off.outcome.status === "needs-signature" && off.outcome.reason === "ReferenceMismatch");
+    assert.equal(t.program.sent.length, 0);
+  });
+
+  it("sends an in-tier action once per meeting and job, even when called twice at the same time", async () => {
+    const t = setup();
+    const input = {
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp" as const,
+      choice: move,
+      size: 96.4,
+      base: 1021.8,
+      reference: ref,
+    };
     const [a, b] = await Promise.all([t.agent.executor.act(input), t.agent.executor.act(input)]);
     assert.equal(t.program.sent.length, 1);
     const statuses = [a.outcome.status, b.outcome.status].sort();
@@ -76,8 +129,9 @@ describe("executor", () => {
       choice: move,
       size: 50,
       base: 1021.8,
+      reference: ref,
     });
-    assert.ok(r.outcome.status === "needs-signature" && r.outcome.reason === "Paused");
+    assert.ok(r.outcome.status === "needs-signature" && r.outcome.reason === "AgentPaused");
     assert.equal(t.program.sent.length, 0);
   });
 
@@ -91,6 +145,7 @@ describe("executor", () => {
       choice: { kind: "swap", side: "sell_sol", amountUsd: 1 },
       size: 1,
       base: 1021.8,
+      reference: ref,
     });
     assert.ok(r.outcome.status === "needs-signature" && r.outcome.reason === "OverTierLimit");
   });
@@ -104,6 +159,7 @@ describe("executor", () => {
       choice: move,
       size: Number.NaN,
       base: 1021.8,
+      reference: ref,
     });
     assert.equal(r.outcome.status, "needs-signature");
     assert.equal(t.program.sent.length, 0);
@@ -112,7 +168,15 @@ describe("executor", () => {
   it("does not resend when the send's answer is lost", async () => {
     const t = setup();
     t.program.failNextSend = true;
-    const input = { vault: DEMO_VAULT, meeting: "m-1", job: "lp" as const, choice: move, size: 50, base: 1021.8 };
+    const input = {
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp" as const,
+      choice: move,
+      size: 50,
+      base: 1021.8,
+      reference: ref,
+    };
     const first = await t.agent.executor.act(input);
     assert.ok(first.outcome.status === "failed" && /not retried/.test(first.outcome.reason));
     const second = await t.agent.executor.act(input);
@@ -130,6 +194,7 @@ describe("executor", () => {
       choice: move,
       size: 50,
       base: 1021.8,
+      reference: ref,
     });
     assert.ok(r.outcome.status === "needs-signature" && r.outcome.reason === "OverTierLimit");
     assert.equal(t.program.sent.length, 0);
@@ -145,6 +210,7 @@ describe("executor", () => {
       choice: move,
       size: 50,
       base: 1021.8,
+      reference: ref,
     });
     assert.equal(r.outcome.status, "failed");
     assert.equal(t.agent.store.signatures.length, 0);
@@ -153,7 +219,15 @@ describe("executor", () => {
   it("marks a signature request signed only once the owner's transaction is confirmed", async () => {
     const t = setup();
     t.vault().tiers.lp.tier = 1;
-    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-1", job: "lp", choice: move, size: 500, base: 1021.8 });
+    await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp",
+      choice: move,
+      size: 500,
+      base: 1021.8,
+      reference: ref,
+    });
     const request = t.agent.store.signatures[0];
     assert.ok(request);
     const owner = t.vault().owner;

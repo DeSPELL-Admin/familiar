@@ -110,7 +110,7 @@ export class Scorer {
 
   async #sendTier(vault: VaultState, job: Job, tier: VaultState["tiers"][Job]["tier"]) {
     try {
-      const tx = await this.#program.prepare(vault.address, { kind: "set_tier", job, tier }, "agent");
+      const tx = await this.#program.prepare(vault.address, { kind: "set_tier", job, tier }, "agent", null);
       const simulation = await this.#program.simulate(tx);
       if (!simulation.ok) return { ok: false as const };
       const { signature } = await this.#program.send(tx);

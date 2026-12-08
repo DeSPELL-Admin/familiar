@@ -54,7 +54,7 @@ export interface LimitInput {
 
 export type LimitCheck =
   | { ok: true; limit: number }
-  | { ok: false; limit: number; error: ProgramErrorName | "Paused"; detail: string; waitUntil?: string };
+  | { ok: false; limit: number; error: ProgramErrorName; detail: string; waitUntil?: string };
 
 /**
  * The same check the vault program makes for an agent-signed action. Order matters and follows the program: paused,
@@ -63,7 +63,7 @@ export type LimitCheck =
 export function checkLimits(input: LimitInput): LimitCheck {
   const policy = POLICIES[input.job];
   const limit = policy.share[input.tier] * input.base;
-  if (input.paused) return { ok: false, limit, error: "Paused", detail: "The owner paused the agents" };
+  if (input.paused) return { ok: false, limit, error: "AgentPaused", detail: "The owner paused the agents" };
   if (input.narrowsWidth) {
     return { ok: false, limit, error: "WidthNeedsOwner", detail: "A narrower range width always needs the owner" };
   }

@@ -85,6 +85,9 @@ export class FakeProgram implements VaultProgram {
   readonly ownerTxs = new Map<string, { vault: string; owner: string; action: ProgramAction }>();
   /** Make the next `send` throw (a lost answer). */
   failNextSend = false;
+  /** The program's allowed gap between the pool price and the reference (DES-961's default, 2%). */
+  maxReferenceDeviation = 0.02;
+  readonly #references = new WeakMap<PreparedTx, ReferenceQuote | null>();
   #seq = 0;
   readonly #clock: Clock;
 
@@ -99,9 +102,21 @@ export class FakeProgram implements VaultProgram {
     return { ...structuredClone(vault), readAt: this.#clock.now() };
   }
 
-  async prepare(vault: string, action: PreparedTx["action"], signer: "agent" | "owner"): Promise<PreparedTx> {
+  async prepare(
+    vault: string,
+    action: PreparedTx["action"],
+    signer: "agent" | "owner",
+    reference: ReferenceQuote | null,
+  ): Promise<PreparedTx> {
     if (!this.vaults.has(vault)) throw new Error(`no vault ${vault}`);
-    return { vault, action, signer, base64: Buffer.from(JSON.stringify({ vault, action, signer })).toString("base64") };
+    const tx = {
+      vault,
+      action,
+      signer,
+      base64: Buffer.from(JSON.stringify({ vault, action, signer })).toString("base64"),
+    };
+    this.#references.set(tx, reference);
+    return tx;
   }
 
   async simulate(tx: PreparedTx): Promise<SimulationResult> {
@@ -115,6 +130,13 @@ export class FakeProgram implements VaultProgram {
       }
       return { ok: true, units: 5_000 };
     }
+    if (vault.paused) return { ok: false, programError: "AgentPaused", message: "paused", logs: [] };
+    // Like the program: every agent instruction but set_tier carries the reference, fresh and near the pool price.
+    const reference = this.#references.get(tx) ?? null;
+    if (!reference) return { ok: false, programError: "StaleReference", message: "no reference", logs: [] };
+    if (Math.abs(vault.price / reference.price - 1) > this.maxReferenceDeviation) {
+      return { ok: false, programError: "ReferenceMismatch", message: "pool price off the reference", logs: [] };
+    }
     const job: Job = a.kind === "move_range" ? "lp" : a.kind === "swap" ? "rebalance" : "lst";
     const size = a.kind === "swap" ? a.amountUsd : a.kind === "move_range" ? 0 : a.sol * vault.price;
     const check = checkLimits({
@@ -127,10 +149,7 @@ export class FakeProgram implements VaultProgram {
       lastActionAt: vault.lastActionAt[job],
       now: this.#clock.now(),
     });
-    if (!check.ok && check.error !== "Paused") {
-      return { ok: false, programError: check.error, message: check.detail, logs: [] };
-    }
-    if (!check.ok) return { ok: false, programError: null, message: "paused", logs: [] };
+    if (!check.ok) return { ok: false, programError: check.error, message: check.detail, logs: [] };
     return { ok: true, units: 120_000 };
   }
 

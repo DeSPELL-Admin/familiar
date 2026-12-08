@@ -34,8 +34,12 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
 |---|---|---|
 | `MarketData` | sol/data (DES-963/964) | `coingecko.ts` over `@familiar/sol-data` for token info, reference, derivatives, JitoSOL yield; scoring tools are demo until DES-964 |
 | `StakePool` | sol/devnet (DES-962/968) | demo ratio, or none (no staking) with live data |
-| `VaultProgram` | sol/program (DES-961) | in-memory demo vault that checks the same Tier limits |
+| `VaultProgram` | sol/program (DES-961) | in-memory demo vault that checks the same Tier limits and, like the program, refuses an agent instruction without a fresh reference near the pool price |
 
 ## HTTP API
 
 See the header of `src/http.ts`. Types for the web are exported from `@familiar/sol-agent/types`.
+
+The adapter over DES-961's IDL goes behind `VaultProgram` (see `prepare` in `src/ports.ts`): a range move is
+close_position, swap (job lp) and open_position with the same width; a rebalance is swap with a raw amount and job
+rebalance; every agent instruction but set_tier carries the meeting's CoinGecko reference.
