@@ -1,6 +1,7 @@
 /**
- * The agent's own records, in memory: meetings, scored results, tier changes, signature requests, the paper hedge and
- * the executor's idempotency keys. The Memo log is the public copy; this is what the API serves.
+ * The agent's own records: meetings, scored results, tier changes, signature requests, the paper hedge and the
+ * executor's idempotency keys. The Memo log is the public copy; this is what the API serves. In memory, and in the
+ * state file when SOL_AGENT_STATE_DIR is set (`state.ts`), so a restart keeps them.
  */
 import type { Job, MeetingRecord, Outcome, ScoredResult, SignatureRequest, Tier, TierChange } from "./types.ts";
 
@@ -10,6 +11,23 @@ export interface PaperHedge {
   targetRatio: number;
   shortSol: number;
   updatedAt: string | null;
+}
+
+type Entries<M> = M extends Map<infer K, infer V> ? [K, V][] : never;
+
+export interface SavedStore {
+  meetings: MeetingRecord[];
+  results: ScoredResult[];
+  tierChanges: TierChange[];
+  signatures: SignatureRequest[];
+  hedges: Entries<AgentStore["hedges"]>;
+  knownTiers: Entries<AgentStore["knownTiers"]>;
+  scoredUntil: Entries<AgentStore["scoredUntil"]>;
+  taken: string[];
+  pendingTier: Entries<AgentStore["pendingTier"]>;
+  lastMoveAt: Entries<AgentStore["lastMoveAt"]>;
+  windowStart: Entries<AgentStore["windowStart"]>;
+  handled: Entries<AgentStore["handled"]>;
 }
 
 export class AgentStore {
@@ -41,6 +59,42 @@ export class AgentStore {
   readonly windowStart = new Map<string, number>();
   /** Executor results by `<meeting>:<job>`: the same meeting never acts twice. */
   readonly handled = new Map<string, { outcome: Outcome; limit: number }>();
+
+  /** Everything above as plain JSON, for the state file (SOL_AGENT_STATE_DIR). */
+  dump(): SavedStore {
+    return {
+      meetings: this.meetings,
+      results: this.results,
+      tierChanges: this.tierChanges,
+      signatures: this.signatures,
+      hedges: [...this.hedges],
+      knownTiers: [...this.knownTiers],
+      scoredUntil: [...this.scoredUntil],
+      taken: [...this.taken],
+      pendingTier: [...this.pendingTier],
+      lastMoveAt: [...this.lastMoveAt],
+      windowStart: [...this.windowStart],
+      handled: [...this.handled],
+    };
+  }
+
+  /** Into an empty store, at start. */
+  restore(saved: SavedStore): void {
+    if (this.meetings.length > 0 || this.signatures.length > 0) throw new Error("the store already has records");
+    this.meetings.push(...saved.meetings);
+    this.results.push(...saved.results);
+    this.tierChanges.push(...saved.tierChanges);
+    this.signatures.push(...saved.signatures);
+    for (const [k, v] of saved.hedges) this.hedges.set(k, v);
+    for (const [k, v] of saved.knownTiers) this.knownTiers.set(k, v);
+    for (const [k, v] of saved.scoredUntil) this.scoredUntil.set(k, v);
+    for (const k of saved.taken) this.taken.add(k);
+    for (const [k, v] of saved.pendingTier) this.pendingTier.set(k, v);
+    for (const [k, v] of saved.lastMoveAt) this.lastMoveAt.set(k, v);
+    for (const [k, v] of saved.windowStart) this.windowStart.set(k, v);
+    // A meeting cut off mid-action left "in progress": it never acts again, so it stays failed.
+    for (const [k, v] of saved.handled) this.handled.set(k, v);
+  }
 
   meetingsOf(vault: string): MeetingRecord[] {
     return this.meetings.filter((m) => m.vault === vault);

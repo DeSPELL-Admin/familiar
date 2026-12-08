@@ -53,6 +53,32 @@ loop's reading while it is under 10 minutes old and checks itself otherwise; a w
 loop, which meets every vault on it at its next tick. The loop does not check while there is no vault to wake. The
 vault page's `GET /vaults/:v/signals` never checks: it shows the latest reading with its time, or 503 before the first.
 
+## Regular meetings
+
+Besides signals and requests, every vault meets at least every `SOL_AGENT_MEETING_EVERY_MINUTES` (default 60; 0 =
+off), woken by "scheduled" (or "new-vault" for its first). The time counts from the vault's last meeting of any kind,
+so a signal meeting puts the next regular one off. A vault whose meeting throws is tried again one interval later,
+not at every check. In chain mode the schedule starts after the first vault list.
+
+## State across restarts
+
+With `SOL_AGENT_STATE_DIR` set, `state.json` in that folder keeps the meetings, signature requests, tier changes,
+scored results, the Memo log and its next number, the fee totals and the executor's keys. It is written after each
+meeting, each signature answer and fresh owner transaction, before each Memo is sent (so a crash mid-send never
+reuses its number), within a minute of anything else and on shutdown; through a temporary file and a rename.
+
+At start it is read back only if every meeting and tier change still hashes to the hash in its Memo and it is for the
+same cluster. Otherwise it is moved aside (`state.json.rejected-<time>`) and the agent starts empty. Unset, the agent
+keeps everything in memory and a restart starts empty. The compose file sets `/data/state` on the `sol_agent_state`
+volume. The rehearsal's forced choice is not kept: a restart arms it again.
+
+## Memo confirmation
+
+A Memo is sent over HTTP and its confirmation is polled (getSignatureStatuses), with no websocket: a bad frame on
+devnet's websocket once threw inside the subscription and took the agent down. A memo that was sent but whose
+confirmation could not be read keeps its signature with `unconfirmed: true` on the meeting's `memo` and is never sent
+again; one that failed on chain or expired unseen has no signature. Either way the meeting stays recorded.
+
 ## Scored results
 
 `results.ts` scores each executed LP move, rebalancing swap and stake once its window (`SOL_AGENT_SCORE_HOURS`,
@@ -104,7 +130,8 @@ history, and carries its own source and provider (the screen's Devnet, Mainnet d
 - `agents`: null. Lumen's and Nyx's calls have no scored result to check against yet.
 
 A meeting blocked by a tool outage or the token check changes nothing, so the short and expected LVR before it carry
-on. An owner's deposit or withdrawal shows as a jump that lands in `lvr` or `other`, the fee total restarts with the agent, and a
+on. An owner's deposit or withdrawal shows as a jump that lands in `lvr` or `other`, the fee total restarts with the agent
+unless `SOL_AGENT_STATE_DIR` keeps it, and a
 hedge re-size the owner signs between meetings shows from the next meeting on.
 
 ## Ports

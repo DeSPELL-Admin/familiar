@@ -86,6 +86,8 @@ export interface CouncilOptions {
   clock: Clock;
   /** A rehearsal's one forced choice (`SOL_AGENT_FORCE_ACTION`), for the next meeting that can make it. */
   force?: ForceOnce;
+  /** After each meeting, held or failed: the state file writes the records. */
+  afterMeeting?: () => void;
 }
 
 /**
@@ -194,6 +196,7 @@ export class Council {
     } finally {
       this.#running.delete(vaultAddress);
       if (ticket.claimed && !ticket.used) this.#o.force?.giveBack(ticket.claimed);
+      this.#o.afterMeeting?.();
     }
   }
 
@@ -1055,7 +1058,14 @@ export class Council {
       })
       .join(", ")}`;
     const memo = await this.#o.memo.write("meeting", m.vault.address, { ...record, memo: undefined }, line);
-    record.memo = { seq: memo.seq, signature: memo.signature, explorer: memo.explorer, hash: memo.hash, at: memo.at };
+    record.memo = {
+      seq: memo.seq,
+      signature: memo.signature,
+      explorer: memo.explorer,
+      hash: memo.hash,
+      at: memo.at,
+      ...(memo.unconfirmed ? { unconfirmed: true as const } : {}),
+    };
     this.#o.store.meetings.push(record);
     return record;
   }

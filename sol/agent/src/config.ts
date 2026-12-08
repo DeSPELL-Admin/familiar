@@ -6,8 +6,8 @@
  *   SOL_AGENT_HOST, SOL_AGENT_PORT   HTTP API (default 127.0.0.1:3431)
  *   SOL_AGENT_ADMIN_TOKEN            turns on the POST routes (run a meeting, answer a signature request)
  *   SOL_AGENT_MODEL                  claude (needs ANTHROPIC_API_KEY) or scripted (fixed answers, no model calls; default)
- *   SOL_AGENT_RPC_URL, _WS_URL       RPC for the Memo log; default SOLANA_DEVNET_RPC_URL / SOLANA_DEVNET_WS_URL (the
- *                                    names sol/devnet uses), WS default = the next port of the RPC URL
+ *   SOL_AGENT_RPC_URL                RPC for the Memo log; default SOLANA_DEVNET_RPC_URL (the name sol/devnet uses).
+ *                                    HTTP only: confirmations are polled, no websocket
  *   SOL_AGENT_CLUSTER                devnet (default) or localnet: which Explorer links to write. Never mainnet.
  *   SOL_AGENT_EXPLORER_RPC_URL       localnet only: the public RPC the Explorer links point at (default: the RPC URL
  *                                    without its user, password, query and fragment, so an API key never lands in a link)
@@ -25,6 +25,10 @@
  *                                    (default 5; 0 turns the watch loop off). The derivatives history is sol/data's
  *                                    collector file (SOL_SIGNALS_SAMPLES, default ~/.familiar/sol-data/
  *                                    derivatives-samples.jsonl), read only
+ *   SOL_AGENT_MEETING_EVERY_MINUTES  every vault meets at least this often, signal or not (default 60; 0 = only on
+ *                                    signals and requests). A vault that met since then for another reason waits
+ *   SOL_AGENT_STATE_DIR              a folder for the state file (state.json): meetings, signature requests, scores,
+ *                                    tier changes and the Memo log kept across restarts. Unset = memory only
  *   SOL_AGENT_FORCE_ACTION           rehearsals only, never in production: range_move makes the next meeting that can
  *                                    move the range choose a move instead of the formula, once. Tagged "forced
  *                                    (rehearsal)" everywhere and never scored; the tier, limits and owner's signature
@@ -35,7 +39,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Cluster } from "./memo.ts";
-import { wsUrlFor } from "./solana.ts";
 import { FORCE_ACTIONS, type ForceAction } from "./types.ts";
 
 export interface AgentConfig {
@@ -47,9 +50,11 @@ export interface AgentConfig {
   program: "demo" | "chain";
   scoreHours: number;
   watchMinutes: number;
+  meetingEveryMinutes: number;
+  stateDir: string | null;
   /** sol/data's collector file of derivatives samples. */
   samplesFile: string;
-  solana: { http: string; ws: string; cluster: Cluster; secret: string } | null;
+  solana: { http: string; cluster: Cluster; secret: string } | null;
   /** Why the Memo log is off-chain, when it is. */
   memoOff: string | null;
   /** A rehearsal's one forced choice, or null (the default). */
@@ -87,6 +92,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
   const watchMinutes = Number(env.SOL_AGENT_WATCH_MINUTES?.trim() || 5);
   if (!Number.isInteger(watchMinutes) || watchMinutes < 0 || watchMinutes > 60)
     throw new Error("SOL_AGENT_WATCH_MINUTES must be whole minutes, 0 to 60");
+  const meetingEveryMinutes = Number(env.SOL_AGENT_MEETING_EVERY_MINUTES?.trim() || 60);
+  if (!Number.isInteger(meetingEveryMinutes) || meetingEveryMinutes < 0 || meetingEveryMinutes > 24 * 60)
+    throw new Error("SOL_AGENT_MEETING_EVERY_MINUTES must be whole minutes, 0 to 1440");
+  const stateDir = env.SOL_AGENT_STATE_DIR?.trim() || null;
   const rawForce = env.SOL_AGENT_FORCE_ACTION?.trim().toLowerCase() || null;
   if (rawForce !== null && !(FORCE_ACTIONS as readonly string[]).includes(rawForce)) {
     throw new Error(`SOL_AGENT_FORCE_ACTION must be ${FORCE_ACTIONS.join(" or ")}, or unset`);
@@ -107,7 +116,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
       clusterName === "devnet" ? "devnet" : { custom: publicUrl(env.SOL_AGENT_EXPLORER_RPC_URL?.trim() || rpc) };
     solana = {
       http: rpc,
-      ws: env.SOL_AGENT_WS_URL?.trim() || env.SOLANA_DEVNET_WS_URL?.trim() || wsUrlFor(rpc),
       cluster,
       secret,
     };
@@ -123,6 +131,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     program,
     scoreHours,
     watchMinutes,
+    meetingEveryMinutes,
+    stateDir,
     samplesFile,
     solana,
     memoOff,

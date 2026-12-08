@@ -30,8 +30,9 @@ ENV NODE_ENV=production \
     SOL_AGENT_PORT=3431
 EXPOSE 3431
 
-# The samples volume (compose: sol_signals) takes this folder's owner when first mounted, so sol-sampler can write it.
-RUN mkdir -p /data/signals && chown node:node /data/signals
+# The named volumes take these folders' owner when first mounted: the samples (compose: sol_signals, which
+# sol-sampler writes) and the state file (sol_agent_state, SOL_AGENT_STATE_DIR), which the agent writes.
+RUN mkdir -p /data/signals /data/state && chown node:node /data/signals /data/state
 
 USER node
 WORKDIR /app/sol/agent

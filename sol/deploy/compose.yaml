@@ -30,11 +30,14 @@ services:
     environment:
       SOL_AGENT_HOST: 0.0.0.0
       SOL_AGENT_PORT: "3431"
+      SOL_AGENT_STATE_DIR: /data/state
       NODE_OPTIONS: --max-old-space-size=256
     mem_limit: 384m
-    # The derivatives samples the outside signals read (SOL_SIGNALS_SAMPLES); sol-sampler writes them.
     volumes:
+      # The derivatives samples the outside signals read (SOL_SIGNALS_SAMPLES); sol-sampler writes them.
       - sol_signals:/data/signals:ro
+      # The state file (SOL_AGENT_STATE_DIR): meetings, signature requests, scores, Memo log across restarts.
+      - sol_agent_state:/data/state
     # Local checks and an ssh tunnel only: loopback, never the public interface. SOL_AGENT_HOST_PORT and
     # SOL_WEB_HOST_PORT move them when 3431 / 3411 are taken on this machine (a dev server).
     ports:
@@ -102,3 +105,5 @@ volumes:
   sol_signals:
   # The bot's tick log, which GET /drift reads; kept across deploys.
   sol_bot_logs:
+  # The agent's meetings, signature requests, scores and Memo log (state.json), kept across deploys and reboots.
+  sol_agent_state:

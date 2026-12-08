@@ -24,8 +24,8 @@ export function chainProgram(options: SolanaVaultProgramOptions): VaultProgram {
  * Adds up a vault's fees across moves. Closing the position collects its fees, and every move closes it and opens a
  * new range, so when the range changes the last uncollected amount seen was collected into the vault. (A fall in the
  * USD amount alone is no sign: it is valued at the pool price, which moves.) Fees earned between the last read and the
- * collection are missed, so the total errs low. In memory, like the agent's store: a restart starts from the
- * position's uncollected fees.
+ * collection are missed, so the total errs low. Kept in the state file with the agent's store
+ * (SOL_AGENT_STATE_DIR); without one a restart starts from the position's uncollected fees.
  */
 export class FeeTotals implements VaultProgram {
   readonly #inner: VaultProgram;
@@ -33,6 +33,15 @@ export class FeeTotals implements VaultProgram {
 
   constructor(inner: VaultProgram) {
     this.#inner = inner;
+  }
+
+  /** For the state file: the fees collected so far, so the total does not restart with the agent. */
+  dump(): [string, { uncollected: number; collected: number; range: string; readAt: string }][] {
+    return [...this.#seen];
+  }
+
+  restore(saved: [string, { uncollected: number; collected: number; range: string; readAt: string }][]): void {
+    for (const [vault, seen] of saved) this.#seen.set(vault, { ...seen });
   }
 
   async read(vault: string, options?: { view?: boolean }): Promise<VaultState> {

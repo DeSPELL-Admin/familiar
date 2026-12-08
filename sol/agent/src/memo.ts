@@ -58,6 +58,8 @@ export interface MemoLogOptions {
   /** The next sequence number (continue an existing log). */
   firstSeq?: number;
   now: () => string;
+  /** Called when a number is taken, before its transaction is sent: the state file writes it then. */
+  onReserve?: () => void;
 }
 
 export class MemoLog {
@@ -65,6 +67,7 @@ export class MemoLog {
   readonly #writer: MemoWriter | null;
   readonly #cluster: Cluster;
   readonly #now: () => string;
+  readonly #onReserve: (() => void) | undefined;
   #seq: number;
   /** One write at a time, so sequence numbers follow the order of the transactions. */
   #queue: Promise<unknown> = Promise.resolve();
@@ -74,6 +77,7 @@ export class MemoLog {
     this.#cluster = options.cluster;
     this.#seq = options.firstSeq ?? 1;
     this.#now = options.now;
+    this.#onReserve = options.onReserve;
   }
 
   get onChain(): boolean {
@@ -89,12 +93,21 @@ export class MemoLog {
       const seq = this.#seq++;
       const hash = recordHash(record);
       const text = memoText(kind, seq, hash, line);
+      // The number is taken before the send: a crash during it must not let the next run reuse the number.
+      this.#onReserve?.();
       let signature: string | null = null;
+      let unconfirmed = false;
       let error: string | undefined;
       try {
         signature = (await this.#writer?.write(text))?.signature ?? null;
       } catch (e) {
         error = e instanceof Error ? e.message : String(e);
+        // Sent, landing unknown: keep the signature so it can be checked, and never send it again.
+        const sent = (e as { signature?: unknown }).signature;
+        if (typeof sent === "string") {
+          signature = sent;
+          unconfirmed = true;
+        }
       }
       const entry: MemoEntry = {
         kind,
@@ -105,6 +118,7 @@ export class MemoLog {
         signature,
         explorer: signature ? explorerTx(signature, this.#cluster) : null,
         at: this.#now(),
+        ...(unconfirmed ? { unconfirmed: true as const } : {}),
       };
       this.entries.push(entry);
       const { kind: _k, vault: _v, text: _t, ...ref } = entry;
@@ -117,5 +131,15 @@ export class MemoLog {
 
   forVault(vault: string): MemoEntry[] {
     return this.entries.filter((e) => e.vault === vault);
+  }
+
+  /** For the state file: the log so far and the next number, so a restart never writes a number twice. */
+  dump(): { entries: MemoEntry[]; nextSeq: number } {
+    return { entries: this.entries, nextSeq: this.#seq };
+  }
+
+  restore(saved: { entries: MemoEntry[]; nextSeq: number }): void {
+    this.entries.push(...saved.entries);
+    this.#seq = Math.max(this.#seq, saved.nextSeq, ...saved.entries.map((e) => e.seq + 1));
   }
 }

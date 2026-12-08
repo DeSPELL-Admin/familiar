@@ -69,6 +69,15 @@ export class Executor {
     this.#explorer = options.explorer;
   }
 
+  /** The request counter, for the state file: request ids must not repeat after a restart. */
+  dump(): { requestSeq: number } {
+    return { requestSeq: this.#requestSeq };
+  }
+
+  restore(saved: { requestSeq: number }): void {
+    this.#requestSeq = Math.max(this.#requestSeq, saved.requestSeq);
+  }
+
   async act(input: ActInput): Promise<ActResult> {
     const key = `${input.vault}:${input.meeting}:${input.job}`;
     const done = this.#store.handled.get(key);

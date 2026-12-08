@@ -284,6 +284,11 @@ export interface MemoRef {
   /** SHA-256 (hex, first 16 bytes) of the full record the memo stands for; the API serves the record. */
   hash: string;
   at: string;
+  /**
+   * The transaction was sent but its confirmation could not be read (an RPC error, no answer in time): the signature
+   * is kept to look up on Explorer, and the memo is never sent again. Absent when confirmed or off-chain.
+   */
+  unconfirmed?: true;
 }
 
 export interface MemoEntry extends MemoRef {

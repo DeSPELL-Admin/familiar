@@ -30,9 +30,11 @@ import { ClaudeModel } from "./model.ts";
 import type { MarketData, StakePool, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
 import { ResultBook } from "./results.ts";
+import { MeetingSchedule } from "./schedule.ts";
 import { ScoringContexts } from "./scoring.ts";
 import { SIGNALS_FRESH_SEC, SignalWatch, WatcherSignals } from "./signals.ts";
 import { agentSigner, assertNotMainnet, kitMemoWriter } from "./solana.ts";
+import { StateFile, type StatePart } from "./state.ts";
 
 const config = loadConfig();
 const clock = systemClock;
@@ -48,6 +50,9 @@ let listVaults: (() => Promise<string[]>) | undefined;
 // The meetings, for scoring past actions; filled once the agent exists.
 let signals: WatcherSignals | null = null;
 let meetingsOf: (vault: string) => ReturnType<Agent["store"]["meetingsOf"]> = () => [];
+// What the state file keeps besides the agent's own parts: the scores kept and the chain's fee totals.
+const extraParts: Record<string, StatePart> = {};
+let state: StateFile | null = null;
 
 // Before anything reads or sends on the RPC: the agent never runs on mainnet.
 if (config.solana) await assertNotMainnet(config.solana.http);
@@ -57,6 +62,7 @@ if (live) {
   if (config.program === "chain" && config.solana) {
     // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
     const chain = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
+    extraParts.fees = chain;
     const pool = devnetPoolRef();
     if (!pool) throw new Error("SOL_AGENT_PROGRAM=chain needs sol/devnet's devnet deployment record (the devnet pool)");
     program = chain;
@@ -98,13 +104,15 @@ if (live) {
     // A meeting reuses the loop's reading for two intervals, so it does not check (and use up a wake) between them.
     freshSec: Math.max(SIGNALS_FRESH_SEC, 2 * config.watchMinutes * 60),
   });
+  const results = new ResultBook({ contexts, meetings: (v) => meetingsOf(v), clock, windowHours: config.scoreHours });
+  extraParts.results = results;
   data = new CoinGeckoData({
     client,
     // The same devnet RPC as the pool and stake pool reads (SOLANA_DEVNET_RPC_URL when set).
     tokenSafety: { cluster: "devnet", rpcUrl: resolveCluster("devnet").rpcUrl },
     scoring: contexts,
     signals,
-    results: new ResultBook({ contexts, meetings: (v) => meetingsOf(v), clock, windowHours: config.scoreHours }),
+    results,
     rest: demo,
   });
   stakePool = devnetStakePool();
@@ -115,7 +123,7 @@ if (live) {
 }
 
 const memoWriter = config.solana
-  ? kitMemoWriter({ rpc: config.solana, signer: await agentSigner(config.solana.secret) })
+  ? kitMemoWriter({ rpc: config.solana.http, signer: await agentSigner(config.solana.secret) })
   : null;
 
 const agent = new Agent({
@@ -130,8 +138,28 @@ const agent = new Agent({
   ...(listVaults ? { listVaults } : {}),
   forceAction: config.forceAction,
   forceVault: config.forceVault,
+  onChange: () => state?.trySave(),
 });
 meetingsOf = (vault) => agent.store.meetingsOf(vault);
+
+// Before the first meeting or request: the records a restart would otherwise lose (SOL_AGENT_STATE_DIR).
+let stateLine = "memory only (no SOL_AGENT_STATE_DIR): a restart starts empty";
+if (config.stateDir) {
+  const cluster = config.solana?.cluster ?? "devnet";
+  state = new StateFile({
+    dir: config.stateDir,
+    cluster: typeof cluster === "string" ? cluster : cluster.custom,
+    parts: { ...agent.stateParts(), ...extraParts },
+    now: () => clock.now(),
+    log: (line) => console.warn(`[state] ${line}`),
+  });
+  const loaded = state.load();
+  stateLine = loaded.loaded
+    ? `${state.path}: ${loaded.meetings} meeting(s) read back, Memo hashes checked`
+    : `${state.path}: ${loaded.rejected ? "rejected, starting empty" : "none yet, starting empty"}`;
+  // Fee totals and other reads between meetings: written within a minute.
+  setInterval(() => state?.trySave(), 60_000).unref();
+}
 
 const watch = signals
   ? new SignalWatch({
@@ -142,6 +170,15 @@ const watch = signals
       log: (line) => console.log(`[watch] ${line}`),
     })
   : null;
+
+const schedule = new MeetingSchedule({
+  everyMinutes: config.meetingEveryMinutes,
+  vaults: () => agent.vaults,
+  lastMeetingAt: (vault) => agent.store.lastMeeting(vault)?.endedAt ?? null,
+  meet: (vault, wake) => agent.council.meet(vault, wake),
+  now: () => clock.now(),
+  log: (line) => console.log(`[schedule] ${line}`),
+});
 
 const server = createHttpServer({ agent, adminToken: config.adminToken });
 server.listen(config.port, config.host, () => {
@@ -167,6 +204,10 @@ server.listen(config.port, config.host, () => {
           : "demo"
     }`,
   );
+  console.log(
+    `  regular meetings: ${config.meetingEveryMinutes > 0 ? `every ${config.meetingEveryMinutes} min per vault` : "off"}`,
+  );
+  console.log(`  state: ${stateLine}`);
   console.log(`  writes: ${config.adminToken ? "on (SOL_AGENT_ADMIN_TOKEN)" : "off (no SOL_AGENT_ADMIN_TOKEN)"}`);
   if (config.forceAction) {
     console.log(
@@ -191,17 +232,21 @@ if (listVaults) {
   void refreshVaults().then(() => {
     console.log(`[vaults] ${agent.vaults.length} vault(s) on chain for this agent key`);
     watch?.start();
+    schedule.start();
     watching = watch !== null && config.watchMinutes > 0;
   });
   listTimer = setInterval(() => void refreshVaults(), 60_000);
   listTimer.unref();
 } else {
   watch?.start();
+  schedule.start();
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     watch?.stop();
+    schedule.stop();
+    state?.trySave();
     if (listTimer) clearInterval(listTimer);
     server.close(() => process.exit(0));
   });

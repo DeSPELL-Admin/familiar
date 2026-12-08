@@ -1,0 +1,91 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { DEMO_VAULT } from "./fake.ts";
+import { type ConfirmRpc, confirmMemo, MemoUnconfirmedError } from "./solana.ts";
+import { setup } from "./test-helpers.ts";
+
+const SIG = "5igMemo111";
+
+function rpc(
+  statuses: Array<ConfirmRpc["status"] extends (s: string) => Promise<infer R> ? R | Error : never>,
+  valid = true,
+) {
+  let i = 0;
+  return {
+    calls: () => i,
+    rpc: {
+      async status() {
+        const next = statuses[Math.min(i++, statuses.length - 1)];
+        if (next instanceof Error) throw next;
+        return next ?? null;
+      },
+      async blockhashValid() {
+        return valid;
+      },
+    } satisfies ConfirmRpc,
+  };
+}
+
+describe("Memo confirmation over HTTP", () => {
+  it("returns once the signature is confirmed", async () => {
+    const r = rpc([
+      null,
+      { err: null, confirmationStatus: "processed" },
+      { err: null, confirmationStatus: "confirmed" },
+    ]);
+    await confirmMemo(r.rpc, SIG, "hash", { pollMs: 0 });
+    assert.equal(r.calls(), 3);
+  });
+
+  it("a bad answer from the RPC (devnet's odd frame) is an unconfirmed memo, not a crash", async () => {
+    const r = rpc([new SyntaxError("Unexpected token < in JSON at position 0")]);
+    await assert.rejects(confirmMemo(r.rpc, SIG, "hash", { pollMs: 0 }), (e: unknown) => {
+      assert.ok(e instanceof MemoUnconfirmedError);
+      assert.equal(e.signature, SIG);
+      return true;
+    });
+  });
+
+  it("an expired blockhash with nothing landed is a failed memo (no signature kept)", async () => {
+    const r = rpc([null], false);
+    await assert.rejects(confirmMemo(r.rpc, SIG, "hash", { pollMs: 0 }), (e: unknown) => {
+      assert.ok(!(e instanceof MemoUnconfirmedError));
+      assert.match(String(e), /expired/);
+      return true;
+    });
+  });
+
+  it("no answer in time is unconfirmed", async () => {
+    let t = 0;
+    const r = rpc([null]);
+    await assert.rejects(
+      confirmMemo(r.rpc, SIG, "hash", { pollMs: 0, timeoutMs: 10, now: () => (t += 6) }),
+      MemoUnconfirmedError,
+    );
+  });
+
+  it("a meeting whose Memo confirmation fails is kept as unconfirmed, sent once, and the next meeting goes on", async () => {
+    const sent: string[] = [];
+    let fail = true;
+    const t = setup({
+      memoWriter: {
+        async write(text) {
+          sent.push(text);
+          if (fail) throw new MemoUnconfirmedError(`Sig${sent.length}`, "Unexpected token in JSON");
+          return { signature: `Sig${sent.length}` };
+        },
+      },
+    });
+    const first = await t.meet();
+    assert.equal(first.memo?.signature, "Sig1");
+    assert.equal(first.memo?.unconfirmed, true);
+    assert.equal(t.agent.store.meetingsOf(DEMO_VAULT).length, 1);
+    assert.equal(sent.filter((s) => s.includes(" meeting #1 ")).length, 1, "the meeting's Memo is sent once");
+    fail = false;
+    t.clock.advance(60);
+    const second = await t.meet();
+    assert.equal(second.number, 2);
+    assert.equal(second.memo?.unconfirmed, undefined);
+    assert.notEqual(second.memo?.seq, first.memo?.seq);
+  });
+});

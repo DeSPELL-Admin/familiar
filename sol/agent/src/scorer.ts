@@ -33,6 +33,17 @@ export class Scorer {
     this.#clock = options.clock;
   }
 
+  /** For the state file: the tier change counter and the raises and retries carried to the next meeting. */
+  dump(): { seq: number; retryNext: string[]; raiseWaited: string[] } {
+    return { seq: this.#seq, retryNext: [...this.#retryNext], raiseWaited: [...this.#raiseWaited] };
+  }
+
+  restore(saved: { seq: number; retryNext: string[]; raiseWaited: string[] }): void {
+    this.#seq = Math.max(this.#seq, saved.seq);
+    for (const key of saved.retryNext) this.#retryNext.add(key);
+    for (const key of saved.raiseWaited) this.#raiseWaited.add(key);
+  }
+
   /** The vault's tiers with who set them and when. */
   tiers(vault: VaultState): JobTiers {
     const out = {} as JobTiers;
@@ -200,7 +211,14 @@ export class Scorer {
       { ...change, memo: undefined },
       `${vault.name} ${change.job} Tier ${change.from}→${change.to} by results${tx}`,
     );
-    change.memo = { seq: memo.seq, signature: memo.signature, explorer: memo.explorer, hash: memo.hash, at: memo.at };
+    change.memo = {
+      seq: memo.seq,
+      signature: memo.signature,
+      explorer: memo.explorer,
+      hash: memo.hash,
+      at: memo.at,
+      ...(memo.unconfirmed ? { unconfirmed: true as const } : {}),
+    };
   }
 
   /** This job's results since its last tier change. */
