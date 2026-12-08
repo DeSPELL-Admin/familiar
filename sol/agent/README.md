@@ -155,9 +155,12 @@ See the header of `src/http.ts`. Types for the web are exported from `@familiar/
 
 `GET /pools` gives the pool cards (`PoolStats`): the mainnet Orca SOL/USDC pool whose data drives the scores
 (Czfq…44zE, 0.04% fee), with its last 24 h volume, liquidity (`reserve_in_usd`) and trades (buys + sells) from
-CoinGecko's onchain pool endpoint (GeckoTerminal when there is no key), read at most every 5 minutes.
-`feeAprEstimate` is volume × fee × 365 / liquidity: the whole pool's yield, not one position's. A number is null until
-the first good read; after that a failed read keeps the last numbers, and `fetchedAt` says how old they are. In demo
+CoinGecko's onchain pool endpoint (GeckoTerminal when there is no key).
+`feeAprEstimate` is volume × fee × 365 / liquidity: the whole pool's yield, not one position's. The endpoint answers at
+once with the last good numbers (null before the first read, which starts with the agent) and refreshes in the
+background at most every 5 minutes, failed or not, so a page load never waits behind a meeting's CoinGecko reads and an
+outage costs one read per 5 minutes. A failed read, or an answer without the numbers, keeps the last ones and is
+logged; `fetchedAt` says how old they are. In demo
 data mode the numbers are fixed and marked `provider: "demo"`. JUP/USDC is not listed until a mainnet pool is chosen.
 
 sol/program's adapter is behind `VaultProgram` (see `prepare` in `src/ports.ts`): a range move is close_position, swap
