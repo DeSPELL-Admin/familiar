@@ -30,7 +30,8 @@ The mainnet pool is Orca Whirlpool SOL/USDC `Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4c
 SOL/USDC pool with the most volume on CoinGecko (about $79M a day). Its fee is 0.04%, tick spacing 4 (read from the
 Whirlpool account). Our devnet pool charges 0.20% at tick spacing 64, a tier no mainnet Orca SOL/USDC pool has; the
 tick-spacing-64 pools charge 0.30% and are thin (`ORCA_SOL_USDC_TS64`, about $55k a day). So scores read the busy
-pool's flow and price path, and the scorer (DES-964) applies our own fee rate.
+pool's flow and price path, and the scorer (DES-964) applies our own fee rate. Fee numbers are therefore labelled as
+an estimate: mainnet trade flow with our pool's fee rate applied.
 
 ## Plans and keys
 
