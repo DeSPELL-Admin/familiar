@@ -5,7 +5,7 @@ import { CoinGeckoClient, keylessConfig, ORCA_SOL_USDC } from "@familiar/sol-dat
 import { Agent } from "./app.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
-import { CoinGeckoPools, DemoPools, readPool } from "./pools.ts";
+import { CoinGeckoPools, DemoPools, poolStatsOf, readPool } from "./pools.ts";
 
 /** GeckoTerminal's answer for the Orca SOL/USDC pool on 2026-12-09, cut to the fields read. */
 const POOL_BODY = {
@@ -163,6 +163,72 @@ describe("pool cards (GET /pools)", () => {
       { volume24hUsd: null, tvlUsd: null, trades24h: null },
     );
     assert.deepEqual(readPool(null), { volume24hUsd: null, tvlUsd: null, trades24h: null });
+    const dry = poolStatsOf(
+      "sol-usdc",
+      ORCA_SOL_USDC,
+      { volume24hUsd: 1000, tvlUsd: 0, trades24h: 3 },
+      "coingecko",
+      null,
+    );
+    assert.equal(dry.feeAprEstimate, null);
+  });
+
+  it("answers while a read is still waiting on CoinGecko", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    const client = new CoinGeckoClient({
+      config: keylessConfig(),
+      fetch: async () => {
+        calls += 1;
+        await gate;
+        return { status: 200, headers: { get: () => null }, text: async () => JSON.stringify(POOL_BODY) };
+      },
+      now: () => Date.parse(clock.now()),
+      sleep: async () => {},
+      maxRetries: 0,
+    });
+    const pools = new CoinGeckoPools(client, clock, { warn: () => {} });
+    const reading = pools.refresh();
+    // Let the read reach the fetch, which now hangs until released.
+    for (let i = 0; i < 20 && calls === 0; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 1);
+    const [waiting] = await pools.pools();
+    assert.equal(waiting?.volume24hUsd, null);
+    assert.equal(calls, 1);
+    release();
+    await reading;
+    const [card] = await pools.pools();
+    assert.equal(card?.volume24hUsd, 65915583.0587504);
+  });
+
+  it("reads again five minutes after a read started, even when the answer came late", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    let calls = 0;
+    const client = new CoinGeckoClient({
+      config: keylessConfig(),
+      fetch: async () => {
+        calls += 1;
+        // The answer comes a minute later (a queue on the lane, a slow API).
+        clock.advance(1);
+        return { status: 200, headers: { get: () => null }, text: async () => JSON.stringify(POOL_BODY) };
+      },
+      now: () => Date.parse(clock.now()),
+      sleep: async () => {},
+      maxRetries: 0,
+    });
+    const pools = new CoinGeckoPools(client, clock, { warn: () => {} });
+    await pools.refresh();
+    assert.equal(calls, 1);
+    // Five minutes after the first read started, four after its answer: due, and not answered from a cache.
+    clock.advance(4);
+    await pools.refresh();
+    assert.equal(calls, 2);
+    const [card] = await pools.pools();
+    assert.equal(card?.fetchedAt, "2026-12-09T03:06:00.000Z");
   });
 
   it("serves the cards over HTTP, the demo's marked demo", async () => {

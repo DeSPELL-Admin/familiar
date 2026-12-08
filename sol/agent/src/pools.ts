@@ -10,6 +10,8 @@ import type { PoolStats } from "./types.ts";
 
 export interface PoolSource {
   pools(): Promise<PoolStats[]>;
+  /** Starts a read now if one is due (main calls it once the server is up). */
+  refresh?(): Promise<void>;
 }
 
 /** The pools the card lists. JUP/USDC joins once a mainnet pool is chosen for it. */
@@ -72,7 +74,9 @@ export class CoinGeckoPools implements PoolSource {
     try {
       if (!BASE58_ADDRESS.test(ref.address)) throw new RangeError(`${ref.address}: not a Solana address`);
       const path = `/networks/${encodeURIComponent(ref.network)}/pools/${ref.address}`;
-      const fetched = await this.#client.get("onchain", path, {}, POOL_STATS_TTL_MS);
+      // No client cache: this class already reads at most every POOL_STATS_TTL_MS, counted from when a read starts. A
+      // cache counted from the response would answer the next due read from memory and push the refresh to ~10 min.
+      const fetched = await this.#client.get("onchain", path, {}, 0);
       const numbers = readPool(fetched.body);
       // An answer without the numbers is a failed read: it must not blank out the last good ones as if fresh.
       if (numbers.volume24hUsd === null || numbers.tvlUsd === null || numbers.trades24h === null) {

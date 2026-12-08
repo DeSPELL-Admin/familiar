@@ -61,10 +61,7 @@ if (config.solana) await assertNotMainnet(config.solana.http);
 
 if (live) {
   const client = new CoinGeckoClient({ config: configFromEnv(process.env) });
-  const cards = new CoinGeckoPools(client, clock);
-  // The first read at start, so the first page load has numbers; GET /pools never waits on it.
-  void cards.refresh();
-  pools = cards;
+  pools = new CoinGeckoPools(client, clock);
   if (config.program === "chain" && config.solana) {
     // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
     const chain = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
@@ -192,6 +189,8 @@ const schedule = new MeetingSchedule({
 
 const server = createHttpServer({ agent, adminToken: config.adminToken });
 server.listen(config.port, config.host, () => {
+  // The pool cards' first read, once start-up checks have passed, so the first page load has numbers.
+  void pools.refresh?.();
   console.log(`sol-agent on http://${config.host}:${config.port}`);
   console.log(`  council model: ${config.model}`);
   console.log(`  vault program: ${vaultLine}`);
