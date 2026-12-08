@@ -33,6 +33,8 @@ export interface ActInput {
   reference?: ReferenceQuote | null;
   /** Always ask the owner (a depeg), whatever the tier says. */
   ownerOnly?: { reason: "Depeg"; detail: string };
+  /** A rehearsal's forced choice (`SOL_AGENT_FORCE_ACTION`): an owner's request says so. */
+  forced?: true;
 }
 
 export interface ActResult {
@@ -237,6 +239,7 @@ export class Executor {
       status: "pending",
       createdAt: this.#clock.now(),
       signature: null,
+      ...(input.forced ? { forced: true as const } : {}),
     };
     this.#store.signatures.push(request);
     return { status: "needs-signature", request: request.id, reason };
@@ -264,6 +267,7 @@ export class Executor {
         hedge.updatedAt = this.#clock.now();
       }
       request.status = "signed";
+      request.signedAt = this.#clock.now();
       return request;
     }
     const signature = answer.signature?.trim() || null;
@@ -288,6 +292,7 @@ export class Executor {
     if (status !== "confirmed") throw new ResolveError(409, `transaction ${signature} is ${status}`);
     request.status = "signed";
     request.signature = signature;
+    request.signedAt = this.#clock.now();
     if (request.choice.kind === "move_range") this.#store.lastMoveAt.set(request.vault, this.#clock.now());
     return request;
   }

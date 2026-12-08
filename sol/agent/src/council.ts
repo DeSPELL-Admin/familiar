@@ -38,6 +38,8 @@ import type { AgentStore } from "./store.ts";
 import {
   type AgentName,
   type AgentTurn,
+  FORCED_REASON,
+  type ForceAction,
   type HedgeTrigger,
   JOBS,
   type Job,
@@ -82,6 +84,50 @@ export interface CouncilOptions {
   executor: Executor;
   scorer: Scorer;
   clock: Clock;
+  /** A rehearsal's one forced choice (`SOL_AGENT_FORCE_ACTION`), for the next meeting that can make it. */
+  force?: ForceOnce;
+}
+
+/**
+ * The action a rehearsal forces once, instead of the formula: devnet's market rarely lets a range move win, so the
+ * owner-signature scene would never come up. Only the choosing is forced; Nyx's reference check, the tier, the limits
+ * and the owner's signature still apply. A meeting that cannot make the choice (no range, no other candidate, the pool
+ * off the reference, an error) gives it back for the next one.
+ */
+export class ForceOnce {
+  #action: ForceAction | null;
+  /** The vault it is for; null = any (the demo agent runs one vault). */
+  readonly vault: string | null;
+
+  constructor(action: ForceAction | null, vault: string | null = null) {
+    this.#action = action;
+    this.vault = vault;
+  }
+
+  get pending(): ForceAction | null {
+    return this.#action;
+  }
+
+  /** The action still to be forced on this vault's meeting, if any. */
+  pendingFor(vault: string): ForceAction | null {
+    return this.vault === null || this.vault === vault ? this.#action : null;
+  }
+
+  claim(): ForceAction | null {
+    const action = this.#action;
+    this.#action = null;
+    return action;
+  }
+
+  giveBack(action: ForceAction): void {
+    this.#action ??= action;
+  }
+}
+
+/** What one meeting did with the forced choice: claimed it, and whether a decision used it. */
+interface ForceTicket {
+  claimed: ForceAction | null;
+  used: boolean;
 }
 
 interface Wake {
@@ -108,6 +154,10 @@ interface JobPlan {
   ownerOnly?: { reason: "Depeg"; detail: string };
   /** The tools' cost estimate of an action, USD (an LP move's is its candidate row's). */
   costOf?: (choice: JobChoice, price: number) => number;
+  /** A rehearsal forced the only option (`SOL_AGENT_FORCE_ACTION`). */
+  forcedBy?: ForceAction;
+  /** What Kit says of it, at Kit's turn. */
+  forcedLine?: string;
 }
 
 interface LpRow {
@@ -120,6 +170,8 @@ interface LpRow {
 interface LpFacts {
   rows: LpRow[];
   movable: RangeCandidate[];
+  /** Every candidate that is a move (not hold, not the range the vault has), bar or no bar: what a rehearsal may force. */
+  moves: LpRow[];
 }
 
 export class Council {
@@ -136,14 +188,16 @@ export class Council {
   async meet(vaultAddress: string, wake: Wake): Promise<MeetingRecord> {
     if (this.#running.has(vaultAddress)) throw new MeetingBusyError(`a meeting for ${vaultAddress} is already running`);
     this.#running.add(vaultAddress);
+    const ticket: ForceTicket = { claimed: null, used: false };
     try {
-      return await this.#meet(vaultAddress, wake);
+      return await this.#meet(vaultAddress, wake, ticket);
     } finally {
       this.#running.delete(vaultAddress);
+      if (ticket.claimed && !ticket.used) this.#o.force?.giveBack(ticket.claimed);
     }
   }
 
-  async #meet(address: string, wake: Wake): Promise<MeetingRecord> {
+  async #meet(address: string, wake: Wake, ticket: ForceTicket): Promise<MeetingRecord> {
     const { data, program, store, clock } = this.#o;
     const startedAt = clock.now();
     const vault = await program.read(address);
@@ -325,8 +379,14 @@ export class Council {
     else say("lumen", null, "The model did not answer, so every candidate range is scored.");
 
     // ---- formula gates per job
+    // A rehearsal's forced range move takes the LP job's choosing, once, when there is a move to make.
+    // Not while the pool is off CoinGecko: Nyx holds every on-chain job, so the move waits for the next meeting.
+    if (ranged && !drift && lp.moves.length > 0 && this.#o.force?.pendingFor(address) === "range_move") {
+      ticket.claimed = this.#o.force.claim();
+    }
+    const lpPlan = ticket.claimed === "range_move" ? this.#forcedLpPlan(facts, lp) : this.#lpPlan(lp, proposed, ranged);
     const plans: JobPlan[] = [
-      this.#lpPlan(lp, proposed, ranged),
+      lpPlan,
       this.#rebalancePlan(facts, rebalance),
       this.#hedgePlan(facts, vault, hedge, risk),
       this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null),
@@ -400,6 +460,8 @@ export class Council {
     } else {
       say("kit", null, "Nothing clears its bar this meeting, so every job holds.");
     }
+    // A rehearsal's forced choice is Kit's to announce, after Nyx has spoken.
+    for (const plan of plans) if (plan.forcedLine) say("kit", plan.job, plan.forcedLine);
     // ---- act, one job after another (LP first)
     const decisions: JobDecision[] = [];
     for (const plan of plans) {
@@ -417,6 +479,10 @@ export class Council {
     // The range the vault keeps after this meeting (the one it moved to, if it moved): its expected LVR over the next
     // day, for the Track record's expected-vs-realized.
     const lpDecision = decisions.find((d) => d.job === "lp");
+    // The forced choice is spent once it was tried: sent, sent to the owner, or failed. Waiting for the job's cooldown
+    // is not a try, so the next meeting makes it.
+    const tried = ["executed", "needs-signature", "failed"];
+    if (lpDecision?.forced && tried.includes(lpDecision.outcome.status)) ticket.used = true;
     const kept =
       lpDecision?.outcome.status === "executed" && lpDecision.choice.kind === "move_range"
         ? lpDecision.choice.candidate
@@ -496,8 +562,41 @@ export class Council {
     });
     // A candidate that is the range the vault already has is no move, whatever the tool says it gains.
     const same = (c: RangeCandidate) => c.lower === vault.range.lower && c.upper === vault.range.upper;
-    const movable = rows.filter((r) => r.c.id !== "hold" && !same(r.c) && r.gain > r.threshold).map((r) => r.c);
-    return { rows, movable };
+    const moves = rows.filter((r) => r.c.id !== "hold" && !same(r.c)).sort((a, b) => b.gain - a.gain);
+    const movable = moves.filter((r) => r.gain > r.threshold).map((r) => r.c);
+    return { rows, movable, moves };
+  }
+
+  /**
+   * A rehearsal's forced range move: the move that gains the most over keeping the range, bar or no bar, as the only
+   * option (Nyx cannot add a hold and a failed Kit keeps it, like a safety step). Everything after the choosing is as
+   * usual.
+   */
+  #forcedLpPlan(facts: FactTable, lp: LpFacts): JobPlan {
+    const row = lp.moves[0] as LpRow;
+    const c = row.c;
+    const mark = facts.add(
+      `${c.label}: ${FORCED_REASON}, gain over holding`,
+      row.gain,
+      "usd",
+      "move_economics",
+      "mainnet-data",
+      { forced: true },
+    );
+    return {
+      job: "lp",
+      options: [c.id],
+      choices: {
+        hold: { kind: "hold" },
+        [c.id]: { kind: "move_range", candidate: c.id, lower: c.lower, upper: c.upper, widthChange: c.narrower },
+      },
+      close: false,
+      forced: true,
+      facts: [...lp.rows.flatMap((r) => r.ids), mark],
+      holdReason: "The forced (rehearsal) move could not be made",
+      forcedBy: "range_move",
+      forcedLine: `Forced (rehearsal): ${c.label} instead of the formula's choice. The tier, its limit and the owner's signature still apply.`,
+    };
   }
 
   #lpPlan(lp: LpFacts, proposed: readonly string[], ranged: boolean): JobPlan {
@@ -762,6 +861,7 @@ export class Council {
       outcome,
       facts: plan.facts,
       ...(choice.kind === "hold" ? {} : { costUsd }),
+      ...(plan.forcedBy && choice.kind !== "hold" ? { forced: true, forcedReason: FORCED_REASON } : {}),
     });
     if (choice.kind === "hold") {
       const limit = shareAt(job, tier) * base;
@@ -810,6 +910,7 @@ export class Council {
       reference: reference.quote,
       reducesOnly,
       ...(ownerOnly ? { ownerOnly } : {}),
+      ...(plan.forcedBy ? { forced: true as const } : {}),
     });
     const toUsd = (n: number) => (job === "hedge" ? n * vault.price : n);
     return decision(result.outcome, toUsd(size), toUsd(result.limit));
@@ -949,7 +1050,7 @@ export class Council {
     const line = `${m.vault.name} meeting ${m.number} (${m.wake.reason}): ${m.decisions
       .map((d) => {
         const sig = d.outcome.status === "executed" && d.outcome.signature ? ` ${d.outcome.signature.slice(0, 8)}` : "";
-        return `${d.job} ${d.choice.kind} ${d.outcome.status}${sig}`;
+        return `${d.job} ${d.choice.kind}${d.forced ? " forced" : ""} ${d.outcome.status}${sig}`;
       })
       .join(", ")}`;
     const memo = await this.#o.memo.write("meeting", m.vault.address, { ...record, memo: undefined }, line);

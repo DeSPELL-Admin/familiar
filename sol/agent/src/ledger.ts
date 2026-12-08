@@ -4,11 +4,13 @@
  * saw, so it never disagrees with them.
  *
  * Between two snapshots the vault's gap to just holding (the start mix at the later price) changes; that change is
- * split into fees earned, JitoSOL yield, the scored rebalancing swaps, the cost of the moves sent, and what is left,
- * which is the LP's loss to arbitrage (LVR) and anything the snapshots cannot tell apart. Summed over the snapshots
- * that is the breakdown, and per day it is the realized side of the LVR chart, so the two always agree.
+ * split into fees earned, JitoSOL yield, the scored rebalancing swaps, the cost of the moves sent, and what is left:
+ * the LP's loss to arbitrage (LVR) and anything the snapshots cannot tell apart. LVR is always a loss, so a left-over
+ * that comes out as a gain (price noise over a short stretch, the devnet pool against the mainnet path, a deposit) is
+ * shown as `other` and LVR as 0. Per day the left-over loss is the realized side of the LVR chart (a day that came out
+ * as a gain shows 0), so the two agree whenever every day is a loss.
  *
- * Limits: an owner's deposit or withdrawal shows as a jump in the gap (it lands in `lvr`); fees counted before an
+ * Limits: an owner's deposit or withdrawal shows as a jump in the gap (in `lvr` or `other`); fees counted before an
  * agent restart are lost (the fee total restarts, and a drop is counted as no fees); values between snapshots are
  * drawn as straight lines.
  */
@@ -23,6 +25,7 @@ import type {
   Provider,
   RangeHistory,
   ScoredResult,
+  SignatureRequest,
   Source,
   Stamped,
   TrackLedger,
@@ -71,10 +74,14 @@ interface Stretch {
   hedgeFunding: number;
 }
 
+/** A signature request, as far as the range history needs it (an owner-signed forced move keeps its tag). */
+type SignedRequest = Pick<SignatureRequest, "job" | "status" | "createdAt" | "signedAt" | "forced">;
+
 export function trackLedger(
   meetings: readonly MeetingRecord[],
   results: readonly ScoredResult[],
   last: VaultState | null,
+  requests: readonly SignedRequest[] = [],
 ): TrackLedger {
   const points = pointsOf(meetings, last);
   const empty: TrackLedger = {
@@ -105,7 +112,7 @@ export function trackLedger(
 
   ledger.series = stamp(seriesOf(points, s0), "devnet");
   ledger.breakdown = stamp(breakdownOf(stretches), "devnet");
-  const range = rangeOf(points);
+  const range = rangeOf(points, requests);
   ledger.range = range ? stamp(range, "devnet") : null;
   const lvr = lvrDays(stretches);
   ledger.lvr = lvr.length > 0 ? stamp(lvr, "devnet") : null;
@@ -311,17 +318,27 @@ function seriesOf(points: Point[], startSolShare: number): ValueSeries {
 
 function breakdownOf(stretches: Stretch[]): Breakdown {
   const sum = (key: "fees" | "lvr" | "rebalance" | "lstYield" | "costs") => stretches.reduce((a, s) => a + s[key], 0);
+  // LVR is a loss; a left-over that came out as a gain is not LVR but `other`. The parts still add up to the gap.
+  const left = sum("lvr");
+  const lvr = Math.min(0, left);
   return {
     fees: sum("fees"),
-    lvr: sum("lvr"),
+    lvr,
     rebalance: sum("rebalance"),
     lstYield: sum("lstYield"),
     costs: sum("costs"),
+    other: left - lvr,
   };
 }
 
 /** The last week's ranges; null while the vault has never had one (a new vault before its first range). */
-function rangeOf(points: Point[]): RangeHistory | null {
+function rangeOf(points: Point[], requests: readonly SignedRequest[]): RangeHistory | null {
+  // The owner-signed forced LP moves: each landed between the ask and the confirmed answer, so it tags the first owner
+  // move seen in that span (one move per request). A request outside the window cannot match a move inside it.
+  const forcedAsks = requests
+    .filter((r) => r.job === "lp" && r.forced && r.status === "signed" && r.signedAt)
+    .map((r) => ({ from: Date.parse(r.createdAt), to: Date.parse(r.signedAt as string) }))
+    .sort((a, b) => a.from - b.from);
   const end = points.at(-1) as Point;
   const start = Math.max((points[0] as Point).at, end.at - RANGE_HOURS * HOUR);
   const hours = (end.at - start) / HOUR;
@@ -346,12 +363,19 @@ function rangeOf(points: Point[]): RangeHistory | null {
     if (!hasRange(after.range) || (current && sameRange(after.range, current))) continue;
     // A move this agent sent: at its meeting's end, with its Memo. Otherwise (the owner signed one): when it was seen.
     const m = before.meeting;
-    const moved = m?.decisions.some((d) => d.job === "lp" && d.outcome.status === "executed") ?? false;
-    const entry = {
+    const move = m?.decisions.find((d) => d.job === "lp" && d.outcome.status === "executed");
+    const moved = move !== undefined;
+    // An owner's move: forced when it answers a forced request asked before the vault was seen in the new range.
+    // The change happened after `before` and by `after`: it overlaps the span the forced move landed in.
+    const ask = moved ? -1 : forcedAsks.findIndex((a) => a.from <= after.at && a.to > before.at);
+    const ownerForced = ask >= 0;
+    if (ownerForced) forcedAsks.splice(ask, 1);
+    const entry: RangeHistory["ranges"][number] = {
       h: moved && m ? h(Date.parse(m.endedAt)) : h(after.at),
       lower: after.range.lower,
       upper: after.range.upper,
       memo: moved ? (m?.memo?.seq ?? null) : null,
+      ...(move?.forced || ownerForced ? { forced: true as const } : {}),
     };
     // A move that ended before the window shows as the range at its start, not a second entry at hour 0.
     if (entry.h === 0) ranges.splice(0, ranges.length, entry);
@@ -400,6 +424,8 @@ function lvrDays(stretches: Stretch[]): LvrDay[] {
       days.set(key, day);
     }
   }
+  // A day whose left-over came out as a gain lost nothing to arbitrage that the snapshots can show: 0, not a negative.
+  for (const day of days.values()) day.realized = Math.max(0, day.realized);
   return [...days.values()].slice(-DAYS);
 }
 

@@ -128,6 +128,8 @@ const agent = new Agent({
   clock,
   vaults: startVaults,
   ...(listVaults ? { listVaults } : {}),
+  forceAction: config.forceAction,
+  forceVault: config.forceVault,
 });
 meetingsOf = (vault) => agent.store.meetingsOf(vault);
 
@@ -166,6 +168,11 @@ server.listen(config.port, config.host, () => {
     }`,
   );
   console.log(`  writes: ${config.adminToken ? "on (SOL_AGENT_ADMIN_TOKEN)" : "off (no SOL_AGENT_ADMIN_TOKEN)"}`);
+  if (config.forceAction) {
+    console.log(
+      `  REHEARSAL: SOL_AGENT_FORCE_ACTION=${config.forceAction}: the next meeting of ${config.forceVault ?? "the vault"} that can makes this choice instead of the formula, once (tagged "forced (rehearsal)", never scored)`,
+    );
+  }
 });
 
 // The chain's vault list: read at start and every minute (a vault the web creates is also found on its first request).

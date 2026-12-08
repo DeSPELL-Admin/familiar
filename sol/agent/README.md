@@ -63,6 +63,25 @@ ratio. Scores are kept, so a result never changes. Actions are scored in order: 
 reach the end of its window yet, the later ones wait too, so none is skipped. The paper hedge and unstaking are not
 scored.
 
+## Rehearsal: a forced choice
+
+On devnet a range move rarely clears its bar, so a rehearsal would never reach the owner's signature.
+`SOL_AGENT_FORCE_ACTION=range_move` (unset by default; never set it in production) makes the next meeting of the
+rehearsal vault (`SOL_AGENT_FORCE_VAULT`, needed with `SOL_AGENT_PROGRAM=chain`) that can move the range choose a
+move instead of the formula, once: the candidate that gains the most over keeping the range, bar or no bar. Only the
+choosing is forced: the formula's bar, Lumen's proposal, Nyx's verdict and Kit's pick are overridden for that move.
+Nyx's reference check (the pool off CoinGecko), the LP tier and its limit, the cooldown and the owner's signature all
+apply as usual, so a move over the tier still becomes a signature request.
+
+- In the API, the decision carries `forced: true` and `forcedReason: "forced (rehearsal)"`, and so do the meeting
+  list's line, the fact table's marked row (`forced: true`), Kit's line in the transcript, the owner's signature
+  request, the public Memo line (`lp move_range forced …`) and the Track record's range entry (an owner-signed move
+  too). The web shows the tag (DES-971).
+- It is never scored, so it moves no tier.
+- A meeting that cannot make it (no range yet, no other candidate, the pool off CoinGecko, the LP cooldown, an error)
+  leaves it for the next one. Once it was tried (sent, sent to the owner or failed) it is spent; restart the agent to
+  force again.
+
 ## Track record
 
 `GET /vaults/:v/record` carries `ledger` (`src/ledger.ts`): the Track record's history, worked out from the vault
@@ -72,10 +91,12 @@ history, and carries its own source and provider (the screen's Devnet, Mainnet d
 - `series`: the vault's value and our pool's price, on straight lines between snapshots, against just holding the
   first snapshot's SOL/USDC mix.
 - `breakdown`: the gap to just holding, split into fees earned, JitoSOL yield, scored rebalancing swaps (cost
-  included, spread over the window they were scored on), the LP moves' and unstakes' cost estimates, and what is left (`lvr`: the LP's loss to arbitrage and what
-  the snapshots cannot tell apart). The parts add up to the series' end.
+  included, spread over the window they were scored on), the LP moves' and unstakes' cost estimates, and what is left: `lvr` when it is a loss (the LP's loss to
+  arbitrage and what the snapshots cannot tell apart, never above 0), `other` when it came out as a gain (price noise
+  over a short stretch, the devnet pool against the mainnet path, a deposit; never below 0). The six parts add up to
+  the series' end.
 - `lvr`: per UTC day, the kept range's expected 24 h LVR (move_economics; the range moved to, when the meeting moved
-  it) against the day's share of the breakdown's `lvr`.
+  it) against the day's left-over loss (0 on a day that came out as a gain).
 - `range`: the last week of our pool's price, each range with the Memo of the meeting that moved it (an owner-signed
   move shows when it was seen, without one), the LP moves that failed or Nyx held, and the paper short.
 - `hedgePnl` and `hedge`: the paper short's price and funding P&L per day (no trading cost is modelled), and the
@@ -83,7 +104,7 @@ history, and carries its own source and provider (the screen's Devnet, Mainnet d
 - `agents`: null. Lumen's and Nyx's calls have no scored result to check against yet.
 
 A meeting blocked by a tool outage or the token check changes nothing, so the short and expected LVR before it carry
-on. An owner's deposit or withdrawal shows as a jump that lands in `lvr`, the fee total restarts with the agent, and a
+on. An owner's deposit or withdrawal shows as a jump that lands in `lvr` or `other`, the fee total restarts with the agent, and a
 hedge re-size the owner signs between meetings shows from the next meeting on.
 
 ## Ports

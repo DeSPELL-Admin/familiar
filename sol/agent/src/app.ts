@@ -3,7 +3,7 @@
  * the HTTP API serves.
  */
 
-import { Council, REFERENCE_MAX_AGE_SEC } from "./council.ts";
+import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
 import { Executor } from "./executor.ts";
 import { shareAt } from "./jobs.ts";
 import { trackLedger } from "./ledger.ts";
@@ -14,6 +14,7 @@ import { Scorer } from "./scorer.ts";
 import { AgentStore } from "./store.ts";
 import {
   type AgentName,
+  type ForceAction,
   JOBS,
   type Job,
   type MeetingRecord,
@@ -41,6 +42,10 @@ export interface AgentOptions {
    * most once per LIST_MIN_GAP_MS, so an address the web just created is found without asking on every unknown path.
    */
   listVaults?: () => Promise<string[]>;
+  /** A rehearsal's one forced choice (`SOL_AGENT_FORCE_ACTION`); none by default. */
+  forceAction?: ForceAction | null;
+  /** The vault it is for (`SOL_AGENT_FORCE_VAULT`); unset = any vault (the demo agent runs one). */
+  forceVault?: string | null;
 }
 
 /** The shortest gap between two reads of the vault list. */
@@ -52,6 +57,8 @@ export class Agent {
   readonly executor: Executor;
   readonly scorer: Scorer;
   readonly council: Council;
+  /** The rehearsal's forced choice while it is still to be made. */
+  readonly force: ForceOnce;
   readonly #o: AgentOptions;
   #vaults: string[];
   #listedAtMs = Number.NEGATIVE_INFINITY;
@@ -60,6 +67,7 @@ export class Agent {
   constructor(options: AgentOptions) {
     this.#o = options;
     this.#vaults = [...options.vaults];
+    this.force = new ForceOnce(options.forceAction ?? null, options.forceVault ?? null);
     this.memo = new MemoLog({ writer: options.memoWriter, cluster: options.cluster, now: () => options.clock.now() });
     this.executor = new Executor({
       program: options.program,
@@ -79,6 +87,7 @@ export class Agent {
       executor: this.executor,
       scorer: this.scorer,
       clock: options.clock,
+      force: this.force,
     });
   }
 
@@ -201,7 +210,7 @@ export class Agent {
       byJob,
       tierChanges: this.store.tierChangesOf(vault),
       memos: this.memo.forVault(vault),
-      ledger: trackLedger(this.store.meetingsOf(vault), results, last),
+      ledger: trackLedger(this.store.meetingsOf(vault), results, last, this.store.signaturesOf(vault)),
     };
   }
 
@@ -248,7 +257,12 @@ export function summary(m: MeetingRecord): MeetingSummary {
     number: m.number,
     wake: m.wake,
     endedAt: m.endedAt,
-    lines: m.decisions.map((d) => ({ job: d.job, choice: d.choice.kind, status: d.outcome.status })),
+    lines: m.decisions.map((d) => ({
+      job: d.job,
+      choice: d.choice.kind,
+      status: d.outcome.status,
+      ...(d.forced ? { forced: true as const } : {}),
+    })),
     memo: m.memo,
   };
 }

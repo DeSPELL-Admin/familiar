@@ -13,12 +13,19 @@ export class FactTable {
     this.#stamps.set(tool, { provider: stamp.provider, fetchedAt: stamp.fetchedAt });
   }
 
-  add(label: string, value: number, unit: FactUnit, tool: ToolName, source: Source): string {
+  add(
+    label: string,
+    value: number,
+    unit: FactUnit,
+    tool: ToolName,
+    source: Source,
+    options: { forced?: true } = {},
+  ): string {
     if (!Number.isFinite(value)) throw new Error(`fact "${label}" from ${tool} is not a finite number`);
     const stamp = this.#stamps.get(tool);
     if (!stamp) throw new Error(`fact "${label}": no stamp for ${tool}`);
     const id = `F${this.facts.length + 1}`;
-    this.facts.push({ id, label, value, unit, tool, source, ...stamp });
+    this.facts.push({ id, label, value, unit, tool, source, ...stamp, ...(options.forced ? { forced: true } : {}) });
     return id;
   }
 

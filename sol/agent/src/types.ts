@@ -141,7 +141,14 @@ export interface Fact {
   source: Source;
   provider: Provider;
   fetchedAt: string;
+  /** Present on the fact that marks a rehearsal's forced choice (`SOL_AGENT_FORCE_ACTION`). */
+  forced?: true;
 }
+
+/** The action a rehearsal forces once (`SOL_AGENT_FORCE_ACTION`), and the reason every record of it carries. */
+export const FORCE_ACTIONS = ["range_move"] as const;
+export type ForceAction = (typeof FORCE_ACTIONS)[number];
+export const FORCED_REASON = "forced (rehearsal)";
 
 // ------------------------------------------------------------------------------------------------------ meetings
 
@@ -198,6 +205,12 @@ export interface JobDecision {
   facts: string[];
   /** The tools' cost estimate of the action, USD (swap fee and slippage, an unstake's exit cost); absent for a hold. */
   costUsd?: number;
+  /**
+   * A rehearsal forced this choice instead of the formula (`SOL_AGENT_FORCE_ACTION`); the tier, limits and the owner's
+   * signature still apply. Never scored, so it moves no tier.
+   */
+  forced?: true;
+  forcedReason?: typeof FORCED_REASON;
 }
 
 export interface MeetingRecord {
@@ -244,8 +257,8 @@ export interface MeetingSummary {
   number: number;
   wake: { reason: WakeReason; detail: string };
   endedAt: string;
-  /** One line per job: "LP move · executed". */
-  lines: { job: Job; choice: JobChoice["kind"]; status: Outcome["status"] }[];
+  /** One line per job: "LP move · executed"; `forced` on a rehearsal's forced choice ("forced (rehearsal)"). */
+  lines: { job: Job; choice: JobChoice["kind"]; status: Outcome["status"]; forced?: true }[];
   memo: MemoRef | null;
 }
 
@@ -304,6 +317,10 @@ export interface SignatureRequest {
   createdAt: string;
   /** After the owner signed: their transaction signature. */
   signature: string | null;
+  /** When the agent saw the owner's answer confirmed; the move landed between `createdAt` and this. */
+  signedAt?: string | null;
+  /** A rehearsal's forced choice (`SOL_AGENT_FORCE_ACTION`), not the formula's: the sign screen says "forced (rehearsal)". */
+  forced?: true;
 }
 
 // ------------------------------------------------------------------------------------------------------ vaults
@@ -411,7 +428,7 @@ export interface ValueSeries {
 export interface Breakdown {
   /** Fees the LP earned. */
   fees: number;
-  /** What is left once the other parts are counted: the LP's loss to arbitrage against holding (negative = a loss). */
+  /** The left-over once the other parts are counted, when it is a loss: the LP's loss to arbitrage. Never above 0. */
   lvr: number;
   /** Scored rebalancing swaps against not swapping, their cost included. */
   rebalance: number;
@@ -419,6 +436,12 @@ export interface Breakdown {
   lstYield: number;
   /** The tools' cost estimates of the LP moves and unstakes the agent sent (negative). */
   costs: number;
+  /**
+   * The left-over when it came out as a gain (never below 0): price noise over a short stretch, the devnet pool against
+   * the mainnet path, an owner's deposit. All six parts add up to the gap to just holding. The agent always sends it;
+   * optional only so a client written before it still compiles.
+   */
+  other?: number;
 }
 
 export interface RangeHistory {
@@ -427,7 +450,8 @@ export interface RangeHistory {
   /** Our pool's price, evenly spaced over `hours`. */
   price: number[];
   /** The range from each hour on, with the Memo seq of the meeting that moved it (null: found moved on chain). */
-  ranges: { h: number; lower: number; upper: number; memo: number | null }[];
+  /** `forced`: a rehearsal's forced move (`SOL_AGENT_FORCE_ACTION`), not the formula's. */
+  ranges: { h: number; lower: number; upper: number; memo: number | null; forced?: true }[];
   /** LP moves that failed, or that Nyx held, with their meeting's Memo seq. */
   events: { h: number; kind: "failed" | "held"; memo: number; text: string }[];
   /** Paper short size from each hour on; "shadow" while the hedge is at Tier 0 (scored only). */
