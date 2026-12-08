@@ -1,0 +1,72 @@
+# @familiar/sol-devnet
+
+Our SOL/USDC pool on Solana devnet and the bot that keeps its price on the mainnet SOL price.
+
+Devnet has no usable SOL/USDC liquidity, so we make our own: a test USDC token, an Orca Whirlpool SOL/USDC pool and
+one wide background liquidity position. Devnet pool volume is never used for scores; fees and LVR come from mainnet
+data (sol/data). The pool only has to sit at the right price so the vault's moves execute at real-looking prices.
+
+| File | What it does |
+|---|---|
+| `scripts/local-validator.sh` | Local validator with the Orca Whirlpool and SPL Stake Pool programs, Orca's devnet config and its tick-spacing-64 fee tier cloned from devnet |
+| `src/setup.ts` | Creates test USDC, the pool at the CoinGecko price and the background position; prints `POOL=<address>` and writes the record |
+| `src/bot.ts` | The price-follow bot: every 10 s, swap the pool back to CoinGecko's SOL/USD when the gap is over 0.15% |
+| `src/drift.ts` | `readDrift()`: the live gap between the pool and the reference, for the council (and a CLI that prints it) |
+| `src/nudge.ts` | One big test swap that pushes the pool off its price (to check the bot and scene 2e) |
+| `src/report.ts` | Sums up the bot's log: ticks, swaps, largest gap |
+
+## Run it locally
+
+```sh
+pnpm -C sol/devnet validator -- --reset          # terminal 1: RPC 127.0.0.1:8921
+node sol/devnet/src/setup.ts --cluster localnet  # POOL=...
+node sol/devnet/src/bot.ts --cluster localnet --minutes 10 --http 8941
+node sol/devnet/src/nudge.ts --cluster localnet --pct 2.6   # in another terminal: the next tick pulls it back
+node sol/devnet/src/report.ts --cluster localnet
+```
+
+The local key, the pool record (`test-ledger/familiar-localnet.json`) and the bot log (`test-ledger/familiar-follow.log`)
+live in the ledger folder, so `--reset` starts everything over. Ports can be moved with `SOL_RPC_PORT` and friends
+(see `.env.example`).
+
+## Devnet
+
+The same scripts with `--cluster devnet` and the devnet key passed through `--env-file`:
+
+```sh
+node --env-file=<file with SOLANA_PRIVATE_KEY> sol/devnet/src/setup.ts --cluster devnet --sol 2
+node --env-file=<file with SOLANA_PRIVATE_KEY> sol/devnet/src/bot.ts --cluster devnet
+```
+
+Setup writes `deployments/devnet.json`, which is committed so the other packages find the pool. Not created yet.
+
+SOL it needs: the background liquidity (`--sol`, default 2) plus about 0.35 SOL of rent (pool, vaults, four tick arrays,
+position), measured on the local validator (`SOL spent` line). The bot also needs spare SOL to sell when SOL falls: a
+20% drop takes about 0.65 × the position's SOL. Each swap costs the 0.000005 SOL network fee.
+
+## Choices
+
+- **Orca's devnet config, tick spacing 64.** Only Orca's admin can create a WhirlpoolsConfig, and Orca's devnet config has
+  no 0.30% fee tier: its tick-spacing-64 tier charges 0.20%. We use that tier, which has the tick grid of Orca's 0.30%
+  pools on mainnet. Screens show the mainnet pool's 0.30% fee, which is what the scores use.
+- **Test USDC with a fixed supply.** One billion units are minted to the setup key, then the mint authority is
+  removed; there is no freeze authority. So the token passes the vault's token safety check (live mint or freeze
+  authority blocks).
+- **SOL is token A**, as on mainnet: the USDC mint key is drawn until it sorts after wrapped SOL, so pool prices read
+  USDC per SOL.
+- **Background position from price ÷ 1.5 to price × 1.5.** About five times the depth of a full-range position for the
+  same SOL; it covers a ±40% SOL move. Past that, run setup again with `--force`.
+
+## For the council (sol/agent)
+
+```ts
+import { readDrift, requireDeployment, GUARD_PCT } from "@familiar/sol-devnet";
+
+const reading = await readDrift({ deployment: requireDeployment("devnet"), reference /* optional: sol/data's price */ });
+// reading.driftPct (signed, %), reading.status: "in-sync" | "drifting" | "blocked" | "stale-reference",
+// reading.bot: { lastTickAt, ageSec, late, lastSwapAt, lastSwapSignature } | null
+if (reading.status === "blocked") { /* Nyx: our devnet pool is off the reference, nothing moves alone */ }
+```
+
+`bot.ts --http <port>` serves the same reading at `GET /drift`. `readDrift` reads the bot's log from this machine, so
+the agent and the bot should run on the same host; elsewhere `bot` is just `null` and the gap is still read live.
