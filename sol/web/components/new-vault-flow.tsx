@@ -171,7 +171,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         mood: "think",
         text: (
           <>
-            I replayed the last 30 days of mainnet trades through a few ranges
+            I replayed the last 30 days of mainnet prices through a few ranges
             <Tool name="backtest_range" />. {p.token0} stayed between {fmt(r.lo, p.priceDecimals)} and{" "}
             {fmt(r.hi, p.priceDecimals)} {pct(s.timeInRange)} of the time. Balanced ±5% is where I’d start. Narrower
             earns more fees but loses more to fast traders, and we’d move more often.

@@ -1,0 +1,103 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import type { VaultView } from "../lib/api-types.ts";
+import { pct } from "../lib/format.ts";
+import { type PoolOption, shortKey } from "../lib/pools.ts";
+import { Icon } from "./icons.tsx";
+import { PairIcon, SolanaLogo } from "./tokens.tsx";
+
+/** The reference chip from the API's label: green while fresh, amber when stale or unread. */
+export function ReferenceChip({ reference }: { reference: VaultView["reference"] }) {
+  const stale = reference.stale || reference.price === null;
+  return (
+    <span
+      className={`psrc ${stale ? "stale" : "live"}`}
+      data-testid="reference-chip"
+      title={
+        stale
+          ? "CoinGecko price is older than 2 min. Moves need your signature until it updates."
+          : "Mainnet SOL/USD from CoinGecko. Our devnet pool is kept near it by a price-follow bot."
+      }
+    >
+      <i className="dot" />
+      {reference.label}
+    </span>
+  );
+}
+
+/** Pair, devnet pool and fee, the CoinGecko reference chip, Council / Track record, the vault menu. */
+export function VaultTop({
+  view,
+  pool,
+  onOpenPanel,
+}: {
+  view: VaultView;
+  pool: PoolOption;
+  /** Phones: opens the right column over the screen. */
+  onOpenPanel(): void;
+}) {
+  const [menu, setMenu] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const close = (e: MouseEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setMenu(false);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [menu]);
+
+  return (
+    <header className="top">
+      <PairIcon token0={pool.token0} token1={pool.token1} size={32} />
+      <div style={{ minWidth: 0 }}>
+        <div className="title">
+          {pool.token0} / {pool.token1}
+        </div>
+        <div className="sub">
+          <SolanaLogo size={14} />
+          Solana Devnet · Orca Whirlpool · {pct(view.feeBps / 10_000, 2)} fee ·{" "}
+          <ReferenceChip reference={view.reference} />
+        </div>
+      </div>
+      <nav className="tabs" aria-label="Vault views">
+        <span className="tab on" aria-current="page">
+          Council
+        </span>
+        <span className="tab dis" title="Track record comes next (DES-973)">
+          Track record
+        </span>
+      </nav>
+      <button type="button" className="btn sm posbtn" onClick={onOpenPanel}>
+        Position
+      </button>
+      <div className="menuw" ref={ref}>
+        <button
+          type="button"
+          className="menubtn"
+          aria-label="Vault menu"
+          aria-expanded={menu}
+          onClick={() => setMenu((m) => !m)}
+        >
+          <Icon.chev />
+        </button>
+        {menu && (
+          <div className="menu">
+            <div className="mi">Goal · {pct(Math.abs(view.goal.maxBehindHold))} behind holding at most</div>
+            <div className="mi" title={view.program}>
+              Vault program<small>{shortKey(view.program)}</small>
+            </div>
+            <div className="mi" title={view.agent}>
+              Agent key<small>fee payer only</small>
+            </div>
+            <div className="sepm" />
+            <div className="mi" style={{ color: "var(--dim)" }}>
+              Export and close come with the vault program
+            </div>
+          </div>
+        )}
+      </div>
+    </header>
+  );
+}

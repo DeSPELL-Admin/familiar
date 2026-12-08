@@ -70,7 +70,7 @@ function Hero({ onConnect, connecting }: { onConnect(): void; connecting: boolea
         <div className="card">
           <span className="n">1</span>
           <b>Pick a pool and range</b>
-          <span>SOL / USDC on Orca. Ranges are tested on 30 days of real mainnet trades.</span>
+          <span>SOL / USDC on Orca. Ranges are tested on 30 days of mainnet prices.</span>
         </div>
         <div className="card">
           <span className="n">2</span>

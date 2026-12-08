@@ -2,17 +2,22 @@
 
 import Link from "next/link";
 import { poolById } from "../lib/pools.ts";
-import { useVaults } from "../lib/vault-store.ts";
+import { DEMO_VAULTS } from "../lib/vault-demo.ts";
+import { type StoredVault, useVaults } from "../lib/vault-store.ts";
 import { shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { BrandMark } from "./brand-mark.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { PairIcon, SolanaLogo } from "./tokens.tsx";
 
-/** Left column: brand, New vault, the owner's vaults, Phantom. */
-export function Side({ active }: { active: "new" | string | null }) {
+/**
+ * Left column: brand, New vault, the owner's vaults, Phantom. On the vault screens (`demo`) the two demo vaults are
+ * listed too, after any this browser set up on the same pool; `active` is the open vault's id or pool.
+ */
+export function Side({ active, demo = false }: { active: "new" | string | null; demo?: boolean }) {
   const wallet = usePhantom();
   const connected = wallet.status === "connected";
-  const vaults = useVaults(wallet.address);
+  const stored = useVaults(wallet.address);
+  const vaults: StoredVault[] = demo ? withDemo(stored, wallet.address ?? "") : stored;
 
   return (
     <aside className="side">
@@ -26,7 +31,7 @@ export function Side({ active }: { active: "new" | string | null }) {
       </Link>
       <h6>My vaults</h6>
       <div className="vlist">
-        {!connected ? (
+        {!connected && !demo ? (
           <div className="vempty">Connect a wallet to see your vaults</div>
         ) : vaults.length === 0 ? (
           <div className="vempty">No vaults yet</div>
@@ -41,14 +46,27 @@ export function Side({ active }: { active: "new" | string | null }) {
                     {pool.token0} / {pool.token1}
                   </div>
                   <div className="s">
-                    <Pips n={v.tiers.lp} cap={v.caps.lp} />
-                    <span className="num">Tier {v.tiers.lp}</span>
+                    {v.pendingSignatures > 0 ? (
+                      <>
+                        <i className="dot" />
+                        {v.pendingSignatures} to sign
+                      </>
+                    ) : (
+                      <>
+                        <Pips n={v.tiers.lp} cap={v.caps.lp} />
+                        <span className="num">Tier {v.tiers.lp}</span>
+                      </>
+                    )}
                   </div>
                 </span>
               </>
             );
             return pool.vaultPath ? (
-              <Link key={v.id} className={`vitem${active === v.id ? " on" : ""}`} href={pool.vaultPath}>
+              <Link
+                key={v.id}
+                className={`vitem${active === v.id || (demo && active === v.poolId && isFirstOnPool(vaults, v)) ? " on" : ""}`}
+                href={pool.vaultPath}
+              >
                 {body}
               </Link>
             ) : (
@@ -94,4 +112,17 @@ export function Side({ active }: { active: "new" | string | null }) {
       )}
     </aside>
   );
+}
+
+/** The owner's stored vaults, then a demo vault for each pool none of them uses. */
+function withDemo(stored: StoredVault[], owner: string): StoredVault[] {
+  const pools = new Set(stored.map((v) => v.poolId));
+  const extra = DEMO_VAULTS.filter((d) => !pools.has(d.poolId)).map(
+    (d): StoredVault => ({ ...d.summary, owner, poolId: d.poolId, caps: d.caps, simulated: true, createdAt: "" }),
+  );
+  return [...stored, ...extra];
+}
+
+function isFirstOnPool(list: StoredVault[], v: StoredVault): boolean {
+  return list.find((x) => x.poolId === v.poolId) === v;
 }

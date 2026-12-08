@@ -37,7 +37,7 @@ const TOOLS: Record<string, string> = {
   "coingecko.pool_trades": "CoinGecko · every trade on the mainnet Orca pool (time, size, price)",
   "coingecko.pool_ohlcv": "CoinGecko · pool candles, 1s to 1d",
   "coingecko.token_info": "CoinGecko · mint and freeze authority, GT score",
-  backtest_range: "Replays 30 days of mainnet trades through a range: fees and LVR",
+  backtest_range: "Replays 30 days of mainnet price history through a range: fees and LVR",
 };
 
 /** Which tool worked a number out, shown as a small chip after it (a space keeps it off the text). */
