@@ -9,9 +9,11 @@
 #   ~/familiar/sol-agent.env   the agent's secrets (chmod 600, never committed)
 #   ~/familiar/sol-web.env     the agent's admin token for the web's writes, after DES-972 (chmod 600, never committed)
 #   ~/familiar/sol-bot.env     the bot's key and SOL_BOT_DRY_RUN=false once it may swap (chmod 600, never committed)
+# The repository goes at ~/familiar/sol-src on the VM (the Ethereum app's copy is ~/familiar/src); ../../../ is still
+# ~/familiar from either.
 # Non-secret settings are in sol/deploy/sol-settings.env.
 #
-# Memory: limits keep the three under about 1 GB together, so they fit beside the Ethereum app in 4 GB.
+# Memory: limits keep the four under about 1.2 GB together, so they fit beside the Ethereum app in 4 GB.
 name: familiar-sol
 
 services:
@@ -30,6 +32,9 @@ services:
       SOL_AGENT_PORT: "3431"
       NODE_OPTIONS: --max-old-space-size=256
     mem_limit: 384m
+    # The derivatives samples the outside signals read (SOL_SIGNALS_SAMPLES); sol-sampler writes them.
+    volumes:
+      - sol_signals:/data/signals:ro
     # Local checks and an ssh tunnel only: loopback, never the public interface. SOL_AGENT_HOST_PORT and
     # SOL_WEB_HOST_PORT move them when 3431 / 3411 are taken on this machine (a dev server).
     ports:
@@ -71,6 +76,29 @@ services:
     volumes:
       - sol_bot_logs:/app/sol/devnet/logs
 
+  sol-sampler:
+    # sol/data's derivatives collector (DES-970), from the agent's image: one CoinGecko /derivatives call every 5
+    # minutes into the samples file, kept 8 days. Keyless (288 calls a day), no chain access.
+    image: familiar-sol-agent
+    pull_policy: never
+    restart: unless-stopped
+    env_file:
+      - path: sol-settings.env
+    working_dir: /app/sol/data
+    # The image's check is the agent's /health; this container serves nothing.
+    healthcheck:
+      disable: true
+    command: ["node", "scripts/sample-derivatives.ts"]
+    environment:
+      NODE_OPTIONS: --max-old-space-size=64
+    mem_limit: 128m
+    volumes:
+      - sol_signals:/data/signals
+    depends_on:
+      - sol-agent
+
 volumes:
+  # The derivatives samples: written by sol-sampler, read by sol-agent; kept across deploys.
+  sol_signals:
   # The bot's tick log, which GET /drift reads; kept across deploys.
   sol_bot_logs:
