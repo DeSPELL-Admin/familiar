@@ -19,10 +19,27 @@ Every number on screen carries one of these tags.
 | **Devnet** (green) | A real transaction or account on Solana devnet | Our Orca Whirlpool SOL/USDC pool, the price-follow bot's swaps, our SPL Stake Pool (test JitoSOL), the Memo log of each meeting |
 | **Mainnet data** (lilac) | Calculated from CoinGecko's mainnet market data; nothing is sent to mainnet | Fees, LVR and move cost for each candidate range (30 days of Orca SOL/USDC candles), JitoSOL yield, funding and open interest, token safety |
 | **Paper** (yellow) | Calculated only; no order exists anywhere | The LP hedge: a short sized against the LP's SOL, with funding and cost, scored against the unhedged LP |
-| **Demo** (grey) | Fixed sample numbers, shown where a live source is not wired yet | Screens still running on design data, the in-memory demo vault until the program is on devnet |
+| **Demo** (grey) | Fixed sample numbers, shown where a live source is not wired yet | Screens still running on design data, the in-memory demo vault until the agent is wired to the deployed program |
 
 No mainnet transaction is ever sent. Devnet pool volume is never used for scores: our devnet pool exists so the vault's
 moves execute at a real-looking price.
+
+## Status (2026-12-08)
+
+The parts are built and tested on their own; joining them is in progress. What runs today:
+
+| Part | Today | Next |
+|---|---|---|
+| Vault program | Deployed on devnet; 13 integration tests on a local validator with Orca and the stake pool | The agent and the web app call it (today the agent uses an in-memory vault with the same limits) |
+| Our pool, bot, stake pool | On devnet; the bot keeps the pool on the CoinGecko price | The agent reads the stake pool's ratio (today it does not stake) |
+| Scoring on CoinGecko data | `pnpm -C sol/data score` scores 30 days of mainnet data live | The agent's meetings use it (today its move, rebalance and hedge tables and track record are demo numbers) |
+| Live CoinGecko in meetings | Reference price, token safety, funding, JitoSOL yield | Funding and open-interest change signals, once our own samples cover their window |
+| Memo log | Each meeting and tier change written and read back on a local validator | On devnet once the agent has its fee-payer key (`SOL_AGENT_PRIVATE_KEY`) |
+| Council | Scripted answers by default (no model calls); `SOL_AGENT_MODEL=claude` with `ANTHROPIC_API_KEY` uses Claude | |
+| Web app | Start and New vault screens; vault creation and its Phantom signatures are simulated | Real signing against the program; the council, sign and track record screens |
+<!-- Sources: sol/agent/src/main.ts (FakeProgram, demoResults, NO_STAKE_POOL with SOL_AGENT_DATA=coingecko,
+     "scoring tools demo until DES-964"), sol/agent/src/coingecko.ts (OI change and 7-day funding null),
+     sol/web/lib/vault-client.ts (createSimulatedVaultClient), qa-evidence DES-961 (anchor test 13/13). -->
 
 ## How it fits together
 
@@ -70,14 +87,14 @@ flowchart LR
 All calls go through `sol/data` (`CoinGeckoClient`, with cache and rate limits). Keyless, Demo and Analyst keys all
 work; Analyst adds full trade history (see [`data/README.md`](data/README.md)).
 
-| Endpoint | Tool tag | Used for |
-|---|---|---|
-| `/onchain/networks/solana/pools/{pool}/ohlcv/{timeframe}` | `coingecko.pool_ohlcv` | 30 days of 15-minute candles of Orca's main SOL/USDC pool: the range backtest, volatility, fees and LVR of each candidate range (`move_economics`), the rebalance and LST scores, the paper hedge's price path |
-| `/onchain/networks/solana/pools/{pool}/trades` (Analyst: `/trades/range`) | `coingecko.pool_trades` | Realized LVR as a five-minute markout on each mainnet trade, next to the expected LVR (`markout`) |
-| `/simple/price` | `coingecko.simple_price` | The reference price: every agent instruction carries it, the program checks it, and the devnet bot keeps the pool on it. The "CoinGecko ref · 12s ago" chip |
-| `/derivatives` (SOL perpetuals on Hyperliquid, Drift, GMX Solana, …) | `coingecko.derivatives` | Funding and open interest: signals that wake the council and only make it more careful; the paper hedge's funding cost |
-| `/onchain/networks/solana/tokens/{address}/info` | `coingecko.token_info` | Token safety before a vault is made and before every meeting: mint and freeze authority (checked against the chain), honeypot flag, GT score |
-| `/coins/jito-staked-sol/market_chart` | `coingecko.market_chart` | JitoSOL/SOL ratio for 30 days: the staking yield, and the market ratio for the depeg check against our stake pool's own ratio |
+| CoinGecko endpoint · tool tag | Used for |
+|---|---|
+| Pool OHLCV<br>`/onchain/…/pools/{pool}/ohlcv/{tf}`<br>`coingecko.pool_ohlcv` | 30 days of 15-minute candles of Orca's main SOL/USDC pool: the range backtest, volatility, fees and LVR of each candidate range (`move_economics`), the rebalance and LST scores, the paper hedge's price path |
+| Pool trades<br>`/onchain/…/pools/{pool}/trades` (Analyst: `/trades/range`)<br>`coingecko.pool_trades` | Realized LVR as a five-minute markout on each mainnet trade, next to the expected LVR (`markout`) |
+| Simple price<br>`/simple/price`<br>`coingecko.simple_price` | The reference price: every agent instruction carries it, the program checks it, and the devnet bot keeps the pool on it. The "CoinGecko ref · 12s ago" chip |
+| Derivatives<br>`/derivatives`<br>`coingecko.derivatives` | SOL perpetuals on Hyperliquid, Drift, GMX Solana and more: funding and open interest: the paper hedge's funding cost, and signals that wake the council (once history builds up) and only make it more careful |
+| Token info<br>`/onchain/…/tokens/{address}/info`<br>`coingecko.token_info` | Token safety before a vault is made and before every meeting: mint and freeze authority (checked against the chain), honeypot flag, GT score |
+| Market chart<br>`/coins/jito-staked-sol/market_chart`<br>`coingecko.market_chart` | JitoSOL/SOL ratio for 30 days: the staking yield, and the market ratio for the depeg check against our stake pool's own ratio |
 
 Data provided by CoinGecko.
 
@@ -85,7 +102,8 @@ Data provided by CoinGecko.
 
 | | Address |
 |---|---|
-| `familiar_vault` program | TBD (filled in when the program is deployed to devnet) |
+| `familiar_vault` program | [`9bA449bDoGxDN1AV4H9bRXmvtoAAAStYtjwK3CdnQG8y`](https://explorer.solana.com/address/9bA449bDoGxDN1AV4H9bRXmvtoAAAStYtjwK3CdnQG8y?cluster=devnet) ([deploy transaction](https://explorer.solana.com/tx/5jGi69Hzfy8sV17eQPoSTaMQm6YG8tY3HLNk9te75ERiSU3QHSwurXaoukJWRYxNLqkaqgDarNcveMy8avToLr2G?cluster=devnet)) |
+| Program data account | `4PCVxGG73CYfeishCRUQGrkNQFJCM1eDsAwe9EuRhqgx` |
 | Our Orca Whirlpool SOL/USDC pool (0.20%, tick spacing 64) | [`J4oNgtxVZCJHpwnbFGb1AGqPN9CikWovhw9HbTgAQv5Y`](https://explorer.solana.com/address/J4oNgtxVZCJHpwnbFGb1AGqPN9CikWovhw9HbTgAQv5Y?cluster=devnet) |
 | Test USDC mint (fixed supply, no mint or freeze authority) | [`8Wtmk6E75sjruyBwaWZmFr5JLotR2FqF88jeAoSrCQiT`](https://explorer.solana.com/address/8Wtmk6E75sjruyBwaWZmFr5JLotR2FqF88jeAoSrCQiT?cluster=devnet) |
 | Our SPL Stake Pool (test JitoSOL, ratio set to Jito's mainnet ratio 1.315573) | [`32eBnkov7JATom3nLbJHnSrnKguDEobUk41AN8V2hiW7`](https://explorer.solana.com/address/32eBnkov7JATom3nLbJHnSrnKguDEobUk41AN8V2hiW7?cluster=devnet) |
@@ -93,7 +111,9 @@ Data provided by CoinGecko.
 | Orca Whirlpool program | `whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc` |
 | SPL Stake Pool program | `SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy` |
 | Memo program | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` |
-<!-- Sources: devnet/deployments/devnet.json (pool, test USDC, created 2026-12-08T11:09:45Z) and
+<!-- Sources: program ID and deploy signature from the DES-961 devnet deploy (read back with getAccountInfo and
+     getSignatureStatuses on 2026-12-08: executable, upgradeable loader, finalized at slot 530817204);
+     devnet/deployments/devnet.json (pool, test USDC, created 2026-12-08T11:09:45Z) and
      devnet/deployments/stake-devnet.json (stake pool, mint, initialRatio 1.315573095754, created 2026-12-08T11:19:50Z). -->
 
 The full records, with the pool's background position and the stake pool's other accounts, are in
@@ -113,7 +133,9 @@ docker compose -f sol/deploy/compose.yaml up -d --build
 open http://127.0.0.1:3411
 ```
 
-Without Docker: `pnpm -C sol/agent dev` and `pnpm -C sol/web dev` in two terminals.
+Without Docker: `pnpm -C sol/agent dev` and `pnpm -C sol/web dev` in two terminals (set `SOL_AGENT_DATA=coingecko` for
+live CoinGecko data; the default there is demo data). Either way the council is scripted unless `SOL_AGENT_MODEL=claude`
+and `ANTHROPIC_API_KEY` are set.
 
 The program and the pool on a local validator (Orca Whirlpool and SPL Stake Pool cloned from devnet; needs the Solana
 CLI and Anchor for the program):
@@ -126,13 +148,14 @@ node sol/devnet/src/bot.ts --cluster localnet --minutes 10 --http 8941
 pnpm -C sol/agent test:validator                  # two meetings, a tier up and down, each Memo read back
 ```
 
-Every package has offline tests on recorded CoinGecko answers: `pnpm verify` at the root runs them all.
+Unit tests, offline (sol/data and sol/agent on recorded CoinGecko answers): `pnpm -r --filter "./sol/*" test`. With the
+Solana CLI and Anchor installed, sol/program's tests also start a local validator.
 
 ## Known limits
 
 - **Moving the range rarely pays at Orca's main pool fee.** Scores price the mainnet flow at that pool's 0.04% fee, and
   a move pays our pool's 0.20% swap fee. On the 30 days scored on 2026-12-08 every move scored below holding, so the
-  council picked Hold. That is the formula working, not a bug: the agent moves only when it pays.
+  scorer (`pnpm -C sol/data score`) picked Hold. That is the formula working, not a bug: a move has to pay.
   <!-- Source: qa-evidence DES-964 01-score-table.txt (2026-12-08T11:19:52Z): Hold −1.77, best move −2.42, pick hold. -->
 - **JitoSOL yields about 3.7–3.8% a year**, measured from CoinGecko's 30-day JitoSOL/SOL ratio, so with a 0.1% instant
   unstake cost staking idle SOL breaks even only after about 10 days idle.
@@ -143,7 +166,7 @@ Every package has offline tests on recorded CoinGecko answers: `pnpm verify` at 
 - **Our devnet pool charges 0.20%.** Orca's devnet config has no 0.30% tier, so the pool uses the 0.20% tier at tick
   spacing 64. Its volume is never scored; its depth is whatever we seeded.
 - **The hedge is paper.** No perp order is placed anywhere; its value is calculated from the price path and funding.
-- **The agent's state is in memory** until the program client is wired in: a restart starts the council's history empty.
+- **The agent's state is in memory** until the agent reads the deployed program: a restart starts the council's history empty.
 - **The reference price is off-chain** (CoinGecko, passed by the executor). The program checks its age and its distance
   from the pool price, but trusts it the way it trusts the agent key; an on-chain oracle would remove that trust.
 
@@ -206,7 +229,7 @@ last six all failed; past twice that the bot exits and `restart: unless-stopped`
 restart a container only for being unhealthy).
 
 **The agent's state is in memory** (meetings, signature requests, tier history: the demo vault until the program
-client, DES-961). A redeploy or restart of `sol-agent` starts it empty, so an open signature request is gone after one.
+client is wired to the deployed program). A redeploy or restart of `sol-agent` starts it empty, so an open signature request is gone after one.
 
 ### Environment
 
