@@ -27,6 +27,7 @@ import { devnetMints, devnetPoolRef, devnetStakePool, poolPriceReader, vaultAtPr
 import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
+import { CoinGeckoPools, DemoPools, type PoolSource } from "./pools.ts";
 import type { MarketData, StakePool, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
 import { ResultBook } from "./results.ts";
@@ -43,6 +44,7 @@ const live = config.data === "coingecko";
 
 let data: MarketData = demo;
 let stakePool: StakePool = demo;
+let pools: PoolSource = new DemoPools(clock);
 let program: VaultProgram;
 let vaultLine = "demo vault (in memory)";
 let startVaults = [DEMO_VAULT];
@@ -59,6 +61,7 @@ if (config.solana) await assertNotMainnet(config.solana.http);
 
 if (live) {
   const client = new CoinGeckoClient({ config: configFromEnv(process.env) });
+  pools = new CoinGeckoPools(client);
   if (config.program === "chain" && config.solana) {
     // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
     const chain = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
@@ -129,6 +132,7 @@ const memoWriter = config.solana
   : null;
 
 const agent = new Agent({
+  pools,
   data,
   stakePool,
   program,

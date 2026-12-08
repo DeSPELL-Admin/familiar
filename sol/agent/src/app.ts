@@ -9,6 +9,7 @@ import { shareAt } from "./jobs.ts";
 import { trackLedger } from "./ledger.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
+import type { PoolSource } from "./pools.ts";
 import type { Clock, MarketData, MemoWriter, StakePool, VaultProgram, VaultState } from "./ports.ts";
 import { Scorer } from "./scorer.ts";
 import type { StatePart } from "./state.ts";
@@ -20,6 +21,7 @@ import {
   type Job,
   type MeetingRecord,
   type MeetingSummary,
+  type PoolStats,
   type SignalsView,
   type Tier,
   type TrackRecord,
@@ -49,6 +51,8 @@ export interface AgentOptions {
   forceVault?: string | null;
   /** Called after a meeting and after a signature answer or a fresh transaction: the state file writes then. */
   onChange?: () => void;
+  /** The pool cards' numbers (`GET /pools`); none = an empty list. */
+  pools?: PoolSource;
 }
 
 /** The shortest gap between two reads of the vault list. */
@@ -141,6 +145,11 @@ export class Agent {
       }
     })();
     return this.#listing;
+  }
+
+  /** The pool cards: never fails, a pool CoinGecko could not answer for keeps its last numbers or nulls. */
+  pools(): Promise<PoolStats[]> {
+    return this.#o.pools?.pools() ?? Promise.resolve([]);
   }
 
   async vaultView(address: string): Promise<VaultView> {

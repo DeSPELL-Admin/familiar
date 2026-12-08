@@ -153,6 +153,13 @@ hedge re-size the owner signs between meetings shows from the next meeting on.
 
 See the header of `src/http.ts`. Types for the web are exported from `@familiar/sol-agent/types`.
 
+`GET /pools` gives the pool cards (`PoolStats`): the mainnet Orca SOL/USDC pool whose data drives the scores
+(Czfq…44zE, 0.04% fee), with its last 24 h volume, liquidity (`reserve_in_usd`) and trades (buys + sells) from
+CoinGecko's onchain pool endpoint (GeckoTerminal when there is no key), read at most every 5 minutes.
+`feeAprEstimate` is volume × fee × 365 / liquidity: the whole pool's yield, not one position's. A number is null until
+the first good read; after that a failed read keeps the last numbers, and `fetchedAt` says how old they are. In demo
+data mode the numbers are fixed and marked `provider: "demo"`. JUP/USDC is not listed until a mainnet pool is chosen.
+
 sol/program's adapter is behind `VaultProgram` (see `prepare` in `src/ports.ts`): a range move is close_position, swap
 (job lp) and open_position with the same width in one transaction; a rebalance is swap with a raw amount and job
 rebalance; every agent instruction but set_tier carries the meeting's CoinGecko reference.

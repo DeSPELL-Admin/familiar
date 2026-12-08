@@ -3,6 +3,7 @@
  *
  *   GET  /health
  *   GET  /vaults                                 VaultSummary[]
+ *   GET  /pools                                  PoolStats[] (mainnet pool cards, CoinGecko, 5 min cache)
  *   GET  /vaults/:vault                          VaultView
  *   GET  /vaults/:vault/meetings                 MeetingSummary[] (newest first)
  *   GET  /vaults/:vault/meetings/:id             MeetingRecord
@@ -68,6 +69,7 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       });
     }
     if (a === "vaults" && parts.length === 1) return send(res, 200, await agent.vaultSummaries());
+    if (a === "pools" && parts.length === 1) return send(res, 200, await agent.pools());
     if (a === "signatures" && b && parts.length === 2) {
       const request = agent.store.signature(b);
       return request ? send(res, 200, request) : send(res, 404, { error: "no such signature request" });
