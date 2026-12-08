@@ -438,9 +438,10 @@ export interface Breakdown {
   costs: number;
   /**
    * The left-over when it came out as a gain (never below 0): price noise over a short stretch, the devnet pool against
-   * the mainnet path, an owner's deposit. All six parts add up to the gap to just holding.
+   * the mainnet path, an owner's deposit. All six parts add up to the gap to just holding. The agent always sends it;
+   * optional only so a client written before it still compiles.
    */
-  other: number;
+  other?: number;
 }
 
 export interface RangeHistory {

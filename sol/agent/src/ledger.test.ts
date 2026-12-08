@@ -101,7 +101,7 @@ function gapAtEnd(l: TrackLedger): number {
 const total = (l: TrackLedger) => {
   const b = l.breakdown?.data;
   assert.ok(b);
-  return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs + b.other;
+  return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs + (b.other ?? Number.NaN);
 };
 
 describe("track record ledger", () => {
@@ -399,7 +399,7 @@ describe("track record ledger", () => {
     const b = l.breakdown?.data;
     assert.ok(b);
     assert.equal(b.lvr, 0);
-    assert.ok(Math.abs(b.other - 30) < 1e-9);
+    assert.ok(Math.abs((b.other ?? Number.NaN) - 30) < 1e-9);
     assert.ok(Math.abs(total(l) - gapAtEnd(l)) < 1e-9);
     for (const d of l.lvr?.data ?? []) assert.equal(d.realized, 0);
 
