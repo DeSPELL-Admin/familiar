@@ -1,0 +1,53 @@
+import type { Source, Stamp } from "../lib/api-types.ts";
+
+/**
+ * Where a number comes from, shown next to it:
+ * Devnet (executed on Solana devnet) · Mainnet data (computed from CoinGecko mainnet data) · Paper (calculated only).
+ */
+
+export type { Source };
+
+const SOURCES: Record<Source, { cls: string; label: string; title: string }> = {
+  devnet: { cls: "mint", label: "Devnet", title: "Executed on Solana devnet" },
+  "mainnet-data": { cls: "lilac", label: "Mainnet data", title: "Computed from CoinGecko mainnet data" },
+  paper: { cls: "amber", label: "Paper", title: "Calculated only, never executed" },
+};
+
+const DEMO = { cls: "grey", label: "Demo", title: "Sample number until the data layer is wired in, not mainnet data" };
+
+/**
+ * The tag for a number's source. A number whose stamp says "demo" is a stand-in, so it gets the Demo tag instead of
+ * Mainnet data (the agent API's rule: demo numbers are never shown as mainnet).
+ */
+export function SourceTag({ source, stamp }: { source: Source; stamp?: Stamp }) {
+  const s = stamp?.provider === "demo" ? DEMO : SOURCES[source];
+  return (
+    <span className={`pill ${s.cls} srctag`} title={s.title} data-source={stamp?.provider === "demo" ? "demo" : source}>
+      {s.label}
+    </span>
+  );
+}
+
+/** CoinGecko's attribution, required wherever its data is shown. */
+export function CoinGeckoNote() {
+  return <span className="cgnote">Data provided by CoinGecko</span>;
+}
+
+const TOOLS: Record<string, string> = {
+  "coingecko.pool_trades": "CoinGecko · every trade on the mainnet Orca pool (time, size, price)",
+  "coingecko.pool_ohlcv": "CoinGecko · pool candles, 1s to 1d",
+  "coingecko.token_info": "CoinGecko · mint and freeze authority, GT score",
+  backtest_range: "Replays 30 days of mainnet trades through a range: fees and LVR",
+};
+
+/** Which tool worked a number out, shown as a small chip after it (a space keeps it off the text). */
+export function Tool({ name }: { name: string }) {
+  return (
+    <>
+      {" "}
+      <code className="tool" title={TOOLS[name] ?? name}>
+        {name}
+      </code>
+    </>
+  );
+}
