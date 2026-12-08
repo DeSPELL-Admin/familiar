@@ -226,7 +226,8 @@ export interface VaultState {
   agent: string;
   program: string;
   pool: string;
-  mints: { sol: string; usdc: string; jitoSol: string };
+  /** sol = the native mint, usdc = the pool's other token, jitoSol = the stake pool's token (null: none chosen yet). */
+  mints: { sol: string; usdc: string; jitoSol: string | null };
   feeBps: number;
   price: number;
   valueUsd: number;
@@ -239,8 +240,13 @@ export interface VaultState {
   goal: { maxBehindHold: number; vsHold: number };
   tiers: Record<Job, { tier: Tier; cap: Tier }>;
   paused: boolean;
-  /** Last agent action per job (the program's cooldown clock). */
+  /** Last agent action per job (the program's cooldown clock; a raise restarts it). */
   lastActionAt: Record<Job, string | null>;
+  /**
+   * When the agent may act alone again per job: lastActionAt plus the wait the vault stores for the current tier (the
+   * owner can change it). null: no wait. The executor and the scorer go by this, as the program does.
+   */
+  readyAt: Record<Job, string | null>;
   /** Who read this state and when (the vault's numbers are "devnet" in the record). */
   provider: Provider;
   readAt: string;
@@ -260,6 +266,8 @@ export interface PreparedTx {
   action: ProgramAction;
   signer: "agent" | "owner";
   base64: string;
+  /** About when its blockhash runs out (~60 s after it was built): an owner's transaction is rebuilt after that. */
+  expiresAt?: string;
 }
 
 export type SimulationResult =
@@ -273,6 +281,8 @@ export interface VaultProgram {
    * not take the vault page down.
    */
   read(vault: string, options?: { view?: boolean }): Promise<VaultState>;
+  /** The vaults this agent key runs (the vault's agent field), sorted by address. */
+  list(): Promise<string[]>;
   /**
    * Builds the transaction for the vault. The agent's transaction is signed by the agent key when sent.
    *
@@ -297,11 +307,12 @@ export interface VaultProgram {
   /**
    * Checks the owner's transaction for a signature request: it must be confirmed, call this program on this vault with
    * the requested instruction (`expected`), and be signed by the vault's owner. Anything else is "mismatch", so a
-   * caller cannot mark a request signed with an unrelated transaction.
+   * caller cannot mark a request signed with an unrelated transaction. `after` (the request's creation time) also
+   * refuses a transaction from before the request, so an older one with the same instruction cannot answer it.
    */
   confirmOwnerTx(
     signature: string,
-    expected: { vault: string; owner: string; action: ProgramAction },
+    expected: { vault: string; owner: string; action: ProgramAction; after?: string },
   ): Promise<"confirmed" | "mismatch" | "failed" | "not-found">;
 }
 

@@ -13,6 +13,7 @@
  *   GET  /signatures/:id                         SignatureRequest
  *   POST /vaults/:vault/meetings                 { reason?, detail? } -> MeetingRecord       (admin token)
  *   POST /signatures/:id                         { status, signature? } -> SignatureRequest   (admin token)
+ *   POST /signatures/:id/tx                      {} -> SignatureRequest with a fresh transaction (admin token)
  *
  * Writes need `Authorization: Bearer <SOL_AGENT_ADMIN_TOKEN>`: a meeting spends model credits and devnet fees, and the
  * web's server side holds the token. Without a token configured, writes are off (403).
@@ -71,7 +72,7 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       return request ? send(res, 200, request) : send(res, 404, { error: "no such signature request" });
     }
     if (a === "vaults" && b) {
-      if (!agent.has(b)) return send(res, 404, { error: "no such vault" });
+      if (!(await agent.knows(b))) return send(res, 404, { error: "no such vault" });
       if (parts.length === 2) return send(res, 200, await agent.vaultView(b));
       if (c === "meetings" && parts.length === 3) return send(res, 200, agent.meetings(b));
       if (c === "meetings" && d && parts.length === 4) {
@@ -93,7 +94,7 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
     const body = await readJson(req);
     if (body === undefined) return send(res, 400, { error: "body must be a JSON object under 4 KB" });
     if (a === "vaults" && b && c === "meetings" && parts.length === 3) {
-      if (!agent.has(b)) return send(res, 404, { error: "no such vault" });
+      if (!(await agent.knows(b))) return send(res, 404, { error: "no such vault" });
       const reason = body.reason ?? "owner";
       if (typeof reason !== "string" || !WAKES.includes(reason as WakeReason)) {
         return send(res, 400, { error: `reason must be one of ${WAKES.join(", ")}` });
@@ -103,6 +104,15 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
         return send(res, 200, await agent.council.meet(b, { reason: reason as WakeReason, detail }));
       } catch (error) {
         if (error instanceof MeetingBusyError) return send(res, 409, { error: error.message });
+        throw error;
+      }
+    }
+    if (a === "signatures" && b && c === "tx" && parts.length === 3) {
+      // The owner's transaction runs out about a minute after it is built: the sign screen asks for a fresh one.
+      try {
+        return send(res, 200, await agent.executor.refreshTransaction(b));
+      } catch (error) {
+        if (error instanceof ResolveError) return send(res, error.status, { error: error.message });
         throw error;
       }
     }

@@ -3,7 +3,7 @@
  * CoinGecko data layer (DES-963/964). They start from the SPEC's demo vault (SOL/USDC, meeting #14) so the API serves
  * the same numbers as the screens. The fake program checks the same tier limits the real one will.
  */
-import { checkLimits, POLICIES } from "./jobs.ts";
+import { checkLimits, defaultReadyAt } from "./jobs.ts";
 import type { ModelRequest } from "./model.ts";
 import { ScriptedModel } from "./model.ts";
 import type {
@@ -64,9 +64,18 @@ export function demoVault(): VaultState {
     },
     paused: false,
     lastActionAt: { lp: null, rebalance: null, hedge: null, lst: null },
+    readyAt: { lp: null, rebalance: null, hedge: null, lst: null },
     provider: "demo",
     readAt: "",
   };
+}
+
+/** The demo program's readyAt: each job's default wait at its tier, from its last action (the program's rule). */
+function withReady(vault: VaultState): VaultState {
+  for (const job of Object.keys(vault.tiers) as Job[]) {
+    vault.readyAt[job] = defaultReadyAt(job, vault.tiers[job].tier, vault.lastActionAt[job]);
+  }
+  return vault;
 }
 
 /** The demo's envelope: honest about being demo numbers, whatever `source` the real tool would carry. */
@@ -86,7 +95,7 @@ export class FakeProgram implements VaultProgram {
   readonly vaults = new Map<string, VaultState>();
   readonly sent: SentTx[] = [];
   /** Owner transactions that landed: signature -> what it did. Tests add to it for the owner's wallet. */
-  readonly ownerTxs = new Map<string, { vault: string; owner: string; action: ProgramAction }>();
+  readonly ownerTxs = new Map<string, { vault: string; owner: string; action: ProgramAction; at?: string }>();
   /** Make the next `send` throw before it lands. */
   failNextSend = false;
   /** Make the next `send` land and then throw (the answer is lost, the transaction is not). */
@@ -134,10 +143,14 @@ export class FakeProgram implements VaultProgram {
       } catch (error) {
         if (!options.view) throw error;
         // The screens get the last state, dated when its price was read (the start price if never).
-        return { ...structuredClone(vault), readAt: this.#pricedAt.get(address) ?? vault.readAt };
+        return withReady({ ...structuredClone(vault), readAt: this.#pricedAt.get(address) ?? vault.readAt });
       }
     }
-    return { ...structuredClone(vault), readAt: this.#clock.now() };
+    return withReady({ ...structuredClone(vault), readAt: this.#clock.now() });
+  }
+
+  async list(): Promise<string[]> {
+    return [...this.vaults.keys()].sort();
   }
 
   async prepare(
@@ -174,9 +187,8 @@ export class FakeProgram implements VaultProgram {
           logs: [],
         };
       }
-      const wait = POLICIES[a.job].cooldownMin[current.tier];
-      const last = vault.lastActionAt[a.job];
-      if (wait != null && last !== null && Date.parse(this.#clock.now()) < Date.parse(last) + wait * 60_000) {
+      const ready = vault.readyAt[a.job];
+      if (ready !== null && Date.parse(this.#clock.now()) < Date.parse(ready)) {
         return { ok: false, programError: "CooldownActive", message: "the job's wait has not passed", logs: [] };
       }
       return { ok: true, units: 5_000 };
@@ -197,7 +209,7 @@ export class FakeProgram implements VaultProgram {
       base: vault.valueUsd,
       size,
       reducesOnly: a.kind === "unstake",
-      lastActionAt: vault.lastActionAt[job],
+      readyAt: vault.readyAt[job],
       now: this.#clock.now(),
     });
     if (!check.ok) return { ok: false, programError: check.error, message: check.detail, logs: [] };
@@ -251,11 +263,15 @@ export class FakeProgram implements VaultProgram {
 
   async confirmOwnerTx(
     signature: string,
-    expected: { vault: string; owner: string; action: ProgramAction },
+    expected: { vault: string; owner: string; action: ProgramAction; after?: string },
   ): Promise<"confirmed" | "mismatch" | "failed" | "not-found"> {
     const landed = this.ownerTxs.get(signature);
     if (!landed) return this.sent.some((s) => s.signature === signature) ? "mismatch" : "not-found";
-    return JSON.stringify(landed) === JSON.stringify(expected) ? "confirmed" : "mismatch";
+    const { at, ...did } = landed;
+    const { after, ...want } = expected;
+    // Like the adapter: a transaction from more than a minute before the request does not answer it.
+    if (after !== undefined && at !== undefined && Date.parse(at) < Date.parse(after) - 60_000) return "mismatch";
+    return JSON.stringify(did) === JSON.stringify(want) ? "confirmed" : "mismatch";
   }
 }
 
@@ -412,7 +428,8 @@ export class FakeData implements MarketData, StakePool, SignalFeed {
   }
 
   async tokenSafety(vault: VaultState): Promise<Sourced<VaultTokenSafety>> {
-    const tokens = [vault.mints.sol, vault.mints.usdc, vault.mints.jitoSol].map((mint) => {
+    const mints = [vault.mints.sol, vault.mints.usdc, vault.mints.jitoSol].filter((m): m is string => m !== null);
+    const tokens = mints.map((mint) => {
       const t = this.tokens[mint];
       if (!t) throw new Error(`unknown mint ${mint}`);
       return t;

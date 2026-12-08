@@ -1,6 +1,7 @@
 /**
- * The agent server. The vault program client (DES-961) is not in the repository yet, so the vault is the in-memory
- * demo vault (`fake.ts`). SOL_AGENT_DATA=coingecko runs it on real data: the token safety check on the devnet mints
+ * The agent server. SOL_AGENT_PROGRAM=chain runs it on the vault program on chain (sol/program, DES-961): the vaults
+ * whose agent is this key, read and acted on over RPC. Otherwise the vault is the in-memory demo vault (`fake.ts`).
+ * SOL_AGENT_DATA=coingecko runs it on real data: the token safety check on the devnet mints
  * (sol/data, DES-969), CoinGecko's reference price, the outside signals with a watch loop that wakes the council
  * (sol/data, DES-970), the scoring tools, paper hedge and scored results
  * (sol/data, DES-964/967), our devnet pool's price and mints for the vault and the test JitoSOL stake pool's ratio
@@ -19,6 +20,7 @@ import {
 } from "@familiar/sol-data";
 import { resolveCluster } from "@familiar/sol-devnet";
 import { Agent } from "./app.ts";
+import { chainProgram, FeeTotals } from "./chain.ts";
 import { CoinGeckoData } from "./coingecko.ts";
 import { hostOf, loadConfig } from "./config.ts";
 import { devnetMints, devnetPoolRef, devnetStakePool, poolPriceReader, vaultAtPrice } from "./devnet.ts";
@@ -40,26 +42,41 @@ const live = config.data === "coingecko";
 let data: MarketData = demo;
 let stakePool: StakePool = demo;
 let program: VaultProgram;
-let vaultLine = "demo vault (in memory) until DES-961 lands";
+let vaultLine = "demo vault (in memory)";
+let startVaults = [DEMO_VAULT];
+let listVaults: (() => Promise<string[]>) | undefined;
 // The meetings, for scoring past actions; filled once the agent exists.
 let signals: WatcherSignals | null = null;
 let meetingsOf: (vault: string) => ReturnType<Agent["store"]["meetingsOf"]> = () => [];
 
+// Before anything reads or sends on the RPC: the agent never runs on mainnet.
+if (config.solana) await assertNotMainnet(config.solana.http);
+
 if (live) {
   const client = new CoinGeckoClient({ config: configFromEnv(process.env) });
-  const pool = devnetPoolRef();
-  // Without our devnet pool there are no devnet test tokens to check: every meeting would be blocked.
-  if (!pool) throw new Error("SOL_AGENT_DATA=coingecko needs sol/devnet's devnet deployment record (the devnet pool)");
-  // The demo holdings are scaled to the pool's price the first time it is read; reads take the live price after that.
-  // Nothing is read at start, so an RPC outage there does not stop the server.
-  const vault = {
-    ...demoVault(),
-    pool: pool.address,
-    feeBps: Math.round(pool.feeRate * 10_000),
-    mints: devnetMints(pool),
-  };
-  vaultLine = `demo vault on the devnet pool's price (${pool.address.slice(0, 4)}…${pool.address.slice(-4)})`;
-  program = new FakeProgram(clock, [vault], poolPriceReader({ pool }), vaultAtPrice);
+  if (config.program === "chain" && config.solana) {
+    // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
+    const chain = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
+    program = chain;
+    startVaults = [];
+    listVaults = () => chain.list();
+    vaultLine = `on chain (${hostOf(config.solana.http)}): the vaults whose agent is this key`;
+  } else {
+    const pool = devnetPoolRef();
+    // Without our devnet pool there are no devnet test tokens to check: every meeting would be blocked.
+    if (!pool)
+      throw new Error("SOL_AGENT_DATA=coingecko needs sol/devnet's devnet deployment record (the devnet pool)");
+    // The demo holdings are scaled to the pool's price the first time it is read; reads take the live price after.
+    // Nothing is read at start, so an RPC outage there does not stop the server.
+    const vault = {
+      ...demoVault(),
+      pool: pool.address,
+      feeBps: Math.round(pool.feeRate * 10_000),
+      mints: devnetMints(pool),
+    };
+    vaultLine = `demo vault on the devnet pool's price (${pool.address.slice(0, 4)}…${pool.address.slice(-4)})`;
+    program = new FakeProgram(clock, [vault], poolPriceReader({ pool }), vaultAtPrice);
+  }
   const contexts = new ScoringContexts(() => loadScoringContext(client));
   // The collector (sol/data `pnpm sample`) owns the file; the agent only reads it and judges with the newest sample.
   signals = new WatcherSignals({
@@ -84,7 +101,6 @@ if (live) {
   program = new FakeProgram(clock, [demoVault()]);
 }
 
-if (config.solana) await assertNotMainnet(config.solana.http);
 const memoWriter = config.solana
   ? kitMemoWriter({ rpc: config.solana, signer: await agentSigner(config.solana.secret) })
   : null;
@@ -97,7 +113,8 @@ const agent = new Agent({
   memoWriter,
   cluster: config.solana?.cluster ?? "devnet",
   clock,
-  vaults: [DEMO_VAULT],
+  vaults: startVaults,
+  ...(listVaults ? { listVaults } : {}),
 });
 meetingsOf = (vault) => agent.store.meetingsOf(vault);
 
@@ -140,9 +157,24 @@ server.listen(config.port, config.host, () => {
 
 watch?.start();
 
+// The chain's vault list: read at start and every minute (a vault the web creates is also found on its first request).
+const refreshVaults = () =>
+  agent.refreshVaults({ force: true }).then(
+    () => undefined,
+    (error: unknown) =>
+      console.log(`[vaults] could not list the vaults: ${error instanceof Error ? error.message : error}`),
+  );
+let listTimer: ReturnType<typeof setInterval> | null = null;
+if (listVaults) {
+  void refreshVaults().then(() => console.log(`[vaults] ${agent.vaults.length} vault(s) on chain for this agent key`));
+  listTimer = setInterval(() => void refreshVaults(), 60_000);
+  listTimer.unref();
+}
+
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     watch?.stop();
+    if (listTimer) clearInterval(listTimer);
     server.close(() => process.exit(0));
   });
 }

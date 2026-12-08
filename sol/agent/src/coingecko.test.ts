@@ -154,7 +154,7 @@ describe("CoinGecko adapter (sol/data recordings)", () => {
     assert.equal(m.facts.find((f) => f.label === "Funding per hour")?.tool, "outside_signals");
     const signals = await agent.signals(DEMO_VAULT);
     assert.equal(signals.risk, false);
-    assert.match(signals.signals.find((x) => x.kind === "open-interest")?.waiting ?? "", /needs an hour of samples/);
+    assert.match(signals.signals?.find((x) => x.kind === "open-interest")?.waiting ?? "", /needs an hour of samples/);
   });
 
   it("an hour of samples with open interest down 25% is a risk signal sol/data judged; the watch loop wakes the council", async () => {

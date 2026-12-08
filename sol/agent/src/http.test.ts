@@ -103,9 +103,15 @@ describe("http api", () => {
     const request = pending.find((s) => s.status === "pending");
     assert.ok(request);
     assert.equal((await get(`/signatures/${request.id}`)).status, 200);
+    // The sign screen asks for a fresh owner transaction when it opens.
+    const fresh = await post(`/signatures/${request.id}/tx`, {});
+    assert.equal(fresh.status, 200);
+    assert.ok((fresh.body as SignatureRequest).transaction);
+    assert.equal((await post("/signatures/nope/tx", {})).status, 404);
     const rejected = await post(`/signatures/${request.id}`, { status: "rejected" });
     assert.equal((rejected.body as SignatureRequest).status, "rejected");
     assert.equal((await post(`/signatures/${request.id}`, { status: "rejected" })).status, 409);
+    assert.equal((await post(`/signatures/${request.id}/tx`, {})).status, 409);
   });
 
   it("answers unknown paths and vaults with 404", async () => {

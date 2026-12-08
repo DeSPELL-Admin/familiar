@@ -19,10 +19,14 @@
     "@anthropic-ai/sdk": "1.16.0",
     "@familiar/sol-data": "workspace:*",
     "@familiar/sol-devnet": "workspace:*",
+    "@familiar/sol-program": "workspace:*",
     "@solana-program/memo": "0.16.0",
     "@solana/kit": "8.6.0"
   },
   "devDependencies": {
+    "@anchor-lang/core": "1.2.2",
+    "@solana/spl-token": "0.4.15",
+    "@solana/web3.js": "1.99.0",
     "@types/node": "24.19.4"
   }
 }

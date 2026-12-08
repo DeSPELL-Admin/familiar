@@ -5,7 +5,7 @@
  * the owner's cap, which the program checks again) and logged as a Memo. A tier the owner changed in their wallet is
  * noticed on the next read and restarts that job's count, like any other change.
  */
-import { POLICIES } from "./jobs.ts";
+import { defaultReadyAt } from "./jobs.ts";
 import { ladderStep } from "./ladder.ts";
 import type { MemoLog } from "./memo.ts";
 import type { Clock, PreparedTx, VaultProgram, VaultState } from "./ports.ts";
@@ -165,7 +165,11 @@ export class Scorer {
         }
         vault.tiers[job].tier = step.to;
         // Like the program: a raise starts the new tier's wait (a lowering leaves the clock alone).
-        if (step.to > step.from) vault.lastActionAt[job] = this.#clock.now();
+        if (step.to > step.from) {
+          // Until the next read brings the chain's own readyAt: the new tier's default wait from now.
+          vault.lastActionAt[job] = this.#clock.now();
+          vault.readyAt[job] = defaultReadyAt(job, step.to, vault.lastActionAt[job]);
+        }
         const resultIds = step.results.map((r) => `${r.meeting}:${r.job}`);
         const change = this.#record(vault.address, job, step.from, step.to, "results", step.reason, resultIds, null);
         await this.#log(vault, change, sent.signature);
@@ -183,10 +187,8 @@ export class Scorer {
 
   /** The job's wait at its current tier has passed (the program's check before an agent raise). */
   #ready(vault: VaultState, job: Job): boolean {
-    const wait = POLICIES[job].cooldownMin[vault.tiers[job].tier];
-    const last = vault.lastActionAt[job];
-    if (wait === null || wait === undefined || last === null) return true;
-    return Date.parse(this.#clock.now()) >= Date.parse(last) + wait * 60_000;
+    const ready = vault.readyAt[job];
+    return ready === null || Date.parse(this.#clock.now()) >= Date.parse(ready);
   }
 
   /** One Memo per tier change. The hash covers the record without its own memo field, like a meeting's. */

@@ -260,4 +260,77 @@ describe("executor", () => {
     assert.equal(signed.status, "signed");
     await assert.rejects(t.agent.executor.resolve(request.id, { status: "rejected" }), /already signed/);
   });
+  it("an owner's transaction from before the request does not answer it", async () => {
+    const t = setup();
+    t.vault().tiers.lp.tier = 1;
+    await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp",
+      choice: move,
+      size: 500,
+      base: 1021.8,
+      reference: ref,
+    });
+    const request = t.agent.store.signatures[0];
+    assert.ok(request);
+    const action = { kind: "move_range" as const, lower: 138.1, upper: 151.2 };
+    const owner = t.vault().owner;
+    t.program.ownerTxs.set("Older", { vault: DEMO_VAULT, owner, action, at: "2026-12-08T12:00:00.000Z" });
+    await assert.rejects(t.agent.executor.resolve(request.id, { status: "signed", signature: "Older" }), /mismatch/);
+    t.program.ownerTxs.set("Newer", { vault: DEMO_VAULT, owner, action, at: request.createdAt });
+    assert.equal(
+      (await t.agent.executor.resolve(request.id, { status: "signed", signature: "Newer" })).status,
+      "signed",
+    );
+  });
+
+  it("holds the job when the owner's transaction cannot be built, and rebuilds one for the sign screen", async () => {
+    const t = setup();
+    t.vault().tiers.lp.tier = 1;
+    const prepare = t.program.prepare.bind(t.program);
+    t.program.prepare = async (vault, action, signer, reference) => {
+      if (signer === "owner") throw new Error("this agent key does not run the vault");
+      return prepare(vault, action, signer, reference);
+    };
+    const held = await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp",
+      choice: move,
+      size: 500,
+      base: 1021.8,
+      reference: ref,
+    });
+    assert.equal(held.outcome.status, "blocked");
+    assert.match(held.outcome.status === "blocked" ? held.outcome.reason : "", /could not be built: this agent key/);
+    assert.equal(t.agent.store.signatures.length, 0);
+
+    t.program.prepare = prepare;
+    await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-2",
+      job: "lp",
+      choice: move,
+      size: 500,
+      base: 1021.8,
+      reference: ref,
+    });
+    const request = t.agent.store.signatures[0];
+    assert.ok(request?.transaction);
+    let built = 0;
+    t.program.prepare = async (vault, action, signer, reference) => {
+      built += 1;
+      return {
+        ...(await prepare(vault, action, signer, reference)),
+        base64: "RnJlc2g=",
+        expiresAt: "2026-12-08T13:01:00.000Z",
+      };
+    };
+    const fresh = await t.agent.executor.refreshTransaction(request.id);
+    assert.equal(built, 1);
+    assert.deepEqual([fresh.transaction, fresh.transactionExpiresAt], ["RnJlc2g=", "2026-12-08T13:01:00.000Z"]);
+    await t.agent.executor.resolve(request.id, { status: "rejected" });
+    await assert.rejects(t.agent.executor.refreshTransaction(request.id), /already rejected/);
+  });
 });

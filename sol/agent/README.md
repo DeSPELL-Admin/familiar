@@ -63,18 +63,28 @@ scored.
 
 ## Ports
 
-`src/ports.ts` is what this package needs from the others. `src/fake.ts` stands in until they land:
+`src/ports.ts` is what this package needs from the others. `src/fake.ts` stands in for the demo:
 
 | Port | Owner | Now |
 |---|---|---|
 | `MarketData` | sol/data (DES-963/964/967/969) | `coingecko.ts` over `@familiar/sol-data`: token safety, reference, outside signals (`signals.ts`), the scoring tools (move, rebalance, LST), the paper hedge and scored results (`scoring.ts`, `results.ts`) |
 | `StakePool` | sol/devnet (DES-962/968) | live data: our devnet test JitoSOL stake pool's ratio, read from the chain; demo: a fixed ratio |
-| `VaultProgram` | sol/program (DES-961) | in-memory demo vault that checks the same Tier rules and, like the program, refuses an agent instruction without a fresh reference near the pool price. With live data it holds our devnet test tokens and takes the devnet pool's price on every read (`devnet.ts`) |
+| `VaultProgram` | sol/program (DES-961) | `SOL_AGENT_PROGRAM=chain`: sol/program's `SolanaVaultProgram` over RPC (`chain.ts`), the vaults whose agent is this key, earned fees added up across moves. Otherwise the in-memory demo vault that checks the same Tier rules and, like the program, refuses an agent instruction without a fresh reference near the pool price; with live data it holds our devnet test tokens and takes the devnet pool's price on every read (`devnet.ts`) |
 
 ## HTTP API
 
 See the header of `src/http.ts`. Types for the web are exported from `@familiar/sol-agent/types`.
 
-The adapter over DES-961's IDL goes behind `VaultProgram` (see `prepare` in `src/ports.ts`): a range move is
-close_position, swap (job lp) and open_position with the same width; a rebalance is swap with a raw amount and job
+sol/program's adapter is behind `VaultProgram` (see `prepare` in `src/ports.ts`): a range move is close_position, swap
+(job lp) and open_position with the same width in one transaction; a rebalance is swap with a raw amount and job
 rebalance; every agent instruction but set_tier carries the meeting's CoinGecko reference.
+
+With the chain program:
+
+- The vault list is the chain's vaults whose agent is this key, read at start, every minute, and when a request names
+  a vault not on the list (at most every 15 s), so a vault the web just created is found on its first request.
+- Waits follow the vault's `readyAt` (the wait it stores for the current Tier, which the owner can change).
+- An owner's transaction expires about a minute after it is built. The sign screen asks for a fresh one with
+  `POST /signatures/:id/tx` when it opens. When none can be built, the job holds instead of asking the owner.
+- A signature answer must be the requested instruction on this vault, signed by its owner, and not older than the
+  request.

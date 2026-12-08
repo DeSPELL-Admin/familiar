@@ -61,6 +61,22 @@ export const PROGRAM_ERRORS = [
   "AgentPaused",
   "TierRaiseNotAllowed",
   "CapRaiseNeedsOwner",
+  // The rest of the program's errors (sol/program's ProgramErrorName; chain.ts checks the two lists agree).
+  "Unauthorized",
+  "OwnerOnly",
+  "InvalidTier",
+  "InvalidJob",
+  "InvalidSettings",
+  "PositionAlreadyOpen",
+  "NoOpenPosition",
+  "WrongPosition",
+  "WrongPool",
+  "WrongTokenAccount",
+  "NotSolPool",
+  "StakePoolNotSet",
+  "SlippageExceeded",
+  "MathOverflow",
+  "LpSwapOutsideMove",
 ] as const;
 export type ProgramErrorName = (typeof PROGRAM_ERRORS)[number];
 
@@ -266,8 +282,16 @@ export interface SignatureRequest {
   detail: string;
   sizeUsd: number;
   limitUsd: number;
-  /** The unsigned transaction for the owner's wallet (base64), when the program client could build one. */
+  /**
+   * The unsigned transaction for the owner's wallet (base64), when the program client could build one. Its blockhash
+   * runs out after about a minute: the sign screen asks for a fresh one (POST /signatures/:id/tx) when it opens.
+   */
   transaction: string | null;
+  /**
+   * About when `transaction` stops being accepted; null when unknown. The agent always sends it; optional only so a
+   * client written before it still compiles.
+   */
+  transactionExpiresAt?: string | null;
   status: "pending" | "signed" | "rejected" | "expired";
   createdAt: string;
   /** After the owner signed: their transaction signature. */
@@ -360,13 +384,17 @@ export interface SignalsView {
   fundingHourly: number | null;
   /** Funding now over its 7-day average; null until the average covers seven days (see `fundingVsAverage`). */
   fundingVs7d: number | null;
+  /*
+   * The fields below are newer (DES-970). The agent always sends them; they are optional only so a client written
+   * before them still compiles.
+   */
   /** Funding now over its average so far, and the hours that average covers (24 at least, 168 = 7 days). */
-  fundingVsAverage: number | null;
-  fundingAverageHours: number | null;
+  fundingVsAverage?: number | null;
+  fundingAverageHours?: number | null;
   /** The pool's last-hour volatility over the day's; null when its candles could not be read. */
-  volatilityVsDay: number | null;
+  volatilityVsDay?: number | null;
   /** Each signal as sol/data judges it, with why it has no value yet ("needs an hour of samples: 35 min so far"). */
-  signals: {
+  signals?: {
     kind: "open-interest" | "funding" | "volatility";
     on: boolean;
     value: number | null;

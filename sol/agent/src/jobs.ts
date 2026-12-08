@@ -43,8 +43,8 @@ export interface LimitInput {
   size: number;
   /** The action narrows the LP range width. */
   narrowsWidth?: boolean;
-  /** ISO time of this job's last action, and now. */
-  lastActionAt: string | null;
+  /** When the job's wait at its tier ends (the vault's `readyAt`; null: no wait), and now. */
+  readyAt: string | null;
   now: string;
   /** The CoinGecko reference is too old to trust. */
   referenceStale?: boolean;
@@ -79,21 +79,28 @@ export function checkLimits(input: LimitInput): LimitCheck {
       detail: `${input.job} Tier ${input.tier} allows ${round(limit)} alone; this is ${round(input.size)}`,
     };
   }
-  const wait = policy.cooldownMin[input.tier];
-  if (wait !== null && input.lastActionAt !== null) {
-    const until = Date.parse(input.lastActionAt) + wait * 60_000;
-    if (Date.parse(input.now) < until) {
-      const waitUntil = new Date(until).toISOString();
-      return {
-        ok: false,
-        limit,
-        error: "CooldownActive",
-        detail: `${input.job} Tier ${input.tier} waits ${wait} min after an action, until ${waitUntil}`,
-        waitUntil,
-      };
-    }
+  if (input.readyAt !== null && Date.parse(input.now) < Date.parse(input.readyAt)) {
+    const waitUntil = new Date(Date.parse(input.readyAt)).toISOString();
+    return {
+      ok: false,
+      limit,
+      error: "CooldownActive",
+      detail: `${input.job} Tier ${input.tier} waits after an action, until ${waitUntil}`,
+      waitUntil,
+    };
   }
   return { ok: true, limit };
+}
+
+/**
+ * The default wait's end for a job at a tier: lastActionAt plus the tier's cooldown from POLICIES. The chain's vault
+ * stores its own (the owner can change it) and the adapter reads that; the demo program and the scorer's estimate
+ * right after a raise use this.
+ */
+export function defaultReadyAt(job: Job, tier: Tier, lastActionAt: string | null): string | null {
+  const wait = POLICIES[job].cooldownMin[tier];
+  if (wait === null || wait === undefined || lastActionAt === null) return null;
+  return new Date(Date.parse(lastActionAt) + wait * 60_000).toISOString();
 }
 
 function round(n: number): string {

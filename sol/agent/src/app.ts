@@ -32,9 +32,17 @@ export interface AgentOptions {
   memoWriter: MemoWriter | null;
   cluster: Cluster;
   clock: Clock;
-  /** The vaults this agent runs. */
+  /** The vaults this agent runs at start. */
   vaults: string[];
+  /**
+   * Where the list comes from after that (the chain's vaults whose agent is this key). `refreshVaults` reads it, at
+   * most once per LIST_MIN_GAP_MS, so an address the web just created is found without asking on every unknown path.
+   */
+  listVaults?: () => Promise<string[]>;
 }
+
+/** The shortest gap between two reads of the vault list. */
+export const LIST_MIN_GAP_MS = 15_000;
 
 export class Agent {
   readonly store = new AgentStore();
@@ -42,12 +50,14 @@ export class Agent {
   readonly executor: Executor;
   readonly scorer: Scorer;
   readonly council: Council;
-  readonly vaults: string[];
   readonly #o: AgentOptions;
+  #vaults: string[];
+  #listedAtMs = Number.NEGATIVE_INFINITY;
+  #listing: Promise<void> | null = null;
 
   constructor(options: AgentOptions) {
     this.#o = options;
-    this.vaults = [...options.vaults];
+    this.#vaults = [...options.vaults];
     this.memo = new MemoLog({ writer: options.memoWriter, cluster: options.cluster, now: () => options.clock.now() });
     this.executor = new Executor({
       program: options.program,
@@ -70,8 +80,37 @@ export class Agent {
     });
   }
 
+  get vaults(): readonly string[] {
+    return this.#vaults;
+  }
+
   has(vault: string): boolean {
-    return this.vaults.includes(vault);
+    return this.#vaults.includes(vault);
+  }
+
+  /** Known now, or after reading the list again (no more often than LIST_MIN_GAP_MS). */
+  async knows(vault: string): Promise<boolean> {
+    if (this.has(vault)) return true;
+    await this.refreshVaults().catch(() => undefined);
+    return this.has(vault);
+  }
+
+  /** Reads the vault list again. A failed read keeps the last list and throws. */
+  refreshVaults(options: { force?: boolean } = {}): Promise<void> {
+    const list = this.#o.listVaults;
+    if (!list) return Promise.resolve();
+    if (this.#listing) return this.#listing;
+    const now = Date.parse(this.#o.clock.now());
+    if (!options.force && now - this.#listedAtMs < LIST_MIN_GAP_MS) return Promise.resolve();
+    this.#listedAtMs = now;
+    this.#listing = (async () => {
+      try {
+        this.#vaults = [...(await list())];
+      } finally {
+        this.#listing = null;
+      }
+    })();
+    return this.#listing;
   }
 
   async vaultView(address: string): Promise<VaultView> {

@@ -64,7 +64,8 @@ export class CoinGeckoData implements MarketData {
   }
 
   async tokenSafety(vault: VaultState): Promise<Sourced<VaultTokenSafety>> {
-    const mints = [vault.mints.sol, vault.mints.usdc, vault.mints.jitoSol];
+    // No stake pool chosen yet: no JitoSOL mint to check (the LST job holds without a pool).
+    const mints = [vault.mints.sol, vault.mints.usdc, vault.mints.jitoSol].filter((m): m is string => m !== null);
     const answer = await checkVaultTokens(
       this.#o.client,
       mints.map((mint) => ({ mint })),
