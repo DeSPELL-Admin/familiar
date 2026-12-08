@@ -370,7 +370,7 @@ function councilLines(plan: ReturnType<typeof checkMove>, fit: PriceRange, tierU
     agentLine(
       "lumen",
       <>
-        Most of that volume printed between 0.83 and 0.89. Replaying the last 30 days of mainnet trades through{" "}
+        Most of that volume printed between 0.83 and 0.89. Replaying the last 30 days of mainnet prices through{" "}
         <b>{rk(PLAN)}</b> earns about 1.8× the fees of our range
         <Tool name="backtest_range" />. I’d narrow to it.
       </>,

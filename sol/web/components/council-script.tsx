@@ -140,7 +140,7 @@ export function council(s: ScriptInput): ChatItem[] {
     ),
     a(
       "lumen",
-      "Same width as you picked, four centers, and holding. Fees and LVR replay 30 days of real mainnet trades, not our devnet volume:",
+      "Same width as you picked, four centers, and holding. Fees and LVR replay 30 days of mainnet prices, not our devnet volume:",
       { card: "score" },
     ),
     a(
@@ -484,7 +484,7 @@ export function replyLines(r: Exclude<Reply, "adjust" | "lower">, s: ScriptInput
           "kit",
           <>
             SOL spent 81% of the last 30 days inside a range this wide
-            <Tool name="backtest_range" />, and on that month of real mainnet trades the 1h-trend center beat holding by
+            <Tool name="backtest_range" />, and on that month of mainnet prices the 1h-trend center beat holding by
             $1.24 a day
             <Tool name="move_economics" />. Lumen’s full table is in Council #14.
           </>,

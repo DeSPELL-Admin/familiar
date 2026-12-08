@@ -553,7 +553,7 @@ export function CouncilScreen({ scene, speed }: { scene: Scene | null; speed: nu
               <>
                 <div className="srcline">
                   <SourceTag source="mainnet-data" stamp={DEMO_STAMP} />
-                  Fees and LVR from 30 days of mainnet Orca SOL/USDC trades.
+                  Fees and LVR from 30 days of mainnet Orca SOL/USDC price history.
                   <SourceTag source="devnet" stamp={DEMO_STAMP} />
                   Executed on our devnet pool.
                 </div>

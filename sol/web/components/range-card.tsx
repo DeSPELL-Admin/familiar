@@ -284,7 +284,7 @@ export function RangeCard({
         >
           <SourceTag source="mainnet-data" {...(stamp ? { stamp } : {})} />
           <span className="cgnote">
-            Backtest on 30 days of mainnet trades · {feeBasis(pool).replace(/^Fees/, "fees")} · Data provided by
+            Backtest on 30 days of mainnet prices · {feeBasis(pool).replace(/^Fees/, "fees")} · Data provided by
             CoinGecko
           </span>
           <button type="button" className="btn primary sm" onClick={onUse}>

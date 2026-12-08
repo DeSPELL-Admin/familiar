@@ -345,7 +345,7 @@ export function ScoreCard({
           Bar <b className="num">{money(bar)}</b>{" "}
           <span style={{ color: "var(--dim)" }}>= max(cost × 2, 0.1% of value)</span>
         </span>
-        <span>Fees and LVR from 30 days of mainnet Orca trades</span>
+        <span>Fees and LVR from 30 days of mainnet Orca price history</span>
       </div>
     </div>
   );
