@@ -6,6 +6,9 @@ on CoinGecko mainnet data against simply holding.**
 
 Built for the Superteam × CoinGecko "Long Tail" hackathon (Trading track).
 
+**Live:** <https://sol.familiar.despell.io> (devnet; the web app, the agent, the price-follow bot and the signals
+sampler on one VM, see [Deploy](#deploy)).
+
 > **What is new.** Familiar started on 2026-12-04 as an Ethereum app (Uniswap v4 on Unichain and Hedera; the repository
 > root). This Solana version is a new, separate part built from **2026-12-08** in `sol/`: a new Anchor program, CoinGecko
 > data layer, devnet pool, agent council and web app. It shares no runtime code with the Ethereum version.
@@ -28,14 +31,14 @@ moves execute at a real-looking price.
 
 The parts are joined. The agent's defaults are still the demo (an in-memory vault and demo numbers); the live setup is
 `SOL_AGENT_PROGRAM=chain`, `SOL_AGENT_DATA=coingecko` and the agent key in `SOL_AGENT_PRIVATE_KEY`. A devnet rehearsal
-ran on that setup on 2026-12-08 (see [the rehearsal](#devnet-rehearsal-2026-12-08)).
+ran on that setup on 2026-12-08 (see [the rehearsal](#devnet-rehearsal-2026-12-08)), and the site above runs it.
 
 | Part | Today | Not yet |
 |---|---|---|
 | Vault program | Deployed on devnet. The agent lists the vaults whose agent is its key, reads them, and builds, simulates and sends the program's instructions; the web app's New vault sends its two Phantom transactions to it | |
-| Our pool, bot, stake pool | On devnet; the bot keeps the pool on the CoinGecko price (running from a team machine until the VM deploy) | New vault does not call `set_stake_pool`, so a vault made there has no stake pool and its LST job holds |
+| Our pool, bot, stake pool | On devnet; the bot keeps the pool on the CoinGecko price (running on the VM since 2026-12-08) | New vault does not call `set_stake_pool`, so a vault made there has no stake pool and its LST job holds |
 | Scoring on CoinGecko data | With `SOL_AGENT_DATA=coingecko` each meeting's move, rebalance, hedge and LST tables come from sol/data on mainnet data, and each action is scored against its baseline 24 h later | |
-| Outside signals | Checked every 5 minutes; a funding, open-interest or volatility signal wakes the council | The open-interest and funding-average signals need our own derivatives samples to cover their window |
+| Outside signals | Checked every 5 minutes; a funding, open-interest or volatility signal wakes the council | The open-interest and funding-average signals need our own derivatives samples (the VM's sampler, every 5 minutes) to cover their window |
 | Memo log | Every meeting and tier change written on devnet by the agent key | |
 | Owner signature | An action over its tier becomes a request; the vault screen fetches a fresh transaction, the owner signs it in Phantom and the agent confirms it against the chain. Run end to end on a local validator (`pnpm -C sol/agent test:validator`) and once on devnet with a forced move (rehearsal below) | No move has cleared its bar on devnet, so the only devnet request so far was forced; that one was signed with a test key from a script, not Phantom |
 | Council | Scripted answers by default (no model calls); `SOL_AGENT_MODEL=claude` with `ANTHROPIC_API_KEY` uses Claude | |
@@ -220,7 +223,7 @@ Demo video script and the submission text: [`docs/demo-script.md`](docs/demo-scr
 ## Deploy
 
 The four services run as their own Docker compose project, `familiar-sol` ([`deploy/compose.yaml`](deploy/compose.yaml)),
-on the same GCP VM (e2-medium, 4 GB) as the Ethereum app ([`../deploy/compose.yaml`](../deploy/compose.yaml), project
+on the same GCP VM (e2-medium, 4 GB) as the Ethereum app, serving <https://sol.familiar.despell.io> ([`../deploy/compose.yaml`](../deploy/compose.yaml), project
 `familiar`). Names and ports do not overlap, and deploying either project never touches the other's containers.
 
 | Service | Image (Dockerfile) | Port | Memory limit | Health |
@@ -253,6 +256,10 @@ docker compose -f sol/deploy/compose.yaml up -d --build
 docker compose -f sol/deploy/compose.yaml -f sol/deploy/compose.vm.yaml up -d --build
 ```
 
+On the VM the repository is unpacked at `~/familiar/sol-src` (the Ethereum app's copy stays at `~/familiar/src`), so
+the compose files' `../../../` is `~/familiar` from either. The `sol_signals` volume can be seeded with an earlier
+samples file before the first start, so the signals do not wait for an hour (or a day) of new samples.
+
 Building on the VM: `next build` for the web image needs about 1 GB on its own. Build one image at a time there
 (`COMPOSE_PARALLEL_LIMIT=1`) so it does not squeeze the running Ethereum app.
 
@@ -280,7 +287,7 @@ then the VM's secret files, which win. Names only below; values never go in the 
 | `ANTHROPIC_API_KEY` | agent | For `SOL_AGENT_MODEL=claude` | unset |
 | `SOL_AGENT_PRIVATE_KEY` | agent | Agent fee payer for the Memo log (base58, 64 bytes) | unset = Memo log off-chain |
 | `SOL_AGENT_RPC_URL`, `SOL_AGENT_WS_URL` | agent | Devnet RPC for the Memo log (on-chain only with an RPC and `SOL_AGENT_PRIVATE_KEY`) | `SOLANA_DEVNET_RPC_URL` |
-| `COINGECKO_API_KEY`, `COINGECKO_PLAN` | agent, bot | CoinGecko key and plan | unset = keyless public API |
+| `COINGECKO_API_KEY`, `COINGECKO_PLAN` | agent, bot | CoinGecko key and plan (`demo` for a Demo key; a key without a plan is taken as paid) | unset = keyless public API |
 | `SOL_AGENT_URL` | web | Where `/api/agent` sends requests | `http://sol-agent:3431` (compose) |
 | `NEXT_PUBLIC_SOLANA_RPC` | web | Browser RPC. Read at build time (Next inlines it), so set it when building | public devnet |
 | `SOL_BOT_DRY_RUN` | bot | `true` reads only; `false` swaps | `true` (settings file) |
