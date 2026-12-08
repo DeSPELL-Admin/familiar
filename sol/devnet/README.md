@@ -40,8 +40,9 @@ node --env-file=<file with SOLANA_PRIVATE_KEY> sol/devnet/src/bot.ts --cluster d
 
 Setup writes `deployments/devnet.json`, which is committed so the other packages find the pool. Not created yet.
 
-SOL it needs: the background liquidity (`--sol`, default 2) plus about 0.35 SOL of rent (pool, vaults, four tick arrays,
-position), measured on the local validator (`SOL spent` line). The bot also needs spare SOL to sell when SOL falls: a
+SOL it needs: the background liquidity (`--sol`, default 2) plus about 0.03 SOL of rent and fees (mint, pool, vaults,
+tick arrays, position): 0.031 SOL measured on the local validator (`SOL spent` line). The balance check asks for
+`--sol` + 0.1. The bot also needs spare SOL to sell when SOL falls: a
 20% drop takes about 0.65 × the position's SOL. Each swap costs the 0.000005 SOL network fee.
 
 ## Choices

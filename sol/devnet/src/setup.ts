@@ -39,8 +39,8 @@ export const USDC_DECIMALS = 6;
 /** One billion test USDC, minted once to the authority. The mint authority is then revoked. */
 const USDC_SUPPLY = 1_000_000_000n * 10n ** BigInt(USDC_DECIMALS);
 const LAMPORTS_PER_SOL = 1_000_000_000n;
-/** SOL setup needs beyond the liquidity: rent (about 0.35 measured) plus a margin for fees. */
-const SETUP_RENT_SOL = 0.4;
+/** SOL setup needs beyond the liquidity: rent and fees (0.031 measured on the local validator) plus a margin. */
+const SETUP_RENT_SOL = 0.1;
 
 function log(step: string, detail = ""): void {
   console.log(`[setup] ${step}${detail ? `  ${detail}` : ""}`);
@@ -198,8 +198,7 @@ async function main(): Promise<void> {
   if (!(liquiditySol > 0) || !(rangeFactor > 1)) throw new Error("--sol must be > 0 and --range > 1");
   log("cluster", `${cluster.name} ${safeUrl(cluster.rpcUrl)} · authority ${authority.address}`);
 
-  // On top of the liquidity, rent for the mint, pool, vaults, tick arrays and position (about 0.35 SOL measured on
-  // the local validator, see README) and fees.
+  // On top of the liquidity: rent for the mint, pool, vaults, tick arrays and position, and fees (see README).
   const needLamports = BigInt(Math.round((liquiditySol + SETUP_RENT_SOL) * 1e9));
   if (cluster.name === "localnet") {
     await ensureLocalBalance(chain, authority, needLamports + 100n * LAMPORTS_PER_SOL);
