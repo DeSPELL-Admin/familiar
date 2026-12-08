@@ -1,7 +1,8 @@
 import { CoinGeckoShapeError } from "./client.ts";
-import { arr, num, obj, solanaAddress, str } from "./parse.ts";
+import { solanaAddress } from "./parse.ts";
 import { ORCA_SOL_USDC, type PoolRef } from "./pools.ts";
 import { humanLiquidity, SOL_USDC_DECIMALS, type TokenDecimals } from "./scoring/math.ts";
+import { base58, getAccount, type RpcFetch, readAccount, requireAccount } from "./solana-rpc.ts";
 
 /**
  * The mainnet Whirlpool account's live state, read with one `getAccountInfo` call (read only; nothing is sent). CoinGecko
@@ -14,7 +15,6 @@ import { humanLiquidity, SOL_USDC_DECIMALS, type TokenDecimals } from "./scoring
  * fee_growth_global_a u128 @165, token_mint_b @181.
  */
 
-export const SOLANA_MAINNET_RPC = "https://api.mainnet-beta.solana.com";
 export const WHIRLPOOL_PROGRAM_ID = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
 
 export interface WhirlpoolState {
@@ -37,12 +37,6 @@ export interface WhirlpoolState {
   mintB: string;
 }
 
-/** A JSON-RPC POST; tests pass one that answers from a recording. */
-export type RpcFetch = (
-  url: string,
-  init: { method: "POST"; headers: Record<string, string>; body: string; signal?: AbortSignal },
-) => Promise<{ status: number; text(): Promise<string> }>;
-
 export interface WhirlpoolOptions {
   pool?: PoolRef;
   rpcUrl?: string;
@@ -54,18 +48,12 @@ export interface WhirlpoolOptions {
 export async function getWhirlpoolState(options: WhirlpoolOptions = {}): Promise<WhirlpoolState> {
   const pool = options.pool ?? ORCA_SOL_USDC;
   const address = solanaAddress(pool.address, "pool");
-  const rpcUrl = options.rpcUrl ?? SOLANA_MAINNET_RPC;
-  const fetchImpl: RpcFetch = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
-  const res = await fetchImpl(rpcUrl, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: rpcBody(address),
-    signal: AbortSignal.timeout(20_000),
+  const read = await getAccount(address, {
+    ...(options.rpcUrl === undefined ? {} : { rpcUrl: options.rpcUrl }),
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+    ...(options.now === undefined ? {} : { now: options.now }),
   });
-  const text = await res.text();
-  if (res.status !== 200) throw new Error(`Solana RPC ${res.status}: ${text.slice(0, 200)}`);
-  const readAt = new Date((options.now ?? Date.now)()).toISOString();
-  const state = readWhirlpool(JSON.parse(text), address, readAt, options.decimals);
+  const state = whirlpoolFrom(read, options.decimals);
   // Price and liquidity are read as base per quote with the base's decimals first: a pool the other way round would
   // come out inverted and mis-scaled.
   if (state.mintA !== pool.base.mint || state.mintB !== pool.quote.mint) {
@@ -76,30 +64,22 @@ export async function getWhirlpoolState(options: WhirlpoolOptions = {}): Promise
   return state;
 }
 
-export function rpcBody(address: string): string {
-  return JSON.stringify({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "getAccountInfo",
-    params: [address, { encoding: "base64", commitment: "confirmed" }],
-  });
-}
-
 export function readWhirlpool(
   body: unknown,
   address: string,
   readAt: string,
   decimals: TokenDecimals = SOL_USDC_DECIMALS,
 ): WhirlpoolState {
-  const root = obj(body, "rpc");
-  if (root.error !== undefined) throw new Error(`Solana RPC error: ${JSON.stringify(root.error).slice(0, 200)}`);
-  const result = obj(root.result, "rpc.result");
-  const slot = num(obj(result.context, "rpc.result.context").slot, "slot");
-  if (result.value === null) throw new CoinGeckoShapeError(`no account at ${address}`);
-  const value = obj(result.value, "rpc.result.value");
-  const owner = str(value.owner, "owner");
+  return whirlpoolFrom(readAccount(body, address, readAt), decimals);
+}
+
+function whirlpoolFrom(
+  read: ReturnType<typeof readAccount>,
+  decimals: TokenDecimals = SOL_USDC_DECIMALS,
+): WhirlpoolState {
+  const { address, slot, readAt } = read;
+  const { owner, data } = requireAccount(read);
   if (owner !== WHIRLPOOL_PROGRAM_ID) throw new CoinGeckoShapeError(`${address} is not a Whirlpool (owner ${owner})`);
-  const data = Buffer.from(str(arr(value.data, "data")[0], "data[0]"), "base64");
   if (data.length < 213) throw new CoinGeckoShapeError(`Whirlpool account too short (${data.length} bytes)`);
   const u128 = (o: number) => data.readBigUInt64LE(o) + (data.readBigUInt64LE(o + 8) << 64n);
   const liquidityRaw = u128(49);
@@ -117,21 +97,4 @@ export function readWhirlpool(
     mintA: base58(data.subarray(101, 133)),
     mintB: base58(data.subarray(181, 213)),
   };
-}
-
-const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-
-function base58(bytes: Uint8Array): string {
-  let n = 0n;
-  for (const b of bytes) n = (n << 8n) | BigInt(b);
-  let out = "";
-  while (n > 0n) {
-    out = ALPHABET[Number(n % 58n)] + out;
-    n /= 58n;
-  }
-  for (const b of bytes) {
-    if (b !== 0) break;
-    out = `1${out}`;
-  }
-  return out;
 }

@@ -91,6 +91,30 @@ What is approximated, and how:
 
 All of it is labelled `estimate: true`.
 
+## Token safety (DES-969)
+
+`checkVaultTokens(client, tokens)` runs when a vault is made and before every council; `getTokenSafety(client, mint)`
+checks one token. Both return `{ ok, blocks, notes, ... }` in a `Sourced` envelope tagged `token_safety`, with one
+plain sentence per reason for the screen.
+
+- **The chain decides.** Each mint account is read with one `getAccountInfo` call (read only): mint and freeze
+  authority addresses, and Token-2022 extensions. CoinGecko's token info only says yes/no, so it is a second opinion.
+- **Known tokens** (`KNOWN_TOKENS`): SOL and JUP have no authorities. Circle holds USDC's mint and freeze authorities,
+  and Jito's stake pool holds JitoSOL's mint authority (its withdraw authority, the program address of the pool and
+  "withdraw"). A known token passes while each authority is still with its holder ("Circle can freeze USDC —
+  expected"). It blocks if an authority moves to someone else or appears where there was none; an issuer giving one
+  up passes.
+- **Any other token** blocks while anyone can mint or freeze it (USDT blocks: Tether can do both), when it calls
+  itself by a known token's symbol but is another mint (a "USDC" look-alike blocks even with no authorities), when
+  CoinGecko flags it as a honeypot, when CoinGecko has no record of it or cannot be read, and when it uses a
+  Token-2022 feature other than metadata, groups, interest display or mint close (a permanent delegate, a transfer
+  hook, pausing, transfer fees, frozen-by-default accounts and the rest).
+- **CoinGecko disagrees with the chain** (says an authority exists that the chain does not show, or the reverse):
+  blocks until they agree.
+- **GT score** is shown, and called low under 30, but does not block on its own.
+- **Devnet vaults** hold our test tokens. `{ mint, standsFor }` checks the devnet mint on devnet (our test USDC has
+  no authorities) and the mainnet token it stands for, with CoinGecko's info.
+
 ## Plans and keys
 
 Set `COINGECKO_API_KEY` (and optionally `COINGECKO_PLAN`) in the environment; see `.env.example`. Never commit a key.
@@ -125,8 +149,9 @@ some Orca SOL/USDC pools. Trades CoinGecko flags as anomalous, and trades with a
 ```sh
 pnpm -C sol/data test     # offline: recorded responses in src/fixtures, no network
 pnpm -C sol/data live     # one real call per function, printed as a summary
-pnpm -C sol/data record   # re-record src/fixtures from the live keyless API
+pnpm -C sol/data record   # re-record src/fixtures from the live keyless API and RPC (pass file names to pick)
 pnpm -C sol/data score    # one live scoring run on 30 days of mainnet data, for a demo vault around today's price
+pnpm -C sol/data safety   # one live token safety run: the vault's tokens pass, USDT and a USDC look-alike block
 ```
 
 The Analyst trades range endpoint cannot be recorded without a key; its test splits the recorded keyless page into

@@ -1,13 +1,25 @@
 /**
- * Records real keyless CoinGecko responses into src/fixtures/ for the offline tests (DES-963).
- * Run: pnpm -C sol/data record. Uses no key, so the recordings never hold one.
+ * Records real keyless CoinGecko responses and read-only Solana RPC mint accounts into src/fixtures/ for the offline
+ * tests (DES-963, DES-969). Run: pnpm -C sol/data record [file ...]. With file names, only those are recorded (the
+ * scoring tests pin numbers to the existing candles, so re-record them on purpose only). Uses no key, so the
+ * recordings never hold one.
  */
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CoinGeckoClient, keylessConfig } from "../src/index.ts";
-import { COIN_IDS, JUP_MINT, ORCA_SOL_USDC, SOLANA_PERP_EXCHANGES, USDC_MINT, WSOL_MINT } from "../src/pools.ts";
+import {
+  COIN_IDS,
+  JITOSOL_MINT,
+  JUP_MINT,
+  ORCA_SOL_USDC,
+  SOLANA_PERP_EXCHANGES,
+  USDC_MINT,
+  WSOL_MINT,
+} from "../src/pools.ts";
+import { rpcBody, SOLANA_DEVNET_RPC, SOLANA_MAINNET_RPC } from "../src/solana-rpc.ts";
+import { SAFETY_EXAMPLES } from "./safety-examples.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, "..", "src", "fixtures");
@@ -42,6 +54,19 @@ const recordings: Array<{
   { file: "token-info-sol.json", kind: "onchain", path: `/networks/solana/tokens/${WSOL_MINT}/info`, query: {} },
   { file: "token-info-usdc.json", kind: "onchain", path: `/networks/solana/tokens/${USDC_MINT}/info`, query: {} },
   { file: "token-info-jup.json", kind: "onchain", path: `/networks/solana/tokens/${JUP_MINT}/info`, query: {} },
+  { file: "token-info-jitosol.json", kind: "onchain", path: `/networks/solana/tokens/${JITOSOL_MINT}/info`, query: {} },
+  {
+    file: "token-info-usdt.json",
+    kind: "onchain",
+    path: `/networks/solana/tokens/${SAFETY_EXAMPLES.usdt}/info`,
+    query: {},
+  },
+  {
+    file: "token-info-usdc-lookalike.json",
+    kind: "onchain",
+    path: `/networks/solana/tokens/${SAFETY_EXAMPLES.usdcLookalike}/info`,
+    query: {},
+  },
   {
     file: "simple-price.json",
     kind: "core",
@@ -63,8 +88,35 @@ const recordings: Array<{
   },
 ];
 
+/** Mint accounts, one getAccountInfo each (read only). */
+const mints: Array<{ file: string; rpc: string; address: string }> = [
+  { file: "mint-sol.json", rpc: SOLANA_MAINNET_RPC, address: WSOL_MINT },
+  { file: "mint-usdc.json", rpc: SOLANA_MAINNET_RPC, address: USDC_MINT },
+  { file: "mint-jup.json", rpc: SOLANA_MAINNET_RPC, address: JUP_MINT },
+  { file: "mint-jitosol.json", rpc: SOLANA_MAINNET_RPC, address: JITOSOL_MINT },
+  { file: "mint-usdt.json", rpc: SOLANA_MAINNET_RPC, address: SAFETY_EXAMPLES.usdt },
+  { file: "mint-usdc-lookalike.json", rpc: SOLANA_MAINNET_RPC, address: SAFETY_EXAMPLES.usdcLookalike },
+  { file: "mint-devnet-usdc.json", rpc: SOLANA_DEVNET_RPC, address: SAFETY_EXAMPLES.devnetUsdc },
+];
+
+const only = new Set(process.argv.slice(2));
+const wanted = (file: string) => only.size === 0 || only.has(file);
+
 await mkdir(out, { recursive: true });
+for (const m of mints) {
+  if (!wanted(m.file)) continue;
+  const res = await fetch(m.rpc, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: rpcBody(m.address),
+  });
+  const body = (await res.json()) as unknown;
+  const recordedAt = new Date().toISOString();
+  await writeFile(join(out, m.file), `${JSON.stringify({ url: m.rpc, address: m.address, recordedAt, body })}\n`);
+  console.log(`${m.file}  ${recordedAt}  ${m.rpc} ${m.address}`);
+}
 for (const r of recordings) {
+  if (!wanted(r.file)) continue;
   const fetched = await client.get(r.kind, r.path, r.query, 0);
   const body = r.trim === undefined ? fetched.body : r.trim(fetched.body);
   const url = client.url(r.kind, r.path, r.query);

@@ -23,8 +23,17 @@ export const COINGECKO_TOOLS = [
 ] as const;
 export type CoinGeckoTool = (typeof COINGECKO_TOOLS)[number];
 
-/** The scoring tools (DES-964): numbers computed from the CoinGecko data above, never fetched themselves. */
-export const SCORING_TOOLS = ["move_economics", "rebalance_economics", "lst_economics", "markout"] as const;
+/**
+ * The computed tools: scores (DES-964) and the token safety check (DES-969), worked out from the CoinGecko data above
+ * (and, for safety, the mint accounts read on chain), never fetched themselves.
+ */
+export const SCORING_TOOLS = [
+  "move_economics",
+  "rebalance_economics",
+  "lst_economics",
+  "markout",
+  "token_safety",
+] as const;
 export type ScoringTool = (typeof SCORING_TOOLS)[number];
 
 export interface Sourced<T> {

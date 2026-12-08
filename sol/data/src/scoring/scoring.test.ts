@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ORCA_SOL_USDC } from "../pools.ts";
+import { type RpcFetch, rpcBody } from "../solana-rpc.ts";
 import { recording, routeFor, testClient } from "../test-helpers.ts";
 import { getPoolTrades, type PoolTrade } from "../trades.ts";
-import { getWhirlpoolState, type RpcFetch, readWhirlpool, rpcBody, WHIRLPOOL_PROGRAM_ID } from "../whirlpool.ts";
+import { getWhirlpoolState, readWhirlpool, WHIRLPOOL_PROGRAM_ID } from "../whirlpool.ts";
 import {
   idleDaysFromRange,
   loadScoringContext,
