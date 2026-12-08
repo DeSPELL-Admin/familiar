@@ -1186,7 +1186,7 @@ function HedgeCard({ ledger }: { ledger: LedgerView }) {
       </div>
       <div className="note">
         Price and funding from CoinGecko
-        <Tool name="coingecko.derivatives" />. Net can be negative while the swing still shrinks: that is the point of a
+        <Tool name="outside_signals" />. Net can be negative while the swing still shrinks: that is the point of a
         hedge.
       </div>
     </div>

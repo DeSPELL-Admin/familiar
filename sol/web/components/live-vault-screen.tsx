@@ -1,18 +1,26 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
-import type { Job, MeetingSummary, SignalsView, SignatureRequest, Tier, VaultView } from "../lib/api-types.ts";
+import type {
+  Job,
+  MeetingRecord,
+  MeetingSummary,
+  SignalsView,
+  SignatureRequest,
+  Tier,
+  VaultView,
+} from "../lib/api-types.ts";
 import { DEMO_STAMP } from "../lib/demo.ts";
 import { explorerTx } from "../lib/devnet-vault-client.ts";
 import { usd } from "../lib/format.ts";
 import { POOLS, type PoolOption, poolById, withPrice } from "../lib/pools.ts";
-import { rejectRequest, signRequest } from "../lib/sign-request.ts";
+import { approvePaper, rejectRequest, signRequest } from "../lib/sign-request.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { Side } from "./side.tsx";
 import { SourceTag } from "./sources.tsx";
-import { ExplorerLink, Links, MemoLink } from "./vault-cards.tsx";
+import { ExplorerLink, Links, MemoLink, OutsideCard } from "./vault-cards.tsx";
 import { VaultPanel } from "./vault-panel.tsx";
 import { VaultTop } from "./vault-top.tsx";
 
@@ -101,8 +109,9 @@ export function LiveVaultScreen({ id }: { id: string }) {
               }}
             />
           ))}
+          {signals.state === "ok" && <OutsideCard signals={signals.data} view={v} extras={NO_EXTRAS} />}
           {meetings.state === "ok" && meetings.data.length > 0 ? (
-            meetings.data.map((m) => <MeetingRow key={m.id} meeting={m} />)
+            meetings.data.map((m) => <MeetingRow key={m.id} base={base} meeting={m} />)
           ) : (
             <div className="card cardpad" data-card="no-meetings">
               <span className="note">
@@ -133,7 +142,24 @@ export function LiveVaultScreen({ id }: { id: string }) {
   );
 }
 
-function MeetingRow({ meeting }: { meeting: MeetingSummary }) {
+/** Outcomes whose reason the owner needs to see (a check stopped the job, or a send failed). */
+const EXPLAINED = new Set(["blocked", "failed"]);
+
+/** The reason behind each job's outcome, from the meeting's full record. */
+export function outcomeReasons(record: MeetingRecord | null): Partial<Record<Job, string>> {
+  const out: Partial<Record<Job, string>> = {};
+  for (const d of record?.decisions ?? []) {
+    if ((d.outcome.status === "blocked" || d.outcome.status === "failed") && d.outcome.reason)
+      out[d.job] = d.outcome.reason;
+  }
+  return out;
+}
+
+function MeetingRow({ base, meeting }: { base: string; meeting: MeetingSummary }) {
+  // The summary carries each line's status only: a blocked or failed line reads its reason from the full meeting.
+  const explain = meeting.lines.some((l) => EXPLAINED.has(l.status));
+  const record = useAgent<MeetingRecord>(explain ? `${base}/meetings/${encodeURIComponent(meeting.id)}` : null);
+  const reasons = outcomeReasons(record.state === "ok" ? record.data : null);
   return (
     <div className="card cardpad" data-card="meeting">
       <div style={{ display: "flex", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
@@ -152,6 +178,12 @@ function MeetingRow({ meeting }: { meeting: MeetingSummary }) {
         {meeting.lines.map((l) => (
           <span key={l.job}>
             {JOB_LABEL[l.job]} · {l.choice.replace(/_/g, " ")} · <b>{l.status.replace(/-/g, " ")}</b>
+            {EXPLAINED.has(l.status) && reasons[l.job] && (
+              <span className="note" data-reason={l.job}>
+                {" "}
+                · {reasons[l.job]}
+              </span>
+            )}
           </span>
         ))}
       </div>
@@ -164,30 +196,61 @@ function MeetingRow({ meeting }: { meeting: MeetingSummary }) {
   );
 }
 
+/** Seconds left until `at`, ticking each second while `at` is set; null without one. */
+function useSecondsLeft(at: string | null): number | null {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!at) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [at]);
+  if (!at) return null;
+  const ms = Date.parse(at) - now;
+  return Number.isFinite(ms) ? Math.max(0, Math.round(ms / 1000)) : null;
+}
+
+/** A paper hedge request has no transaction: the owner approves it with a wallet message, nothing goes on chain. */
+const isPaper = (r: SignatureRequest) =>
+  r.job === "hedge" || r.choice.kind === "hold" || r.choice.kind === "hedge_resize";
+
 function RequestCard({ request, onDone }: { request: SignatureRequest; onDone(text: string): void }) {
   const wallet = usePhantom();
   const [busy, setBusy] = useState<"sign" | "reject" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The rebuilt transaction's expiry while Phantom is open.
+  const [expiresAt, setExpiresAt] = useState<string | null>(null);
+  const left = useSecondsLeft(busy === "sign" ? expiresAt : null);
   const owner = wallet.publicKey;
-  const canSign = Boolean(owner && wallet.signTransaction && wallet.signMessage && request.transaction);
+  const paper = isPaper(request);
+  const canSign = Boolean(owner && wallet.signMessage && (paper || wallet.signTransaction));
   const canReject = Boolean(owner && wallet.signMessage);
 
   const sign = async () => {
-    if (!owner || !wallet.signTransaction || !wallet.signMessage) return;
+    if (!owner || !wallet.signMessage) return;
     setBusy("sign");
     setError(null);
+    setExpiresAt(null);
     try {
+      if (paper) {
+        await approvePaper(request.id, owner, wallet.signMessage);
+        onDone("Approved. The paper hedge is recorded; nothing was sent on chain.");
+        return;
+      }
+      if (!wallet.signTransaction) return;
       const out = await signRequest(request.id, {
         connection: wallet.connection,
         owner,
         signTransaction: wallet.signTransaction,
         signMessage: wallet.signMessage,
+        onFresh: (r) => setExpiresAt(r.transactionExpiresAt ?? null),
       });
       if (out.status === "signed") onDone(`Signed and sent on devnet: ${explorerTx(out.signature, ENDPOINT)}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
+      setExpiresAt(null);
     }
   };
 
@@ -208,8 +271,10 @@ function RequestCard({ request, onDone }: { request: SignatureRequest; onDone(te
   return (
     <div className="card cardpad" data-card="request">
       <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-        <b>{JOB_LABEL[request.job]} · needs your signature</b>
-        <SourceTag source="devnet" />
+        <b>
+          {JOB_LABEL[request.job]} · {paper ? "needs your approval" : "needs your signature"}
+        </b>
+        <SourceTag source={paper ? "paper" : "devnet"} />
       </div>
       <span style={{ color: "var(--coral)" }}>
         {request.reason}
@@ -218,9 +283,13 @@ function RequestCard({ request, onDone }: { request: SignatureRequest; onDone(te
       <span className="note">
         Size {usd(request.sizeUsd, 0)} · the tier allows {usd(request.limitUsd, 0)} alone
       </span>
-      {!request.transaction && (
-        <span className="note">The agent hasn’t built this transaction yet, so it can’t be signed here.</span>
-      )}
+      <span className="note" data-testid="tx-note">
+        {paper
+          ? "A paper hedge: approving records it, nothing is sent on chain."
+          : left !== null
+            ? `Fresh transaction in Phantom · valid for about ${left}s`
+            : "Signing asks the agent for a fresh transaction first; it stays valid for about a minute."}
+      </span>
       {!owner && <span className="note">Connect the owner’s Phantom wallet to answer.</span>}
       {error && (
         <span role="alert" style={{ color: "var(--coral)" }}>
@@ -234,7 +303,7 @@ function RequestCard({ request, onDone }: { request: SignatureRequest; onDone(te
           disabled={!canSign || busy !== null}
           onClick={() => void sign()}
         >
-          {busy === "sign" ? "Waiting for Phantom…" : "Sign in Phantom"}
+          {busy === "sign" ? "Waiting for Phantom…" : paper ? "Approve in Phantom" : "Sign in Phantom"}
         </button>
         <button type="button" className="btn sm" disabled={!canReject || busy !== null} onClick={() => void reject()}>
           {busy === "reject" ? "Waiting for Phantom…" : "Reject"}

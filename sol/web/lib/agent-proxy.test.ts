@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   agentReadPath,
+  agentRefreshPath,
   agentUrl,
   agentWritePath,
   forwardRead,
+  forwardRefresh,
   forwardWrite,
   OWNER_CHECK_MISSING,
+  REFRESH_GAP_MS,
 } from "./agent-proxy.ts";
 
 test("only the agent's read routes pass", () => {
@@ -117,4 +120,40 @@ test("writes wait for the owner check: refused without one, and for anyone who i
     body: "{}",
   });
   assert.equal((await forwardWrite("/vaults/v1/meetings", spoofed, env, agent, async () => true)).status, 403);
+});
+
+test("a fresh transaction: same origin, an empty body, the admin token, and not twice in a moment", async () => {
+  assert.equal(agentRefreshPath(["signatures", "s-1", "tx"]), "/signatures/s-1/tx");
+  assert.equal(agentRefreshPath(["signatures", "s-1"]), null);
+  assert.equal(agentRefreshPath(["signatures", "s-1", "tx", "x"]), null);
+  assert.equal(agentRefreshPath(["vaults", "v1", "tx"]), null);
+  assert.equal(agentRefreshPath(["signatures", "..", "tx"]), null);
+  // Not one of the owner-checked writes.
+  assert.equal(agentWritePath(["signatures", "s-1", "tx"]), null);
+
+  const json = { origin: "http://sol.localhost", host: "sol.localhost", "content-type": "application/json" };
+  const page = (headers: Record<string, string>, body = "{}") =>
+    new Request("http://sol.localhost/api/agent/signatures/s-1/tx", { method: "POST", headers, body });
+  const seen: Array<{ url: string; auth: string | null; body: string }> = [];
+  const agent = (async (url: string, init: RequestInit) => {
+    seen.push({ url, auth: new Headers(init.headers).get("authorization"), body: String(init.body) });
+    return Response.json({ id: "s-1", transaction: "AQ==" });
+  }) as unknown as typeof fetch;
+  const env = { SOL_AGENT_ADMIN_TOKEN: "t0k3n", SOL_AGENT_URL: "http://sol-agent:3431" };
+  const times = new Map<string, number>();
+  const at = (now: number, headers = json, body = "{}") =>
+    forwardRefresh("/signatures/s-1/tx", page(headers, body), env, agent, now, times);
+
+  const ok = await at(1_000);
+  assert.equal(ok.status, 200);
+  assert.deepEqual(seen[0], { url: "http://sol-agent:3431/signatures/s-1/tx", auth: "Bearer t0k3n", body: "{}" });
+  assert.ok(!(await ok.text()).includes("t0k3n"));
+  assert.equal((await at(1_000 + REFRESH_GAP_MS - 1)).status, 429);
+  assert.equal((await at(1_000 + REFRESH_GAP_MS)).status, 200);
+
+  assert.equal((await at(99_000, { ...json, origin: "https://evil.example" })).status, 403);
+  assert.equal((await at(99_000, { ...json, "content-type": "text/plain" })).status, 415);
+  assert.equal((await at(99_000, json, '{"status":"signed"}')).status, 400);
+  assert.equal((await forwardRefresh("/signatures/s-1/tx", page(json), {}, agent, 199_000, times)).status, 503);
+  assert.equal(seen.length, 2);
 });
