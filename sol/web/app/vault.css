@@ -33,6 +33,10 @@
   flex-wrap: nowrap;
   min-width: 0;
 }
+/* The dot before the reference chip, spaced like the dots in the text; hidden on mobile where the chip wraps. */
+.top .sub .chipsep {
+  margin-left: -4px;
+}
 .top .tabs {
   flex: none;
   margin-left: auto;
@@ -822,6 +826,9 @@
     flex-wrap: wrap;
     white-space: normal;
     row-gap: 4px;
+  }
+  .top .sub .chipsep {
+    display: none;
   }
   .top .tabs {
     order: 3;

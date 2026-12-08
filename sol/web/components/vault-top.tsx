@@ -70,7 +70,8 @@ export function VaultTop({
         </div>
         <div className="sub">
           <SolanaLogo size={14} />
-          Solana Devnet · Orca Whirlpool · {pct(view.feeBps / 10_000, 2)} fee ·{" "}
+          Solana Devnet · Orca Whirlpool · {pct(view.feeBps / 10_000, 2)} fee
+          <span className="chipsep">·</span>
           <ReferenceChip reference={view.reference} />
         </div>
       </div>

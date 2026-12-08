@@ -221,7 +221,7 @@ export function logCsv(rows: readonly LogRow[]): string[][] {
           : r.source === "mainnet-data"
             ? "Mainnet data"
             : "",
-      r.memo ? `#${r.memo.seq}` : "",
+      r.memo ? `#${r.memo.seq}${r.memo.unconfirmed ? " (unconfirmed)" : ""}` : "",
     ]),
   ];
 }

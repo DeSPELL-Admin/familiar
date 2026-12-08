@@ -41,6 +41,7 @@ import { Icon, Pips } from "./icons.tsx";
 import { Side } from "./side.tsx";
 import { CoinGeckoNote, SourceTag, Tool } from "./sources.tsx";
 import { LstIcon, SolanaLogo } from "./tokens.tsx";
+import { UNCONFIRMED } from "./vault-cards.tsx";
 import { VaultTop } from "./vault-top.tsx";
 
 /**
@@ -1418,7 +1419,13 @@ function LogCard({ ledger }: { ledger: LedgerView }) {
                 <td>
                   <span className="proof">
                     {r.tx && <ProofLink url={r.explorer} label="Explorer" />}
-                    {r.memo && <ProofLink url={r.memo.explorer} label={`Memo #${r.memo.seq}`} />}
+                    {r.memo && (
+                      <ProofLink
+                        url={r.memo.explorer}
+                        label={`Memo #${r.memo.seq}${r.memo.unconfirmed ? " · unconfirmed" : ""}`}
+                        unconfirmed={r.memo.unconfirmed === true}
+                      />
+                    )}
                     {!r.tx && !r.memo && (
                       <span className="dim" title="No transaction or Memo found for this row">
                         —
@@ -1435,7 +1442,7 @@ function LogCard({ ledger }: { ledger: LedgerView }) {
   );
 }
 
-function ProofLink({ url, label }: { url: string | null; label: string }) {
+function ProofLink({ url, label, unconfirmed = false }: { url: string | null; label: string; unconfirmed?: boolean }) {
   if (!url)
     return (
       <span className="link off" title="Nothing on devnet to open yet: demo data, or a Memo kept off-chain">
@@ -1443,7 +1450,13 @@ function ProofLink({ url, label }: { url: string | null; label: string }) {
       </span>
     );
   return (
-    <a className="link" href={url} target="_blank" rel="noreferrer">
+    <a
+      className={unconfirmed ? "link unconfirmed" : "link"}
+      href={url}
+      target="_blank"
+      rel="noreferrer"
+      title={unconfirmed ? UNCONFIRMED : undefined}
+    >
       {label}
       <Icon.ext />
     </a>

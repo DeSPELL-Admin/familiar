@@ -347,6 +347,11 @@ input {
 .link:hover {
   color: var(--text);
 }
+.link.unconfirmed {
+  color: var(--dim);
+  text-decoration: underline dashed;
+  text-underline-offset: 3px;
+}
 .pips {
   display: inline-flex;
   gap: 4px;
