@@ -88,6 +88,8 @@ With the chain program:
 - Anyone can create a vault naming this key as its agent, so only vaults on our devnet pool run (the data, reference
   price and token checks are for that pool), 25 at most (`MAX_VAULTS`), first come: a running vault keeps its place, so new ones only take free places.
   The others are logged once and left alone.
+  Known limit (out of the hackathon's scope): 25 spam vaults on our pool still keep a new user's vault from running;
+  closing that needs the web's create flow to register vaults.
 - Waits follow the vault's `readyAt` (the wait it stores for the current Tier, which the owner can change).
 - An owner's transaction expires about a minute after it is built. The sign screen asks for a fresh one with
   `POST /signatures/:id/tx` when it opens. When none can be built, the job holds instead of asking the owner.
