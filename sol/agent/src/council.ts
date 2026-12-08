@@ -926,13 +926,14 @@ export class Council {
     facts: FactTable,
     perJob?: (answer: unknown) => Map<Job, string> | null,
   ): Promise<{ answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } | null> {
-    const model = this.#models[agent];
+    const requested = this.#models[agent];
     let answer: unknown;
     try {
-      answer = await this.#o.model.complete({ agent, model, system, prompt, schema });
+      answer = await this.#o.model.complete({ agent, model: requested, system, prompt, schema });
     } catch {
       return null;
     }
+    const model = this.#o.model.answeredBy(requested);
     if (perJob) {
       const statements = perJob(answer);
       if (!statements) return null;

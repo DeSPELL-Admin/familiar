@@ -159,7 +159,10 @@ export interface AgentTurn {
   job: Job | null;
   text: string;
   template: string;
-  /** The model that wrote it, or "rules" when the turn came from code (a model failed, or a fixed check). */
+  /**
+   * The model that wrote it: the Claude model id that answered, "scripted" when SOL_AGENT_MODEL=scripted (no API
+   * call), or "rules" when the turn came from code (a model failed, or a fixed check).
+   */
   model: string;
 }
 

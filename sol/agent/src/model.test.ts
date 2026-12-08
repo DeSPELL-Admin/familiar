@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ClaudeModel, type MessagesClient } from "./model.ts";
+import { demoModel } from "./fake.ts";
+import { type AgentModel, ClaudeModel, DEFAULT_MODELS, type MessagesClient, SCRIPTED_MODEL } from "./model.ts";
+import { setup } from "./test-helpers.ts";
 
 function fakeClient(response: { stop_reason: string; content: { type: string; text?: string }[] }) {
   const calls: Record<string, unknown>[] = [];
@@ -45,5 +47,31 @@ describe("Claude model", () => {
   it("throws on a refusal", async () => {
     const { client } = fakeClient({ stop_reason: "refusal", content: [] });
     await assert.rejects(new ClaudeModel({ client }).complete(request("kit", "claude-opus-5-5")), /refused/);
+  });
+});
+
+describe("the model a turn records", () => {
+  it("is 'scripted' when no API is called, and the Claude id that answered otherwise", async () => {
+    const scripted = setup();
+    const m = await scripted.meet();
+    const models = new Set(m.turns.map((t) => t.model));
+    assert.ok(models.has(SCRIPTED_MODEL));
+    assert.ok(![...models].some((name) => name.startsWith("claude-")), [...models].join(","));
+
+    const { client } = fakeClient({ stop_reason: "end_turn", content: [{ type: "text", text: "{}" }] });
+    const claude = new ClaudeModel({ client });
+    assert.equal(claude.answeredBy("claude-haiku-5-5"), "claude-haiku-5-5");
+  });
+
+  it("a meeting on Claude records each agent's Claude model id", async () => {
+    const script = demoModel();
+    const asClaude: AgentModel = {
+      complete: (r) => script.complete(r),
+      answeredBy: (requested) => requested,
+    };
+    const t = setup({ model: asClaude });
+    const m = await t.meet();
+    const byAgent = Object.fromEntries(m.turns.filter((x) => x.model !== "rules").map((x) => [x.agent, x.model]));
+    assert.deepEqual(byAgent, DEFAULT_MODELS);
   });
 });
