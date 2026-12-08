@@ -111,7 +111,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
           ))}
           {signals.state === "ok" && <OutsideCard signals={signals.data} view={v} extras={NO_EXTRAS} />}
           {meetings.state === "ok" && meetings.data.length > 0 ? (
-            meetings.data.map((m) => <MeetingRow key={m.id} base={base} meeting={m} />)
+            meetings.data.map((m, i) => <MeetingRow key={m.id} base={base} meeting={m} latest={i === 0} />)
           ) : (
             <div className="card cardpad" data-card="no-meetings">
               <span className="note">
@@ -142,22 +142,25 @@ export function LiveVaultScreen({ id }: { id: string }) {
   );
 }
 
-/** Outcomes whose reason the owner needs to see (a check stopped the job, or a send failed). */
+/** Outcomes whose reason the owner needs to see on any meeting (a check stopped the job, or a send failed). */
 const EXPLAINED = new Set(["blocked", "failed"]);
+/** On the newest meeting, why each job held too: "why didn't it move?" is the first question there. */
+const EXPLAINED_LATEST = new Set(["blocked", "failed", "held"]);
 
 /** The reason behind each job's outcome, from the meeting's full record. */
 export function outcomeReasons(record: MeetingRecord | null): Partial<Record<Job, string>> {
   const out: Partial<Record<Job, string>> = {};
   for (const d of record?.decisions ?? []) {
-    if ((d.outcome.status === "blocked" || d.outcome.status === "failed") && d.outcome.reason)
-      out[d.job] = d.outcome.reason;
+    const o = d.outcome;
+    if ((o.status === "blocked" || o.status === "failed" || o.status === "held") && o.reason) out[d.job] = o.reason;
   }
   return out;
 }
 
-function MeetingRow({ base, meeting }: { base: string; meeting: MeetingSummary }) {
-  // The summary carries each line's status only: a blocked or failed line reads its reason from the full meeting.
-  const explain = meeting.lines.some((l) => EXPLAINED.has(l.status));
+function MeetingRow({ base, meeting, latest }: { base: string; meeting: MeetingSummary; latest: boolean }) {
+  // The summary carries each line's status only: the reasons come from the full meeting, read only when shown.
+  const shown = latest ? EXPLAINED_LATEST : EXPLAINED;
+  const explain = meeting.lines.some((l) => shown.has(l.status));
   const record = useAgent<MeetingRecord>(explain ? `${base}/meetings/${encodeURIComponent(meeting.id)}` : null);
   const reasons = outcomeReasons(record.state === "ok" ? record.data : null);
   return (
@@ -178,7 +181,7 @@ function MeetingRow({ base, meeting }: { base: string; meeting: MeetingSummary }
         {meeting.lines.map((l) => (
           <span key={l.job}>
             {JOB_LABEL[l.job]} · {l.choice.replace(/_/g, " ")} · <b>{l.status.replace(/-/g, " ")}</b>
-            {EXPLAINED.has(l.status) && reasons[l.job] && (
+            {shown.has(l.status) && reasons[l.job] && (
               <span className="note" data-reason={l.job}>
                 {" "}
                 · {reasons[l.job]}

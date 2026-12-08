@@ -208,4 +208,54 @@ describe("ledgerFromRecord", () => {
     for (const k of ["series", "breakdown", "hedge", "range", "lvr", "hedgePnl", "agents", "lst"] as const)
       assert.equal(l[k], null, k);
   });
+
+  it("logs the council's holds and stops, unscored, with the meeting's Memo", () => {
+    const view = {
+      reference: { provider: "coingecko" },
+      tiers: {
+        lp: { tier: 0, cap: 2 },
+        rebalance: { tier: 0, cap: 2 },
+        hedge: { tier: 0, cap: 2 },
+        lst: { tier: 0, cap: 2 },
+      },
+    } as unknown as VaultView;
+    const record = {
+      vault: "V",
+      results: [],
+      byJob: {},
+      tierChanges: [],
+      memos: [],
+    } as unknown as TrackRecord;
+    const memo = {
+      seq: 2,
+      signature: "S",
+      explorer: "https://explorer.solana.com/tx/S?cluster=devnet",
+      hash: "h",
+      at: "",
+    };
+    const meetings = [
+      {
+        id: "V-m2",
+        number: 2,
+        wake: { reason: "owner", detail: "" },
+        endedAt: "2026-12-08T14:25:51.860Z",
+        lines: [
+          { job: "lp", choice: "hold", status: "held" },
+          { job: "rebalance", choice: "swap", status: "blocked" },
+          { job: "hedge", choice: "hedge_resize", status: "executed" },
+        ],
+        memo,
+      },
+    ] as unknown as MeetingSummary[];
+    const l = ledgerFromRecord(record, view, meetings);
+    assert.deepEqual(
+      l.log.map((r) => [r.kind, r.what, scoreText(r)]),
+      [
+        ["lp", "LP range · held · council #2", "Held · not scored"],
+        ["rebalance", "Rebalance · swap blocked · council #2", "Nothing moved · not scored"],
+      ],
+    );
+    assert.equal(l.log[0]?.memo?.seq, 2);
+    assert.equal(l.startedAt, "2026-12-08T14:25:51.860Z");
+  });
 });
