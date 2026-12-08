@@ -59,7 +59,8 @@ test("decodeVault reads every field the way Anchor's coder writes it", async () 
     lp_swap_used: true,
     bump: 254,
     sol_bump: 253,
-    reserved: new Array(64).fill(0),
+    move_budget: new BN("340282366920938463463374607431768211455"),
+    reserved: new Array(48).fill(0),
   };
   const coder = new BorshAccountsCoder(idl as never);
   const data = await coder.encode("Vault", vault);
@@ -97,6 +98,7 @@ test("decodeVault reads every field the way Anchor's coder writes it", async () 
   assert.deepEqual([decoded.tickLower, decoded.tickUpper], [-19_648, -18_368]);
   assert.equal(decoded.lpSwapUsed, true);
   assert.deepEqual([decoded.bump, decoded.solBump], [254, 253]);
+  assert.equal(decoded.moveBudget, (1n << 128n) - 1n);
 });
 
 test("decodeVault refuses an account that is not a Vault", () => {

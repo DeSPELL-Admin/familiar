@@ -1799,6 +1799,15 @@ export type FamiliarVault = {
             type: "u128";
           },
           {
+            name: "amountA";
+            docs: ["Tokens the vault put in."];
+            type: "u64";
+          },
+          {
+            name: "amountB";
+            type: "u64";
+          },
+          {
             name: "by";
             type: {
               defined: {
@@ -1889,6 +1898,15 @@ export type FamiliarVault = {
           {
             name: "liquidity";
             type: "u128";
+          },
+          {
+            name: "amountA";
+            docs: ["Tokens the vault put in."];
+            type: "u64";
+          },
+          {
+            name: "amountB";
+            type: "u64";
           },
           {
             name: "by";
@@ -2219,9 +2237,17 @@ export type FamiliarVault = {
             type: "u8";
           },
           {
+            name: "moveBudget";
+            docs: [
+              "Value (token B raw units) the agent's last close took out of the pool. The agent's next open may put that back",
+              "plus its LP tier share; any open clears it, and an owner's close sets it to 0.",
+            ];
+            type: "u128";
+          },
+          {
             name: "reserved";
             type: {
-              array: ["u8", 64];
+              array: ["u8", 48];
             };
           },
         ];

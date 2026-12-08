@@ -204,6 +204,40 @@ async function openPositionIx(
     .instruction();
 }
 
+/** increase_liquidity on the vault's position with liquidity from `share` of the vault's idle tokens. */
+async function increaseLiquidityIx(authority: Keypair, share: number): Promise<TransactionInstruction> {
+  const state = await vaultState();
+  const pool = await readPool(connection, whirlpool);
+  const idleA = await balance(vaultTokenA);
+  const idleB = await balance(vaultTokenB);
+  const scale = (v: bigint) => (v * BigInt(Math.round(share * 1000))) / 1000n;
+  const liquidity = liquidityFor(scale(idleA), scale(idleB), pool.sqrtPrice, state.tickLower, state.tickUpper);
+  const mint = new PublicKey(state.positionMint);
+  return program.methods
+    .increaseLiquidity(
+      new BN(liquidity.toString()),
+      new BN(idleA.toString()),
+      new BN(idleB.toString()),
+      await reference(),
+    )
+    .accountsPartial({
+      authority: authority.publicKey,
+      vault,
+      whirlpool,
+      position: new PublicKey(state.position),
+      positionTokenAccount: getAssociatedTokenAddressSync(mint, vault, true),
+      vaultTokenA,
+      vaultTokenB,
+      tokenVaultA: pool.vaultA,
+      tokenVaultB: pool.vaultB,
+      tickArrayLower: tickArrayAddress(whirlpool, tickArrayStart(state.tickLower)),
+      tickArrayUpper: tickArrayAddress(whirlpool, tickArrayStart(state.tickUpper)),
+      whirlpoolProgram: WHIRLPOOL_PROGRAM,
+      tokenProgram: TOKEN_PROGRAM_ID,
+    })
+    .instruction();
+}
+
 interface SwapOptions {
   authority: Keypair;
   amount: bigint;
@@ -667,7 +701,9 @@ test("agent moves the range within LP tier 1: close, one LP swap, reopen one wid
   const before = await vaultState();
   const width = before.tickUpper - before.tickLower;
   await send(connection, agent, [await closePositionIx(agent, true)]);
-  assert.equal(hasPosition(await vaultState()), false);
+  const closed = await vaultState();
+  assert.equal(hasPosition(closed), false);
+  assert.ok(closed.moveBudget > 0n, "the close records what it took out, for the reopen");
 
   // Narrower: the owner's call.
   let mint = Keypair.generate();
@@ -719,6 +755,7 @@ test("agent moves the range within LP tier 1: close, one LP swap, reopen one wid
   assert.equal(after.tickLower, before.tickLower - width);
   assert.equal(after.tickUpper - after.tickLower, width);
   assert.equal(after.positionFunder, agent.publicKey.toBase58());
+  assert.equal(after.moveBudget, 0n);
   const nft = await getAccount(connection, getAssociatedTokenAddressSync(mint.publicKey, vault, true), "confirmed");
   assert.equal(nft.owner.toBase58(), vault.toBase58());
   assert.ok(after.jobs.lp.lastActionAt >= before.jobs.lp.lastActionAt);
@@ -776,6 +813,31 @@ test("a paused agent can do nothing until the owner resumes it", async () => {
   );
   await expectProgramError(connection, "OwnerOnly", send(connection, agent, [await pause(agent, false)]));
   await send(connection, owner, [await pause(owner, false)]);
+});
+
+test("the agent's deposits into the pool stay within the LP share, on top of what a move's close took out", async () => {
+  const { tickLower, tickUpper } = await vaultState();
+  // After the owner's close there is nothing to put back: the agent may add only its LP share (10% of ~$3,300).
+  await send(connection, owner, [await closePositionIx(owner, false)]);
+  assert.equal((await vaultState()).moveBudget, 0n);
+  let mint = Keypair.generate();
+  await expectProgramError(
+    connection,
+    "OverTierLimit",
+    send(connection, agent, [await openPositionIx(agent, mint, tickLower, tickUpper, 0.9)], [mint]),
+  );
+  mint = Keypair.generate();
+  await send(connection, agent, [await openPositionIx(agent, mint, tickLower, tickUpper, 0.05)], [mint]);
+
+  // Adding to the position is an LP action too: at most the share each time.
+  await expectProgramError(
+    connection,
+    "OverTierLimit",
+    send(connection, agent, [await increaseLiquidityIx(agent, 0.5)]),
+  );
+  const usdcBefore = await balance(vaultTokenB);
+  await send(connection, agent, [await increaseLiquidityIx(agent, 0.05)]);
+  assert.ok((await balance(vaultTokenB)) < usdcBefore);
 });
 
 test("withdrawals go only to the owner", async () => {

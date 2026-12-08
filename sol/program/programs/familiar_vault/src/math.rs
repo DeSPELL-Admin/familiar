@@ -237,7 +237,13 @@ pub fn sqrt_price_band(reference_sqrt_price: u128, max_bps: u16) -> (u128, u128)
 
 /// True when `value` is at most `share_bps` of `total`.
 pub fn within_share(value: u128, total: u128, share_bps: u16) -> bool {
-    U256::from(value) * U256::from(BPS) <= U256::from(total) * U256::from(share_bps)
+    within_share_plus(value, total, share_bps, 0)
+}
+
+/// `value <= extra + total * share_bps / BPS`, without rounding or overflow.
+pub fn within_share_plus(value: u128, total: u128, share_bps: u16, extra: u128) -> bool {
+    U256::from(value) * U256::from(BPS)
+        <= U256::from(total) * U256::from(share_bps) + U256::from(extra) * U256::from(BPS)
 }
 
 /// `amount * numerator / denominator`, rounded down.

@@ -28,8 +28,8 @@ vault's idle SOL within limits the owner sets per job; funds only ever leave to 
 | `set_paused` | pause and resume | pause only |
 | `set_tier` | any tier up to the cap | up one step at a time up to the cap (`TierRaiseNotAllowed`), down freely |
 | `set_cap` | any | lower only (`CapRaiseNeedsOwner`); lowering pulls the tier down with it |
-| `open_position`, `close_position` | no limits | LP tier, cooldown, same width and shift limit, reference price |
-| `increase_liquidity` | no limits | LP tier above 0, reference price |
+| `open_position`, `close_position` | no limits | LP tier, cooldown, same width and shift limit, deposit limit, reference price |
+| `increase_liquidity` | no limits | LP tier, cooldown, deposit limit, reference price |
 | `swap` (job `lp` or `rebalance`) | no limits | job's tier share of the vault's value, cooldown, reference price |
 | `stake`, `unstake` (SPL Stake Pool, SOL side) | no limits | LST tier share, cooldown, reference price |
 
@@ -51,7 +51,11 @@ owner (the client's defaults: 30/15/5 min for tiers 1/2/3).
 
 A range move by the agent is three instructions: `close_position` → at most one `swap` with job `lp` →
 `open_position` with the same width (`WidthNeedsOwner` otherwise). The first range, and any width change, is the
-owner's. The cooldown runs from the last `open_position`.
+owner's. The cooldown runs from the last `open_position` (and the agent's `increase_liquidity`).
+
+What the agent puts into the pool is limited too. Its close records the value it took out (`move_budget`); its next
+`open_position` may deposit that plus the LP share of the vault's idle value, and `increase_liquidity` only the LP share
+of the vault. After the owner's close the budget is 0, so the agent cannot put the whole vault back into the pool.
 
 The vault is valued in token B raw units at the pool price: idle A and B, the position's amounts (pass `position`),
 and LST at the stake pool's own ratio (pass `vault_lst` and `stake_pool`). Leaving optional accounts out only makes the
@@ -66,6 +70,11 @@ in the pool's units (`referenceSqrtPriceX64` in the client). There is no oracle 
   future.
 - `ReferenceMismatch`: the pool price is more than `max_reference_deviation_bps` (default 200) away from it.
 - The agent's swap price limit is held inside that band.
+
+The reference comes from the executor, which also holds the agent key, so it is trusted the way the agent key is. The
+checks catch a stale or wrong price and a pool that is off the market; they do not stop someone holding the agent key
+who moves the pool and passes a matching reference. What such a key can do stays inside the tier limits above (share
+per action, cooldown, width and shift). A signed or on-chain price (for example Pyth) would remove that trust.
 
 ## Errors
 
@@ -96,9 +105,9 @@ tests (CI has no Solana toolchain); `FAMILIAR_REQUIRE_ANCHOR=1` makes that an er
 faucet 9911, gossip 8011 and ports 8100-8130, and clones Orca Whirlpool, Orca's devnet config and tick-spacing-64 fee
 tier, SPL Stake Pool and Memo from devnet. A throwaway localnet wallet is created in `.anchor/` (ignored by git).
 
-Compute units the tests measured (most per instruction, `opt-level = "z"` build): `open_position` 108k, `swap` 103k,
-`stake` 89k, `unstake` 84k, `close_position` 77k, `create_vault` 78k, the rest under 40k. A range move in one
-transaction (close, swap, open) needs a compute limit of about 300k.
+Compute units the tests measured (most per instruction, `opt-level = "z"` build): `open_position` 115k, `create_vault`
+108k, `swap` 104k, `stake` 93k, `unstake` 85k, `close_position` 84k, `increase_liquidity` 59k, the rest under 40k. A
+range move in one transaction (close, swap, open) uses about 300k; give it a compute limit of 400k.
 
 ## Known limits
 

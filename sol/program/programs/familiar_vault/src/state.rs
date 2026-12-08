@@ -129,7 +129,10 @@ pub struct Vault {
     pub lp_swap_used: bool,
     pub bump: u8,
     pub sol_bump: u8,
-    pub reserved: [u8; 64],
+    /// Value (token B raw units) the agent's last close took out of the pool. The agent's next open may put that back
+    /// plus its LP tier share; any open clears it, and an owner's close sets it to 0.
+    pub move_budget: u128,
+    pub reserved: [u8; 48],
 }
 
 impl Vault {
@@ -267,6 +270,9 @@ pub struct PositionOpened {
     pub tick_lower: i32,
     pub tick_upper: i32,
     pub liquidity: u128,
+    /// Tokens the vault put in.
+    pub amount_a: u64,
+    pub amount_b: u64,
     pub by: Actor,
 }
 
@@ -275,6 +281,9 @@ pub struct LiquidityAdded {
     pub vault: Pubkey,
     pub position_mint: Pubkey,
     pub liquidity: u128,
+    /// Tokens the vault put in.
+    pub amount_a: u64,
+    pub amount_b: u64,
     pub by: Actor,
 }
 

@@ -146,7 +146,8 @@ pub fn handle_create_vault(ctx: Context<CreateVault>, settings: VaultSettings) -
     vault.lp_swap_used = false;
     vault.bump = ctx.bumps.vault;
     vault.sol_bump = ctx.bumps.sol_vault;
-    vault.reserved = [0; 64];
+    vault.move_budget = 0;
+    vault.reserved = [0; 48];
 
     emit!(VaultCreated {
         vault: vault.key(),

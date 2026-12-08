@@ -12,6 +12,7 @@ use crate::cpi::whirlpool;
 use crate::error::FamiliarError;
 use crate::limits;
 use crate::state::*;
+use crate::valuation::{self, Valuation};
 
 // ------------------------------------------------------------------------------------------------ open_position
 
@@ -65,7 +66,7 @@ pub struct OpenPosition<'info> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn handle_open_position(
-    ctx: Context<OpenPosition>,
+    mut ctx: Context<OpenPosition>,
     tick_lower: i32,
     tick_upper: i32,
     liquidity: u128,
@@ -116,6 +117,7 @@ pub fn handle_open_position(
     let system_program = a.system_program.to_account_info();
     let rent = a.rent.to_account_info();
     let ata_program = a.associated_token_program.to_account_info();
+    let (before_a, before_b) = (a.vault_token_a.amount, a.vault_token_b.amount);
 
     whirlpool::open_position(
         whirlpool::OpenPositionAccounts {
@@ -165,9 +167,26 @@ pub fn handle_open_position(
         FamiliarError::WrongPosition
     );
 
+    let a = &mut ctx.accounts;
+    a.vault_token_a.reload()?;
+    a.vault_token_b.reload()?;
+    let amount_a = before_a.saturating_sub(a.vault_token_a.amount);
+    let amount_b = before_b.saturating_sub(a.vault_token_b.amount);
+    if actor == Actor::Agent {
+        // What goes into the pool: what the move's close took out, plus the LP share of the vault's idle value.
+        let deposit = valuation::tokens_value(&pool, amount_a, amount_b, true)?;
+        let idle_value = valuation::tokens_value(&pool, before_a, before_b, false)?;
+        limits::check_deposit(
+            a.vault.job(Job::Lp).tier,
+            deposit,
+            idle_value,
+            a.vault.move_budget,
+        )?;
+    }
+
     let position_mint = a.position_mint.key();
     let funder_key = a.authority.key();
-    let vault = &mut ctx.accounts.vault;
+    let vault = &mut a.vault;
     vault.position = position_key;
     vault.position_mint = position_mint;
     vault.position_funder = funder_key;
@@ -175,6 +194,7 @@ pub fn handle_open_position(
     vault.tick_lower = tick_lower;
     vault.tick_upper = tick_upper;
     vault.lp_swap_used = false;
+    vault.move_budget = 0;
     // The cooldown runs from every range placement, the owner's too.
     vault.job_mut(Job::Lp).last_action_at = now;
 
@@ -184,6 +204,8 @@ pub fn handle_open_position(
         tick_lower,
         tick_upper,
         liquidity: position.liquidity,
+        amount_a,
+        amount_b,
         by: actor,
     });
     Ok(())
@@ -230,10 +252,10 @@ pub struct IncreaseLiquidity<'info> {
     pub token_program: Program<'info, Token>,
 }
 
-/// Puts more of the vault's idle tokens into the same range. The agent needs a fresh reference and LP tier 1 or
-/// more; it is not a move, so it neither waits for nor starts the cooldown.
+/// Puts more of the vault's idle tokens into the same range. For the agent it is an LP action: a fresh reference, the
+/// LP tier and cooldown, at most the LP tier share of the vault's value, and it starts the cooldown.
 pub fn handle_increase_liquidity(
-    ctx: Context<IncreaseLiquidity>,
+    mut ctx: Context<IncreaseLiquidity>,
     liquidity: u128,
     token_max_a: u64,
     token_max_b: u64,
@@ -245,6 +267,8 @@ pub fn handle_increase_liquidity(
     let actor = vault.active_actor(a.authority.key)?;
     let program_id = vault.whirlpool_program();
     let pool = whirlpool::read_pool(&a.whirlpool, &program_id)?;
+    let (before_a, before_b) = (a.vault_token_a.amount, a.vault_token_b.amount);
+    let mut vault_value = 0;
     if actor == Actor::Agent {
         limits::check_reference(
             reference,
@@ -253,7 +277,18 @@ pub fn handle_increase_liquidity(
             pool.sqrt_price,
             vault.max_reference_deviation_bps,
         )?;
-        require!(vault.job(Job::Lp).tier > 0, FamiliarError::OverTierLimit);
+        limits::check_tier_and_cooldown(vault.job(Job::Lp), now)?;
+        let position_info = a.position.to_account_info();
+        vault_value = valuation::vault_value(
+            vault,
+            &pool,
+            Valuation {
+                idle_a: before_a,
+                idle_b: before_b,
+                position: Some(&position_info),
+                lst: None,
+            },
+        )?;
     }
 
     let (owner, pool_key, bump) = (vault.owner, vault.whirlpool, vault.bump);
@@ -286,10 +321,24 @@ pub fn handle_increase_liquidity(
         &[&vault_seeds],
     )?;
 
+    let a = &mut ctx.accounts;
+    a.vault_token_a.reload()?;
+    a.vault_token_b.reload()?;
+    let amount_a = before_a.saturating_sub(a.vault_token_a.amount);
+    let amount_b = before_b.saturating_sub(a.vault_token_b.amount);
+    let vault = &mut a.vault;
+    if actor == Actor::Agent {
+        let deposit = valuation::tokens_value(&pool, amount_a, amount_b, true)?;
+        limits::check_deposit(vault.job(Job::Lp).tier, deposit, vault_value, 0)?;
+        vault.job_mut(Job::Lp).last_action_at = now;
+    }
+
     emit!(LiquidityAdded {
         vault: vault.key(),
         position_mint: vault.position_mint,
         liquidity,
+        amount_a,
+        amount_b,
         by: actor
     });
     Ok(())
@@ -442,6 +491,11 @@ pub fn handle_close_position(
     vault.position_mint = Pubkey::default();
     vault.position_funder = Pubkey::default();
     vault.lp_swap_used = false;
+    // The agent may put back what its close took out; after the owner's close, only its share.
+    vault.move_budget = match actor {
+        Actor::Agent => valuation::tokens_value(&pool, amount_a, amount_b, false)?,
+        Actor::Owner => 0,
+    };
 
     emit!(PositionClosed {
         vault: vault.key(),

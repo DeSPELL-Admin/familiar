@@ -71,6 +71,15 @@ pub fn check_share(job: Job, tier: u8, value: u128, vault_value: u128) -> Result
     Ok(())
 }
 
+/// An agent deposit into the pool (`value`, rounded up) may be at most what the move's close took out (`budget`) plus
+/// the LP tier share of the vault's value.
+pub fn check_deposit(tier: u8, value: u128, vault_value: u128, budget: u128) -> Result<()> {
+    if !math::within_share_plus(value, vault_value, Job::Lp.share_bps(tier), budget) {
+        return err!(FamiliarError::OverTierLimit);
+    }
+    Ok(())
+}
+
 /// The agent raises a tier one step at a time up to the cap, and lowers it freely. The owner sets any tier.
 pub fn check_agent_tier_change(state: &JobState, new_tier: u8) -> Result<()> {
     if new_tier > MAX_TIER {
@@ -182,6 +191,21 @@ mod tests {
             n(FamiliarError::OverTierLimit)
         );
         assert_eq!(code(check_range(true, (0, 100), (100, 200), 1)), 0);
+    }
+
+    #[test]
+    fn deposit() {
+        // LP tier 1: 10% of 1_000 on top of a 500 budget.
+        assert_eq!(code(check_deposit(1, 600, 1_000, 500)), 0);
+        assert_eq!(
+            code(check_deposit(1, 601, 1_000, 500)),
+            n(FamiliarError::OverTierLimit)
+        );
+        assert_eq!(code(check_deposit(1, 100, 1_000, 0)), 0);
+        assert_eq!(
+            code(check_deposit(0, 1, 1_000, 0)),
+            n(FamiliarError::OverTierLimit)
+        );
     }
 
     #[test]

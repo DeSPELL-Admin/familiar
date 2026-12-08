@@ -129,6 +129,8 @@ export interface VaultAccount {
   lpSwapUsed: boolean;
   bump: number;
   solBump: number;
+  /** Value (token B raw units) the agent's last close took out; its next open may put that back plus its LP share. */
+  moveBudget: bigint;
 }
 
 export const DEFAULT_ADDRESS: Address = address("11111111111111111111111111111111");
@@ -162,6 +164,11 @@ export function decodeVault(data: Uint8Array): VaultAccount {
   const i32 = () => {
     const value = view.getInt32(at, true);
     at += 4;
+    return value;
+  };
+  const u128 = () => {
+    const value = view.getBigUint64(at, true) + (view.getBigUint64(at + 8, true) << 64n);
+    at += 16;
     return value;
   };
   const i64 = () => {
@@ -218,6 +225,7 @@ export function decodeVault(data: Uint8Array): VaultAccount {
     lpSwapUsed: bool(),
     bump: u8(),
     solBump: u8(),
+    moveBudget: u128(),
   };
 }
 

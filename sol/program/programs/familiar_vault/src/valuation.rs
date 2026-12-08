@@ -62,6 +62,18 @@ pub fn vault_value(vault: &Vault, pool: &PoolState, v: Valuation) -> Result<u128
         .ok_or(FamiliarError::MathOverflow.into())
 }
 
+/// Value of token amounts in token B raw units at the pool price, rounded as asked.
+pub fn tokens_value(
+    pool: &PoolState,
+    amount_a: u64,
+    amount_b: u64,
+    round_up: bool,
+) -> Result<u128> {
+    math::a_in_b(amount_a, pool.sqrt_price, round_up)
+        .and_then(|a| a.checked_add(u128::from(amount_b)))
+        .ok_or(FamiliarError::MathOverflow.into())
+}
+
 /// Value of `lamports` SOL in token B raw units, rounded up (for the amount an action moves).
 pub fn sol_value(vault: &Vault, pool: &PoolState, lamports: u64) -> Result<u128> {
     match vault.sol_is_a() {
