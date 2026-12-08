@@ -316,10 +316,7 @@ export function SignScreen({ speed, expireIn }: { speed: number; expireIn: numbe
         }}
         onFunds={() =>
           askQuick("Add or remove", [
-            agentLine(
-              "kit",
-              "Deposits and withdrawals go through the vault program, which isn’t on devnet yet. They open here once it is.",
-            ),
+            agentLine("kit", "This is the demo vault, so deposits and withdrawals aren’t sent from here."),
           ])
         }
       />

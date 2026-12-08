@@ -709,6 +709,7 @@ export function SignCard({
   done,
   busy,
   simulated,
+  simReason,
   onSign,
 }: {
   pool: PoolOption;
@@ -720,6 +721,8 @@ export function SignCard({
   done: number;
   busy: boolean;
   simulated: boolean;
+  /** Why nothing is sent (the program is missing on this cluster, or no agent key); shown on the Simulated pill. */
+  simReason?: string | null;
   onSign(): void;
 }) {
   return (
@@ -755,7 +758,7 @@ export function SignCard({
       <FeeRows locked={busy || done >= steps.length} />
       <div className="acts end" style={{ paddingTop: 12 }}>
         {simulated && (
-          <span className="pill amber" title="The vault program isn’t on devnet yet, so no transaction is sent.">
+          <span className="pill amber" title={simReason ?? SIM_REASON}>
             Simulated
           </span>
         )}
@@ -807,10 +810,12 @@ export function LiveCard({
   pool,
   created,
   simulated,
+  simReason,
 }: {
   pool: PoolOption;
   created: CreatedVault;
   simulated: boolean;
+  simReason?: string | null;
 }) {
   return (
     <div data-card="live">
@@ -820,7 +825,7 @@ export function LiveCard({
         </span>
         <b>Vault is live</b>
         {simulated ? (
-          <span className="pill amber srctag" title="The vault program isn’t on devnet yet, so nothing was sent">
+          <span className="pill amber srctag" title={simReason ?? SIM_REASON}>
             Simulated
           </span>
         ) : (
@@ -877,20 +882,25 @@ export function LiveCard({
 
 /* ── Phantom window ───────────────────────────────────────────────── */
 
+/** Said when signing is simulated and no more exact reason is known (the demo vaults). */
+export const SIM_REASON = "This window stands in for Phantom, so nothing is sent.";
+
 /**
- * The confirmation Phantom shows for one step. While the vault program isn't on devnet, this window stands in for
- * Phantom's own and nothing is sent; it says so.
+ * The confirmation Phantom shows for one step. When signing is simulated (the program isn't on this cluster, no agent
+ * key is set, or a demo vault), this window stands in for Phantom's own and nothing is sent; it says why.
  */
 export function PhantomConfirm({
   step,
   address,
   simulated,
+  simReason,
   onAnswer,
 }: {
   /** What to sign: the setup's steps, or a move or tier change in the vault. */
   step: Pick<SignStep, "title" | "rows">;
   address: string;
   simulated: boolean;
+  simReason?: string | null;
   onAnswer(ok: boolean): void;
 }) {
   return (
@@ -911,7 +921,7 @@ export function PhantomConfirm({
         {simulated && (
           <div className="mm-sim">
             <span className="pill amber">Simulated</span>
-            The vault program isn’t on devnet yet, so nothing is sent.
+            {simReason ?? SIM_REASON}
           </div>
         )}
         <div className="mm-rows">

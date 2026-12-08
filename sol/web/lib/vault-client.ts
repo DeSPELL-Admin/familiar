@@ -90,7 +90,7 @@ export interface CreatedVault {
  * a rejected step stops the run, and the next run starts from the first unsigned step.
  */
 export interface VaultClient {
-  /** True while the vault program isn't deployed: signing shows the Phantom window but sends nothing. */
+  /** True when signing is simulated (no program on this cluster, or no agent key): the app's window, nothing sent. */
   simulated: boolean;
   signStep(step: SignStep, draft: VaultDraft): Promise<StepResult | "rejected">;
   created(draft: VaultDraft): CreatedVault;
