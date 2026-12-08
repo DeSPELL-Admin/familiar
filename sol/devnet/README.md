@@ -115,6 +115,17 @@ node sol/devnet/src/stake.ts ratio --cluster localnet
   no Initialize and is built on web3.js v1. The program on devnet leaves `pool_token_supply` at 0 after Initialize and
   fills it from the mint on the next update, so setup runs one update before topping up.
 
+On devnet (created 2026-12-08, 0.0705 SOL spent; record in `deployments/stake-devnet.json`):
+
+| | Address |
+|---|---|
+| Stake pool (ratio 1.315573) | `32eBnkov7JATom3nLbJHnSrnKguDEobUk41AN8V2hiW7` |
+| Test JitoSOL mint | `8yFYe3uBqTUYQzaVQ9zEkqguYGgr9Th9rXVCPg27ND6c` |
+| Withdraw authority (PDA, mints test JitoSOL) | `8ML6XcYtGcYk14osY76eLvRCKHZT4qBex8Tdp4Ayb1ry` |
+| Reserve stake | `Aur3YB5mDrZkpo4LzjXrxdsic46NbFaD3HPg46EFrshq` |
+| Validator list | `Em7LJrLkVZCz1DdndB72bbXSXUCDrMEm7NcM3MsWwjmy` |
+| Manager fee account | `H4CVBU3zsCcRVRgFbXDhCnBT5zziZQiEiqoYX1a294XK` |
+
 For the council:
 
 ```ts

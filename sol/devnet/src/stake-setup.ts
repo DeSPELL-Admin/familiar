@@ -166,7 +166,8 @@ export async function createStakePool(options: StakeSetupOptions): Promise<Stake
   //    The program on devnet leaves pool_token_supply at 0 after Initialize and takes it from the mint on the next
   //    UpdateStakePoolBalance, so one update runs alone first (no new SOL, so no fee) and the top-up is computed
   //    from the synced supply.
-  await sendInstructions(chain, manager, [updateStakePoolBalanceInstruction(pool)]);
+  const syncSignature = await sendInstructions(chain, manager, [updateStakePoolBalanceInstruction(pool)]);
+  log("pool token supply synced from the mint", syncSignature);
   const before = await readStakePool(chain.rpc, stakePool.address);
   if (!before || before.poolTokenSupply === 0n) throw new Error("The stake pool has no pool tokens after Initialize");
   const topUp = topUpLamports(before.totalLamports, before.poolTokenSupply, ratio);
