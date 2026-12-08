@@ -1,0 +1,30 @@
+{
+  "name": "@familiar/sol-devnet",
+  "private": true,
+  "description": "Devnet setup for Familiar on Solana: test USDC, our Orca Whirlpool SOL/USDC pool and the price-follow bot.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "build": "tsc -p tsconfig.json",
+    "validator": "scripts/local-validator.sh",
+    "setup": "node src/setup.ts",
+    "bot": "node src/bot.ts",
+    "drift": "node src/drift.ts",
+    "nudge": "node src/nudge.ts",
+    "report": "node src/report.ts"
+  },
+  "dependencies": {
+    "@orca-so/whirlpools": "8.0.1",
+    "@orca-so/whirlpools-client": "7.0.0",
+    "@solana-program/system": "0.10.0",
+    "@solana-program/token": "0.9.0",
+    "@solana/kit": "5.5.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4"
+  }
+}

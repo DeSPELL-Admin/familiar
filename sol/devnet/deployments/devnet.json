@@ -1,0 +1,20 @@
+{
+  "cluster": "devnet",
+  "createdAt": "2026-12-08T11:09:45.708Z",
+  "whirlpoolProgram": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+  "whirlpoolsConfig": "FcrweFY1G9HJAHG5inkGB6pKg1HZ6x9UC2WioAfWrGkR",
+  "feeTier": "nhg1SS1hNFnJKZrJ9FBf3L6SxTjwEnkehN7dmAbg25t",
+  "tickSpacing": 64,
+  "feeRate": 2000,
+  "solMint": "So11111111111111111111111111111111111111112",
+  "usdcMint": "8Wtmk6E75sjruyBwaWZmFr5JLotR2FqF88jeAoSrCQiT",
+  "usdcDecimals": 6,
+  "pool": "J4oNgtxVZCJHpwnbFGb1AGqPN9CikWovhw9HbTgAQv5Y",
+  "positionMint": "Dotg3tZDxojt1ZQNjnBUKpw4qrfHRRH9s6ti6ibGh3fq",
+  "positionRange": {
+    "lower": 40.011109230381486,
+    "upper": 90.02499576835834
+  },
+  "authority": "7CDaQ4zG2JTVkVSN3D1RpjVdmRzNnoGzWwXEYa3EHsz9",
+  "initialPrice": 60.016663845572225
+}
