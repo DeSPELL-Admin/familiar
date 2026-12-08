@@ -1,0 +1,369 @@
+/**
+ * In-memory stand-ins for the parts that are not in the repository yet: the vault program client (DES-961) and the
+ * CoinGecko data layer (DES-963/964). They start from the SPEC's demo vault (SOL/USDC, meeting #14) so the API serves
+ * the same numbers as the screens. The fake program checks the same tier limits the real one will.
+ */
+import { checkLimits } from "./jobs.ts";
+import type { ModelRequest } from "./model.ts";
+import { ScriptedModel } from "./model.ts";
+import type {
+  Clock,
+  Derivatives,
+  HedgePaper,
+  LstEconomics,
+  MarketData,
+  PreparedTx,
+  RangeCandidate,
+  RebalanceEconomics,
+  ReferenceQuote,
+  SimulationResult,
+  TokenInfo,
+  VaultProgram,
+  VaultState,
+} from "./ports.ts";
+import type { Job, ScoredResult } from "./types.ts";
+
+export const DEMO_VAULT = "FaMiLiAr1SoLUsDcVau1tPDA111111111111111111";
+const DEMO_MINTS = {
+  sol: "So11111111111111111111111111111111111111112",
+  usdc: "UsDCdev1111111111111111111111111111111111111",
+  jitoSol: "jtoSdev1111111111111111111111111111111111111",
+};
+
+/** The SPEC's SOL/USDC vault just before meeting #14. */
+export function demoVault(): VaultState {
+  return {
+    address: DEMO_VAULT,
+    name: "SOL/USDC",
+    owner: "7xKpPhantomOwner11111111111111111111119fQ2",
+    agent: "AgentFeePayer1111111111111111111111111111111",
+    program: "FamiLiarVau1tProgram11111111111111111111111",
+    pool: "OrcaWhirlpoolDevnetSoLUsDc111111111111111111",
+    mints: { ...DEMO_MINTS },
+    feeBps: 30,
+    price: 142.38,
+    valueUsd: 1021.8,
+    depositUsd: 1000,
+    feesUsd: 18.42,
+    range: { lower: 136.2, upper: 149.1 },
+    holdings: { lpSol: 3.52, usdc: 439.38, jitoSol: 0, jitoSolInSol: 0, idleSol: 0.5706 },
+    targetSolShare: 0.5,
+    goal: { maxBehindHold: -0.03, vsHold: 0.004 },
+    tiers: {
+      lp: { tier: 2, cap: 2 },
+      rebalance: { tier: 1, cap: 2 },
+      hedge: { tier: 1, cap: 2 },
+      lst: { tier: 2, cap: 2 },
+    },
+    paused: false,
+    lastActionAt: { lp: null, rebalance: null, hedge: null, lst: null },
+  };
+}
+
+// ------------------------------------------------------------------------------------------------------ program
+
+export interface SentTx {
+  signature: string;
+  tx: PreparedTx;
+}
+
+/** The vault program, in memory: agent instructions are checked against the tier table like the program does. */
+export class FakeProgram implements VaultProgram {
+  readonly vaults = new Map<string, VaultState>();
+  readonly sent: SentTx[] = [];
+  /** Owner transactions the tests mark as landed. */
+  readonly ownerConfirmed = new Set<string>();
+  /** Make the next `send` throw (a lost answer). */
+  failNextSend = false;
+  #seq = 0;
+  readonly #clock: Clock;
+
+  constructor(clock: Clock, vaults: VaultState[] = [demoVault()]) {
+    this.#clock = clock;
+    for (const v of vaults) this.vaults.set(v.address, v);
+  }
+
+  async read(address: string): Promise<VaultState> {
+    const vault = this.vaults.get(address);
+    if (!vault) throw new Error(`no vault ${address}`);
+    return structuredClone(vault);
+  }
+
+  async prepare(vault: string, action: PreparedTx["action"], signer: "agent" | "owner"): Promise<PreparedTx> {
+    if (!this.vaults.has(vault)) throw new Error(`no vault ${vault}`);
+    return { vault, action, signer, base64: Buffer.from(JSON.stringify({ vault, action, signer })).toString("base64") };
+  }
+
+  async simulate(tx: PreparedTx): Promise<SimulationResult> {
+    const vault = await this.read(tx.vault);
+    const a = tx.action;
+    if (tx.signer === "owner") return { ok: true, units: 50_000 };
+    if (a.kind === "set_tier") {
+      const current = vault.tiers[a.job];
+      if (a.tier > current.tier && a.tier > current.cap) {
+        return { ok: false, programError: "OverTierLimit", message: "above the owner's cap", logs: [] };
+      }
+      return { ok: true, units: 5_000 };
+    }
+    const job: Job = a.kind === "move_range" ? "lp" : a.kind === "swap" ? "rebalance" : "lst";
+    const size = a.kind === "swap" ? a.amountUsd : a.kind === "move_range" ? 0 : a.sol * vault.price;
+    const check = checkLimits({
+      job,
+      tier: vault.tiers[job].tier,
+      paused: vault.paused,
+      base: vault.valueUsd,
+      size,
+      reducesOnly: a.kind === "unstake",
+      lastActionAt: vault.lastActionAt[job],
+      now: this.#clock.now(),
+    });
+    if (!check.ok && check.error !== "Paused") {
+      return { ok: false, programError: check.error, message: check.detail, logs: [] };
+    }
+    if (!check.ok) return { ok: false, programError: null, message: "paused", logs: [] };
+    return { ok: true, units: 120_000 };
+  }
+
+  async send(tx: PreparedTx): Promise<{ signature: string }> {
+    if (this.failNextSend) {
+      this.failNextSend = false;
+      throw new Error("connection reset");
+    }
+    if (tx.signer !== "agent") throw new Error("the agent only sends its own transactions");
+    const signature = `${"5".repeat(8)}FakeSig${String(++this.#seq).padStart(4, "0")}`;
+    this.sent.push({ signature, tx });
+    const vault = this.vaults.get(tx.vault);
+    if (!vault) throw new Error(`no vault ${tx.vault}`);
+    const a = tx.action;
+    const now = this.#clock.now();
+    switch (a.kind) {
+      case "move_range":
+        vault.range = { lower: a.lower, upper: a.upper };
+        vault.lastActionAt.lp = now;
+        break;
+      case "swap":
+        vault.lastActionAt.rebalance = now;
+        break;
+      case "stake":
+        vault.holdings.idleSol = Math.max(0, vault.holdings.idleSol - a.sol);
+        vault.holdings.jitoSolInSol += a.sol;
+        vault.holdings.jitoSol += a.sol / 1.07;
+        vault.lastActionAt.lst = now;
+        break;
+      case "unstake":
+        vault.holdings.jitoSolInSol = Math.max(0, vault.holdings.jitoSolInSol - a.sol);
+        vault.holdings.jitoSol = vault.holdings.jitoSolInSol / 1.07;
+        vault.holdings.idleSol += a.sol;
+        vault.lastActionAt.lst = now;
+        break;
+      case "set_tier":
+        vault.tiers[a.job].tier = a.tier;
+        break;
+    }
+    return { signature };
+  }
+
+  async status(signature: string): Promise<"confirmed" | "failed" | "not-found"> {
+    if (this.ownerConfirmed.has(signature) || this.sent.some((s) => s.signature === signature)) return "confirmed";
+    return "not-found";
+  }
+}
+
+// ------------------------------------------------------------------------------------------------------ data
+
+/** CoinGecko data and scoring tools with the SPEC's meeting #14 numbers. Tests change fields directly. */
+export class FakeData implements MarketData {
+  tokens: Record<string, TokenInfo> = {
+    [DEMO_MINTS.sol]: { mint: DEMO_MINTS.sol, symbol: "SOL", mintAuthority: null, freezeAuthority: null },
+    [DEMO_MINTS.usdc]: { mint: DEMO_MINTS.usdc, symbol: "USDC", mintAuthority: null, freezeAuthority: null },
+    [DEMO_MINTS.jitoSol]: { mint: DEMO_MINTS.jitoSol, symbol: "JitoSOL", mintAuthority: null, freezeAuthority: null },
+  };
+  referenceAgeSec = 12;
+  referencePrice = 142.95;
+  derivativesNow: Derivatives = { openInterestChange1h: 0.24, fundingHourly: -0.00004, funding7dAvgHourly: -0.0000129 };
+  candidates: RangeCandidate[] = [
+    {
+      id: "hold",
+      label: "Hold",
+      lower: 136.2,
+      upper: 149.1,
+      feeUsd: 1.1,
+      lvrUsd: 0.62,
+      costUsd: 0,
+      swapUsd: 0,
+      narrower: false,
+    },
+    {
+      id: "twap",
+      label: "Center on 1h TWAP",
+      lower: 137.4,
+      upper: 150.5,
+      feeUsd: 2.41,
+      lvrUsd: 0.71,
+      costUsd: 0.18,
+      swapUsd: 88.1,
+      narrower: false,
+    },
+    {
+      id: "price",
+      label: "Center on price",
+      lower: 138.1,
+      upper: 151.2,
+      feeUsd: 2.64,
+      lvrUsd: 0.74,
+      costUsd: 0.18,
+      swapUsd: 96.4,
+      narrower: false,
+    },
+    {
+      id: "reference",
+      label: "Center on reference",
+      lower: 138.4,
+      upper: 151.5,
+      feeUsd: 2.6,
+      lvrUsd: 0.74,
+      costUsd: 0.18,
+      swapUsd: 99.2,
+      narrower: false,
+    },
+  ];
+  rebalance: RebalanceEconomics = { side: "sell_sol", swapUsd: 71.5, gainUsd: 0.12, costUsd: 0.09 };
+  hedge: HedgePaper = {
+    deltaSol: 3.52,
+    shortSol: 0.78,
+    targetRatio: 0.25,
+    fundingAgainstDaily: -0.00096,
+    swingChange24h: -0.23,
+    justMoved: true,
+    outOfRange: null,
+  };
+  lst: LstEconomics = {
+    idleSol: 0.5706,
+    needSol: 0,
+    jitoSolHeld: 0,
+    apr: 0.072,
+    unstakeCost: 0.001,
+    expectedIdleDays: 7,
+    marketRatio: 1.0698,
+    poolRatio: 1.07,
+  };
+  /** Results the data layer has scored, oldest first. */
+  scoredQueue: ScoredResult[] = [];
+  readonly #clock: Clock;
+
+  constructor(clock: Clock) {
+    this.#clock = clock;
+  }
+
+  async tokenInfo(mint: string): Promise<TokenInfo> {
+    const info = this.tokens[mint];
+    if (!info) throw new Error(`unknown mint ${mint}`);
+    return info;
+  }
+  async reference(): Promise<ReferenceQuote> {
+    return {
+      price: this.referencePrice,
+      at: new Date(Date.parse(this.#clock.now()) - this.referenceAgeSec * 1000).toISOString(),
+    };
+  }
+  async derivatives(): Promise<Derivatives> {
+    return this.derivativesNow;
+  }
+  async moveEconomics(): Promise<RangeCandidate[]> {
+    return this.candidates;
+  }
+  async rebalanceEconomics(): Promise<RebalanceEconomics> {
+    return this.rebalance;
+  }
+  async hedgePaper(): Promise<HedgePaper> {
+    return this.hedge;
+  }
+  async lstEconomics(): Promise<LstEconomics> {
+    return this.lst;
+  }
+  async scored(vault: string, since: string | null): Promise<ScoredResult[]> {
+    return this.scoredQueue.filter((r) => r.vault === vault && (since === null || r.at > since));
+  }
+}
+
+// ------------------------------------------------------------------------------------------------------ model
+
+/** `{Fn}` for the fact whose label is `label` in the prompt's facts table. */
+export function cite(prompt: string, label: string): string {
+  for (const line of prompt.split("\n")) {
+    const [id, rest] = line.split("\t");
+    if (id && rest?.startsWith(`${label} = `)) return `{${id}}`;
+  }
+  throw new Error(`no fact "${label}" in the prompt`);
+}
+
+/**
+ * The fixed answers the tests and the keyless demo use. Lumen proposes all three centers, Nyx passes (or opposes
+ * with `nyx: "oppose"`), Kit takes the first option of each job.
+ */
+export function demoModel(options: { nyx?: "pass" | "oppose"; kit?: Partial<Record<Job, string>> } = {}) {
+  return new ScriptedModel((request: ModelRequest) => {
+    const p = request.prompt;
+    if (request.agent === "lumen") {
+      return {
+        read: "trend-up",
+        proposed: ["price", "twap", "reference"],
+        statement: `Open interest rose ${cite(p, "Open interest change, 1 h")} in an hour and the price is near the top of the range. Centering on the pool price gains ${cite(p, "Center on price: gain over holding")} over keeping it.`,
+      };
+    }
+    const properties = (request.schema as { properties: Record<string, unknown> }).properties;
+    if (request.agent === "nyx") {
+      const out: Record<string, { verdict: string; statement: string }> = {};
+      for (const job of Object.keys(properties)) {
+        out[job] = {
+          verdict: options.nyx ?? "pass",
+          statement:
+            job === "lp"
+              ? `The move clears its bar of ${cite(p, "Center on price: bar to clear")}. Longs are crowded, so I would not go further than that.`
+              : `Inside its tier. Nothing here worries me.`,
+        };
+      }
+      return out;
+    }
+    const choiceProps = (properties.choices as { properties: Record<string, { enum: string[] }> }).properties;
+    const choices: Record<string, string> = {};
+    for (const [job, schema] of Object.entries(choiceProps)) {
+      choices[job] = options.kit?.[job as Job] ?? (schema.enum[0] as string);
+    }
+    return {
+      choices,
+      statement: `Moving the range: it gains ${cite(p, "Center on price: gain over holding")} over holding, and the idle SOL goes to JitoSOL.`,
+    };
+  });
+}
+
+export function fixedClock(start: string): Clock & { advance(minutes: number): void; set(iso: string): void } {
+  let t = Date.parse(start);
+  return {
+    now: () => new Date(t).toISOString(),
+    advance(minutes: number) {
+      t += minutes * 60_000;
+    },
+    set(iso: string) {
+      t = Date.parse(iso);
+    },
+  };
+}
+
+/** The SPEC's last five scored results (13:00 back to 09:00), for a demo track record. */
+export function demoResults(vault: string, day = "2026-12-08"): ScoredResult[] {
+  const at = (h: string) => `${day}T${h}:30:00.000Z`;
+  return [
+    { vault, meeting: `${vault.slice(0, 8)}-m9`, job: "lp", vsBaseline: 0.0009, source: "devnet", at: at("09") },
+    {
+      vault,
+      meeting: `${vault.slice(0, 8)}-m10`,
+      job: "rebalance",
+      vsBaseline: 0.0007,
+      source: "devnet",
+      at: at("10"),
+    },
+    { vault, meeting: `${vault.slice(0, 8)}-m11`, job: "lp", vsBaseline: -0.0021, source: "devnet", at: at("11") },
+    { vault, meeting: `${vault.slice(0, 8)}-m12`, job: "hedge", vsBaseline: 0.0023, source: "paper", at: at("12") },
+  ] satisfies ScoredResult[];
+}
