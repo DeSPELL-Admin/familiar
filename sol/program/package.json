@@ -1,10 +1,11 @@
 {
   "name": "@familiar/sol-program",
   "private": true,
-  "description": "Familiar on Solana: the familiar_vault Anchor program (vault PDA, per-job tier limits, owner-only withdrawals, Orca Whirlpool and SPL Stake Pool CPI) and its client: IDL, types, addresses, Vault decoder, reference price and error names.",
+  "description": "Familiar on Solana: the familiar_vault Anchor program (vault PDA, per-job tier limits, owner-only withdrawals, Orca Whirlpool and SPL Stake Pool CPI) and its client: IDL, types, addresses, Vault decoder, reference price and error names, and the VaultProgram adapter sol/agent's executor uses over RPC (list, read, prepare, simulate, send, confirmOwnerTx).",
   "type": "module",
   "exports": {
     ".": "./client/index.ts",
+    "./vault-program": "./client/vault-program.ts",
     "./idl": "./client/idl/familiar_vault.json"
   },
   "scripts": {
