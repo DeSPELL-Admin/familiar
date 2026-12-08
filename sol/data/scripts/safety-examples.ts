@@ -1,3 +1,5 @@
+import { DEVNET_TEST_USDC_MINT } from "../src/pools.ts";
+
 /**
  * Real tokens the safety check is shown on (DES-969), besides the vault's own (pools.ts).
  *
@@ -10,5 +12,5 @@
 export const SAFETY_EXAMPLES = {
   usdt: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
   usdcLookalike: "5vJmAfBjsS6wEHcgQGNm69P3fbyPmUU1dVfE5j1rraVZ",
-  devnetUsdc: "8Wtmk6E75sjruyBwaWZmFr5JLotR2FqF88jeAoSrCQiT",
+  devnetUsdc: DEVNET_TEST_USDC_MINT,
 } as const;

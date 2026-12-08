@@ -2,11 +2,18 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { SAFETY_EXAMPLES } from "../scripts/safety-examples.ts";
 import { type MintRead, readMint, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from "./mint.ts";
-import { JITOSOL_MINT, JUP_MINT, USDC_MINT, WSOL_MINT } from "./pools.ts";
+import { DEVNET_TEST_JITOSOL_MINT, JITOSOL_MINT, JUP_MINT, USDC_MINT, WSOL_MINT } from "./pools.ts";
 import { base58, type RpcFetch, SOLANA_DEVNET_RPC, SOLANA_MAINNET_RPC } from "./solana-rpc.ts";
 import { recording, routeFor, testClient } from "./test-helpers.ts";
 import type { TokenInfo } from "./token-info.ts";
-import { checkVaultTokens, getTokenSafety, judgeToken, KNOWN_TOKENS, type SafetyInput } from "./token-safety.ts";
+import {
+  checkVaultTokens,
+  getTokenSafety,
+  judgeToken,
+  KNOWN_TOKENS,
+  lookAlikeOf,
+  type SafetyInput,
+} from "./token-safety.ts";
 
 const NOW = "2026-12-08T11:30:00.000Z";
 const mintFiles: Record<string, string> = {
@@ -35,7 +42,12 @@ function rpc(overrides: Record<string, unknown> = {}): { fetch: RpcFetch; urls: 
     let body = overrides[`${url} ${address}`];
     if (body === undefined && url === SOLANA_DEVNET_RPC) {
       // The native mint is the same account on every cluster.
-      const file = address === SAFETY_EXAMPLES.devnetUsdc ? "mint-devnet-usdc.json" : mintFiles[address];
+      const file =
+        address === SAFETY_EXAMPLES.devnetUsdc
+          ? "mint-devnet-usdc.json"
+          : address === DEVNET_TEST_JITOSOL_MINT
+            ? "mint-devnet-jitosol.json"
+            : mintFiles[address];
       body = file === undefined ? noAccount() : recording(file).body;
     }
     if (body === undefined) {
@@ -109,7 +121,7 @@ function decode58(s: string): Buffer {
 
 const STRANGER = "4hQxYQ3yM8v1gS9tDwXo3p6s1x2K5u8nJb7r9cZfm2Rp";
 
-function info(partial: Partial<TokenInfo> & { symbol?: string }): SafetyInput["info"] {
+function info(partial: Partial<TokenInfo> & { symbol?: string; name?: string }): SafetyInput["info"] {
   return {
     status: "ok",
     info: {
@@ -125,7 +137,7 @@ function info(partial: Partial<TokenInfo> & { symbol?: string }): SafetyInput["i
       isHoneypot: partial.isHoneypot ?? "unknown",
       holdersCount: null,
       top10HolderPct: null,
-      untrusted: { name: "", symbol: partial.symbol ?? "" },
+      untrusted: { name: partial.name ?? "", symbol: partial.symbol ?? "" },
     },
   };
 }
@@ -238,17 +250,39 @@ describe("token safety: the vault's tokens pass", () => {
     assert.equal(v.tool, "token_safety");
     assert.equal(v.data.ok, true);
     assert.deepEqual(
-      v.data.tokens.map((t) => [t.cluster, t.symbol ?? t.mint]),
+      v.data.tokens.map((t) => [t.cluster, t.symbol, t.tag]),
       [
-        ["devnet", WSOL_MINT],
-        ["mainnet", "SOL"],
-        ["devnet", SAFETY_EXAMPLES.devnetUsdc],
-        ["mainnet", "USDC"],
+        ["devnet", "SOL", null],
+        ["mainnet", "SOL", null],
+        ["devnet", "USDC", "devnet test token"],
+        ["mainnet", "USDC", null],
       ],
     );
     assert.deepEqual(r.urls, [SOLANA_DEVNET_RPC, SOLANA_MAINNET_RPC, SOLANA_DEVNET_RPC, SOLANA_MAINNET_RPC]);
+    // The devnet test USDC's sentences name it as ours, never as Circle's.
     const devUsdc = v.data.tokens[2];
-    assert.ok(devUsdc?.notes.includes("Devnet test token: CoinGecko only lists mainnet tokens."));
+    assert.equal(devUsdc?.standsFor, USDC_MINT);
+    assert.deepEqual(devUsdc?.notes, [
+      "No one can mint more devnet test USDC.",
+      "No one can freeze devnet test USDC.",
+      "Devnet test token: no CoinGecko record; the mainnet USDC it stands for is checked instead.",
+    ]);
+    assert.ok(!devUsdc?.notes.some((n) => n.includes("Circle")));
+  });
+
+  it("devnet test JitoSOL: our stake pool's mint authority is expected, and mainnet JitoSOL is checked from the table", async () => {
+    const { client: c } = client();
+    const v = await checkVaultTokens(c, [{ mint: DEVNET_TEST_JITOSOL_MINT }], { rpcFetch: rpc().fetch });
+    assert.equal(v.data.ok, true);
+    const [dev, main] = v.data.tokens;
+    assert.equal(dev?.tag, "devnet test token");
+    assert.equal(
+      dev?.mintAuthority?.text,
+      "Our devnet test stake pool can mint more devnet test JitoSOL — expected (it mints test JitoSOL only against staked devnet SOL).",
+    );
+    assert.equal(main?.cluster, "mainnet");
+    assert.equal(main?.symbol, "JitoSOL");
+    assert.match(main?.mintAuthority?.text ?? "", /^Jito's stake pool can mint more JitoSOL — expected/);
   });
 });
 
@@ -259,9 +293,11 @@ describe("token safety: what blocks", () => {
     assert.equal(usdt.data.ok, false);
     assert.equal(usdt.data.known, false);
     assert.deepEqual(usdt.data.blocks, [
-      "Q6Xp…69Gi can still mint more of this token: its supply can grow and dilute what the vault holds.",
-      "Q6Xp…69Gi can still freeze this token: it could lock the vault's tokens.",
+      "Not on our token list, and someone can still mint more of it: its supply can grow.",
+      "Not on our token list, and someone can still freeze it: it could lock the vault's tokens.",
     ]);
+    // Who holds them stays in the data, off the sentence.
+    assert.equal(usdt.data.freezeAuthority?.address, "Q6XprfkF8RQQKoQVG33xT88H7wi8Uk1B1CC7YAs69Gi");
   });
 
   it("a mainnet token that calls itself USDC but is not USDC's mint (no authorities, still blocked)", async () => {
@@ -286,8 +322,8 @@ describe("token safety: what blocks", () => {
     });
     assert.equal(v.ok, false);
     assert.equal(v.blocks.length, 3);
-    assert.match(v.blocks[0] ?? "", /^4hQx…m2Rp can still mint more of this token/);
-    assert.match(v.blocks[1] ?? "", /^4hQx…m2Rp can still freeze this token/);
+    assert.match(v.blocks[0] ?? "", /^Not on our token list, and someone can still mint more of it/);
+    assert.match(v.blocks[1] ?? "", /^Not on our token list, and someone can still freeze it/);
     assert.match(v.blocks[2] ?? "", /^It calls itself USDC/);
     assert.ok(v.notes.includes("GT score 11 / 100 — low: few people trade or trust it."));
   });
@@ -393,6 +429,33 @@ describe("token safety: what blocks", () => {
     assert.match(t22([[99, Buffer.alloc(2)]]).blocks[0] ?? "", /Unknown\(99\).*does not cover yet/);
   });
 
+  it("Token-2022 features with an authority block; with none they are fixed and pass", () => {
+    const t22 = (type: number, value: Buffer) =>
+      judgeToken({
+        read: read("x", mintBody({ program: TOKEN_2022_PROGRAM_ID, extensions: [[type, value]] })),
+        cluster: "mainnet",
+        info: info({ symbol: "ABC", mintAuthority: "no", freezeAuthority: "no" }),
+      });
+    const multiplier = Buffer.alloc(24, 7);
+    // ScaledUiAmount (25): authority, then the multiplier and its schedule.
+    assert.deepEqual(t22(25, Buffer.concat([decode58(STRANGER), multiplier])).blocks, [
+      "This token uses the Token-2022 ScaledUiAmount feature: someone can change the multiplier that sets how its amounts are shown.",
+    ]);
+    assert.equal(t22(25, Buffer.concat([Buffer.alloc(32), multiplier])).ok, true);
+    // InterestBearingConfig (10): rate authority, then timestamps and rates.
+    assert.equal(t22(10, Buffer.concat([decode58(STRANGER), Buffer.alloc(20, 3)])).ok, false);
+    assert.equal(t22(10, Buffer.concat([Buffer.alloc(32), Buffer.alloc(20, 3)])).ok, true);
+    // Pausable (26): authority, then the paused flag. No authority and not paused does nothing; stuck paused blocks.
+    assert.equal(t22(26, Buffer.alloc(33)).ok, true);
+    assert.equal(t22(26, Buffer.concat([Buffer.alloc(32), Buffer.from([1])])).ok, false);
+    assert.equal(t22(26, Buffer.concat([decode58(STRANGER), Buffer.from([0])])).ok, false);
+  });
+
+  it("a Token-2022 multisig (355 bytes) is not a mint", () => {
+    const r = read("x", mintBody({ program: TOKEN_2022_PROGRAM_ID, extensions: [], length: 355 }));
+    assert.equal(r.kind, "not-a-mint");
+  });
+
   it("no account, or not a mint", () => {
     assert.deepEqual(
       judgeToken({ read: read(USDC_MINT, noAccount()), cluster: "devnet", info: { status: "not-listed" } }).blocks,
@@ -413,8 +476,84 @@ describe("token safety: what blocks", () => {
     });
     assert.equal(v.data.ok, false);
     assert.deepEqual(v.data.blocks, [
-      "8Wtm…CQiT (devnet): 4hQx…m2Rp can still mint more of this token: its supply can grow and dilute what the vault holds.",
+      "USDC (devnet test token): 4hQx…m2Rp can now mint more devnet test USDC, which had no mint authority.",
     ]);
+  });
+});
+
+describe("token safety: look-alikes", () => {
+  it("folds Unicode look-alikes, punctuation and suffixes onto the known symbols", () => {
+    for (const symbol of ["USDC", "UЅDC", "USDC\u200b", "ＵＳＤＣ", "u.s.d.c", "U$DC", "USDC.e", "xUSDC"]) {
+      assert.equal(lookAlikeOf(symbol, "")?.symbol, "USDC", symbol);
+    }
+    assert.equal(lookAlikeOf("WSOL", "")?.symbol, "SOL");
+    assert.equal(lookAlikeOf("S0L", "")?.symbol, "SOL");
+    assert.equal(lookAlikeOf("JITOSOL2", "")?.symbol, "JitoSOL");
+    assert.equal(lookAlikeOf("XYZ", "USD Coin")?.symbol, "USDC");
+    assert.equal(lookAlikeOf("XYZ", "Jupiter")?.symbol, "JUP");
+    // Short symbols must match whole: other SOL tokens and Jupiter's other tokens pass this rule.
+    for (const symbol of ["mSOL", "bSOL", "JLP", "BONK", "USDT", ""])
+      assert.equal(lookAlikeOf(symbol, ""), undefined, symbol);
+    assert.equal(lookAlikeOf("JLP", "Jupiter Perps LP"), undefined);
+  });
+
+  it("a Cyrillic 'UЅDC' with no authorities blocks", () => {
+    const t = judgeToken({
+      read: read("x", mintBody({})),
+      cluster: "mainnet",
+      info: info({ symbol: "UЅDC", mintAuthority: "no", freezeAuthority: "no" }),
+    });
+    assert.deepEqual(t.blocks, ["It calls itself USDC, but USDC's mint is EPjF…Dt1v: this is a different token."]);
+  });
+});
+
+describe("token safety: failures and edges", () => {
+  it("a devnet mint that is not one of our test tokens blocks", () => {
+    const t = judgeToken({ read: read(JUP_MINT, mintBody({})), cluster: "devnet", info: { status: "not-listed" } });
+    assert.deepEqual(t.blocks, ["Not one of our devnet test tokens: only those can be checked on devnet."]);
+  });
+
+  it("an empty token list blocks: the vault's tokens could not be loaded", async () => {
+    const { client: c } = client();
+    const v = await checkVaultTokens(c, [], { rpcFetch: rpc().fetch });
+    assert.equal(v.data.ok, false);
+    assert.deepEqual(v.data.blocks, ["No tokens to check: the vault's token list is empty."]);
+  });
+
+  it("retries a rate-limited RPC read, and turns a read that keeps failing into a block", async () => {
+    const { client: c } = client();
+    const recorded = rpc();
+    let calls = 0;
+    const flaky: RpcFetch = async (url, init) => {
+      calls++;
+      if (calls === 1) return { status: 429, text: async () => "Too many requests" };
+      return recorded.fetch(url, init);
+    };
+    const ok = await getTokenSafety(c, JUP_MINT, { rpcFetch: flaky, retryDelayMs: 0 });
+    assert.equal(calls, 2);
+    assert.equal(ok.data.ok, true);
+
+    calls = 0;
+    const down: RpcFetch = async () => {
+      calls++;
+      return { status: 503, text: async () => "unavailable" };
+    };
+    const blocked = await getTokenSafety(c, JUP_MINT, { rpcFetch: down, retryDelayMs: 0 });
+    assert.equal(calls, 3);
+    assert.equal(blocked.data.ok, false);
+    assert.equal(blocked.data.slot, null);
+    assert.deepEqual(blocked.data.blocks, [
+      "Could not read JUP's mint account on Solana mainnet just now: checking again before trusting it.",
+    ]);
+
+    // A 400 will not change on a retry.
+    calls = 0;
+    const bad: RpcFetch = async () => {
+      calls++;
+      return { status: 400, text: async () => "bad request" };
+    };
+    assert.equal((await getTokenSafety(c, JUP_MINT, { rpcFetch: bad, retryDelayMs: 0 })).data.ok, false);
+    assert.equal(calls, 1);
   });
 });
 

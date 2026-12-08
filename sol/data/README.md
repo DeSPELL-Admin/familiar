@@ -103,17 +103,28 @@ plain sentence per reason for the screen.
   and Jito's stake pool holds JitoSOL's mint authority (its withdraw authority, the program address of the pool and
   "withdraw"). A known token passes while each authority is still with its holder ("Circle can freeze USDC —
   expected"). It blocks if an authority moves to someone else or appears where there was none; an issuer giving one
-  up passes.
+  up passes once CoinGecko agrees (until then the disagreement rule below blocks, for up to the 10-minute cache).
 - **Any other token** blocks while anyone can mint or freeze it (USDT blocks: Tether can do both), when it calls
-  itself by a known token's symbol but is another mint (a "USDC" look-alike blocks even with no authorities), when
-  CoinGecko flags it as a honeypot, when CoinGecko has no record of it or cannot be read, and when it uses a
-  Token-2022 feature other than metadata, groups, interest display or mint close (a permanent delegate, a transfer
-  hook, pausing, transfer fees, frozen-by-default accounts and the rest).
+  itself by a known token's symbol or name but is another mint (a "USDC" look-alike blocks even with no
+  authorities), when CoinGecko flags it as a honeypot, when CoinGecko has no record of it or cannot be read, and when
+  it uses a Token-2022 feature beyond metadata, groups and mint close. Interest-bearing display, scaled amounts,
+  pausing, a permanent delegate and a transfer hook pass only with no authority set; transfer fees,
+  frozen-by-default accounts and the rest always block.
+- **Look-alikes** are compared after folding Unicode look-alike letters (Cyrillic "Ѕ", full-width letters),
+  zero-width characters and punctuation away. A symbol containing "USDC" or "JITOSOL" ("USDC.e", "xUSDC") counts;
+  "SOL" and "JUP" must match whole, so mSOL and JLP pass this rule.
 - **CoinGecko disagrees with the chain** (says an authority exists that the chain does not show, or the reverse):
   blocks until they agree.
 - **GT score** is shown, and called low under 30, but does not block on its own.
-- **Devnet vaults** hold our test tokens. `{ mint, standsFor }` checks the devnet mint on devnet (our test USDC has
-  no authorities) and the mainnet token it stands for, with CoinGecko's info.
+- **When the chain cannot be read** (the RPC fails after two retries, or the account does not parse), the token
+  blocks with "Could not read …: checking again before trusting it." An empty token list blocks too.
+- **Devnet vaults** hold our test tokens, listed apart in `DEVNET_TOKENS` with the tag "devnet test token" so their
+  sentences never borrow the mainnet issuer's name ("No one can mint more devnet test USDC"). Our test USDC has no
+  authorities; our test JitoSOL's mint authority is our devnet stake pool's withdraw authority. Each is checked on
+  devnet, and the mainnet token it stands for is checked too, with CoinGecko's info. Any other devnet mint blocks:
+  devnet tokens have no CoinGecko record to check them by.
+- **Sentences say why, not who.** For an unknown token: "Not on our token list, and someone can still freeze it: it
+  could lock the vault's tokens." The authority's address is in the data (`freezeAuthority.address`).
 
 ## Plans and keys
 

@@ -19,7 +19,16 @@ export interface RpcOptions {
   rpcUrl?: string;
   fetch?: RpcFetch;
   now?: () => number;
+  /** Wait before each retry of a 429, 5xx or network failure. Default 1,000 ms; two retries. */
+  retryDelayMs?: number;
 }
+
+/** Chain data that is not what we expected (a malformed account). */
+export class ChainDataError extends Error {
+  override name = "ChainDataError";
+}
+
+const RETRIES = 2;
 
 export interface AccountRead {
   address: string;
@@ -42,15 +51,30 @@ export function rpcBody(address: string): string {
 export async function getAccount(address: string, options: RpcOptions = {}): Promise<AccountRead> {
   const rpcUrl = options.rpcUrl ?? SOLANA_MAINNET_RPC;
   const fetchImpl: RpcFetch = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
-  const res = await fetchImpl(rpcUrl, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: rpcBody(address),
-    signal: AbortSignal.timeout(20_000),
-  });
-  const text = await res.text();
-  // The URL is left out: a paid RPC URL can carry an API key.
-  if (res.status !== 200) throw new Error(`Solana RPC ${res.status}: ${text.slice(0, 200)}`);
+  const delay = options.retryDelayMs ?? 1_000;
+  let text = "";
+  for (let attempt = 0; ; attempt++) {
+    let status = 0;
+    try {
+      const res = await fetchImpl(rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: rpcBody(address),
+        signal: AbortSignal.timeout(20_000),
+      });
+      status = res.status;
+      text = await res.text();
+    } catch (err) {
+      // A network failure or timeout: retried like a 5xx.
+      if (attempt >= RETRIES) throw err;
+    }
+    if (status === 200) break;
+    // The public RPCs rate-limit (429); a 5xx is usually brief. Anything else will not change on a retry.
+    const retryable = status === 0 || status === 429 || status >= 500;
+    // The URL is left out: a paid RPC URL can carry an API key.
+    if (!retryable || attempt >= RETRIES) throw new Error(`Solana RPC ${status}: ${text.slice(0, 200)}`);
+    await new Promise((r) => setTimeout(r, delay * (attempt + 1)));
+  }
   const readAt = new Date((options.now ?? Date.now)()).toISOString();
   return readAccount(JSON.parse(text), address, readAt);
 }

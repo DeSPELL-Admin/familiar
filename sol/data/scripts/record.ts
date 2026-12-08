@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { CoinGeckoClient, keylessConfig } from "../src/index.ts";
 import {
   COIN_IDS,
+  DEVNET_TEST_JITOSOL_MINT,
   JITOSOL_MINT,
   JUP_MINT,
   ORCA_SOL_USDC,
@@ -97,6 +98,7 @@ const mints: Array<{ file: string; rpc: string; address: string }> = [
   { file: "mint-usdt.json", rpc: SOLANA_MAINNET_RPC, address: SAFETY_EXAMPLES.usdt },
   { file: "mint-usdc-lookalike.json", rpc: SOLANA_MAINNET_RPC, address: SAFETY_EXAMPLES.usdcLookalike },
   { file: "mint-devnet-usdc.json", rpc: SOLANA_DEVNET_RPC, address: SAFETY_EXAMPLES.devnetUsdc },
+  { file: "mint-devnet-jitosol.json", rpc: SOLANA_DEVNET_RPC, address: DEVNET_TEST_JITOSOL_MINT },
 ];
 
 const only = new Set(process.argv.slice(2));
@@ -110,7 +112,11 @@ for (const m of mints) {
     headers: { "content-type": "application/json" },
     body: rpcBody(m.address),
   });
-  const body = (await res.json()) as unknown;
+  const body = (await res.json()) as { error?: unknown };
+  // Never save a rate limit or an error as if it were the account.
+  if (res.status !== 200 || body.error !== undefined) {
+    throw new Error(`${m.file}: RPC ${res.status} ${JSON.stringify(body.error ?? body).slice(0, 200)}`);
+  }
   const recordedAt = new Date().toISOString();
   await writeFile(join(out, m.file), `${JSON.stringify({ url: m.rpc, address: m.address, recordedAt, body })}\n`);
   console.log(`${m.file}  ${recordedAt}  ${m.rpc} ${m.address}`);

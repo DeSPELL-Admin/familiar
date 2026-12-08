@@ -1,6 +1,5 @@
-import { CoinGeckoShapeError } from "./client.ts";
 import { solanaAddress } from "./parse.ts";
-import { type AccountRead, base58, getAccount, type RpcOptions, readAccount } from "./solana-rpc.ts";
+import { type AccountRead, base58, ChainDataError, getAccount, type RpcOptions, readAccount } from "./solana-rpc.ts";
 
 /**
  * A token's mint account, read straight from the chain (DES-969). CoinGecko's token info only says "yes"/"no" for the
@@ -91,8 +90,11 @@ function mintFrom(read: AccountRead): MintRead {
   if (read.account === null) return { kind: "missing", address, slot, readAt };
   const { owner, data } = read.account;
   const program = owner === TOKEN_PROGRAM_ID ? "spl-token" : owner === TOKEN_2022_PROGRAM_ID ? "token-2022" : null;
-  // An 82-byte SPL mint, or a Token-2022 mint with its account type byte set to 1 (mint). Token accounts are 165 bytes.
-  const isMint = data.length === 82 || (program === "token-2022" && data.length > 165 && data[165] === 1);
+  // An 82-byte SPL mint, or a Token-2022 mint with its account type byte set to 1 (mint). Token accounts are 165 bytes;
+  // a multisig is 355, a size Token-2022 never gives an account with extensions (it pads past it).
+  const isMint =
+    data.length === 82 ||
+    (program === "token-2022" && data.length > 165 && data.length !== MULTISIG_LEN && data[165] === 1);
   if (program === null || !isMint || data[45] !== 1) return { kind: "not-a-mint", address, slot, readAt, owner };
   return {
     kind: "mint",
@@ -110,10 +112,12 @@ function mintFrom(read: AccountRead): MintRead {
   };
 }
 
+const MULTISIG_LEN = 355;
+
 function optionalKey(data: Buffer, offset: number): string | null {
   const tag = data.readUInt32LE(offset);
   if (tag === 0) return null;
-  if (tag !== 1) throw new CoinGeckoShapeError(`bad COption tag ${tag} at ${offset}`);
+  if (tag !== 1) throw new ChainDataError(`bad COption tag ${tag} at ${offset}`);
   return base58(data.subarray(offset + 4, offset + 36));
 }
 
@@ -126,7 +130,7 @@ function extensions(data: Buffer): MintExtension[] {
     // Type 0 marks the unused space after the last extension.
     if (type === 0) break;
     const end = i + 4 + length;
-    if (end > data.length) throw new CoinGeckoShapeError(`Token-2022 extension ${type} runs past the account`);
+    if (end > data.length) throw new ChainDataError(`Token-2022 extension ${type} runs past the account`);
     out.push({ type, name: TOKEN_2022_EXTENSIONS[type] ?? `Unknown(${type})`, value: data.subarray(i + 4, end) });
     i = end;
   }

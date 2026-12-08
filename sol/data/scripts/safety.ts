@@ -6,7 +6,7 @@
  *   pnpm -C sol/data safety
  */
 import { CoinGeckoClient } from "../src/client.ts";
-import { JUP_MINT, USDC_MINT, WSOL_MINT } from "../src/pools.ts";
+import { DEVNET_TEST_JITOSOL_MINT, DEVNET_TEST_USDC_MINT, JUP_MINT, USDC_MINT, WSOL_MINT } from "../src/pools.ts";
 import { COINGECKO_ATTRIBUTION } from "../src/sourced.ts";
 import { checkVaultTokens, type TokenSafety } from "../src/token-safety.ts";
 import { SAFETY_EXAMPLES } from "./safety-examples.ts";
@@ -19,7 +19,7 @@ function show(title: string, ok: boolean, tokens: TokenSafety[], fetchedAt: stri
   for (const t of tokens) {
     const gt = t.coingecko.gtScore === null ? "—" : `${Math.round(t.coingecko.gtScore)} / 100`;
     console.log(
-      `  ${t.ok ? "ok     " : "BLOCKED"} ${(t.symbol ?? t.mint).padEnd(44)} ${t.cluster.padEnd(7)} slot ${t.slot}` +
+      `  ${t.ok ? "ok     " : "BLOCKED"} ${(t.symbol === null ? t.mint : `${t.symbol}${t.tag === null ? "" : ` (${t.tag})`}`).padEnd(44)} ${t.cluster.padEnd(7)} slot ${t.slot}` +
         `  mint ${t.mintAuthority?.status ?? "—"} · freeze ${t.freezeAuthority?.status ?? "—"} · GT ${gt}`,
     );
     for (const b of t.blocks) console.log(`      ✗ ${b}`);
@@ -27,11 +27,13 @@ function show(title: string, ok: boolean, tokens: TokenSafety[], fetchedAt: stri
   }
 }
 
+// The devnet table supplies what each test token stands for on mainnet.
 const vault = await checkVaultTokens(client, [
-  { mint: WSOL_MINT, standsFor: WSOL_MINT },
-  { mint: SAFETY_EXAMPLES.devnetUsdc, standsFor: USDC_MINT },
+  { mint: WSOL_MINT },
+  { mint: DEVNET_TEST_USDC_MINT },
+  { mint: DEVNET_TEST_JITOSOL_MINT },
 ]);
-show("Devnet SOL/USDC vault", vault.data.ok, vault.data.tokens, vault.fetchedAt);
+show("Devnet SOL/USDC vault with idle SOL staked", vault.data.ok, vault.data.tokens, vault.fetchedAt);
 
 const jup = await checkVaultTokens(client, [{ mint: JUP_MINT }, { mint: USDC_MINT }], { cluster: "mainnet" });
 show("JUP/USDC (mainnet tokens)", jup.data.ok, jup.data.tokens, jup.fetchedAt);
