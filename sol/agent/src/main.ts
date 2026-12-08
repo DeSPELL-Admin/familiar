@@ -95,6 +95,7 @@ if (live) {
     };
     vaultLine = `demo vault on the devnet pool's price (${pool.address.slice(0, 4)}…${pool.address.slice(-4)})`;
     program = new FakeProgram(clock, [vault], poolPriceReader({ pool }), vaultAtPrice);
+    extraParts.program = program as FakeProgram;
   }
   const contexts = new ScoringContexts(() => loadScoringContext(client));
   // The collector (sol/data `pnpm sample`) owns the file; the agent only reads it and judges with the newest sample.
@@ -120,6 +121,7 @@ if (live) {
   // The SPEC's track record, so the demo screens have one; real data starts with none.
   demo.scoredQueue = demoResults(DEMO_VAULT, clock.now().slice(0, 10));
   program = new FakeProgram(clock, [demoVault()]);
+  extraParts.program = program as FakeProgram;
 }
 
 const memoWriter = config.solana
@@ -148,7 +150,8 @@ if (config.stateDir) {
   const cluster = config.solana?.cluster ?? "devnet";
   state = new StateFile({
     dir: config.stateDir,
-    cluster: typeof cluster === "string" ? cluster : cluster.custom,
+    // The chain and the vault program: demo records never load into a chain agent, or the other way round.
+    cluster: `${typeof cluster === "string" ? cluster : cluster.custom} ${config.program}`,
     parts: { ...agent.stateParts(), ...extraParts },
     now: () => clock.now(),
     log: (line) => console.warn(`[state] ${line}`),

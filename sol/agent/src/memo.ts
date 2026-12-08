@@ -139,7 +139,11 @@ export class MemoLog {
   }
 
   restore(saved: { entries: MemoEntry[]; nextSeq: number }): void {
-    this.entries.push(...saved.entries);
-    this.#seq = Math.max(this.#seq, saved.nextSeq, ...saved.entries.map((e) => e.seq + 1));
+    let next = Math.max(this.#seq, saved.nextSeq);
+    for (const e of saved.entries) {
+      this.entries.push(e);
+      next = Math.max(next, e.seq + 1);
+    }
+    this.#seq = next;
   }
 }

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { DEMO_VAULT } from "./fake.ts";
+import { DEMO_VAULT, type FakeProgram } from "./fake.ts";
 import { MeetingSchedule } from "./schedule.ts";
 import { memoMismatches, STATE_FILE, StateFile } from "./state.ts";
 import { setup } from "./test-helpers.ts";
@@ -128,6 +128,60 @@ describe("state file (SOL_AGENT_STATE_DIR)", () => {
     assert.match(loaded.rejected ?? "", /127\.0\.0\.1/);
   });
 
+  it("a file a part cannot take is moved aside and the start fails once; the next start is empty", async () => {
+    const at = dir();
+    const t = setup();
+    await t.meet();
+    fileFor(t, at).save();
+    const path = join(at, STATE_FILE);
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    delete saved.parts.store.results;
+    writeFileSync(path, JSON.stringify(saved));
+    assert.throws(() => fileFor(setup(), at).load(), /moved aside/);
+    assert.ok(!existsSync(path));
+    assert.deepEqual(fileFor(setup(), at).load(), { loaded: false, meetings: 0, rejected: null });
+  });
+
+  it("a file that is not a state file (null, no parts) is rejected, not thrown", () => {
+    const at = dir();
+    writeFileSync(join(at, STATE_FILE), "null");
+    const loaded = fileFor(setup(), at).load();
+    assert.equal(loaded.loaded, false);
+    assert.match(loaded.rejected ?? "", /not a state file/);
+  });
+
+  it("keeps the demo vault, so a tier raised by results is not read back as the owner's change", async () => {
+    const at = dir();
+    const before = setup();
+    await history(before);
+    assert.equal(before.vault().tiers.rebalance.tier, 2);
+    const parts = { ...before.agent.stateParts(), program: before.program };
+    new StateFile({ dir: at, cluster: "devnet", parts, now: () => before.clock.now() }).save();
+
+    const after = setup();
+    after.clock.set(before.clock.now());
+    new StateFile({
+      dir: at,
+      cluster: "devnet",
+      parts: { ...after.agent.stateParts(), program: after.program as FakeProgram },
+      now: () => after.clock.now(),
+    }).load();
+    assert.equal(after.vault().tiers.rebalance.tier, 2);
+    after.clock.advance(60);
+    const next = await after.meet();
+    assert.ok(!next.tierChanges.some((c) => c.by === "owner"), JSON.stringify(next.tierChanges));
+  });
+
+  it("a meeting cut off mid-action comes back with its limit as NaN, not null", () => {
+    const at = dir();
+    const t = setup();
+    t.agent.store.handled.set("v:m:lp", { outcome: { status: "failed", reason: "in progress" }, limit: Number.NaN });
+    fileFor(t, at).save();
+    const after = setup();
+    fileFor(after, at).load();
+    assert.ok(Number.isNaN(after.agent.store.handled.get("v:m:lp")?.limit));
+  });
+
   it("starts empty when there is no file yet", () => {
     const t = setup();
     assert.deepEqual(fileFor(t, dir()).load(), { loaded: false, meetings: 0, rejected: null });
@@ -234,5 +288,24 @@ describe("regular meetings (SOL_AGENT_MEETING_EVERY_MINUTES)", () => {
     const { s } = schedule(t, 0);
     assert.deepEqual((await s.check()).met, []);
     assert.equal(t.agent.store.meetings.length, 0);
+  });
+});
+
+describe("the rehearsal's forced choice across a restart", () => {
+  it("once spent, stays spent for the same setting; a new vault arms it again", async () => {
+    const { ForceOnce } = await import("./council.ts");
+    const spent = new ForceOnce("range_move", "V1");
+    spent.claim();
+    const saved = spent.dump();
+    const same = new ForceOnce("range_move", "V1");
+    same.restore(saved);
+    assert.equal(same.pending, null);
+    const other = new ForceOnce("range_move", "V2");
+    other.restore(saved);
+    assert.equal(other.pending, "range_move");
+    const unspent = new ForceOnce("range_move", "V1");
+    const fresh = new ForceOnce("range_move", "V1");
+    fresh.restore(unspent.dump());
+    assert.equal(fresh.pending, "range_move");
   });
 });

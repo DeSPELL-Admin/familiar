@@ -11,6 +11,7 @@
  * agent starts empty, so it never serves a history its Memos do not back. Only the Memo log's next number is kept
  * from it, so a new memo never repeats a number already on chain.
  */
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { recordHash } from "./memo.ts";
@@ -27,7 +28,10 @@ export interface StatePart {
 
 export interface StateFileOptions {
   dir: string;
-  /** Which chain the records are for ("devnet", or the localnet RPC): a file from another one is not loaded. */
+  /**
+   * Which records these are: the chain ("devnet", or the localnet RPC) and the vault program (demo or chain). A file
+   * from another one is not loaded.
+   */
   cluster: string;
   /** `store` first: the others are checked against it. */
   parts: Record<string, StatePart>;
@@ -52,6 +56,7 @@ interface SavedFile {
 export class StateFile {
   readonly #o: StateFileOptions;
   readonly #path: string;
+  /** Hash of the last body written, so an unchanged state is not written again. */
   #last: string | null = null;
 
   constructor(options: StateFileOptions) {
@@ -63,12 +68,20 @@ export class StateFile {
     return this.#path;
   }
 
-  /** Reads the file into the parts. Call once, before the agent meets or serves. */
+  /**
+   * Reads the file into the parts. Call once, before the agent meets or serves. A file that does not check out is
+   * moved aside and the agent starts empty. One that checks out but a part cannot take (a hand edit, a missing field)
+   * is moved aside too and this throws: some parts may already hold its records, so the process must start again,
+   * and the next start finds no file.
+   */
   load(): LoadResult {
     if (!existsSync(this.#path)) return { loaded: false, meetings: 0, rejected: null };
     let file: SavedFile;
     try {
       file = JSON.parse(readFileSync(this.#path, "utf8")) as SavedFile;
+      if (file === null || typeof file !== "object" || file.parts === null || typeof file.parts !== "object") {
+        throw new Error("not a state file");
+      }
     } catch (error) {
       return this.#reject(`unreadable: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -80,12 +93,23 @@ export class StateFile {
       return this.#reject(`records for ${file.cluster}, this agent is on ${this.#o.cluster}`);
     const store = file.parts.store as { meetings?: MeetingRecord[]; tierChanges?: TierChange[] } | undefined;
     if (!store || !Array.isArray(store.meetings) || !Array.isArray(store.tierChanges)) return this.#reject("no store");
-    const wrong = memoMismatches(store.meetings, store.tierChanges);
-    if (wrong.length > 0) return this.#reject(`does not match its Memo hashes: ${wrong.slice(0, 3).join(", ")}`);
-    for (const [name, part] of Object.entries(this.#o.parts)) {
-      if (name in file.parts) part.restore(file.parts[name] as never);
+    let wrong: string[];
+    try {
+      wrong = memoMismatches(store.meetings, store.tierChanges);
+    } catch (error) {
+      return this.#reject(`unreadable records: ${error instanceof Error ? error.message : String(error)}`);
     }
-    this.#last = JSON.stringify(file.parts);
+    if (wrong.length > 0) return this.#reject(`does not match its Memo hashes: ${wrong.slice(0, 3).join(", ")}`);
+    try {
+      for (const [name, part] of Object.entries(this.#o.parts)) {
+        if (name in file.parts) part.restore(file.parts[name] as never);
+      }
+    } catch (error) {
+      const why = `a part could not take it: ${error instanceof Error ? error.message : String(error)}`;
+      this.#reject(why);
+      throw new Error(`state file ${why}; moved aside, start again to begin empty`);
+    }
+    this.#last = digest(JSON.stringify(file.parts));
     return { loaded: true, meetings: store.meetings.length, rejected: null };
   }
 
@@ -94,13 +118,14 @@ export class StateFile {
     const parts: Record<string, unknown> = {};
     for (const [name, part] of Object.entries(this.#o.parts)) parts[name] = part.dump();
     const body = JSON.stringify(parts);
-    if (body === this.#last) return false;
+    const hash = digest(body);
+    if (hash === this.#last) return false;
     mkdirSync(this.#o.dir, { recursive: true });
     const file = `{"version":${STATE_VERSION},"cluster":${JSON.stringify(this.#o.cluster)},"savedAt":${JSON.stringify(this.#o.now())},"parts":${body}}`;
     const tmp = `${this.#path}.tmp`;
     writeFileSync(tmp, file, { mode: 0o600 });
     renameSync(tmp, this.#path);
-    this.#last = body;
+    this.#last = hash;
     return true;
   }
 
@@ -116,16 +141,29 @@ export class StateFile {
   #keepMemoNumbers(file: SavedFile): void {
     const next = (file.parts?.memo as { nextSeq?: unknown } | undefined)?.nextSeq;
     if (typeof next === "number" && Number.isSafeInteger(next) && next > 0) {
-      this.#o.parts.memo?.restore({ entries: [], nextSeq: next } as never);
+      try {
+        this.#o.parts.memo?.restore({ entries: [], nextSeq: next } as never);
+      } catch {
+        // A counter that cannot be read is no worse than no file.
+      }
     }
   }
 
   #reject(why: string): LoadResult {
     const aside = `${this.#path}.rejected-${this.#o.now().replace(/[:.]/g, "-")}`;
-    renameSync(this.#path, aside);
-    this.#o.log?.(`not loading ${this.#path} (${why}); moved to ${aside}, starting empty`);
+    try {
+      renameSync(this.#path, aside);
+      this.#o.log?.(`not loading ${this.#path} (${why}); moved to ${aside}, starting empty`);
+    } catch (error) {
+      // Not moved: the next save overwrites it.
+      this.#o.log?.(`not loading ${this.#path} (${why}); could not move it (${String(error)}), starting empty`);
+    }
     return { loaded: false, meetings: 0, rejected: why };
   }
+}
+
+function digest(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
 }
 
 /** Meetings and tier changes whose record no longer hashes to the hash in their Memo. */

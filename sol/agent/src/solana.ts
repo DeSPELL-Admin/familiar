@@ -14,6 +14,7 @@ import {
   getBase58Encoder,
   getBase64EncodedWireTransaction,
   getSignatureFromTransaction,
+  isSolanaError,
   type KeyPairSigner,
   pipe,
   setTransactionMessageFeePayerSigner,
@@ -91,8 +92,16 @@ export async function confirmMemo(
       if (status?.err) throw new Error(`memo ${signature} failed on chain: ${JSON.stringify(status.err)}`);
       if (landed(status)) return;
       valid = await rpc.blockhashValid(blockhash);
-      if (!valid && landed(await rpc.status(signature))) return;
+      if (!valid) {
+        const last = await rpc.status(signature);
+        if (last?.err) throw new Error(`memo ${signature} failed on chain: ${JSON.stringify(last.err)}`);
+        if (landed(last)) return;
+        // Seen but not yet confirmed (or a lagging node saw it earlier): it may still land, so keep the signature.
+        if (last !== null || status !== null)
+          throw new MemoUnconfirmedError(signature, "seen, not confirmed when its blockhash expired");
+      }
     } catch (error) {
+      if (error instanceof MemoUnconfirmedError) throw error;
       if (error instanceof Error && error.message.startsWith(`memo ${signature} failed`)) throw error;
       throw new MemoUnconfirmedError(signature, error instanceof Error ? error.message : String(error));
     }
@@ -141,12 +150,22 @@ export function kitMemoWriter(options: { rpc: string; signer: KeyPairSigner; pro
           })
           .send();
       } catch (error) {
+        // The RPC answered with an error (the preflight simulation failed, the fee payer is empty, a bad blockhash):
+        // the transaction was refused, not sent. Anything else (no answer, a bad answer) may have reached the leader.
+        if (refused(error)) throw error;
         throw new MemoUnconfirmedError(signature, error instanceof Error ? error.message : String(error));
       }
       await confirmMemo(confirmRpc, signature, blockhash.blockhash);
       return { signature };
     },
   };
+}
+
+/** A JSON-RPC error answer (codes -32768 to -32000): the node read the request and refused it. */
+export function refused(error: unknown): boolean {
+  if (!isSolanaError(error)) return false;
+  const code = (error.context as { __code?: unknown }).__code;
+  return typeof code === "number" && code <= -32000 && code >= -32768;
 }
 
 export { address };

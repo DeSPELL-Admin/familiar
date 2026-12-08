@@ -81,10 +81,11 @@ export class AgentStore {
   /** Into an empty store, at start. */
   restore(saved: SavedStore): void {
     if (this.meetings.length > 0 || this.signatures.length > 0) throw new Error("the store already has records");
-    this.meetings.push(...saved.meetings);
-    this.results.push(...saved.results);
-    this.tierChanges.push(...saved.tierChanges);
-    this.signatures.push(...saved.signatures);
+    // Loops, not spreads: a long history is more arguments than a call takes.
+    for (const m of saved.meetings) this.meetings.push(m);
+    for (const r of saved.results) this.results.push(r);
+    for (const c of saved.tierChanges) this.tierChanges.push(c);
+    for (const s of saved.signatures) this.signatures.push(s);
     for (const [k, v] of saved.hedges) this.hedges.set(k, v);
     for (const [k, v] of saved.knownTiers) this.knownTiers.set(k, v);
     for (const [k, v] of saved.scoredUntil) this.scoredUntil.set(k, v);
@@ -93,7 +94,8 @@ export class AgentStore {
     for (const [k, v] of saved.lastMoveAt) this.lastMoveAt.set(k, v);
     for (const [k, v] of saved.windowStart) this.windowStart.set(k, v);
     // A meeting cut off mid-action left "in progress": it never acts again, so it stays failed.
-    for (const [k, v] of saved.handled) this.handled.set(k, v);
+    // JSON wrote the in-progress limit (NaN) as null.
+    for (const [k, v] of saved.handled) this.handled.set(k, { ...v, limit: v.limit ?? Number.NaN });
   }
 
   meetingsOf(vault: string): MeetingRecord[] {

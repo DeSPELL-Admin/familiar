@@ -101,8 +101,12 @@ export class ForceOnce {
   /** The vault it is for; null = any (the demo agent runs one vault). */
   readonly vault: string | null;
 
+  /** The action set at start (SOL_AGENT_FORCE_ACTION), spent or not. */
+  readonly #armed: ForceAction | null;
+
   constructor(action: ForceAction | null, vault: string | null = null) {
     this.#action = action;
+    this.#armed = action;
     this.vault = vault;
   }
 
@@ -123,6 +127,16 @@ export class ForceOnce {
 
   giveBack(action: ForceAction): void {
     this.#action ??= action;
+  }
+
+  /** For the state file: a forced choice once spent stays spent across a restart (a deploy must not force again). */
+  dump(): { armed: ForceAction; vault: string | null; spent: boolean } | null {
+    return this.#armed === null ? null : { armed: this.#armed, vault: this.vault, spent: this.#action === null };
+  }
+
+  restore(saved: { armed: ForceAction; vault: string | null; spent: boolean } | null): void {
+    // Spent under the same setting: stays spent. A new setting (another action or vault) arms again.
+    if (saved?.spent && saved.armed === this.#armed && saved.vault === this.vault) this.#action = null;
   }
 }
 

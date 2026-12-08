@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import {
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+  SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
+  SolanaError,
+} from "@solana/kit";
 import { DEMO_VAULT } from "./fake.ts";
-import { type ConfirmRpc, confirmMemo, MemoUnconfirmedError } from "./solana.ts";
+import { type ConfirmRpc, confirmMemo, MemoUnconfirmedError, refused } from "./solana.ts";
 import { setup } from "./test-helpers.ts";
 
 const SIG = "5igMemo111";
@@ -53,6 +58,32 @@ describe("Memo confirmation over HTTP", () => {
       assert.match(String(e), /expired/);
       return true;
     });
+  });
+
+  it("seen at processed when the blockhash expires is unconfirmed (it may still land), not failed", async () => {
+    const r = rpc([{ err: null, confirmationStatus: "processed" }], false);
+    await assert.rejects(confirmMemo(r.rpc, SIG, "hash", { pollMs: 0 }), MemoUnconfirmedError);
+  });
+
+  it("a send the RPC refused (preflight failed: no SOL for the fee) was not sent; a transport error may have been", () => {
+    const preflight = new SolanaError(SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE, {
+      accounts: null,
+      innerInstructions: null,
+      loadedAccountsDataSize: null,
+      logs: null,
+      replacementBlockhash: null,
+      returnData: null,
+      unitsConsumed: null,
+      err: "InsufficientFundsForFee",
+    } as never);
+    assert.equal(refused(preflight), true);
+    const http = new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, {
+      headers: new Headers(),
+      message: "Bad Gateway",
+      statusCode: 502,
+    } as never);
+    assert.equal(refused(http), false);
+    assert.equal(refused(new SyntaxError("Unexpected token")), false);
   });
 
   it("no answer in time is unconfirmed", async () => {

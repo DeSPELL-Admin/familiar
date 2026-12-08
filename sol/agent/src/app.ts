@@ -107,7 +107,7 @@ export class Agent {
 
   /** The parts the state file keeps (`state.ts`); main adds the scored results and fee totals it owns. */
   stateParts(): Record<string, StatePart> {
-    return { store: this.store, memo: this.memo, executor: this.executor, scorer: this.scorer };
+    return { store: this.store, memo: this.memo, executor: this.executor, scorer: this.scorer, force: this.force };
   }
 
   get vaults(): readonly string[] {
