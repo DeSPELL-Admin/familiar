@@ -134,7 +134,10 @@ export interface MarketData {
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>>;
   hedgePaper(vault: VaultState): Promise<Sourced<HedgePaper>>;
   lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>>;
-  /** Results scored since `since` (ISO), oldest first: the data layer marks actions out once their window has passed. */
+  /**
+   * Results scored at or after `since` (ISO), oldest first: the data layer marks actions out once their window has
+   * passed. Results at exactly `since` come again; the agent drops the ones it already took in by id.
+   */
   scored(vault: string, since: string | null): Promise<ScoredResult[]>;
 }
 

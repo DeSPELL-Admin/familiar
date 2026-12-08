@@ -64,29 +64,41 @@ export class Scorer {
   async apply(vault: VaultState, results: readonly ScoredResult[]): Promise<TierChange[]> {
     const changes: TierChange[] = [];
     for (const result of results) {
-      if (result.vault !== vault.address) continue;
+      if (result.vault !== vault.address || this.#store.taken.has(resultKey(result))) continue;
       this.#store.results.push(result);
       const job = result.job;
       const current: JobTier = this.tiers(vault)[job];
       const step = ladderStep(current, result, this.#window(vault.address, job));
-      if (step.kind === "stay") continue;
-      const sent = await this.#sendTier(vault, job, step.to);
-      if (!sent.ok) continue;
-      vault.tiers[job].tier = step.to;
-      const resultIds = step.results.map((r) => `${r.meeting}:${r.job}`);
-      const change = this.#record(vault.address, job, step.from, step.to, "results", step.reason, resultIds, null);
-      const memo = await this.#memo.write(
-        "tier",
-        vault.address,
-        change,
-        `${vault.name} ${job} Tier ${step.from}→${step.to} by results${sent.signature ? ` tx ${sent.signature.slice(0, 8)}` : ""}`,
-      );
-      change.memo = { seq: memo.seq, signature: memo.signature, explorer: memo.explorer, hash: memo.hash, at: memo.at };
-      changes.push(change);
+      if (step.kind !== "stay") {
+        const sent = await this.#sendTier(vault, job, step.to);
+        if (!sent.ok) {
+          // The tier did not change on chain: give the result back and stop, so the next meeting takes it in again
+          // (in order) and retries the change. A single loss over 1% must not be lost to a failed send.
+          this.#store.results.pop();
+          break;
+        }
+        vault.tiers[job].tier = step.to;
+        const resultIds = step.results.map((r) => `${r.meeting}:${r.job}`);
+        const change = this.#record(vault.address, job, step.from, step.to, "results", step.reason, resultIds, null);
+        const memo = await this.#memo.write(
+          "tier",
+          vault.address,
+          change,
+          `${vault.name} ${job} Tier ${step.from}→${step.to} by results tx ${sent.signature.slice(0, 8)}`,
+        );
+        change.memo = {
+          seq: memo.seq,
+          signature: memo.signature,
+          explorer: memo.explorer,
+          hash: memo.hash,
+          at: memo.at,
+        };
+        changes.push(change);
+      }
+      this.#store.taken.add(resultKey(result));
+      this.#store.scoredUntil.set(vault.address, result.at);
     }
     this.#remember(vault);
-    const last = results.at(-1);
-    if (last) this.#store.scoredUntil.set(vault.address, last.at);
     return changes;
   }
 
@@ -140,4 +152,8 @@ export class Scorer {
     for (const job of JOBS) tiers[job] = vault.tiers[job].tier;
     this.#store.knownTiers.set(vault.address, tiers);
   }
+}
+
+function resultKey(r: ScoredResult): string {
+  return `${r.vault}:${r.meeting}:${r.job}`;
 }

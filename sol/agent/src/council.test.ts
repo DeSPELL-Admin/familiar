@@ -221,6 +221,103 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.ok(m.turns.every((turn) => turn.model === "rules"));
   });
 
+  it("keeps forced safety steps when Kit's model fails: the LP still gets its SOL back", async () => {
+    const t = setup({
+      model: new ScriptedModel((r) => {
+        if (r.agent === "kit") throw new Error("Kit timed out");
+        return demoModel().complete(r);
+      }),
+    });
+    t.data.lst = { ...t.data.lst, needSol: 0.3, jitoSolHeld: 0.5 };
+    const m = await t.meet();
+    assert.deepEqual(decision(m, "lst").choice, { kind: "unstake", sol: 0.3 });
+    assert.equal(decision(m, "lst").outcome.status, "executed");
+    for (const job of ["lp", "rebalance", "hedge"] as const) assert.equal(decision(m, job).outcome.status, "held");
+  });
+
+  it("rounds sizes down, so a hedge exactly at the tier cap stays inside it and a stake never exceeds idle SOL", async () => {
+    const t = setup();
+    t.data.hedge = { ...t.data.hedge, deltaSol: 3.5271 };
+    t.agent.store.hedge(DEMO_VAULT).targetRatio = 0.1; // the risk signal lifts it to the Tier 1 cap, 25%
+    t.data.lst = { ...t.data.lst, idleSol: 0.57055 };
+    t.vault().holdings.idleSol = 0.57055;
+    const m = await t.meet();
+    const hedge = decision(m, "hedge");
+    assert.ok(hedge.choice.kind === "hedge_resize" && hedge.choice.toSol === 0.8817, JSON.stringify(hedge.choice));
+    assert.equal(hedge.outcome.status, "executed");
+    assert.deepEqual(decision(m, "lst").choice, { kind: "stake", sol: 0.5705 });
+  });
+
+  it("closes a held paper short when the hedge drops to Tier 0 or the owner turns it off", async () => {
+    for (const how of ["tier-0", "off"] as const) {
+      const t = setup();
+      if (how === "tier-0") t.vault().tiers.hedge.tier = 0;
+      else t.agent.store.hedge(DEMO_VAULT).on = false;
+      const hedge = decision(await t.meet(), "hedge");
+      assert.deepEqual(hedge.choice, { kind: "hedge_resize", fromSol: 0.78, toSol: 0, trigger: "unwind" }, how);
+      assert.equal(hedge.outcome.status, "executed", how);
+      assert.equal(t.agent.store.hedge(DEMO_VAULT).shortSol, 0, how);
+    }
+  });
+
+  it("treats an unreadable reference price as stale: price-dependent actions go to the owner", async () => {
+    const t = setup();
+    t.data.reference = async () => {
+      throw new Error("CoinGecko 429");
+    };
+    const m = await t.meet();
+    const check = m.checks.find((c) => c.name === "reference-fresh");
+    assert.equal(check?.ok, false);
+    assert.match(check?.detail ?? "", /could not read it \(CoinGecko 429\)/);
+    const lp = decision(m, "lp");
+    assert.ok(lp.outcome.status === "needs-signature" && lp.outcome.reason === "StaleReference");
+    assert.ok(!m.facts.some((f) => f.label === "CoinGecko reference"));
+  });
+
+  it("blocks every job when a tool cannot be read, and still keeps the meeting and its tier changes", async () => {
+    const t = setup();
+    t.vault().tiers.rebalance = { tier: 1, cap: 2 };
+    t.data.scoredQueue = [0.001, 0.001, 0.001, 0.001, 0.001].map((v, i) => ({
+      vault: DEMO_VAULT,
+      meeting: `prev-${i}`,
+      job: "rebalance" as const,
+      vsBaseline: v,
+      source: "devnet" as const,
+      at: `2026-12-08T0${i}:30:00.000Z`,
+    }));
+    t.data.hedgePaper = async () => {
+      throw new Error("timeout");
+    };
+    const m = await t.meet();
+    assert.ok(m.decisions.every((d) => d.outcome.status === "blocked"));
+    const lpOutcome = decision(m, "lp").outcome;
+    assert.match(lpOutcome.status === "blocked" ? lpOutcome.reason : "", /hedge_paper/);
+    assert.deepEqual(
+      m.tierChanges.map((c) => [c.job, c.from, c.to]),
+      [["rebalance", 1, 2]],
+    );
+    assert.equal(t.agent.store.meetings.at(-1)?.id, m.id);
+    assert.equal(t.program.sent.filter((s) => s.tx.action.kind !== "set_tier").length, 0);
+  });
+
+  it("still swaps to re-center when the range move waits for the owner", async () => {
+    const t = setup();
+    t.vault().tiers.lp.tier = 1;
+    for (const c of t.data.candidates) if (c.id !== "hold") c.swapUsd = 200;
+    t.data.rebalance = { ...t.data.rebalance, gainUsd: 3 };
+    const m = await t.meet();
+    assert.equal(decision(m, "lp").outcome.status, "needs-signature");
+    assert.deepEqual(decision(m, "rebalance").choice, { kind: "swap", side: "sell_sol", amountUsd: 71.5 });
+    assert.equal(decision(m, "rebalance").outcome.status, "executed");
+
+    const u = setup();
+    u.data.rebalance = { ...u.data.rebalance, gainUsd: 3 };
+    const moved = await u.meet();
+    assert.equal(decision(moved, "lp").outcome.status, "executed");
+    const rb = decision(moved, "rebalance");
+    assert.ok(rb.outcome.status === "held" && /re-centered/.test(rb.outcome.reason));
+  });
+
   it("rejects an answer that writes digits itself", async () => {
     const t = setup({
       model: new ScriptedModel((r) => {
@@ -303,6 +400,37 @@ describe("per-job tiers in a meeting", () => {
     const second = await t.meet();
     assert.equal(second.tierChanges.length, 0, "the same five results do not raise it again");
     assert.equal(t.vault().tiers.rebalance.tier, 1);
+  });
+
+  it("retries a tier change whose transaction failed: a loss over 1% is never dropped", async () => {
+    const t = setup();
+    t.data.scoredQueue = results("lp", [-0.0132]);
+    t.program.failNextSend = true; // the set_tier send fails
+    const first = await t.meet();
+    assert.equal(first.tierChanges.length, 0);
+    assert.equal(t.vault().tiers.lp.tier, 2);
+    t.clock.advance(60);
+    const second = await t.meet();
+    assert.deepEqual(
+      second.tierChanges.map((c) => [c.job, c.from, c.to]),
+      [["lp", 2, 1]],
+    );
+  });
+
+  it("counts a result that arrives later with the same time as one already taken in", async () => {
+    const t = setup();
+    t.vault().tiers.rebalance = { tier: 0, cap: 3 };
+    t.data.scoredQueue = results("rebalance", [0.001, 0.001, 0.001, 0.001]);
+    await t.meet();
+    t.clock.advance(60);
+    const last = t.data.scoredQueue.at(-1);
+    assert.ok(last);
+    t.data.scoredQueue.push({ ...last, meeting: "same-time" });
+    const second = await t.meet();
+    assert.deepEqual(
+      second.tierChanges.map((c) => [c.job, c.from, c.to]),
+      [["rebalance", 0, 1]],
+    );
   });
 
   it("restarts a job's count when the owner changes its tier in their wallet", async () => {

@@ -22,10 +22,12 @@ export class AgentStore {
   readonly knownTiers = new Map<string, Record<Job, Tier>>();
   /** Up to which time scored results were already taken in, per vault. */
   readonly scoredUntil = new Map<string, string>();
+  /** Scored results already taken in, by `<vault>:<meeting>:<job>`: a result is counted once, whatever its time. */
+  readonly taken = new Set<string>();
   /** Index into `results` where each `<vault>:<job>` count restarts (its last tier change). */
   readonly windowStart = new Map<string, number>();
   /** Executor results by `<meeting>:<job>`: the same meeting never acts twice. */
-  readonly handled = new Map<string, Outcome>();
+  readonly handled = new Map<string, { outcome: Outcome; limit: number }>();
 
   meetingsOf(vault: string): MeetingRecord[] {
     return this.meetings.filter((m) => m.vault === vault);

@@ -141,7 +141,7 @@ export type JobChoice =
   | { kind: "stake"; sol: number }
   | { kind: "unstake"; sol: number };
 
-export type HedgeTrigger = "after-move" | "drift" | "out-of-range" | "funding" | "risk-signal";
+export type HedgeTrigger = "after-move" | "drift" | "out-of-range" | "funding" | "risk-signal" | "unwind";
 
 /** What became of a choice. */
 export type Outcome =

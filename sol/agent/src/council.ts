@@ -23,6 +23,8 @@ import type {
   MarketData,
   RangeCandidate,
   RebalanceEconomics,
+  ReferenceQuote,
+  Sourced,
   StakePool,
   VaultProgram,
   VaultState,
@@ -156,11 +158,12 @@ export class Council {
     // Scored results first: the tiers this meeting uses already include them.
     const tierChanges: TierChange[] = this.#o.scorer.syncOwnerChanges(vault);
     const since = store.scoredUntil.get(address) ?? null;
-    const scored = (await data.scored(address, since)).filter((r) => since === null || r.at > since);
+    // Results at exactly `since` come again; the scorer drops the ones it already took in, by id.
+    const scored = (await data.scored(address, since)).filter((r) => since === null || r.at >= since);
     tierChanges.push(...(await this.#o.scorer.apply(vault, scored)));
 
     const number = store.meetingsOf(address).length + 1;
-    const id = `${address.slice(0, 8)}-m${number}`;
+    const id = `${address}-m${number}`;
     const facts = new FactTable();
     const turns: AgentTurn[] = [];
     const say = (agent: AgentName, job: Job | null, text: string, model = "rules") =>
@@ -169,20 +172,25 @@ export class Council {
     // ---- safety checks
     facts.stamp("vault_state", { provider: vault.provider, fetchedAt: vault.readAt });
     const checks = await this.#safety(vault);
-    const referenceEnvelope = await data.reference();
-    facts.stamp("simple_price", referenceEnvelope);
-    const reference = referenceEnvelope.data;
-    const ageSec = Math.max(0, (Date.parse(clock.now()) - Date.parse(reference.at)) / 1000);
-    // NaN (an unreadable time) is stale too.
+    // An unreadable reference is stale: price-dependent actions then need the owner, the rest goes on.
+    const referenceEnvelope = await data.reference().catch((error: unknown) => error);
+    const reference = referenceEnvelope instanceof Error ? null : (referenceEnvelope as { data: ReferenceQuote }).data;
+    const ageSec = reference ? Math.max(0, (Date.parse(clock.now()) - Date.parse(reference.at)) / 1000) : Number.NaN;
+    // NaN (an unreadable price or time) is stale too.
     const stale = !(ageSec <= REFERENCE_MAX_AGE_SEC);
     checks.push({
       name: "reference-fresh",
       subject: "CoinGecko SOL/USD",
       ok: !stale,
-      detail: `${Math.round(ageSec)} s old (limit ${REFERENCE_MAX_AGE_SEC} s)`,
+      detail: reference
+        ? `${Math.round(ageSec)} s old (limit ${REFERENCE_MAX_AGE_SEC} s)`
+        : `could not read it (${message(referenceEnvelope)})`,
     });
     facts.add("Pool price", vault.price, "price", "vault_state", "devnet");
-    facts.add("CoinGecko reference", reference.price, "price", "simple_price", "mainnet-data");
+    if (reference && !(referenceEnvelope instanceof Error)) {
+      facts.stamp("simple_price", referenceEnvelope as Sourced<ReferenceQuote>);
+      facts.add("CoinGecko reference", reference.price, "price", "simple_price", "mainnet-data");
+    }
     facts.add("Vault value", vault.valueUsd, "usd", "vault_state", "devnet");
 
     const unsafe = checks.filter((c) => !c.ok && c.name !== "reference-fresh");
@@ -194,15 +202,40 @@ export class Council {
     }
 
     // ---- tools
-    const envelopes = await Promise.all([
+    const settled = await Promise.allSettled([
       data.derivatives(),
       data.moveEconomics(vault),
       data.rebalanceEconomics(vault),
       data.hedgePaper(vault),
       data.lstEconomics(vault),
       this.#o.stakePool.poolRatio(),
-    ]);
-    const [derivativesEnv, candidatesEnv, rebalanceEnv, hedgeEnv, lstEnv, poolEnv] = envelopes;
+    ] as const);
+    const names = [
+      "derivatives",
+      "move_economics",
+      "rebalance_economics",
+      "hedge_paper",
+      "lst_economics",
+      "stake_pool",
+    ];
+    const unread = settled.flatMap((r, i) => (r.status === "rejected" ? [`${names[i]}: ${message(r.reason)}`] : []));
+    if (unread.length > 0) {
+      // Deciding on part of the picture is not safe: nothing moves, and the meeting (with its tier changes) is kept.
+      const reason = `Could not read ${unread.join("; ")}`;
+      say("nyx", null, `${reason}. Nothing moves until the tools answer.`);
+      const decisions = JOBS.map((job) => blocked(job, vault, reason));
+      return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });
+    }
+    const [derivativesEnv, candidatesEnv, rebalanceEnv, hedgeEnv, lstEnv, poolEnv] = settled.map(
+      (r) => (r as PromiseFulfilledResult<unknown>).value,
+    ) as [
+      Sourced<Derivatives>,
+      Sourced<RangeCandidate[]>,
+      Sourced<RebalanceEconomics>,
+      Sourced<HedgePaper>,
+      Sourced<LstEconomics>,
+      Sourced<number | null>,
+    ];
     facts.stamp("derivatives", derivativesEnv);
     facts.stamp("move_economics", candidatesEnv);
     facts.stamp("rebalance_economics", rebalanceEnv);
@@ -289,23 +322,23 @@ export class Council {
         turns.push(kit.turn);
         for (const [job, option] of chosen) picks.set(job, option);
       } else {
-        say("kit", null, "The model did not answer, so nothing is done alone this meeting.");
-        for (const plan of plans) picks.set(plan.job, "hold");
+        say("kit", null, "The model did not answer, so nothing is done alone this meeting beyond forced safety steps.");
+        // A forced plan (giving the LP its SOL back, a depeg for the owner) is a safety step, not a choice: it stays.
+        for (const plan of plans) if (!plan.forced) picks.set(plan.job, "hold");
       }
     } else {
       say("kit", null, "Nothing clears its bar this meeting, so every job holds.");
     }
-    // A range move already re-centers the vault's ratio: no separate rebalancing swap in the same meeting.
-    if (picks.get("lp") !== "hold" && picks.get("rebalance") === "swap") {
-      picks.set("rebalance", "hold");
-      const rb = plans.find((p) => p.job === "rebalance");
-      if (rb) rb.holdReason = "The range move re-centers the ratio, so no separate swap";
-    }
-
-    // ---- act, one job after another
+    // ---- act, one job after another (LP first)
     const decisions: JobDecision[] = [];
     for (const plan of plans) {
-      const option = picks.get(plan.job) ?? "hold";
+      let option = picks.get(plan.job) ?? "hold";
+      // A range move that went through re-centers the vault's ratio: no separate rebalancing swap in the same meeting.
+      // A move that waits for the owner or failed does not, so the swap still goes ahead.
+      if (plan.job === "rebalance" && option === "swap" && decisions.some((d) => d.job === "lp" && moved(d))) {
+        option = "hold";
+        plan.holdReason = "The range move re-centered the ratio, so no separate swap";
+      }
       const choice = plan.choices[option] ?? { kind: "hold" };
       decisions.push(await this.#act(id, vault, plan, choice, verdicts.get(plan.job) ?? "skip", stale, lp, hedge));
     }
@@ -452,8 +485,26 @@ export class Council {
       facts: ids,
       holdReason: reason,
     });
-    if (!state.on) return hold("The owner turned the LP hedge off");
-    if (tier === 0) return hold("Hedge Tier 0: the short is scored as a shadow, not held");
+    if (!state.on || tier === 0) {
+      const why = state.on
+        ? "Hedge Tier 0: the short is scored as a shadow, not held"
+        : "The owner turned the LP hedge off";
+      if (state.shortSol < MIN_SOL) return hold(why);
+      // A short is still held: close it. Reducing is allowed at any tier.
+      ids.push(facts.add("Paper short after re-sizing", 0, "sol", "hedge_paper", "paper"));
+      return {
+        job: "hedge",
+        options: ["hedge_resize"],
+        choices: {
+          hold: { kind: "hold" },
+          hedge_resize: { kind: "hedge_resize", fromSol: state.shortSol, toSol: 0, trigger: "unwind" },
+        },
+        close: true,
+        forced: false,
+        facts: ids,
+        holdReason: `${why}; Kit kept the paper short for now`,
+      };
+    }
 
     let ratio = state.targetRatio;
     let trigger: HedgeTrigger | null = null;
@@ -478,7 +529,7 @@ export class Council {
     } else if (offTarget(ratio)) {
       trigger = "drift";
     }
-    const toSol = round4(ratio * hp.deltaSol);
+    const toSol = floor4(ratio * hp.deltaSol);
     if (!trigger || Math.abs(toSol - state.shortSol) < MIN_SOL) return hold("The paper short is on its target");
     ids.push(facts.add("Paper short after re-sizing", toSol, "sol", "hedge_paper", "paper"));
     return {
@@ -514,6 +565,8 @@ export class Council {
         "lst_economics",
         "mainnet-data",
       ),
+      // Tagged with the range model's stamp, not lst_economics': the estimate comes from the scoring tools (DES-964,
+      // demo until then), even when the yield beside it is CoinGecko's.
       facts.add("Expected idle days", lst.expectedIdleDays, "days", "move_economics", "mainnet-data"),
       ...(Number.isFinite(depeg)
         ? [facts.add("JitoSOL/SOL market vs pool", -depeg, "ratio", "lst_economics", "mainnet-data")]
@@ -538,16 +591,16 @@ export class Council {
     const heldSol = lst.jitoSolHeld * (poolRatio > 0 ? poolRatio : lst.marketRatio);
     if (depeg > DEPEG) {
       if (heldSol <= 0) return plan(["hold"], {}, "JitoSOL trades under its pool ratio: no new staking");
-      return plan(["unstake"], { unstake: { kind: "unstake", sol: round4(heldSol) } }, "", true, {
+      return plan(["unstake"], { unstake: { kind: "unstake", sol: floor4(heldSol) } }, "", true, {
         reason: "Depeg",
         detail: "JitoSOL trades more than 0.5% under its pool ratio: the owner decides whether to unstake",
       });
     }
     if (lst.needSol > 0 && heldSol > 0) {
-      return plan(["unstake"], { unstake: { kind: "unstake", sol: round4(Math.min(lst.needSol, heldSol)) } }, "", true);
+      return plan(["unstake"], { unstake: { kind: "unstake", sol: floor4(Math.min(lst.needSol, heldSol)) } }, "", true);
     }
     if (lst.idleSol >= MIN_SOL && lst.expectedIdleDays > breakeven) {
-      return plan(["stake"], { stake: { kind: "stake", sol: round4(lst.idleSol) } }, "Kit kept the idle SOL as SOL");
+      return plan(["stake"], { stake: { kind: "stake", sol: floor4(lst.idleSol) } }, "Kit kept the idle SOL as SOL");
     }
     return plan(["hold"], {}, "Idle SOL is not expected to sit long enough to beat the unstake cost");
   }
@@ -791,6 +844,18 @@ function choicesOf(answer: unknown, plans: JobPlan[]): Map<Job, string> | null {
   return out;
 }
 
-function round4(n: number): number {
-  return Math.round(n * 10_000) / 10_000;
+/**
+ * Rounds down to 4 decimals: a size at a limit or a holding never rounds over it. The small epsilon keeps a value
+ * like 0.3 (0.29999… in binary) from dropping a step.
+ */
+function floor4(n: number): number {
+  return Math.floor(n * 10_000 + 1e-6) / 10_000;
+}
+
+function moved(d: JobDecision): boolean {
+  return d.choice.kind === "move_range" && d.outcome.status === "executed";
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

@@ -7,8 +7,9 @@
  *   hedge (paper)          -> nothing is ever sent; the paper short is recorded inside the tier, or asked for over it
  *
  * The vault is read again right before sending: the owner can lower a tier or pause at any time. The program enforces
- * the same limits on-chain; this check only decides who should sign. Each `<meeting>:<job>` is handled once, so a
- * retried meeting never sends twice.
+ * the same limits on-chain; this check only decides who should sign. Each `<vault>:<meeting>:<job>` is handled once,
+ * so a retried meeting never sends twice. A newer request or an executed action for a job expires that job's older
+ * pending requests: the owner only ever signs the latest need.
  */
 import { checkLimits } from "./jobs.ts";
 import type { Clock, PreparedTx, ProgramAction, VaultProgram, VaultState } from "./ports.ts";
@@ -60,18 +61,27 @@ export class Executor {
   }
 
   async act(input: ActInput): Promise<ActResult> {
-    const key = `${input.meeting}:${input.job}`;
+    const key = `${input.vault}:${input.meeting}:${input.job}`;
     const done = this.#store.handled.get(key);
-    if (done) return { outcome: done, limit: NaN };
+    if (done) return done;
     // Claim the key before any await: a second call for the same meeting and job sees it and sends nothing.
-    this.#store.handled.set(key, { status: "failed", reason: "in progress" });
+    this.#store.handled.set(key, { outcome: { status: "failed", reason: "in progress" }, limit: Number.NaN });
     let result: ActResult;
     try {
       result = input.job === "hedge" ? await this.#paper(input) : await this.#onChain(input);
     } catch (error) {
       result = { outcome: { status: "failed", reason: `executor error: ${message(error)}` }, limit: NaN };
     }
-    this.#store.handled.set(key, result.outcome);
+    this.#store.handled.set(key, result);
+    const outcome = result.outcome;
+    if (outcome.status === "executed" || outcome.status === "needs-signature") {
+      const keep = outcome.status === "needs-signature" ? outcome.request : null;
+      for (const s of this.#store.signatures) {
+        if (s.vault === input.vault && s.job === input.job && s.status === "pending" && s.id !== keep) {
+          s.status = "expired";
+        }
+      }
+    }
     return result;
   }
 

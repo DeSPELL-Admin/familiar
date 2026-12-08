@@ -304,7 +304,7 @@ export class FakeData implements MarketData, StakePool {
     return demo(this.poolRatioNow, "devnet", "stake_pool", this.#clock.now());
   }
   async scored(vault: string, since: string | null): Promise<ScoredResult[]> {
-    return this.scoredQueue.filter((r) => r.vault === vault && (since === null || r.at > since));
+    return this.scoredQueue.filter((r) => r.vault === vault && (since === null || r.at >= since));
   }
 }
 
@@ -376,17 +376,17 @@ export function fixedClock(start: string): Clock & { advance(minutes: number): v
 export function demoResults(vault: string, day = "2026-12-08"): ScoredResult[] {
   const at = (h: string) => `${day}T${h}:30:00.000Z`;
   return [
-    { vault, meeting: `${vault.slice(0, 8)}-m9`, job: "lp", vsBaseline: 0.0009, source: "devnet", at: at("09") },
+    { vault, meeting: `${vault}-m9`, job: "lp", vsBaseline: 0.0009, source: "devnet", at: at("09") },
     {
       vault,
-      meeting: `${vault.slice(0, 8)}-m10`,
+      meeting: `${vault}-m10`,
       job: "rebalance",
       vsBaseline: 0.0007,
       source: "devnet",
       at: at("10"),
     },
-    { vault, meeting: `${vault.slice(0, 8)}-m11`, job: "lp", vsBaseline: -0.0021, source: "devnet", at: at("11") },
-    { vault, meeting: `${vault.slice(0, 8)}-m12`, job: "hedge", vsBaseline: 0.0023, source: "paper", at: at("12") },
+    { vault, meeting: `${vault}-m11`, job: "lp", vsBaseline: -0.0021, source: "devnet", at: at("11") },
+    { vault, meeting: `${vault}-m12`, job: "hedge", vsBaseline: 0.0023, source: "paper", at: at("12") },
   ] satisfies ScoredResult[];
 }
 

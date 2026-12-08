@@ -9,10 +9,19 @@ describe("executor", () => {
   it("does not accept one owner transaction for two requests", async () => {
     const t = setup();
     t.vault().tiers.lp.tier = 1;
+    t.vault().tiers.rebalance.tier = 0;
+    const swap = { kind: "swap" as const, side: "sell_sol" as const, amountUsd: 70 };
     await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-1", job: "lp", choice: move, size: 500, base: 1021.8 });
-    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-2", job: "lp", choice: move, size: 500, base: 1021.8 });
+    await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "rebalance",
+      choice: swap,
+      size: 70,
+      base: 1021.8,
+    });
     const [first, second] = t.agent.store.signatures;
-    assert.ok(first && second);
+    assert.ok(first && second && first.status === "pending" && second.status === "pending");
     const owner = t.vault().owner;
     t.program.ownerTxs.set("OwnerSig1", {
       vault: DEMO_VAULT,
@@ -24,6 +33,25 @@ describe("executor", () => {
       t.agent.executor.resolve(second.id, { status: "signed", signature: "OwnerSig1" }),
       /already answers another request/,
     );
+  });
+
+  it("expires a job's older request when a newer one is filed, so the owner signs only the latest need", async () => {
+    const t = setup();
+    t.vault().tiers.lp.tier = 1;
+    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-1", job: "lp", choice: move, size: 500, base: 1021.8 });
+    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-2", job: "lp", choice: move, size: 500, base: 1021.8 });
+    const [first, second] = t.agent.store.signatures;
+    assert.equal(first?.status, "expired");
+    assert.equal(second?.status, "pending");
+    await assert.rejects(t.agent.executor.resolve(first?.id ?? "", { status: "rejected" }), /already expired/);
+  });
+
+  it("keeps vaults apart: the same meeting id on two vaults is two actions", async () => {
+    const t = setup();
+    const input = { vault: DEMO_VAULT, meeting: "m-1", job: "lp" as const, choice: move, size: 96.4, base: 1021.8 };
+    await t.agent.executor.act(input);
+    const other = await t.agent.executor.act({ ...input, vault: "OtherVault1111111111111111111111111111111111" });
+    assert.notEqual(other.outcome.status, "executed", "the second vault is not answered from the first one's record");
   });
 
   it("sends an in-tier action once per meeting and job, even when called twice at the same time", async () => {
