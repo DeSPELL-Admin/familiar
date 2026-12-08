@@ -1,0 +1,911 @@
+/**
+ * The council meeting: Lumen reads the market, Nyx pushes back, Kit decides, one job at a time.
+ *
+ *   read vault -> take in new scored results (tiers move) -> safety checks (token authorities, reference age)
+ *   -> tools (CoinGecko signals, move/rebalance/hedge/LST economics) -> Lumen -> formula gates per job
+ *   -> Nyx per job -> Kit picks per job -> executor (agent key inside the tier, signature request over it)
+ *   -> one Memo for the meeting -> saved for the API
+ *
+ * Numbers come only from tools. The agents interpret and choose among the options the formula and the binding checks
+ * leave; a failed or invalid model answer falls back to the cautious rule (Nyx opposes, Kit holds), never to an action.
+ */
+import type { Executor } from "./executor.ts";
+import { FactTable, fillStatement } from "./facts.ts";
+import { POLICIES, shareAt } from "./jobs.ts";
+import type { MemoLog } from "./memo.ts";
+import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
+import type {
+  Clock,
+  Derivatives,
+  Flag,
+  HedgePaper,
+  LstEconomics,
+  MarketData,
+  RangeCandidate,
+  RebalanceEconomics,
+  ReferenceQuote,
+  Sourced,
+  StakePool,
+  VaultProgram,
+  VaultState,
+} from "./ports.ts";
+import { kitSchema, LUMEN_SCHEMA, nyxSchema, SYSTEM } from "./prompts.ts";
+import type { Scorer } from "./scorer.ts";
+import type { AgentStore } from "./store.ts";
+import {
+  type AgentName,
+  type AgentTurn,
+  type HedgeTrigger,
+  JOBS,
+  type Job,
+  type JobChoice,
+  type JobDecision,
+  type MeetingRecord,
+  type Outcome,
+  type SafetyCheck,
+  type TierChange,
+  type WakeReason,
+} from "./types.ts";
+
+/** A CoinGecko reference older than this is stale: price-dependent actions then need the owner. */
+export const REFERENCE_MAX_AGE_SEC = 120;
+/**
+ * The pool price this far off the CoinGecko reference: the program refuses agent instructions (ReferenceMismatch, its
+ * default 2%), and Nyx holds the on-chain jobs instead of asking the owner, who would trade at the off price. The
+ * next meeting tries again; a gap back under REFERENCE_RETRY_GAP is the moment worth waking for.
+ */
+export const REFERENCE_MAX_GAP = 0.02;
+export const REFERENCE_RETRY_GAP = 0.005;
+/** Open interest up this much in an hour, or funding this many times its 7-day average, is a risk signal. */
+export const RISK_OI_CHANGE = 0.2;
+export const RISK_FUNDING_MULTIPLE = 3;
+/** The paper short is re-sized when it is this far off its target. */
+export const HEDGE_DRIFT = 0.1;
+/** Funding against the short above this per day halves the hedge. */
+export const FUNDING_AGAINST_DAILY = 0.0005;
+/** JitoSOL's market ratio this far under the pool's: no new staking; the owner decides about unstaking. */
+export const DEPEG = 0.005;
+/** Hedge changes and stakes smaller than this are not worth an action. */
+export const MIN_SOL = 0.01;
+
+export class MeetingBusyError extends Error {}
+
+/**
+ * Whether the derivatives data is a risk signal. A missing sample (null: the data layer has no hour or week of
+ * history yet) is no signal: it never wakes the council or makes it more careful.
+ */
+export function riskSignal(d: Derivatives): {
+  risk: boolean;
+  oi: boolean;
+  funding: boolean;
+  fundingVs7d: number | null;
+} {
+  const fundingVs7d =
+    d.fundingHourly === null || d.funding7dAvgHourly === null || d.funding7dAvgHourly === 0
+      ? null
+      : Math.abs(d.fundingHourly / d.funding7dAvgHourly);
+  const oi = d.openInterestChange1h !== null && d.openInterestChange1h >= RISK_OI_CHANGE;
+  const funding = fundingVs7d !== null && fundingVs7d >= RISK_FUNDING_MULTIPLE;
+  return { risk: oi || funding, oi, funding, fundingVs7d };
+}
+
+export interface CouncilOptions {
+  data: MarketData;
+  stakePool: StakePool;
+  program: VaultProgram;
+  model: AgentModel;
+  models?: Record<AgentName, string>;
+  store: AgentStore;
+  memo: MemoLog;
+  executor: Executor;
+  scorer: Scorer;
+  clock: Clock;
+}
+
+interface Wake {
+  reason: WakeReason;
+  detail: string;
+}
+
+/** What one job brings to Nyx and Kit. */
+interface JobPlan {
+  job: Job;
+  options: string[];
+  /** The choice behind each option (hold included). */
+  choices: Record<string, JobChoice>;
+  /** Close call: Nyx's objection can add "hold". */
+  close: boolean;
+  /** No "hold" can be added (a safety unstake). */
+  forced: boolean;
+  facts: string[];
+  /** Why the job holds when it has no action. */
+  holdReason: string;
+  /** Only the owner may do it, whatever the tier (a depeg). */
+  ownerOnly?: { reason: "Depeg"; detail: string };
+}
+
+interface LpRow {
+  c: RangeCandidate;
+  gain: number;
+  threshold: number;
+  ids: string[];
+}
+
+interface LpFacts {
+  rows: LpRow[];
+  movable: RangeCandidate[];
+}
+
+export class Council {
+  readonly #o: CouncilOptions;
+  readonly #models: Record<AgentName, string>;
+  readonly #running = new Set<string>();
+
+  constructor(options: CouncilOptions) {
+    this.#o = options;
+    this.#models = options.models ?? DEFAULT_MODELS;
+  }
+
+  /** Runs one meeting for the vault. One meeting per vault at a time. */
+  async meet(vaultAddress: string, wake: Wake): Promise<MeetingRecord> {
+    if (this.#running.has(vaultAddress)) throw new MeetingBusyError(`a meeting for ${vaultAddress} is already running`);
+    this.#running.add(vaultAddress);
+    try {
+      return await this.#meet(vaultAddress, wake);
+    } finally {
+      this.#running.delete(vaultAddress);
+    }
+  }
+
+  async #meet(address: string, wake: Wake): Promise<MeetingRecord> {
+    const { data, program, store, clock } = this.#o;
+    const startedAt = clock.now();
+    const vault = await program.read(address);
+
+    // Scored results first: the tiers this meeting uses already include them.
+    const tierChanges: TierChange[] = await this.#o.scorer.syncOwnerChanges(vault);
+    const since = store.scoredUntil.get(address) ?? null;
+    // Results at exactly `since` come again; the scorer drops the ones it already took in, by id.
+    const scored = (await data.scored(address, since)).filter((r) => since === null || r.at >= since);
+    tierChanges.push(...(await this.#o.scorer.apply(vault, scored)));
+
+    const number = store.meetingsOf(address).length + 1;
+    const id = `${address}-m${number}`;
+    const facts = new FactTable();
+    const turns: AgentTurn[] = [];
+    const say = (agent: AgentName, job: Job | null, text: string, model = "rules") =>
+      turns.push({ agent, job, text, template: text, model });
+
+    // ---- safety checks
+    facts.stamp("vault_state", { provider: vault.provider, fetchedAt: vault.readAt });
+    const checks = await this.#safety(vault);
+    // An unreadable reference is stale: price-dependent actions then need the owner, the rest goes on.
+    const referenceEnvelope = await data.reference().catch((error: unknown) => error);
+    const reference = referenceEnvelope instanceof Error ? null : (referenceEnvelope as { data: ReferenceQuote }).data;
+    const ageSec = reference ? Math.max(0, (Date.parse(clock.now()) - Date.parse(reference.at)) / 1000) : Number.NaN;
+    // NaN (an unreadable price or time) is stale too.
+    const stale = !(ageSec <= REFERENCE_MAX_AGE_SEC);
+    checks.push({
+      name: "reference-fresh",
+      subject: "CoinGecko SOL/USD",
+      ok: !stale,
+      detail: reference
+        ? `${Math.round(ageSec)} s old (limit ${REFERENCE_MAX_AGE_SEC} s)`
+        : `could not read it (${message(referenceEnvelope)})`,
+    });
+    facts.add("Pool price", vault.price, "price", "vault_state", "devnet");
+    let drift: string | null = null;
+    if (reference && !(referenceEnvelope instanceof Error)) {
+      facts.stamp("simple_price", referenceEnvelope as Sourced<ReferenceQuote>);
+      facts.add("CoinGecko reference", reference.price, "price", "simple_price", "mainnet-data");
+      // Only a fresh reference says the pool is off: a stale one is the StaleReference case (the owner may sign).
+      if (!stale && reference.price > 0 && vault.price > 0) {
+        const gap = Math.abs(vault.price / reference.price - 1);
+        const near = gap <= REFERENCE_MAX_GAP;
+        facts.add("Pool vs reference gap", gap, "ratio", "simple_price", "mainnet-data");
+        checks.push({
+          name: "reference-near-pool",
+          subject: "Pool vs CoinGecko SOL/USD",
+          ok: near,
+          detail: `${(gap * 100).toFixed(2)}% apart (limit ${REFERENCE_MAX_GAP * 100}%)`,
+        });
+        if (!near) {
+          drift = `Pool price is ${(gap * 100).toFixed(2)}% off CoinGecko (over ${REFERENCE_MAX_GAP * 100}%): a trade now would be at an off price, so on-chain jobs hold until the next meeting`;
+        }
+      }
+    }
+    facts.add("Vault value", vault.valueUsd, "usd", "vault_state", "devnet");
+
+    const unsafe = checks.filter((c) => !c.ok && c.name !== "reference-fresh" && c.name !== "reference-near-pool");
+    if (unsafe.length > 0) {
+      const reason = unsafe.map((c) => `${c.subject}: ${c.detail}`).join("; ");
+      say("nyx", null, `Token check failed (${reason}). Nothing moves until it passes.`);
+      const decisions = JOBS.map((job) => blocked(job, vault, reason));
+      return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });
+    }
+
+    // ---- tools
+    const settled = await Promise.allSettled([
+      data.derivatives(),
+      data.moveEconomics(vault),
+      data.rebalanceEconomics(vault),
+      data.hedgePaper(vault),
+      data.lstEconomics(vault),
+      this.#o.stakePool.poolRatio(),
+    ] as const);
+    const names = [
+      "derivatives",
+      "move_economics",
+      "rebalance_economics",
+      "hedge_paper",
+      "lst_economics",
+      "stake_pool",
+    ];
+    const unread = settled.flatMap((r, i) => (r.status === "rejected" ? [`${names[i]}: ${message(r.reason)}`] : []));
+    if (unread.length > 0) {
+      // Deciding on part of the picture is not safe: nothing moves, and the meeting (with its tier changes) is kept.
+      const reason = `Could not read ${unread.join("; ")}`;
+      say("nyx", null, `${reason}. Nothing moves until the tools answer.`);
+      const decisions = JOBS.map((job) => blocked(job, vault, reason));
+      return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });
+    }
+    const [derivativesEnv, candidatesEnv, rebalanceEnv, hedgeEnv, lstEnv, poolEnv] = settled.map(
+      (r) => (r as PromiseFulfilledResult<unknown>).value,
+    ) as [
+      Sourced<Derivatives>,
+      Sourced<RangeCandidate[]>,
+      Sourced<RebalanceEconomics>,
+      Sourced<HedgePaper>,
+      Sourced<LstEconomics>,
+      Sourced<number | null>,
+    ];
+    facts.stamp("derivatives", derivativesEnv);
+    facts.stamp("move_economics", candidatesEnv);
+    facts.stamp("rebalance_economics", rebalanceEnv);
+    facts.stamp("hedge_paper", hedgeEnv);
+    facts.stamp("lst_economics", lstEnv);
+    facts.stamp("stake_pool", poolEnv);
+    const derivatives = derivativesEnv.data;
+    const candidates = candidatesEnv.data;
+    const rebalance = rebalanceEnv.data;
+    const hedge = hedgeEnv.data;
+    const lst = lstEnv.data;
+    const signal = riskSignal(derivatives);
+    const risk = signal.risk;
+    if (derivatives.openInterestChange1h !== null) {
+      facts.add("Open interest change, 1 h", derivatives.openInterestChange1h, "ratio", "derivatives", "mainnet-data");
+    }
+    if (derivatives.fundingHourly !== null) {
+      facts.add("Funding per hour", derivatives.fundingHourly, "ratio", "derivatives", "mainnet-data");
+    }
+    if (signal.fundingVs7d !== null) {
+      facts.add("Funding vs its 7-day average", signal.fundingVs7d, "multiple", "derivatives", "mainnet-data");
+    }
+
+    // ---- Lumen
+    const lp = this.#lpFacts(facts, vault, candidates);
+    const lumen = await this.#ask("lumen", SYSTEM.lumen, this.#lumenPrompt(vault, wake, facts), LUMEN_SCHEMA, facts);
+    const proposed = parseProposed(lumen?.answer) ?? lp.movable.map((c) => c.id);
+    if (lumen) turns.push(lumen.turn);
+    else say("lumen", null, "The model did not answer, so every candidate range is scored.");
+
+    // ---- formula gates per job
+    const plans: JobPlan[] = [
+      this.#lpPlan(lp, proposed),
+      this.#rebalancePlan(facts, vault, rebalance),
+      this.#hedgePlan(facts, vault, hedge, risk),
+      this.#lstPlan(facts, lst, poolEnv.data),
+    ];
+
+    // ---- Nyx
+    const verdicts = new Map<Job, "pass" | "oppose">();
+    if (drift) {
+      // The pool is off the reference: no on-chain trade, by the agent or the owner (the owner would trade at the off
+      // price). Nyx holds those jobs before Kit chooses; the paper hedge is no trade and goes on.
+      const held = plans.filter((p) => p.job !== "hedge" && p.options.some((o) => o !== "hold"));
+      for (const plan of held) {
+        plan.options = ["hold"];
+        plan.forced = false;
+        plan.holdReason = drift;
+        delete plan.ownerOnly;
+        verdicts.set(plan.job, "oppose");
+      }
+      if (held.length > 0) say("nyx", null, `${drift}: ${held.map((p) => p.job).join(", ")}.`);
+    }
+    const active = plans.filter((p) => p.options.some((o) => o !== "hold"));
+    if (active.length > 0) {
+      const nyx = await this.#ask(
+        "nyx",
+        SYSTEM.nyx,
+        this.#nyxPrompt(vault, active, facts, checks, risk),
+        nyxSchema(active.map((p) => p.job)),
+        facts,
+        (answer) =>
+          statementsOf(
+            answer,
+            active.map((p) => p.job),
+          ),
+      );
+      for (const plan of active) {
+        const verdict = nyx ? verdictOf(nyx.answer, plan.job) : null;
+        verdicts.set(plan.job, verdict ?? "oppose");
+        const turn = nyx?.jobTurns?.get(plan.job);
+        if (turn) turns.push(turn);
+        else say("nyx", plan.job, "The model did not answer, so I oppose acting alone on this.");
+      }
+    }
+    for (const plan of active) {
+      if (verdicts.get(plan.job) === "oppose" && plan.close && !plan.forced && !plan.options.includes("hold")) {
+        plan.options.push("hold");
+      }
+    }
+
+    // ---- Kit
+    const picks = new Map<Job, string>();
+    const toChoose = plans.filter((p) => p.options.length > 1);
+    for (const plan of plans) if (plan.options.length === 1) picks.set(plan.job, plan.options[0] as string);
+    if (active.length > 0) {
+      const options = Object.fromEntries(toChoose.map((p) => [p.job, p.options]));
+      const kit = await this.#ask(
+        "kit",
+        SYSTEM.kit,
+        this.#kitPrompt(plans, verdicts, lumen?.turn.text ?? null, facts),
+        kitSchema(options),
+        facts,
+      );
+      const chosen = kit ? choicesOf(kit.answer, toChoose) : null;
+      if (kit && chosen) {
+        turns.push(kit.turn);
+        for (const [job, option] of chosen) picks.set(job, option);
+      } else {
+        say("kit", null, "The model did not answer, so nothing is done alone this meeting beyond forced safety steps.");
+        // A forced plan (giving the LP its SOL back, a depeg for the owner) is a safety step, not a choice: it stays.
+        for (const plan of plans) if (!plan.forced) picks.set(plan.job, "hold");
+      }
+    } else {
+      say("kit", null, "Nothing clears its bar this meeting, so every job holds.");
+    }
+    // ---- act, one job after another (LP first)
+    const decisions: JobDecision[] = [];
+    for (const plan of plans) {
+      let option = picks.get(plan.job) ?? "hold";
+      // A range move that went through re-centers the vault's ratio: no separate rebalancing swap in the same meeting.
+      // A move that waits for the owner or failed does not, so the swap still goes ahead.
+      if (plan.job === "rebalance" && option === "swap" && decisions.some((d) => d.job === "lp" && moved(d))) {
+        option = "hold";
+        plan.holdReason = "The range move re-centered the ratio, so no separate swap";
+      }
+      const choice = plan.choices[option] ?? { kind: "hold" };
+      const nyx = verdicts.get(plan.job) ?? "skip";
+      decisions.push(await this.#act(id, vault, plan, choice, nyx, { stale, quote: reference }, lp, hedge));
+    }
+    return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });
+  }
+
+  // ------------------------------------------------------------------------------------------------ checks
+
+  async #safety(vault: VaultState): Promise<SafetyCheck[]> {
+    const checks: SafetyCheck[] = [];
+    const tokens = [
+      { mint: vault.mints.usdc, symbol: "USDC" },
+      { mint: vault.mints.jitoSol, symbol: "JitoSOL" },
+      { mint: vault.mints.sol, symbol: "SOL" },
+    ];
+    const answers = await Promise.allSettled(tokens.map((t) => this.#o.data.tokenInfo(t.mint)));
+    const describe = (flag: Flag, what: string, expected: Flag | undefined, why: string | undefined) =>
+      flag === "no"
+        ? `no ${what}`
+        : flag === "unknown"
+          ? `${what} could not be checked`
+          : expected === "yes"
+            ? `${what} is live, as expected: ${why ?? ""}`
+            : `${what} is live`;
+    // "unknown" fails like "yes"; a "yes" passes only when it is the token's known, expected issuer authority.
+    const passes = (flag: Flag, expected: Flag | undefined) => flag === "no" || (flag === "yes" && expected === "yes");
+    answers.forEach((answer, i) => {
+      const token = tokens[i] as (typeof tokens)[number];
+      if (answer.status === "rejected") {
+        const detail = `token info could not be read: ${answer.reason instanceof Error ? answer.reason.message : "error"}`;
+        checks.push({ name: "mint-authority", subject: token.symbol, ok: false, detail });
+        checks.push({ name: "freeze-authority", subject: token.symbol, ok: false, detail });
+        return;
+      }
+      const info = answer.value.data;
+      const e = info.expected;
+      checks.push({
+        name: "mint-authority",
+        subject: token.symbol,
+        ok: passes(info.mintAuthority, e?.mintAuthority),
+        detail: describe(info.mintAuthority, "mint authority", e?.mintAuthority, e?.why),
+      });
+      checks.push({
+        name: "freeze-authority",
+        subject: token.symbol,
+        ok: passes(info.freezeAuthority, e?.freezeAuthority),
+        detail: describe(info.freezeAuthority, "freeze authority", e?.freezeAuthority, e?.why),
+      });
+    });
+    return checks;
+  }
+
+  // ------------------------------------------------------------------------------------------------ jobs
+
+  #lpFacts(facts: FactTable, vault: VaultState, candidates: RangeCandidate[]): LpFacts {
+    const net = (c: RangeCandidate) => c.feeUsd - c.lvrUsd - c.costUsd;
+    const hold = candidates.find((c) => c.id === "hold");
+    const holdNet = hold ? net(hold) : 0;
+    const rows: LpRow[] = candidates.map((c) => {
+      const fee = facts.add(`${c.label}: fees, 24 h`, c.feeUsd, "usd", "move_economics", "mainnet-data");
+      const lvr = facts.add(`${c.label}: LVR, 24 h`, c.lvrUsd, "usd", "move_economics", "mainnet-data");
+      const cost = facts.add(`${c.label}: cost`, c.costUsd, "usd", "move_economics", "mainnet-data");
+      const gain = net(c) - holdNet;
+      const threshold = Math.max(2 * c.costUsd, 0.001 * vault.valueUsd);
+      const ids = [fee, lvr, cost];
+      if (c.id !== "hold") {
+        ids.push(facts.add(`${c.label}: gain over holding`, gain, "usd", "move_economics", "mainnet-data"));
+        ids.push(facts.add(`${c.label}: bar to clear`, threshold, "usd", "move_economics", "mainnet-data"));
+      }
+      return { c, gain, threshold, ids };
+    });
+    // A candidate that is the range the vault already has is no move, whatever the tool says it gains.
+    const same = (c: RangeCandidate) => c.lower === vault.range.lower && c.upper === vault.range.upper;
+    const movable = rows.filter((r) => r.c.id !== "hold" && !same(r.c) && r.gain > r.threshold).map((r) => r.c);
+    return { rows, movable };
+  }
+
+  #lpPlan(lp: LpFacts, proposed: readonly string[]): JobPlan {
+    const passing = lp.rows
+      .filter((r) => lp.movable.includes(r.c) && proposed.includes(r.c.id))
+      .sort((a, b) => b.gain - a.gain);
+    const choices: Record<string, JobChoice> = { hold: { kind: "hold" } };
+    for (const r of passing) {
+      choices[r.c.id] = {
+        kind: "move_range",
+        candidate: r.c.id,
+        lower: r.c.lower,
+        upper: r.c.upper,
+        widthChange: r.c.narrower,
+      };
+    }
+    const best = passing[0];
+    return {
+      job: "lp",
+      options: passing.length > 0 ? passing.map((r) => r.c.id) : ["hold"],
+      choices,
+      close: best ? best.gain < 2 * best.threshold : false,
+      forced: false,
+      facts: lp.rows.flatMap((r) => r.ids),
+      holdReason:
+        passing.length > 0 ? "Kit kept the range" : "No candidate range gains more than its bar over keeping the range",
+    };
+  }
+
+  #rebalancePlan(facts: FactTable, vault: VaultState, rb: RebalanceEconomics): JobPlan {
+    const net = rb.gainUsd - rb.costUsd;
+    const threshold = Math.max(2 * rb.costUsd, 0.001 * vault.valueUsd);
+    const ids = [
+      facts.add("Rebalancing swap", rb.swapUsd, "usd", "rebalance_economics", "mainnet-data"),
+      facts.add("Rebalance: gain over not swapping", rb.gainUsd, "usd", "rebalance_economics", "mainnet-data"),
+      facts.add("Rebalance: cost", rb.costUsd, "usd", "rebalance_economics", "mainnet-data"),
+      facts.add("Rebalance: bar to clear", threshold, "usd", "rebalance_economics", "mainnet-data"),
+    ];
+    const go = net > threshold && rb.swapUsd > 0;
+    return {
+      job: "rebalance",
+      options: go ? ["swap"] : ["hold"],
+      choices: { hold: { kind: "hold" }, swap: { kind: "swap", side: rb.side, amountUsd: rb.swapUsd } },
+      close: net < 2 * threshold,
+      forced: false,
+      facts: ids,
+      holdReason: go ? "Kit skipped the swap" : "The swap does not gain more than its bar over leaving the ratio",
+    };
+  }
+
+  #hedgePlan(facts: FactTable, vault: VaultState, hp: HedgePaper, risk: boolean): JobPlan {
+    const state = this.#o.store.hedge(vault.address);
+    const tier = vault.tiers.hedge.tier;
+    const capShare = shareAt("hedge", tier);
+    const ids = [
+      facts.add("LP delta", hp.deltaSol, "sol", "hedge_paper", "paper"),
+      facts.add("Paper short now", state.shortSol, "sol", "hedge_paper", "paper"),
+      facts.add("Hedge target share of delta", state.targetRatio, "ratio", "hedge_paper", "paper"),
+      facts.add("Hedge Tier cap share of delta", capShare, "ratio", "hedge_paper", "paper"),
+      facts.add("Funding against the short, per day", hp.fundingAgainstDaily, "ratio", "hedge_paper", "mainnet-data"),
+      facts.add("Swing change with the hedge, 24 h", hp.swingChange24h, "ratio", "hedge_paper", "paper"),
+    ];
+    const hold = (reason: string): JobPlan => ({
+      job: "hedge",
+      options: ["hold"],
+      choices: { hold: { kind: "hold" } },
+      close: true,
+      forced: false,
+      facts: ids,
+      holdReason: reason,
+    });
+    if (!state.on || tier === 0) {
+      const why = state.on
+        ? "Hedge Tier 0: the short is scored as a shadow, not held"
+        : "The owner turned the LP hedge off";
+      if (state.shortSol < MIN_SOL) return hold(why);
+      // A short is still held: close it. Reducing is allowed at any tier.
+      ids.push(facts.add("Paper short after re-sizing", 0, "sol", "hedge_paper", "paper"));
+      return {
+        job: "hedge",
+        options: ["hedge_resize"],
+        choices: {
+          hold: { kind: "hold" },
+          hedge_resize: { kind: "hedge_resize", fromSol: state.shortSol, toSol: 0, trigger: "unwind" },
+        },
+        close: true,
+        forced: false,
+        facts: ids,
+        holdReason: `${why}; Kit kept the paper short for now`,
+      };
+    }
+
+    let ratio = state.targetRatio;
+    let trigger: HedgeTrigger | null = null;
+    const offTarget = (r: number) => {
+      const want = r * hp.deltaSol;
+      return want === 0 ? state.shortSol > 0 : Math.abs(state.shortSol - want) / want > HEDGE_DRIFT;
+    };
+    if (hp.outOfRange === "above") {
+      ratio = 0;
+      trigger = "out-of-range";
+    } else if (hp.outOfRange === "below") {
+      ratio = Math.max(state.targetRatio, capShare);
+      trigger = "out-of-range";
+    } else if (risk && capShare > state.targetRatio) {
+      ratio = capShare;
+      trigger = "risk-signal";
+    } else if (hp.fundingAgainstDaily > FUNDING_AGAINST_DAILY) {
+      ratio = state.targetRatio / 2;
+      trigger = "funding";
+    } else if (hp.justMoved) {
+      trigger = "after-move";
+    } else if (offTarget(ratio)) {
+      trigger = "drift";
+    }
+    const toSol = floor4(ratio * hp.deltaSol);
+    if (!trigger || Math.abs(toSol - state.shortSol) < MIN_SOL) return hold("The paper short is on its target");
+    ids.push(facts.add("Paper short after re-sizing", toSol, "sol", "hedge_paper", "paper"));
+    return {
+      job: "hedge",
+      options: ["hedge_resize"],
+      choices: {
+        hold: { kind: "hold" },
+        hedge_resize: { kind: "hedge_resize", fromSol: state.shortSol, toSol, trigger },
+      },
+      close: true,
+      forced: false,
+      facts: ids,
+      holdReason: "Kit kept the paper short as it is",
+    };
+  }
+
+  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null): JobPlan {
+    const poolRatio = pool ?? 0;
+    // The APY compounds; the daily rate that earns it is ln(1 + apy) / 365.
+    const daily = lst.apy > 0 ? Math.log1p(lst.apy) / 365 : 0;
+    const breakeven = daily > 0 ? lst.unstakeCost / daily : Number.POSITIVE_INFINITY;
+    // No pool ratio means no depeg check can pass: treat it as a depeg (stake nothing, ask before unstaking).
+    const depeg = poolRatio > 0 ? (poolRatio - lst.marketRatio) / poolRatio : Number.POSITIVE_INFINITY;
+    const ids = [
+      facts.add("Idle SOL", lst.idleSol, "sol", "vault_state", "devnet"),
+      facts.add("JitoSOL held", lst.jitoSolHeld, "sol", "vault_state", "devnet"),
+      facts.add("Staking yield, per year", lst.apy, "ratio", "lst_economics", "mainnet-data"),
+      ...(pool !== null && pool > 0 ? [facts.add("JitoSOL pool ratio", pool, "multiple", "stake_pool", "devnet")] : []),
+      facts.add(
+        "Break-even idle days",
+        Number.isFinite(breakeven) ? breakeven : 9999,
+        "days",
+        "lst_economics",
+        "mainnet-data",
+      ),
+      // Tagged with the range model's stamp, not lst_economics': the estimate comes from the scoring tools (DES-964,
+      // demo until then), even when the yield beside it is CoinGecko's.
+      facts.add("Expected idle days", lst.expectedIdleDays, "days", "move_economics", "mainnet-data"),
+      ...(Number.isFinite(depeg)
+        ? [facts.add("JitoSOL/SOL market vs pool", -depeg, "ratio", "lst_economics", "mainnet-data")]
+        : []),
+    ];
+    const plan = (
+      options: string[],
+      choices: Record<string, JobChoice>,
+      holdReason: string,
+      forced = false,
+      ownerOnly?: JobPlan["ownerOnly"],
+    ): JobPlan => ({
+      job: "lst",
+      options,
+      choices: { hold: { kind: "hold" }, ...choices },
+      close: true,
+      forced,
+      facts: ids,
+      holdReason,
+      ...(ownerOnly ? { ownerOnly } : {}),
+    });
+    const heldSol = lst.jitoSolHeld * (poolRatio > 0 ? poolRatio : lst.marketRatio);
+    if (!(poolRatio > 0)) {
+      // No pool ratio to compare with is not a depeg: nothing new is staked, and only the LP's need unstakes.
+      if (lst.needSol > 0 && heldSol > 0) {
+        return plan(
+          ["unstake"],
+          { unstake: { kind: "unstake", sol: floor4(Math.min(lst.needSol, heldSol)) } },
+          "",
+          true,
+        );
+      }
+      return plan(["hold"], {}, "No stake pool ratio to check JitoSOL against yet: no new staking");
+    }
+    if (depeg > DEPEG) {
+      if (heldSol <= 0) return plan(["hold"], {}, "JitoSOL trades under its pool ratio: no new staking");
+      return plan(["unstake"], { unstake: { kind: "unstake", sol: floor4(heldSol) } }, "", true, {
+        reason: "Depeg",
+        detail: "JitoSOL trades more than 0.5% under its pool ratio: the owner decides whether to unstake",
+      });
+    }
+    if (lst.needSol > 0 && heldSol > 0) {
+      return plan(["unstake"], { unstake: { kind: "unstake", sol: floor4(Math.min(lst.needSol, heldSol)) } }, "", true);
+    }
+    if (lst.idleSol >= MIN_SOL && lst.expectedIdleDays > breakeven) {
+      return plan(["stake"], { stake: { kind: "stake", sol: floor4(lst.idleSol) } }, "Kit kept the idle SOL as SOL");
+    }
+    return plan(["hold"], {}, "Idle SOL is not expected to sit long enough to beat the unstake cost");
+  }
+
+  async #act(
+    meeting: string,
+    vault: VaultState,
+    plan: JobPlan,
+    choice: JobChoice,
+    nyx: JobDecision["nyx"],
+    reference: { stale: boolean; quote: ReferenceQuote | null },
+    lp: LpFacts,
+    hp: HedgePaper,
+  ): Promise<JobDecision> {
+    const job = plan.job;
+    const tier = vault.tiers[job].tier;
+    const base = POLICIES[job].base === "lp-delta" ? hp.deltaSol : vault.valueUsd;
+    const decision = (outcome: Outcome, sizeUsd: number, limitUsd: number): JobDecision => ({
+      job,
+      tier,
+      options: [...plan.options],
+      choice,
+      sizeUsd,
+      limitUsd,
+      nyx,
+      outcome,
+      facts: plan.facts,
+    });
+    if (choice.kind === "hold") {
+      const limit = shareAt(job, tier) * base;
+      return decision(
+        { status: "held", reason: plan.holdReason },
+        0,
+        POLICIES[job].base === "lp-delta" ? limit * vault.price : limit,
+      );
+    }
+    let size: number;
+    let narrowsWidth = false;
+    let reducesOnly = false;
+    let ownerOnly: { reason: "Depeg"; detail: string } | undefined;
+    switch (choice.kind) {
+      case "move_range": {
+        const row = lp.rows.find((r) => r.c.id === choice.candidate);
+        size = row?.c.swapUsd ?? Number.NaN;
+        narrowsWidth = choice.widthChange;
+        break;
+      }
+      case "swap":
+        size = choice.amountUsd;
+        break;
+      case "hedge_resize":
+        size = choice.toSol;
+        reducesOnly = choice.toSol < choice.fromSol;
+        break;
+      case "stake":
+        size = choice.sol * vault.price;
+        break;
+      case "unstake":
+        size = choice.sol * vault.price;
+        reducesOnly = true;
+        ownerOnly = plan.ownerOnly;
+        break;
+    }
+    const result = await this.#o.executor.act({
+      vault: vault.address,
+      meeting,
+      job,
+      choice,
+      size,
+      base,
+      narrowsWidth,
+      referenceStale: reference.stale,
+      reference: reference.quote,
+      reducesOnly,
+      ...(ownerOnly ? { ownerOnly } : {}),
+    });
+    const toUsd = (n: number) => (job === "hedge" ? n * vault.price : n);
+    return decision(result.outcome, toUsd(size), toUsd(result.limit));
+  }
+
+  // ------------------------------------------------------------------------------------------------ models
+
+  async #ask(
+    agent: AgentName,
+    system: string,
+    prompt: string,
+    schema: Record<string, unknown>,
+    facts: FactTable,
+    perJob?: (answer: unknown) => Map<Job, string> | null,
+  ): Promise<{ answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } | null> {
+    const model = this.#models[agent];
+    let answer: unknown;
+    try {
+      answer = await this.#o.model.complete({ agent, model, system, prompt, schema });
+    } catch {
+      return null;
+    }
+    if (perJob) {
+      const statements = perJob(answer);
+      if (!statements) return null;
+      const jobTurns = new Map<Job, AgentTurn>();
+      for (const [job, template] of statements) {
+        const filled = fillStatement(template, facts);
+        if (!filled.ok) return null;
+        jobTurns.set(job, { agent, job, text: filled.text, template, model });
+      }
+      const first = [...jobTurns.values()][0];
+      if (!first) return null;
+      return { answer, turn: first, jobTurns };
+    }
+    const template = (answer as { statement?: unknown } | null)?.statement;
+    if (typeof template !== "string") return null;
+    const filled = fillStatement(template, facts);
+    if (!filled.ok) return null;
+    return { answer, turn: { agent, job: null, text: filled.text, template, model } };
+  }
+
+  #lumenPrompt(vault: VaultState, wake: Wake, facts: FactTable): string {
+    return [
+      `Vault ${vault.name}. Woke on: ${wake.detail}.`,
+      `Range now ${vault.range.lower} to ${vault.range.upper}.`,
+      facts.render(),
+      "Which re-centered ranges are worth scoring?",
+    ].join("\n\n");
+  }
+
+  #nyxPrompt(vault: VaultState, plans: JobPlan[], facts: FactTable, checks: SafetyCheck[], risk: boolean): string {
+    const lines = plans.map((p) => {
+      const tier = vault.tiers[p.job].tier;
+      return `- ${p.job} (Tier ${tier}): options ${p.options.join(", ")}`;
+    });
+    const failed = checks.filter((c) => !c.ok).map((c) => `FAILED ${c.name} ${c.subject}: ${c.detail}`);
+    return [
+      `Vault ${vault.name}. Jobs with an action on the table:`,
+      ...lines,
+      risk ? "An outside risk signal is on." : "No outside risk signal.",
+      ...failed,
+      facts.render(),
+      "Give a verdict for each job.",
+    ].join("\n");
+  }
+
+  #kitPrompt(plans: JobPlan[], verdicts: Map<Job, "pass" | "oppose">, lumen: string | null, facts: FactTable): string {
+    return [
+      lumen ? `Lumen said: ${lumen}` : "Lumen did not answer.",
+      ...plans.map(
+        (p) => `- ${p.job}: options ${p.options.join(", ")}; Nyx ${verdicts.get(p.job) ?? "had nothing to check"}`,
+      ),
+      facts.render(),
+      "Choose one option for each job and explain the meeting to the owner.",
+    ].join("\n");
+  }
+
+  // ------------------------------------------------------------------------------------------------ finish
+
+  async #finish(m: {
+    id: string;
+    number: number;
+    vault: VaultState;
+    wake: Wake;
+    startedAt: string;
+    checks: SafetyCheck[];
+    facts: FactTable;
+    turns: AgentTurn[];
+    decisions: JobDecision[];
+    tierChanges: TierChange[];
+  }): Promise<MeetingRecord> {
+    const record: MeetingRecord = {
+      id: m.id,
+      vault: m.vault.address,
+      number: m.number,
+      wake: m.wake,
+      startedAt: m.startedAt,
+      endedAt: this.#o.clock.now(),
+      checks: m.checks,
+      facts: m.facts.facts,
+      turns: m.turns,
+      decisions: m.decisions,
+      tierChanges: m.tierChanges,
+      memo: null,
+    };
+    const line = `${m.vault.name} meeting ${m.number} (${m.wake.reason}): ${m.decisions
+      .map((d) => {
+        const sig = d.outcome.status === "executed" && d.outcome.signature ? ` ${d.outcome.signature.slice(0, 8)}` : "";
+        return `${d.job} ${d.choice.kind} ${d.outcome.status}${sig}`;
+      })
+      .join(", ")}`;
+    const memo = await this.#o.memo.write("meeting", m.vault.address, { ...record, memo: undefined }, line);
+    record.memo = { seq: memo.seq, signature: memo.signature, explorer: memo.explorer, hash: memo.hash, at: memo.at };
+    this.#o.store.meetings.push(record);
+    return record;
+  }
+}
+
+// -------------------------------------------------------------------------------------------------- helpers
+
+function blocked(job: Job, vault: VaultState, reason: string): JobDecision {
+  return {
+    job,
+    tier: vault.tiers[job].tier,
+    options: ["hold"],
+    choice: { kind: "hold" },
+    sizeUsd: 0,
+    limitUsd: 0,
+    nyx: "skip",
+    outcome: { status: "blocked", reason },
+    facts: [],
+  };
+}
+
+function parseProposed(answer: unknown): string[] | null {
+  const proposed = (answer as { proposed?: unknown } | null)?.proposed;
+  if (!Array.isArray(proposed)) return null;
+  return proposed.filter((p): p is string => p === "price" || p === "twap" || p === "reference");
+}
+
+function statementsOf(answer: unknown, jobs: Job[]): Map<Job, string> | null {
+  if (!answer || typeof answer !== "object") return null;
+  const out = new Map<Job, string>();
+  for (const job of jobs) {
+    const entry = (answer as Record<string, { statement?: unknown } | undefined>)[job];
+    if (typeof entry?.statement !== "string") return null;
+    out.set(job, entry.statement);
+  }
+  return out;
+}
+
+function verdictOf(answer: unknown, job: Job): "pass" | "oppose" | null {
+  const verdict = (answer as Record<string, { verdict?: unknown } | undefined> | null)?.[job]?.verdict;
+  return verdict === "pass" || verdict === "oppose" ? verdict : null;
+}
+
+function choicesOf(answer: unknown, plans: JobPlan[]): Map<Job, string> | null {
+  const choices = (answer as { choices?: Record<string, unknown> } | null)?.choices;
+  if (!choices || typeof choices !== "object") return null;
+  const out = new Map<Job, string>();
+  for (const plan of plans) {
+    const pick = choices[plan.job];
+    if (typeof pick !== "string" || !plan.options.includes(pick)) return null;
+    out.set(plan.job, pick);
+  }
+  return out;
+}
+
+/**
+ * Rounds down to 4 decimals: a size at a limit or a holding never rounds over it. The small epsilon keeps a value
+ * like 0.3 (0.29999… in binary) from dropping a step.
+ */
+function floor4(n: number): number {
+  return Math.floor(n * 10_000 + 1e-6) / 10_000;
+}
+
+function moved(d: JobDecision): boolean {
+  return d.choice.kind === "move_range" && d.outcome.status === "executed";
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

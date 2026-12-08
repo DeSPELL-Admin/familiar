@@ -1,0 +1,228 @@
+/**
+ * Wires the agent's parts together: store, Memo log, executor, scorer and council over the given ports, plus the views
+ * the HTTP API serves.
+ */
+import { Council, REFERENCE_MAX_AGE_SEC, riskSignal } from "./council.ts";
+import { Executor } from "./executor.ts";
+import { shareAt } from "./jobs.ts";
+import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
+import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
+import type { Clock, MarketData, MemoWriter, StakePool, VaultProgram, VaultState } from "./ports.ts";
+import { Scorer } from "./scorer.ts";
+import { AgentStore } from "./store.ts";
+import {
+  type AgentName,
+  JOBS,
+  type Job,
+  type MeetingRecord,
+  type MeetingSummary,
+  type SignalsView,
+  type Tier,
+  type TrackRecord,
+  type VaultSummary,
+  type VaultView,
+} from "./types.ts";
+
+export interface AgentOptions {
+  data: MarketData;
+  stakePool: StakePool;
+  program: VaultProgram;
+  model: AgentModel;
+  models?: Record<AgentName, string>;
+  memoWriter: MemoWriter | null;
+  cluster: Cluster;
+  clock: Clock;
+  /** The vaults this agent runs. */
+  vaults: string[];
+}
+
+export class Agent {
+  readonly store = new AgentStore();
+  readonly memo: MemoLog;
+  readonly executor: Executor;
+  readonly scorer: Scorer;
+  readonly council: Council;
+  readonly vaults: string[];
+  readonly #o: AgentOptions;
+
+  constructor(options: AgentOptions) {
+    this.#o = options;
+    this.vaults = [...options.vaults];
+    this.memo = new MemoLog({ writer: options.memoWriter, cluster: options.cluster, now: () => options.clock.now() });
+    this.executor = new Executor({
+      program: options.program,
+      store: this.store,
+      clock: options.clock,
+      explorer: (signature) => explorerTx(signature, options.cluster),
+    });
+    this.scorer = new Scorer({ program: options.program, store: this.store, memo: this.memo, clock: options.clock });
+    this.council = new Council({
+      data: options.data,
+      stakePool: options.stakePool,
+      program: options.program,
+      model: options.model,
+      models: options.models ?? DEFAULT_MODELS,
+      store: this.store,
+      memo: this.memo,
+      executor: this.executor,
+      scorer: this.scorer,
+      clock: options.clock,
+    });
+  }
+
+  has(vault: string): boolean {
+    return this.vaults.includes(vault);
+  }
+
+  async vaultView(address: string): Promise<VaultView> {
+    const vault = await this.#o.program.read(address);
+    // A CoinGecko outage must not take the vault page down: the chip says the reference could not be read.
+    const envelope = await this.#o.data.reference().catch(() => null);
+    const reference = envelope?.data ?? null;
+    const chip = reference
+      ? referenceChip(reference.at, Date.parse(this.#o.clock.now()))
+      : { stale: true, ageSec: null, label: "CoinGecko ref · could not read" };
+    const hedge = this.store.hedge(address);
+    return {
+      id: vault.address,
+      name: vault.name,
+      owner: vault.owner,
+      agent: vault.agent,
+      program: vault.program,
+      pool: vault.pool,
+      feeBps: vault.feeBps,
+      price: vault.price,
+      reference: {
+        price: reference?.price ?? null,
+        at: reference?.at ?? null,
+        ...chip,
+        provider: envelope?.provider ?? "coingecko",
+        fetchedAt: envelope?.fetchedAt ?? this.#o.clock.now(),
+      },
+      valueUsd: vault.valueUsd,
+      depositUsd: vault.depositUsd,
+      feesUsd: vault.feesUsd,
+      range: vault.range,
+      holdings: vault.holdings,
+      targetSolShare: vault.targetSolShare,
+      tiers: this.scorer.tiers(vault),
+      hedge: {
+        deltaSol: vault.holdings.lpSol,
+        paperShortSol: hedge.shortSol,
+        targetRatio: hedge.targetRatio,
+        on: hedge.on,
+      },
+      goal: vault.goal,
+      paused: vault.paused,
+      lastMoveAt: vault.lastActionAt.lp,
+      pendingSignatures: this.store.signaturesOf(address).filter((s) => s.status === "pending").length,
+    };
+  }
+
+  async vaultSummaries(): Promise<VaultSummary[]> {
+    return Promise.all(
+      this.vaults.map(async (address) => {
+        const vault = await this.#o.program.read(address);
+        return {
+          id: vault.address,
+          name: vault.name,
+          valueUsd: vault.valueUsd,
+          tiers: tiersOf(vault),
+          pendingSignatures: this.store.signaturesOf(address).filter((s) => s.status === "pending").length,
+          lastMeetingAt: this.store.lastMeeting(address)?.endedAt ?? null,
+        };
+      }),
+    );
+  }
+
+  meetings(vault: string): MeetingSummary[] {
+    return this.store.meetingsOf(vault).map(summary).reverse();
+  }
+
+  meeting(vault: string, id: string): MeetingRecord | undefined {
+    const m = this.store.meeting(id);
+    return m?.vault === vault ? m : undefined;
+  }
+
+  record(vault: string): TrackRecord {
+    const results = this.store.resultsOf(vault);
+    const byJob = Object.fromEntries(
+      JOBS.map((job) => {
+        const mine = results.filter((r) => r.job === job);
+        return [job, { scored: mine.length, beat: mine.filter((r) => r.vsBaseline > 0).length }];
+      }),
+    ) as TrackRecord["byJob"];
+    return {
+      vault,
+      results,
+      byJob,
+      tierChanges: this.store.tierChangesOf(vault),
+      memos: this.memo.forVault(vault),
+    };
+  }
+
+  async tiers(vault: string) {
+    const state = await this.#o.program.read(vault);
+    const tiers = this.scorer.tiers(state);
+    const limits = Object.fromEntries(
+      JOBS.map((job) => [job, ([0, 1, 2, 3] as Tier[]).map((t) => shareAt(job, t))]),
+    ) as Record<Job, number[]>;
+    return { vault, tiers, limits, history: this.store.tierChangesOf(vault) };
+  }
+
+  async signals(vault: string): Promise<SignalsView> {
+    const envelope = await this.#o.data.derivatives();
+    const d = envelope.data;
+    const signal = riskSignal(d);
+    const pct = (r: number) => `${r >= 0 ? "+" : "−"}${Math.round(Math.abs(r) * 100)}%`;
+    return {
+      vault,
+      at: this.#o.clock.now(),
+      openInterestChange1h: d.openInterestChange1h,
+      fundingHourly: d.fundingHourly,
+      fundingVs7d: signal.fundingVs7d,
+      risk: signal.risk,
+      wakeOn:
+        signal.oi && d.openInterestChange1h !== null
+          ? `open interest ${pct(d.openInterestChange1h)} in 1h`
+          : signal.funding && signal.fundingVs7d !== null
+            ? `funding ${signal.fundingVs7d.toFixed(1)}× its 7-day average`
+            : null,
+      source: "mainnet-data",
+      provider: envelope.provider,
+      fetchedAt: envelope.fetchedAt,
+    };
+  }
+}
+
+function tiersOf(vault: VaultState): Record<Job, Tier> {
+  return Object.fromEntries(JOBS.map((job) => [job, vault.tiers[job].tier])) as Record<Job, Tier>;
+}
+
+export function summary(m: MeetingRecord): MeetingSummary {
+  return {
+    id: m.id,
+    number: m.number,
+    wake: m.wake,
+    endedAt: m.endedAt,
+    lines: m.decisions.map((d) => ({ job: d.job, choice: d.choice.kind, status: d.outcome.status })),
+    memo: m.memo,
+  };
+}
+
+/** sol/data's reference chip: "CoinGecko ref · 12s ago", or "CoinGecko stale · 3m" past the limit. */
+export function referenceChip(at: string, nowMs: number): { stale: boolean; ageSec: number | null; label: string } {
+  const t = Date.parse(at);
+  if (Number.isNaN(t)) return { stale: true, ageSec: null, label: "CoinGecko stale · time unknown" };
+  const age = Math.max(0, Math.floor((nowMs - t) / 1000));
+  const short =
+    age < 60
+      ? `${age}s`
+      : age < 3600
+        ? `${Math.floor(age / 60)}m`
+        : age < 86400
+          ? `${Math.floor(age / 3600)}h`
+          : `${Math.floor(age / 86400)}d`;
+  if (age > REFERENCE_MAX_AGE_SEC) return { stale: true, ageSec: age, label: `CoinGecko stale · ${short}` };
+  return { stale: false, ageSec: age, label: `CoinGecko ref · ${short} ago` };
+}

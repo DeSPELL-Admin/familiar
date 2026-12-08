@@ -1,0 +1,91 @@
+/**
+ * The facts table. Tools produce numbers; agents only cite them as `{F3}`. An answer that writes a digit itself, or
+ * cites an id the table does not have, is rejected and the council falls back to its rules for that agent.
+ */
+import type { Fact, FactUnit, Source, Stamp, ToolName } from "./types.ts";
+
+export class FactTable {
+  readonly facts: Fact[] = [];
+  readonly #stamps = new Map<ToolName, Stamp>();
+
+  /** Records who answered a tool and when; every fact from that tool carries it. */
+  stamp(tool: ToolName, stamp: Stamp): void {
+    this.#stamps.set(tool, { provider: stamp.provider, fetchedAt: stamp.fetchedAt });
+  }
+
+  add(label: string, value: number, unit: FactUnit, tool: ToolName, source: Source): string {
+    if (!Number.isFinite(value)) throw new Error(`fact "${label}" from ${tool} is not a finite number`);
+    const stamp = this.#stamps.get(tool);
+    if (!stamp) throw new Error(`fact "${label}": no stamp for ${tool}`);
+    const id = `F${this.facts.length + 1}`;
+    this.facts.push({ id, label, value, unit, tool, source, ...stamp });
+    return id;
+  }
+
+  get(id: string): Fact {
+    const fact = this.facts.find((f) => f.id === id);
+    if (!fact) throw new Error(`no fact ${id}`);
+    return fact;
+  }
+
+  value(id: string): number {
+    return this.get(id).value;
+  }
+
+  /** The table as the prompt shows it. */
+  render(ids?: readonly string[]): string {
+    const rows = ids ? this.facts.filter((f) => ids.includes(f.id)) : this.facts;
+    return [
+      "Facts (cite as {ID}):",
+      ...rows.map((f) => `${f.id}\t${f.label} = ${format(f.value, f.unit)}\t[${f.tool}]`),
+    ].join("\n");
+  }
+}
+
+export function format(value: number, unit: FactUnit): string {
+  switch (unit) {
+    case "usd":
+      return `${value < 0 ? "−" : ""}$${Math.abs(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    case "price":
+      return value.toFixed(2);
+    case "ratio":
+      return `${trim((value * 100).toFixed(Math.abs(value) < 0.001 ? 4 : 2))}%`;
+    case "sol":
+      return `${trim(value.toFixed(4))} SOL`;
+    case "count":
+      return String(Math.round(value));
+    case "minutes":
+      return `${trim(value.toFixed(1))} min`;
+    case "days":
+      return `${trim(value.toFixed(1))} days`;
+    case "multiple":
+      return `${trim(value.toFixed(2))}×`;
+  }
+}
+
+function trim(text: string): string {
+  return text.includes(".") ? text.replace(/\.?0+$/, "") : text;
+}
+
+const CITATION = /\{(F\d+)\}/g;
+
+export type StatementCheck = { ok: true; text: string } | { ok: false; error: string };
+
+/** Checks an agent's statement and fills its citations with the formatted values. */
+export function fillStatement(template: string, table: FactTable): StatementCheck {
+  if (typeof template !== "string" || template.trim() === "") return { ok: false, error: "empty statement" };
+  if (template.length > 600) return { ok: false, error: "statement longer than 600 characters" };
+  const bare = template.replace(CITATION, "");
+  if (/\d/.test(bare.replace(/Tier \d/g, ""))) return { ok: false, error: "statement writes a digit itself" };
+  let missing: string | null = null;
+  const text = template.replace(CITATION, (_, id: string) => {
+    const fact = table.facts.find((f) => f.id === id);
+    if (!fact) {
+      missing = id;
+      return id;
+    }
+    return format(fact.value, fact.unit);
+  });
+  if (missing) return { ok: false, error: `statement cites ${missing}, which is not in the facts table` };
+  return { ok: true, text };
+}
