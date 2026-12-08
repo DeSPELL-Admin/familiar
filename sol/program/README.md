@@ -7,7 +7,9 @@ vault's idle SOL within limits the owner sets per job; funds only ever leave to 
 |---|---|
 | `programs/familiar_vault/` | The program (Anchor 1.2.2) |
 | `client/` | `@familiar/sol-program`: IDL, TS types, addresses, PDAs, `decodeVault`, reference price, error names |
+| `client/vault-program.ts` | `@familiar/sol-program/vault-program`: `SolanaVaultProgram`, the agent's `VaultProgram` port over RPC |
 | `tests/vault.test.ts` | Integration tests on a local validator with Orca Whirlpool and SPL Stake Pool cloned from devnet |
+| `tests/adapter.test.ts` | The adapter on the same validator, as the executor uses it |
 | `scripts/` | `anchor-test.mjs` (the `test` script), `idl.mjs` (rebuild and copy the IDL into `client/idl`) |
 
 ## Accounts
@@ -113,6 +115,50 @@ tier, SPL Stake Pool and Memo from devnet. A throwaway localnet wallet is create
 Compute units the tests measured (most per instruction, `opt-level = "z"` build): `open_position` 115k, `create_vault`
 108k, `swap` 104k, `stake` 93k, `unstake` 85k, `close_position` 84k, `increase_liquidity` 59k, the rest under 40k. A
 range move in one transaction (close, swap, open) uses about 300k; give it a compute limit of 400k.
+
+## Adapter: `SolanaVaultProgram`
+
+`@familiar/sol-program/vault-program` implements sol/agent's `VaultProgram` port (`sol/agent/src/ports.ts`) over RPC
+with `@solana/kit`. The port's types are repeated in the same shape, so this package does not import sol/agent.
+
+```ts
+const vaults = new SolanaVaultProgram({ rpc: "https://api.devnet.solana.com", agent: AGENT_SECRET_BASE58 });
+await vaults.list();                                   // vault addresses whose agent is this key
+await vaults.read(vault);                              // VaultState; throws when the RPC fails
+await vaults.read(vault, { view: true });              // screens: the last good state instead, with its readAt
+const tx = await vaults.prepare(vault, action, "agent", reference);  // or "owner", null for a signature request
+await vaults.simulate(tx);                             // { ok, units } or { ok: false, programError, message, logs }
+await vaults.send(tx);                                 // the agent's own transactions only
+await vaults.confirmOwnerTx(signature, { vault, owner, action });
+```
+
+| Port action | Program instructions |
+|---|---|
+| `move_range` | `close_position` → `swap` (job `lp`) → `open_position`, one transaction, compute limit 400k |
+| `swap` | `swap` (job `rebalance`); `amountUsd` in token units at the reference price (the pool price for the owner) |
+| `stake`, `unstake` | `stake` (lamports of idle wSOL), `unstake` (pool tokens worth that SOL at the stake pool's ratio) |
+| `set_tier` | `set_tier` |
+
+- `read`: the vault, its pool, token accounts, position (with uncollected fees from Orca's fee growth), stake pool and
+  LST. `price` is USDC per SOL at the pool price; `valueUsd` counts what the program counts (no fees). `range` is
+  `{ 0, 0 }` before the owner's first range. `lastActionAt[job]` is the program's cooldown clock (an agent raise
+  restarts it) and `readyAt[job]` that plus the cooldown the vault stores for the current tier. `mints.jitoSol` is
+  null while no stake pool is set. Name, deposit, target share and goal come from the `extras` option (the agent's
+  store); without it they default to "SOL/USDC", the current value, 0.5 and `{ -0.03, 0 }`.
+- Ranges: the owner's is the asked price range widened to tick spacings. The agent's keeps the vault's width around
+  the asked centre; a width more than one spacing off is passed as asked, so the program answers `WidthNeedsOwner`.
+  A tick array the new range needs is created in the same transaction (Orca `initialize_tick_array`, rent paid by
+  the signer).
+- A move's three steps rarely fit 1,232 bytes. When they do not, the agent key makes the vault's address lookup table
+  once (about 0.002 SOL of rent on devnet) and later moves, after a restart too, find it again.
+- `prepare(..., "owner", null)` gives an unsigned transaction for the owner's wallet (fee payer = owner). A new
+  range's position mint has already signed it, so it cannot be re-dated: it runs out with its blockhash (`expiresAt`,
+  about 60 s), and the sign screen asks for a new one (`POST /signatures/:id/tx` calls `prepare` again).
+- `send` signs only transactions the agent key pays for that carry the vault program's instructions, a compute unit
+  limit, a priority fee up to the configured one and at most two tick array creations.
+- `confirmOwnerTx` finds the asked instruction in a confirmed transaction: on this vault, signed by the owner as its
+  authority, with the same job and tier (`set_tier`), side (`swap`) or ticks (`move_range`). Amounts are not compared,
+  since a rebuilt transaction prices them again.
 
 ## Known limits
 

@@ -497,3 +497,114 @@ export async function createStakePool(
     managerFeeAccount,
   };
 }
+
+// ------------------------------------------------------------------------------------------------------ market
+
+export interface Market {
+  usdc: PublicKey;
+  whirlpool: PublicKey;
+}
+
+/**
+ * A SOL/USDC market of its own: test USDC (6 decimals, ordered after the native mint so SOL is token A, as in Orca's
+ * SOL/USDC) with 10,000 minted to each holder, an Orca pool at `price` on the cloned devnet config, the tick arrays
+ * at `arrays` (offsets from the one holding the price), and 2,000 SOL / 300k USDC of background liquidity over
+ * ±80 tick spacings, so the vault always has a market to trade against.
+ */
+export async function createMarket(
+  connection: Connection,
+  payer: Keypair,
+  holders: PublicKey[],
+  { price = 150, arrays = [-3, -2, -1, 0, 1, 2, 3] }: { price?: number; arrays?: number[] } = {},
+): Promise<Market> {
+  const { createInitializeMint2Instruction, createMintToInstruction } = await import("@solana/spl-token");
+  const { referenceSqrtPriceX64 } = await import("../client/index.ts");
+  const SOL = BigInt(LAMPORTS_PER_SOL);
+  const USDC = 1_000_000n;
+  let usdcMint = Keypair.generate();
+  while (Buffer.compare(usdcMint.publicKey.toBuffer(), NATIVE_MINT.toBuffer()) <= 0) usdcMint = Keypair.generate();
+  const usdc = usdcMint.publicKey;
+  const payerUsdc = getAssociatedTokenAddressSync(usdc, payer.publicKey);
+  await send(
+    connection,
+    payer,
+    [
+      SystemProgram.createAccount({
+        fromPubkey: payer.publicKey,
+        newAccountPubkey: usdc,
+        lamports: await connection.getMinimumBalanceForRentExemption(82),
+        space: 82,
+        programId: TOKEN_PROGRAM_ID,
+      }),
+      createInitializeMint2Instruction(usdc, 6, payer.publicKey, null),
+      createAssociatedTokenAccountIdempotentInstruction(payer.publicKey, payerUsdc, payer.publicKey, usdc),
+      createMintToInstruction(usdc, payerUsdc, payer.publicKey, 1_000_000n * USDC),
+      ...holders.flatMap((holder) => {
+        const account = getAssociatedTokenAddressSync(usdc, holder);
+        return [
+          createAssociatedTokenAccountIdempotentInstruction(payer.publicKey, account, holder, usdc),
+          createMintToInstruction(usdc, account, payer.publicKey, 10_000n * USDC),
+        ];
+      }),
+    ],
+    [usdcMint],
+  );
+
+  const tokenVaultA = Keypair.generate();
+  const tokenVaultB = Keypair.generate();
+  const [whirlpool] = whirlpoolAddress(NATIVE_MINT, usdc);
+  await send(
+    connection,
+    payer,
+    [
+      initializePoolInstruction(
+        payer.publicKey,
+        NATIVE_MINT,
+        usdc,
+        tokenVaultA.publicKey,
+        tokenVaultB.publicKey,
+        referenceSqrtPriceX64(price, 9, 6),
+      ),
+    ],
+    [tokenVaultA, tokenVaultB],
+  );
+  const pool = await readPool(connection, whirlpool);
+  const start = tickArrayStart(pool.tickCurrent);
+  const starts = arrays.map((k) => start + k * TICK_ARRAY_TICKS);
+  for (let i = 0; i < starts.length; i += 4) {
+    await send(
+      connection,
+      payer,
+      starts.slice(i, i + 4).map((s) => initializeTickArrayInstruction(payer.publicKey, whirlpool, s)),
+    );
+  }
+
+  const center = Math.floor(pool.tickCurrent / TICK_SPACING) * TICK_SPACING;
+  const bgLower = center - 80 * TICK_SPACING;
+  const bgUpper = center + 80 * TICK_SPACING;
+  const bgMint = Keypair.generate();
+  const payerWsol = getAssociatedTokenAddressSync(NATIVE_MINT, payer.publicKey);
+  await send(connection, payer, wrapSolInstructions(payer.publicKey, 3_000n * SOL));
+  await send(
+    connection,
+    payer,
+    [
+      openPositionInstruction(payer.publicKey, whirlpool, bgMint.publicKey, bgLower, bgUpper),
+      increaseLiquidityInstruction({
+        owner: payer.publicKey,
+        whirlpool,
+        mint: bgMint.publicKey,
+        tokenA: payerWsol,
+        tokenB: payerUsdc,
+        pool,
+        tickLower: bgLower,
+        tickUpper: bgUpper,
+        liquidity: liquidityFor(2_000n * SOL, 300_000n * USDC, pool.sqrtPrice, bgLower, bgUpper),
+        maxA: 3_000n * SOL,
+        maxB: 1_000_000n * USDC,
+      }),
+    ],
+    [bgMint],
+  );
+  return { usdc, whirlpool };
+}
