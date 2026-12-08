@@ -219,7 +219,7 @@ Demo video script and the submission text: [`docs/demo-script.md`](docs/demo-scr
 
 ## Deploy
 
-The three services run as their own Docker compose project, `familiar-sol` ([`deploy/compose.yaml`](deploy/compose.yaml)),
+The four services run as their own Docker compose project, `familiar-sol` ([`deploy/compose.yaml`](deploy/compose.yaml)),
 on the same GCP VM (e2-medium, 4 GB) as the Ethereum app ([`../deploy/compose.yaml`](../deploy/compose.yaml), project
 `familiar`). Names and ports do not overlap, and deploying either project never touches the other's containers.
 
@@ -228,6 +228,7 @@ on the same GCP VM (e2-medium, 4 GB) as the Ethereum app ([`../deploy/compose.ya
 | `sol-agent` | `familiar-sol-agent` ([`agent/Dockerfile`](agent/Dockerfile)) | 3431 | 384 MB | `GET /health` |
 | `sol-web` | `familiar-sol-web` ([`web/Dockerfile`](web/Dockerfile), Next.js standalone) | 3411 | 384 MB | `GET /` |
 | `sol-bot` | `familiar-sol-bot` ([`devnet/Dockerfile`](devnet/Dockerfile)) | 3432 (inside the container) | 256 MB | `GET /health` (last tick fresh) |
+| `sol-sampler` | `familiar-sol-agent` (the agent's image) | none | 128 MB | none (writes the derivatives samples every 5 minutes) |
 
 Ethereum uses 3401 (web), 3402 (server) and 80/443 (Caddy). Measured locally the three sol services use about 220 MB
 together at rest.
@@ -285,6 +286,7 @@ then the VM's secret files, which win. Names only below; values never go in the 
 | `SOL_BOT_DRY_RUN` | bot | `true` reads only; `false` swaps | `true` (settings file) |
 | `SOLANA_PRIVATE_KEY` | bot | Bot key (base58, 64 bytes); the pool authority in `devnet/deployments/devnet.json` | unset (dry run needs none) |
 | `SOLANA_DEVNET_RPC_URL`, `SOLANA_DEVNET_WS_URL` | bot, agent | Devnet RPC | `https://api.devnet.solana.com` (settings file) |
+| `SOL_SIGNALS_SAMPLES` | agent, sampler | The derivatives samples file | `/data/signals/derivatives-samples.jsonl` on the `sol_signals` volume (settings file) |
 | `SOL_SITE_ADDRESS` | Ethereum Caddy | The Solana site's domain, in `~/familiar/site.env` | unset = `http://sol.localhost` only |
 
 ### What a person puts on the VM

@@ -30,6 +30,9 @@ ENV NODE_ENV=production \
     SOL_AGENT_PORT=3431
 EXPOSE 3431
 
+# The samples volume (compose: sol_signals) takes this folder's owner when first mounted, so sol-sampler can write it.
+RUN mkdir -p /data/signals && chown node:node /data/signals
+
 USER node
 WORKDIR /app/sol/agent
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
