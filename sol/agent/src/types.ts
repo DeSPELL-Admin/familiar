@@ -196,6 +196,8 @@ export interface JobDecision {
   outcome: Outcome;
   /** Fact ids behind the decision. */
   facts: string[];
+  /** The tools' cost estimate of the action, USD (swap fee and slippage, an unstake's exit cost); absent for a hold. */
+  costUsd?: number;
 }
 
 export interface MeetingRecord {
@@ -229,6 +231,12 @@ export interface VaultSnapshot {
   holdings: Holdings;
   targetSolShare: number;
   readAt: string;
+  /** Fees the vault's LP has earned so far, USD (collected across moves plus uncollected). */
+  feesUsd?: number;
+  /** The kept range's expected LVR over the next 24 h, USD (move_economics); null when the vault has no range. */
+  lvr24hUsd?: number | null;
+  /** Who read the vault ("demo" for the in-memory vault). */
+  provider?: Provider;
 }
 
 export interface MeetingSummary {
@@ -368,6 +376,107 @@ export interface TrackRecord {
   byJob: Record<Job, { scored: number; beat: number }>;
   tierChanges: TierChange[];
   memos: MemoEntry[];
+  /**
+   * The Track record's history fields, worked out from the meetings' vault snapshots (`ledger.ts`). Each is null until
+   * the history can fill it. Optional only so a client written before it still compiles; the agent always sends it.
+   */
+  ledger?: TrackLedger;
+}
+
+// ------------------------------------------------------------------------------------------------- track record
+
+/**
+ * One Track record field and where it came from: `source` is the screen's tag (Devnet, Mainnet data, Paper) and
+ * `provider` "demo" marks the in-memory vault's numbers. null while the vault's history cannot fill the field.
+ */
+export type Stamped<T> = { data: T; source: Source; provider: Provider; fetchedAt: string } | null;
+
+/** The vault's value path and the price path it is compared on: evenly spaced points, oldest first. */
+export interface ValueSeries {
+  start: string;
+  /** Days the series covers. */
+  days: number;
+  /** SOL/USD (our pool's price) at each point. */
+  price: number[];
+  /** Vault value at each point, USD. */
+  vaultUsd: number[];
+  /** SOL share of value when the vault started: "just holding" keeps this mix. */
+  startSolShare: number;
+}
+
+/**
+ * Where the gap to just holding came from, USD. The parts add up to the series' last vault value minus just holding
+ * (the start mix at the last price). The paper hedge is not in it.
+ */
+export interface Breakdown {
+  /** Fees the LP earned. */
+  fees: number;
+  /** What is left once the other parts are counted: the LP's loss to arbitrage against holding (negative = a loss). */
+  lvr: number;
+  /** Scored rebalancing swaps against not swapping, their cost included. */
+  rebalance: number;
+  /** JitoSOL staking yield earned (the stake pool's yield on the JitoSOL held). */
+  lstYield: number;
+  /** The tools' cost estimates of the LP moves and unstakes the agent sent (negative). */
+  costs: number;
+}
+
+export interface RangeHistory {
+  start: string;
+  hours: number;
+  /** Our pool's price, evenly spaced over `hours`. */
+  price: number[];
+  /** The range from each hour on, with the Memo seq of the meeting that moved it (null: found moved on chain). */
+  ranges: { h: number; lower: number; upper: number; memo: number | null }[];
+  /** LP moves that failed, or that Nyx held, with their meeting's Memo seq. */
+  events: { h: number; kind: "failed" | "held"; memo: number; text: string }[];
+  /** Paper short size from each hour on; "shadow" while the hedge is at Tier 0 (scored only). */
+  shorts: { h: number; sol: number; shadow: boolean }[];
+}
+
+/** LVR per day, USD (a loss is positive): what the range model expected against what the vault's value shows. */
+export interface LvrDay {
+  /** "12-08" (UTC). */
+  day: string;
+  expected: number;
+  realized: number;
+}
+
+/** The paper short's P&L per day, USD: price move, funding and cost (none modelled), and its swing change. */
+export interface HedgeDay {
+  day: string;
+  shortSol: number;
+  price: number;
+  funding: number;
+  cost: number;
+  /** Swing change against the unhedged LP (−0.23 = 23% less swing). */
+  swing: number;
+}
+
+export interface HedgeSummary {
+  /** Swing of the vault with the paper short against without it, minus 1 (−0.18 = 18% less swing). */
+  swingCut: number;
+  /** Largest drop from a high, as a share, without and with the paper short. */
+  ddFrom: number;
+  ddTo: number;
+}
+
+export interface AgentScores {
+  lumen: { said: number; was: number };
+  nyx: { right: number; of: number; savedUsd: number };
+}
+
+export interface TrackLedger {
+  /** Vault value at the first meeting, USD. */
+  startUsd: Stamped<number>;
+  series: Stamped<ValueSeries>;
+  breakdown: Stamped<Breakdown>;
+  hedge: Stamped<HedgeSummary>;
+  range: Stamped<RangeHistory>;
+  lvr: Stamped<LvrDay[]>;
+  hedgePnl: Stamped<HedgeDay[]>;
+  /** Not scored yet (Lumen's in-range calls and Nyx's holds have no result to check against): null. */
+  agents: Stamped<AgentScores>;
 }
 
 // ------------------------------------------------------------------------------------------------------ signals

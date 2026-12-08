@@ -106,6 +106,8 @@ interface JobPlan {
   holdReason: string;
   /** Only the owner may do it, whatever the tier (a depeg). */
   ownerOnly?: { reason: "Depeg"; detail: string };
+  /** The tools' cost estimate of an action, USD (an LP move's is its candidate row's). */
+  costOf?: (choice: JobChoice, price: number) => number;
 }
 
 interface LpRow {
@@ -219,6 +221,7 @@ export class Council {
         decisions,
         tierChanges,
         scored: [],
+        lvr24hUsd: null,
       });
     }
     // A raise that waited out a running wait goes now, before acting, if that wait has passed.
@@ -247,7 +250,20 @@ export class Council {
       const reason = `Could not read ${unread.join("; ")}`;
       say("nyx", null, `${reason}. Nothing moves until the tools answer.`);
       const decisions = JOBS.map((job) => blocked(job, vault, reason));
-      return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges, scored });
+      return this.#finish({
+        id,
+        number,
+        vault,
+        wake,
+        startedAt,
+        checks,
+        facts,
+        turns,
+        decisions,
+        tierChanges,
+        scored,
+        lvr24hUsd: null,
+      });
     }
     const [signalsEnv, candidatesEnv, rebalanceEnv, hedgeEnv, lstEnv, poolEnv] = settled.map(
       (r) => (r as PromiseFulfilledResult<unknown>).value,
@@ -398,7 +414,28 @@ export class Council {
       const nyx = verdicts.get(plan.job) ?? "skip";
       decisions.push(await this.#act(id, vault, plan, choice, nyx, { stale, quote: reference }, lp, hedge));
     }
-    return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges, scored });
+    // The range the vault keeps after this meeting (the one it moved to, if it moved): its expected LVR over the next
+    // day, for the Track record's expected-vs-realized.
+    const lpDecision = decisions.find((d) => d.job === "lp");
+    const kept =
+      lpDecision?.outcome.status === "executed" && lpDecision.choice.kind === "move_range"
+        ? lpDecision.choice.candidate
+        : "hold";
+    const lvr24hUsd = lp.rows.find((r) => r.c.id === kept)?.c.lvrUsd ?? null;
+    return this.#finish({
+      id,
+      number,
+      vault,
+      wake,
+      startedAt,
+      checks,
+      facts,
+      turns,
+      decisions,
+      tierChanges,
+      scored,
+      lvr24hUsd,
+    });
   }
 
   // ------------------------------------------------------------------------------------------------ checks
@@ -527,6 +564,7 @@ export class Council {
       forced: false,
       facts: ids,
       holdReason,
+      costOf: () => rb.costUsd,
     };
   }
 
@@ -668,6 +706,8 @@ export class Council {
       facts: ids,
       holdReason,
       ...(ownerOnly ? { ownerOnly } : {}),
+      // Unstaking pays the pool's exit cost (a share of the SOL); staking in is free.
+      costOf: (c, price) => (c.kind === "unstake" ? c.sol * lst.unstakeCost * price : 0),
     });
     const heldSol = lst.jitoSolHeld * (poolRatio > 0 ? poolRatio : lst.marketRatio);
     // What the LP needs back, rounded down; under 0.0001 SOL there is nothing to unstake.
@@ -707,6 +747,10 @@ export class Council {
     const job = plan.job;
     const tier = vault.tiers[job].tier;
     const base = POLICIES[job].base === "lp-delta" ? hp.deltaSol : vault.valueUsd;
+    const costUsd =
+      choice.kind === "move_range"
+        ? (lp.rows.find((r) => r.c.id === choice.candidate)?.c.costUsd ?? 0)
+        : (plan.costOf?.(choice, vault.price) ?? 0);
     const decision = (outcome: Outcome, sizeUsd: number, limitUsd: number): JobDecision => ({
       job,
       tier,
@@ -717,6 +761,7 @@ export class Council {
       nyx,
       outcome,
       facts: plan.facts,
+      ...(choice.kind === "hold" ? {} : { costUsd }),
     });
     if (choice.kind === "hold") {
       const limit = shareAt(job, tier) * base;
@@ -857,6 +902,7 @@ export class Council {
     decisions: JobDecision[];
     tierChanges: TierChange[];
     scored: readonly ScoredResult[];
+    lvr24hUsd: number | null;
   }): Promise<MeetingRecord> {
     // Raises after the actions: the program raises only once a job's wait has passed and then starts the new tier's
     // wait, so a raise first would hold this meeting's action (DES-961). Read again for the actions' clocks.
@@ -894,6 +940,9 @@ export class Council {
         holdings: { ...m.vault.holdings },
         targetSolShare: m.vault.targetSolShare,
         readAt: m.vault.readAt,
+        feesUsd: m.vault.feesUsd,
+        lvr24hUsd: m.lvr24hUsd,
+        provider: m.vault.provider,
       },
       memo: null,
     };

@@ -1,0 +1,391 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { DEMO_VAULT } from "./fake.ts";
+import { trackLedger } from "./ledger.ts";
+import { setup } from "./test-helpers.ts";
+import type { Fact, JobDecision, MeetingRecord, ScoredResult, TrackLedger } from "./types.ts";
+
+const T0 = Date.parse("2026-12-07T00:00:00.000Z");
+const iso = (hours: number) => new Date(T0 + hours * 3_600_000).toISOString();
+
+interface Snap {
+  h: number;
+  price: number;
+  /** SOL in the LP and USDC; value = sol × price + usdc. */
+  sol: number;
+  usdc: number;
+  fees?: number;
+  jito?: number;
+  range?: [number, number];
+  decisions?: JobDecision[];
+  facts?: [string, number][];
+  memo?: number | null;
+}
+
+function meeting(i: number, s: Snap): MeetingRecord {
+  const jito = s.jito ?? 0;
+  return {
+    id: `V-m${i + 1}`,
+    vault: "V",
+    number: i + 1,
+    wake: { reason: "scheduled", detail: "" },
+    startedAt: iso(s.h),
+    endedAt: iso(s.h + 0.01),
+    checks: [],
+    facts: (s.facts ?? []).map(
+      ([label, value], k): Fact => ({
+        id: `F${k + 1}`,
+        label,
+        value,
+        unit: "usd",
+        tool: "hedge_paper",
+        source: "paper",
+        provider: "coingecko",
+        fetchedAt: iso(s.h),
+      }),
+    ),
+    turns: [],
+    // A council meeting always decides every job; by default the LP job held (not blocked).
+    decisions: s.decisions ?? [heldLp],
+    tierChanges: [],
+    state: {
+      price: s.price,
+      valueUsd: (s.sol + jito) * s.price + s.usdc,
+      range: { lower: s.range?.[0] ?? 130, upper: s.range?.[1] ?? 150 },
+      holdings: { lpSol: s.sol, usdc: s.usdc, jitoSol: jito, jitoSolInSol: jito, idleSol: 0 },
+      targetSolShare: 0.5,
+      readAt: iso(s.h),
+      feesUsd: s.fees ?? 0,
+      lvr24hUsd: 0.6,
+      provider: "solana",
+    },
+    memo: s.memo === null ? null : { seq: s.memo ?? 100 + i, signature: null, explorer: null, hash: "", at: iso(s.h) },
+  };
+}
+
+const heldLp: JobDecision = {
+  job: "lp",
+  tier: 2,
+  options: [],
+  choice: { kind: "hold" },
+  sizeUsd: 0,
+  limitUsd: 0,
+  nyx: "pass",
+  outcome: { status: "held", reason: "no candidate beat the threshold" },
+  facts: [],
+};
+
+const executed = (job: JobDecision["job"], choice: JobDecision["choice"], costUsd: number): JobDecision => ({
+  job,
+  tier: 2,
+  options: [],
+  choice,
+  sizeUsd: 0,
+  limitUsd: 0,
+  nyx: "pass",
+  outcome: { status: "executed", source: job === "hedge" ? "paper" : "devnet", signature: null, explorer: null },
+  facts: [],
+  costUsd,
+});
+
+/** The gap to just holding at the series' end: what the breakdown must add up to. */
+function gapAtEnd(l: TrackLedger): number {
+  const s = l.series?.data;
+  assert.ok(s);
+  const p0 = s.price[0] as number;
+  const v0 = s.vaultUsd[0] as number;
+  const hold = v0 * (s.startSolShare * ((s.price.at(-1) as number) / p0) + (1 - s.startSolShare));
+  return (s.vaultUsd.at(-1) as number) - hold;
+}
+
+const total = (l: TrackLedger) => {
+  const b = l.breakdown?.data;
+  assert.ok(b);
+  return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs;
+};
+
+describe("track record ledger", () => {
+  it("is all null with no meeting, and has only the start value with one", () => {
+    const none = trackLedger([], [], null);
+    assert.deepEqual(Object.values(none), Array(8).fill(null));
+    const one = trackLedger([meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400 })], [], null);
+    assert.equal(one.startUsd?.data, 2800);
+    assert.equal(one.startUsd?.source, "devnet");
+    assert.equal(one.series, null);
+    assert.equal(one.breakdown, null);
+  });
+
+  it("splits the gap to just holding into fees, costs, rebalancing and LVR, and they add up to it", () => {
+    const move = executed(
+      "lp",
+      { kind: "move_range", candidate: "c1", lower: 128, upper: 146, widthChange: false },
+      0.5,
+    );
+    const swap = executed("rebalance", { kind: "swap", side: "sell_sol", amountUsd: 100 }, 0.2);
+    const meetings = [
+      meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400, fees: 0, decisions: [move], memo: 7 }),
+      meeting(1, { h: 6, price: 136, sol: 10.3, usdc: 1359, fees: 1.5, range: [128, 146], decisions: [swap] }),
+      meeting(2, { h: 30, price: 138, sol: 10.1, usdc: 1385, fees: 3.25, range: [128, 146] }),
+    ];
+    const results: ScoredResult[] = [
+      { vault: "V", meeting: "V-m2", job: "rebalance", vsBaseline: 0.001, source: "devnet", at: iso(30) },
+    ];
+    const l = trackLedger(meetings, results, null);
+    const b = l.breakdown?.data;
+    assert.ok(b);
+    assert.equal(b.fees, 3.25);
+    assert.equal(b.costs, -0.5, "the LP move's cost; the swap's is inside its scored result");
+    assert.ok(Math.abs(b.rebalance - 0.001 * (meetings[1]?.state.valueUsd ?? Number.NaN)) < 1e-9);
+    assert.ok(Math.abs(total(l) - gapAtEnd(l)) < 1e-9, "the breakdown adds up to the gap to just holding");
+    // Realized LVR per day is the breakdown's LVR, counted as a loss.
+    const days = l.lvr?.data ?? [];
+    assert.deepEqual(
+      days.map((d) => d.day),
+      ["12-07", "12-08"],
+    );
+    assert.ok(Math.abs(days.reduce((a, d) => a + d.realized, 0) + b.lvr) < 1e-9);
+    // Expected: the kept range's 24 h LVR, over the time it was kept (6 h + 24 h).
+    assert.ok(Math.abs(days.reduce((a, d) => a + d.expected, 0) - 0.6 * (30 / 24)) < 1e-9);
+  });
+
+  it("draws the range history with the move's Memo, and the failed and held moves", () => {
+    const move = executed("lp", { kind: "move_range", candidate: "c1", lower: 128, upper: 146, widthChange: false }, 0);
+    const failed: JobDecision = { ...move, costUsd: 0, outcome: { status: "failed", reason: "CooldownActive" } };
+    const held: JobDecision = { ...move, nyx: "oppose", outcome: { status: "held", reason: "pool 2.6% off" } };
+    const l = trackLedger(
+      [
+        meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400, decisions: [failed], memo: 1 }),
+        meeting(1, { h: 2, price: 139, sol: 10, usdc: 1400, decisions: [move], memo: 2 }),
+        meeting(2, { h: 4, price: 138, sol: 10, usdc: 1400, range: [128, 146], decisions: [held], memo: 3 }),
+        // The owner signed a move between meetings: seen at the next read, with no Memo of ours.
+        meeting(3, { h: 6, price: 137, sol: 10, usdc: 1400, range: [125, 150], memo: 4 }),
+      ],
+      [],
+      null,
+    );
+    const r = l.range?.data;
+    assert.ok(r);
+    assert.equal(r.hours, 6);
+    assert.equal(r.price.length, 25);
+    assert.deepEqual(
+      r.ranges.map((x) => [Math.round(x.h * 100) / 100, x.lower, x.upper, x.memo]),
+      [
+        [0, 130, 150, null],
+        [2.01, 128, 146, 2],
+        [6, 125, 150, null],
+      ],
+    );
+    assert.deepEqual(
+      r.events.map((e) => [e.kind, e.memo, e.text]),
+      [
+        ["failed", 1, "Failed · CooldownActive"],
+        ["held", 3, "Held by Nyx · pool 2.6% off"],
+      ],
+    );
+  });
+
+  it("scores the paper short: price, funding and the swing and drawdown it took off", () => {
+    const resize = executed("hedge", { kind: "hedge_resize", fromSol: 0, toSol: 5, trigger: "drift" }, 0);
+    const l = trackLedger(
+      [
+        meeting(0, {
+          h: 0,
+          price: 140,
+          sol: 10,
+          usdc: 1400,
+          decisions: [resize],
+          facts: [
+            ["Funding against the short, per day", 0.001],
+            ["Swing change with the hedge, 24 h", -0.2],
+          ],
+        }),
+        meeting(1, { h: 24, price: 130, sol: 10, usdc: 1400, facts: [["Paper short now", 5]] }),
+        meeting(2, { h: 48, price: 135, sol: 10, usdc: 1400, facts: [["Paper short now", 5]] }),
+      ],
+      [],
+      null,
+    );
+    const days = l.hedgePnl?.data;
+    assert.ok(days);
+    assert.equal(l.hedgePnl?.source, "paper");
+    assert.equal(l.hedgePnl?.provider, "coingecko");
+    // Newest first. Day 1: the short gains 5 × 10 and pays a day's funding on 5 × 140.
+    assert.deepEqual(
+      days.map((d) => d.day),
+      ["12-08", "12-07"],
+    );
+    const d1 = days[1];
+    assert.ok(d1);
+    assert.equal(d1.price, 50);
+    assert.ok(Math.abs(d1.funding + 0.7) < 1e-9);
+    assert.equal(d1.swing, -0.2);
+    assert.equal(days[0]?.price, -25);
+    const h = l.hedge?.data;
+    assert.ok(h);
+    assert.ok(h.ddTo < h.ddFrom, "the short took some of the drop off");
+    assert.ok(h.swingCut < 0);
+  });
+
+  it("is filled for the demo vault after two meetings, ending at its last read", async () => {
+    const t = setup();
+    await t.meet();
+    t.clock.advance(60);
+    t.vault().price = 141;
+    t.vault().valueUsd = (t.vault().holdings.lpSol + t.vault().holdings.idleSol) * 141 + t.vault().holdings.usdc;
+    await t.meet();
+    t.clock.advance(30);
+    const record = await t.agent.record(DEMO_VAULT);
+    const l = record.ledger;
+    assert.ok(l);
+    assert.equal(l.startUsd?.provider, "demo", "the in-memory vault's numbers are tagged demo");
+    assert.ok(l.series);
+    assert.equal(l.series.data.vaultUsd.length >= 2, true);
+    assert.ok(Math.abs(total(l) - gapAtEnd(l)) < 1e-6);
+    assert.equal(l.agents, null);
+    // The meeting moved the range: its expected LVR is the range it moved to, not the one it left.
+    const first = t.agent.store.meetingsOf(DEMO_VAULT)[0];
+    const lp = first?.decisions.find((d) => d.job === "lp");
+    assert.equal(lp?.outcome.status, "executed");
+    assert.equal(lp?.choice.kind === "move_range" ? lp.choice.candidate : null, "price");
+    assert.equal(first?.state.lvr24hUsd, 0.74);
+  });
+
+  it("carries the short, its funding and the expected LVR over a blocked meeting, with no range event", () => {
+    const resize = executed("hedge", { kind: "hedge_resize", fromSol: 0, toSol: 5, trigger: "drift" }, 0);
+    const blocked = (job: JobDecision["job"]): JobDecision => ({
+      ...executed(job, { kind: "hold" }, 0),
+      outcome: { status: "blocked", reason: "Could not read hedge_paper" },
+    });
+    const outage = meeting(1, { h: 12, price: 135, sol: 10, usdc: 1400, memo: 2 });
+    outage.decisions = [blocked("lp"), blocked("rebalance"), blocked("hedge"), blocked("lst")];
+    outage.state.lvr24hUsd = null;
+    const l = trackLedger(
+      [
+        meeting(0, {
+          h: 0,
+          price: 140,
+          sol: 10,
+          usdc: 1400,
+          decisions: [resize],
+          facts: [["Funding against the short, per day", 0.001]],
+        }),
+        outage,
+        // A meeting that ran: its hedge job re-sized the short to 4 SOL.
+        meeting(2, {
+          h: 24,
+          price: 130,
+          sol: 10,
+          usdc: 1400,
+          decisions: [executed("hedge", { kind: "hedge_resize", fromSol: 5, toSol: 4, trigger: "drift" }, 0)],
+          facts: [["Paper short now", 5]],
+        }),
+      ],
+      [],
+      null,
+    );
+    const days = l.hedgePnl?.data ?? [];
+    // The 5 SOL short over the whole day, through the blocked meeting: 5 × (140 − 130).
+    assert.ok(Math.abs(days.reduce((a, d) => a + d.price, 0) - 50) < 1e-9);
+    assert.ok(
+      Math.abs(days.reduce((a, d) => a + d.funding, 0) + (5 * 140 * 0.001 * 0.5 + 5 * 135 * 0.001 * 0.5)) < 1e-9,
+    );
+    assert.ok(Math.abs((l.lvr?.data ?? []).reduce((a, d) => a + d.expected, 0) - 0.6) < 1e-9);
+    assert.deepEqual(
+      l.range?.data.shorts.map((x) => x.sol),
+      [5, 4],
+      "the blocked meeting is skipped, the one that ran is drawn",
+    );
+    assert.deepEqual(l.range?.data.events, []);
+  });
+
+  it("spreads a scored swap's result over its window instead of the stretch right after it", () => {
+    const swap = executed("rebalance", { kind: "swap", side: "sell_sol", amountUsd: 100 }, 0);
+    // Flat price and holdings: no gap to holding, so each day's realized LVR is only the swap's offset.
+    const l = trackLedger(
+      [
+        meeting(0, { h: 23.8, price: 140, sol: 10, usdc: 1400, decisions: [swap] }),
+        meeting(1, { h: 23.9, price: 140, sol: 10, usdc: 1400 }),
+        meeting(2, { h: 47.8, price: 140, sol: 10, usdc: 1400 }),
+      ],
+      [{ vault: "V", meeting: "V-m1", job: "rebalance", vsBaseline: 0.01, source: "devnet", at: iso(47.8) }],
+      null,
+    );
+    // 1% of $2,800 over 24 h, of which 0.2 h falls before midnight.
+    assert.ok(Math.abs((l.breakdown?.data.rebalance ?? 0) - 28) < 1e-9);
+    const days = l.lvr?.data ?? [];
+    assert.deepEqual(
+      days.map((d) => d.day),
+      ["12-07", "12-08"],
+    );
+    assert.ok(Math.abs((days[0]?.realized ?? 0) - (28 * 0.2) / 24) < 1e-9);
+    assert.ok(Math.abs((days[1]?.realized ?? 0) - (28 * 23.8) / 24) < 1e-9);
+  });
+
+  it("keeps the series to 400 points and starts the range history at its window", () => {
+    const move = executed("lp", { kind: "move_range", candidate: "c1", lower: 128, upper: 146, widthChange: false }, 0);
+    const l = trackLedger(
+      [
+        meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400 }),
+        // A move just before the range window (the last 168 h), first seen inside it.
+        meeting(1, { h: 551.9, price: 141, sol: 10, usdc: 1400, decisions: [move] }),
+        meeting(2, { h: 720, price: 142, sol: 10, usdc: 1400, range: [128, 146] }),
+      ],
+      [],
+      null,
+    );
+    assert.equal(l.series?.data.vaultUsd.length, 400);
+    assert.equal(l.series?.data.price.length, 400);
+    const r = l.range?.data;
+    assert.ok(r);
+    assert.equal(r.hours, 168);
+    assert.deepEqual(
+      r.ranges.map((x) => [x.h, x.lower, x.upper]),
+      [[0, 128, 146]],
+    );
+  });
+
+  it("draws no range for a new vault until its first range opens, and none at all before", () => {
+    const none = trackLedger(
+      [
+        meeting(0, { h: 0, price: 140, sol: 0, usdc: 2800, range: [0, 0] }),
+        meeting(1, { h: 2, price: 141, sol: 0, usdc: 2800, range: [0, 0] }),
+      ],
+      [],
+      null,
+    );
+    assert.equal(none.range, null);
+    assert.ok(none.series, "the value path is still drawn");
+    const opened = trackLedger(
+      [
+        meeting(0, { h: 0, price: 140, sol: 0, usdc: 2800, range: [0, 0] }),
+        meeting(1, { h: 2, price: 141, sol: 10, usdc: 1390, range: [130, 150] }),
+      ],
+      [],
+      null,
+    );
+    assert.deepEqual(
+      opened.range?.data.ranges.map((x) => [x.h, x.lower, x.upper]),
+      [[2, 130, 150]],
+    );
+  });
+
+  it("leaves out a last read older than the newest meeting", () => {
+    const meetings = [
+      meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400, fees: 0, memo: 1 }),
+      meeting(1, { h: 4, price: 141, sol: 10, usdc: 1400, fees: 2, memo: 2 }),
+    ];
+    const stale = {
+      ...(meetings[0]?.state as MeetingRecord["state"]),
+      readAt: iso(2),
+      feesUsd: 2,
+      provider: "solana" as const,
+      vault: "V",
+    } as unknown as Parameters<typeof trackLedger>[2];
+    const l = trackLedger(meetings, [], stale);
+    assert.equal(l.series?.data.vaultUsd.length, 5, "the two meetings only: 4 h at a point an hour");
+    // Between the meetings the price is their straight line, not the stale read's 140.
+    assert.equal(l.series?.data.price[2], 140.5);
+    assert.equal(l.breakdown?.data.fees, 2);
+    assert.equal(l.startUsd?.data, 2800);
+  });
+});
