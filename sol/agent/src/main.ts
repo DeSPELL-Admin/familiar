@@ -20,7 +20,7 @@ import {
 } from "@familiar/sol-data";
 import { resolveCluster } from "@familiar/sol-devnet";
 import { Agent } from "./app.ts";
-import { chainProgram, FeeTotals } from "./chain.ts";
+import { chainProgram, enrolledVaults, FeeTotals, MAX_VAULTS } from "./chain.ts";
 import { CoinGeckoData } from "./coingecko.ts";
 import { hostOf, loadConfig } from "./config.ts";
 import { devnetMints, devnetPoolRef, devnetStakePool, poolPriceReader, vaultAtPrice } from "./devnet.ts";
@@ -57,10 +57,23 @@ if (live) {
   if (config.program === "chain" && config.solana) {
     // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
     const chain = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
+    const pool = devnetPoolRef();
+    if (!pool) throw new Error("SOL_AGENT_PROGRAM=chain needs sol/devnet's devnet deployment record (the devnet pool)");
     program = chain;
     startVaults = [];
-    listVaults = () => chain.list();
-    vaultLine = `on chain (${hostOf(config.solana.http)}): the vaults whose agent is this key`;
+    // Anyone can name this key as a vault's agent: only vaults on our pool are run, MAX_VAULTS at most.
+    const skipped = new Set<string>();
+    listVaults = enrolledVaults({
+      list: () => chain.list(),
+      poolOf: async (vault) => (await chain.read(vault, { view: true })).pool,
+      pool: pool.address,
+      onSkip: (vault, why) => {
+        if (skipped.has(`${vault} ${why}`)) return;
+        skipped.add(`${vault} ${why}`);
+        console.warn(`[vaults] not running ${vault}: ${why}`);
+      },
+    });
+    vaultLine = `on chain (${hostOf(config.solana.http)}): this key's vaults on our devnet pool, ${MAX_VAULTS} at most`;
   } else {
     const pool = devnetPoolRef();
     // Without our devnet pool there are no devnet test tokens to check: every meeting would be blocked.

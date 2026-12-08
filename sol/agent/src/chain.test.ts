@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Agent, LIST_MIN_GAP_MS } from "./app.ts";
-import { ERROR_NAMES_MATCH, FeeTotals } from "./chain.ts";
+import { ERROR_NAMES_MATCH, enrolledVaults, FeeTotals } from "./chain.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
 
 describe("vault program on chain", () => {
@@ -27,6 +27,33 @@ describe("vault program on chain", () => {
     // Rounding is not a collection.
     vault.feesUsd = 1.248;
     assert.equal((await program.read(DEMO_VAULT)).feesUsd, 4.748);
+  });
+
+  it("runs only the listed vaults on our pool, at most the limit, reading each vault's pool once", async () => {
+    const pools: Record<string, string> = { a: "ours", b: "other", c: "ours", d: "ours" };
+    let reads = 0;
+    let failC = true;
+    const skipped: string[] = [];
+    const list = enrolledVaults({
+      list: async () => ["a", "b", "c", "d"],
+      poolOf: async (vault) => {
+        reads += 1;
+        if (vault === "c" && failC) throw new Error("429");
+        return pools[vault] ?? "";
+      },
+      pool: "ours",
+      max: 2,
+      onSkip: (vault, why) => skipped.push(`${vault}: ${why}`),
+    });
+    // c's read fails: left out this time, so d takes the second place.
+    assert.deepEqual(await list(), ["a", "d"]);
+    assert.deepEqual(skipped, ["b: not on our pool"]);
+    assert.equal(reads, 4);
+    failC = false;
+    // Known verdicts are not read again; c is read and now fills the second place, d waits over the limit.
+    assert.deepEqual(await list(), ["a", "c"]);
+    assert.equal(reads, 5);
+    assert.equal(skipped.at(-1), "d: over the 2-vault limit");
   });
 
   it("finds a vault created after start, without reading the list on every unknown address", async () => {

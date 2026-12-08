@@ -70,3 +70,45 @@ export class FeeTotals implements VaultProgram {
     return this.#inner.confirmOwnerTx(...args);
   }
 }
+
+/** The most vaults one agent runs; the rest wait (each costs RPC reads, agent fees and model calls per meeting). */
+export const MAX_VAULTS = 25;
+
+/**
+ * The vaults to run, out of the chain's vaults that name this agent key. Anyone can create a vault naming any agent,
+ * so a listed vault is run only when it is on our pool (the market data, reference price and token checks are for
+ * that pool alone), and at most `max` of them. A vault's pool never changes, so each is read once; a failed read
+ * leaves it out until the next list.
+ */
+export function enrolledVaults(options: {
+  list: () => Promise<string[]>;
+  poolOf: (vault: string) => Promise<string>;
+  pool: string;
+  max?: number;
+  onSkip?: (vault: string, why: string) => void;
+}): () => Promise<string[]> {
+  const verdict = new Map<string, boolean>();
+  const max = options.max ?? MAX_VAULTS;
+  return async () => {
+    const listed = await options.list();
+    const out: string[] = [];
+    for (const vault of listed) {
+      if (out.length >= max) {
+        options.onSkip?.(vault, `over the ${max}-vault limit`);
+        continue;
+      }
+      let ok = verdict.get(vault);
+      if (ok === undefined) {
+        try {
+          ok = (await options.poolOf(vault)) === options.pool;
+          verdict.set(vault, ok);
+          if (!ok) options.onSkip?.(vault, "not on our pool");
+        } catch {
+          continue;
+        }
+      }
+      if (ok) out.push(vault);
+    }
+    return out;
+  };
+}

@@ -69,7 +69,7 @@ scored.
 |---|---|---|
 | `MarketData` | sol/data (DES-963/964/967/969) | `coingecko.ts` over `@familiar/sol-data`: token safety, reference, outside signals (`signals.ts`), the scoring tools (move, rebalance, LST), the paper hedge and scored results (`scoring.ts`, `results.ts`) |
 | `StakePool` | sol/devnet (DES-962/968) | live data: our devnet test JitoSOL stake pool's ratio, read from the chain; demo: a fixed ratio |
-| `VaultProgram` | sol/program (DES-961) | `SOL_AGENT_PROGRAM=chain`: sol/program's `SolanaVaultProgram` over RPC (`chain.ts`), the vaults whose agent is this key, earned fees added up across moves. Otherwise the in-memory demo vault that checks the same Tier rules and, like the program, refuses an agent instruction without a fresh reference near the pool price; with live data it holds our devnet test tokens and takes the devnet pool's price on every read (`devnet.ts`) |
+| `VaultProgram` | sol/program (DES-961) | `SOL_AGENT_PROGRAM=chain`: sol/program's `SolanaVaultProgram` over RPC (`chain.ts`), the vaults whose agent is this key on our devnet pool, earned fees added up across moves. Otherwise the in-memory demo vault that checks the same Tier rules and, like the program, refuses an agent instruction without a fresh reference near the pool price; with live data it holds our devnet test tokens and takes the devnet pool's price on every read (`devnet.ts`) |
 
 ## HTTP API
 
@@ -83,6 +83,8 @@ With the chain program:
 
 - The vault list is the chain's vaults whose agent is this key, read at start, every minute, and when a request names
   a vault not on the list (at most every 15 s), so a vault the web just created is found on its first request.
+- Anyone can create a vault naming this key as its agent, so only vaults on our devnet pool run (the data, reference
+  price and token checks are for that pool), 25 at most (`MAX_VAULTS`); the others are logged once and left alone.
 - Waits follow the vault's `readyAt` (the wait it stores for the current Tier, which the owner can change).
 - An owner's transaction expires about a minute after it is built. The sign screen asks for a fresh one with
   `POST /signatures/:id/tx` when it opens. When none can be built, the job holds instead of asking the owner.
