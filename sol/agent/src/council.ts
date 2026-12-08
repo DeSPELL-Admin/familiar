@@ -16,11 +16,14 @@ import type { MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type {
   Clock,
+  Derivatives,
+  Flag,
   HedgePaper,
   LstEconomics,
   MarketData,
   RangeCandidate,
   RebalanceEconomics,
+  StakePool,
   VaultProgram,
   VaultState,
 } from "./ports.ts";
@@ -58,8 +61,28 @@ export const MIN_SOL = 0.01;
 
 export class MeetingBusyError extends Error {}
 
+/**
+ * Whether the derivatives data is a risk signal. A missing sample (null: the data layer has no hour or week of
+ * history yet) is no signal: it never wakes the council or makes it more careful.
+ */
+export function riskSignal(d: Derivatives): {
+  risk: boolean;
+  oi: boolean;
+  funding: boolean;
+  fundingVs7d: number | null;
+} {
+  const fundingVs7d =
+    d.funding7dAvgHourly === null || d.funding7dAvgHourly === 0
+      ? null
+      : Math.abs(d.fundingHourly / d.funding7dAvgHourly);
+  const oi = d.openInterestChange1h !== null && d.openInterestChange1h >= RISK_OI_CHANGE;
+  const funding = fundingVs7d !== null && fundingVs7d >= RISK_FUNDING_MULTIPLE;
+  return { risk: oi || funding, oi, funding, fundingVs7d };
+}
+
 export interface CouncilOptions {
   data: MarketData;
+  stakePool: StakePool;
   program: VaultProgram;
   model: AgentModel;
   models?: Record<AgentName, string>;
@@ -144,9 +167,13 @@ export class Council {
       turns.push({ agent, job, text, template: text, model });
 
     // ---- safety checks
+    facts.stamp("vault_state", { provider: vault.provider, fetchedAt: vault.readAt });
     const checks = await this.#safety(vault);
-    const reference = await data.reference();
+    const referenceEnvelope = await data.reference();
+    facts.stamp("simple_price", referenceEnvelope);
+    const reference = referenceEnvelope.data;
     const ageSec = Math.max(0, (Date.parse(clock.now()) - Date.parse(reference.at)) / 1000);
+    // NaN (an unreadable time) is stale too.
     const stale = !(ageSec <= REFERENCE_MAX_AGE_SEC);
     checks.push({
       name: "reference-fresh",
@@ -167,19 +194,35 @@ export class Council {
     }
 
     // ---- tools
-    const [derivatives, candidates, rebalance, hedge, lst] = await Promise.all([
+    const envelopes = await Promise.all([
       data.derivatives(),
       data.moveEconomics(vault),
       data.rebalanceEconomics(vault),
       data.hedgePaper(vault),
       data.lstEconomics(vault),
+      this.#o.stakePool.poolRatio(),
     ]);
-    const fundingVs7d =
-      derivatives.funding7dAvgHourly === 0 ? 1 : Math.abs(derivatives.fundingHourly / derivatives.funding7dAvgHourly);
-    const risk = derivatives.openInterestChange1h >= RISK_OI_CHANGE || fundingVs7d >= RISK_FUNDING_MULTIPLE;
-    facts.add("Open interest change, 1 h", derivatives.openInterestChange1h, "ratio", "derivatives", "mainnet-data");
+    const [derivativesEnv, candidatesEnv, rebalanceEnv, hedgeEnv, lstEnv, poolEnv] = envelopes;
+    facts.stamp("derivatives", derivativesEnv);
+    facts.stamp("move_economics", candidatesEnv);
+    facts.stamp("rebalance_economics", rebalanceEnv);
+    facts.stamp("hedge_paper", hedgeEnv);
+    facts.stamp("lst_economics", lstEnv);
+    facts.stamp("stake_pool", poolEnv);
+    const derivatives = derivativesEnv.data;
+    const candidates = candidatesEnv.data;
+    const rebalance = rebalanceEnv.data;
+    const hedge = hedgeEnv.data;
+    const lst = lstEnv.data;
+    const signal = riskSignal(derivatives);
+    const risk = signal.risk;
+    if (derivatives.openInterestChange1h !== null) {
+      facts.add("Open interest change, 1 h", derivatives.openInterestChange1h, "ratio", "derivatives", "mainnet-data");
+    }
     facts.add("Funding per hour", derivatives.fundingHourly, "ratio", "derivatives", "mainnet-data");
-    facts.add("Funding vs its 7-day average", fundingVs7d, "multiple", "derivatives", "mainnet-data");
+    if (signal.fundingVs7d !== null) {
+      facts.add("Funding vs its 7-day average", signal.fundingVs7d, "multiple", "derivatives", "mainnet-data");
+    }
 
     // ---- Lumen
     const lp = this.#lpFacts(facts, vault, candidates);
@@ -193,7 +236,7 @@ export class Council {
       this.#lpPlan(lp, proposed),
       this.#rebalancePlan(facts, vault, rebalance),
       this.#hedgePlan(facts, vault, hedge, risk),
-      this.#lstPlan(facts, lst),
+      this.#lstPlan(facts, lst, poolEnv.data),
     ];
 
     // ---- Nyx
@@ -273,18 +316,21 @@ export class Council {
     const checks: SafetyCheck[] = [];
     const mints = [vault.mints.usdc, vault.mints.jitoSol, vault.mints.sol];
     const infos = await Promise.all(mints.map((m) => this.#o.data.tokenInfo(m)));
-    for (const info of infos) {
+    const say = (flag: Flag, what: string) =>
+      flag === "no" ? `no ${what}` : flag === "yes" ? `${what} is live` : `${what} could not be checked`;
+    for (const { data: info } of infos) {
+      // "unknown" fails like "yes": a token the agent cannot check does not pass.
       checks.push({
         name: "mint-authority",
         subject: info.symbol,
-        ok: info.mintAuthority === null,
-        detail: info.mintAuthority ? `mint authority ${info.mintAuthority} is live` : "no mint authority",
+        ok: info.mintAuthority === "no",
+        detail: say(info.mintAuthority, "mint authority"),
       });
       checks.push({
         name: "freeze-authority",
         subject: info.symbol,
-        ok: info.freezeAuthority === null,
-        detail: info.freezeAuthority ? `freeze authority ${info.freezeAuthority} is live` : "no freeze authority",
+        ok: info.freezeAuthority === "no",
+        detail: say(info.freezeAuthority, "freeze authority"),
       });
     }
     return checks;
@@ -425,13 +471,17 @@ export class Council {
     };
   }
 
-  #lstPlan(facts: FactTable, lst: LstEconomics): JobPlan {
-    const breakeven = lst.apr > 0 ? lst.unstakeCost / (lst.apr / 365) : Number.POSITIVE_INFINITY;
-    const depeg = lst.poolRatio > 0 ? (lst.poolRatio - lst.marketRatio) / lst.poolRatio : 0;
+  #lstPlan(facts: FactTable, lst: LstEconomics, poolRatio: number): JobPlan {
+    // The APY compounds; the daily rate that earns it is ln(1 + apy) / 365.
+    const daily = lst.apy > 0 ? Math.log1p(lst.apy) / 365 : 0;
+    const breakeven = daily > 0 ? lst.unstakeCost / daily : Number.POSITIVE_INFINITY;
+    // No pool ratio means no depeg check can pass: treat it as a depeg (stake nothing, ask before unstaking).
+    const depeg = poolRatio > 0 ? (poolRatio - lst.marketRatio) / poolRatio : Number.POSITIVE_INFINITY;
     const ids = [
       facts.add("Idle SOL", lst.idleSol, "sol", "lst_economics", "devnet"),
       facts.add("JitoSOL held", lst.jitoSolHeld, "sol", "lst_economics", "devnet"),
-      facts.add("Staking yield, per year", lst.apr, "ratio", "lst_economics", "mainnet-data"),
+      facts.add("Staking yield, per year", lst.apy, "ratio", "lst_economics", "mainnet-data"),
+      facts.add("JitoSOL pool ratio", poolRatio, "multiple", "stake_pool", "devnet"),
       facts.add(
         "Break-even idle days",
         Number.isFinite(breakeven) ? breakeven : 9999,
@@ -440,7 +490,9 @@ export class Council {
         "mainnet-data",
       ),
       facts.add("Expected idle days", lst.expectedIdleDays, "days", "lst_economics", "mainnet-data"),
-      facts.add("JitoSOL/SOL market vs pool", -depeg, "ratio", "lst_economics", "mainnet-data"),
+      ...(Number.isFinite(depeg)
+        ? [facts.add("JitoSOL/SOL market vs pool", -depeg, "ratio", "lst_economics", "mainnet-data")]
+        : []),
     ];
     const plan = (
       options: string[],
@@ -458,7 +510,7 @@ export class Council {
       holdReason,
       ...(ownerOnly ? { ownerOnly } : {}),
     });
-    const heldSol = lst.jitoSolHeld * lst.poolRatio;
+    const heldSol = lst.jitoSolHeld * (poolRatio > 0 ? poolRatio : lst.marketRatio);
     if (depeg > DEPEG) {
       if (heldSol <= 0) return plan(["hold"], {}, "JitoSOL trades under its pool ratio: no new staking");
       return plan(["unstake"], { unstake: { kind: "unstake", sol: round4(heldSol) } }, "", true, {

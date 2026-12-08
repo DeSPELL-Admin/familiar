@@ -2,12 +2,12 @@
  * Wires the agent's parts together: store, Memo log, executor, scorer and council over the given ports, plus the views
  * the HTTP API serves.
  */
-import { Council, RISK_FUNDING_MULTIPLE, RISK_OI_CHANGE } from "./council.ts";
+import { Council, REFERENCE_MAX_AGE_SEC, riskSignal } from "./council.ts";
 import { Executor } from "./executor.ts";
 import { shareAt } from "./jobs.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
-import type { Clock, MarketData, MemoWriter, VaultProgram, VaultState } from "./ports.ts";
+import type { Clock, MarketData, MemoWriter, StakePool, VaultProgram, VaultState } from "./ports.ts";
 import { Scorer } from "./scorer.ts";
 import { AgentStore } from "./store.ts";
 import {
@@ -25,6 +25,7 @@ import {
 
 export interface AgentOptions {
   data: MarketData;
+  stakePool: StakePool;
   program: VaultProgram;
   model: AgentModel;
   models?: Record<AgentName, string>;
@@ -57,6 +58,7 @@ export class Agent {
     this.scorer = new Scorer({ program: options.program, store: this.store, memo: this.memo, clock: options.clock });
     this.council = new Council({
       data: options.data,
+      stakePool: options.stakePool,
       program: options.program,
       model: options.model,
       models: options.models ?? DEFAULT_MODELS,
@@ -74,8 +76,9 @@ export class Agent {
 
   async vaultView(address: string): Promise<VaultView> {
     const vault = await this.#o.program.read(address);
-    const reference = await this.#o.data.reference();
-    const ageSec = (Date.parse(this.#o.clock.now()) - Date.parse(reference.at)) / 1000;
+    const envelope = await this.#o.data.reference();
+    const reference = envelope.data;
+    const chip = referenceChip(reference.at, Date.parse(this.#o.clock.now()));
     const hedge = this.store.hedge(address);
     return {
       id: vault.address,
@@ -86,7 +89,13 @@ export class Agent {
       pool: vault.pool,
       feeBps: vault.feeBps,
       price: vault.price,
-      reference: { price: reference.price, at: reference.at, stale: !(ageSec <= 120) },
+      reference: {
+        price: reference.price,
+        at: reference.at,
+        ...chip,
+        provider: envelope.provider,
+        fetchedAt: envelope.fetchedAt,
+      },
       valueUsd: vault.valueUsd,
       depositUsd: vault.depositUsd,
       feesUsd: vault.feesUsd,
@@ -159,24 +168,26 @@ export class Agent {
   }
 
   async signals(vault: string): Promise<SignalsView> {
-    const d = await this.#o.data.derivatives();
-    const fundingVs7d = d.funding7dAvgHourly === 0 ? 1 : Math.abs(d.fundingHourly / d.funding7dAvgHourly);
-    const oi = d.openInterestChange1h >= RISK_OI_CHANGE;
-    const funding = fundingVs7d >= RISK_FUNDING_MULTIPLE;
+    const envelope = await this.#o.data.derivatives();
+    const d = envelope.data;
+    const signal = riskSignal(d);
     const pct = (r: number) => `${r >= 0 ? "+" : "−"}${Math.round(Math.abs(r) * 100)}%`;
     return {
       vault,
       at: this.#o.clock.now(),
       openInterestChange1h: d.openInterestChange1h,
       fundingHourly: d.fundingHourly,
-      fundingVs7d,
-      risk: oi || funding,
-      wakeOn: oi
-        ? `open interest ${pct(d.openInterestChange1h)} in 1h`
-        : funding
-          ? `funding ${fundingVs7d.toFixed(1)}× its 7-day average`
-          : null,
-      source: "coingecko",
+      fundingVs7d: signal.fundingVs7d,
+      risk: signal.risk,
+      wakeOn:
+        signal.oi && d.openInterestChange1h !== null
+          ? `open interest ${pct(d.openInterestChange1h)} in 1h`
+          : signal.funding && signal.fundingVs7d !== null
+            ? `funding ${signal.fundingVs7d.toFixed(1)}× its 7-day average`
+            : null,
+      source: "mainnet-data",
+      provider: envelope.provider,
+      fetchedAt: envelope.fetchedAt,
     };
   }
 }
@@ -194,4 +205,21 @@ export function summary(m: MeetingRecord): MeetingSummary {
     lines: m.decisions.map((d) => ({ job: d.job, choice: d.choice.kind, status: d.outcome.status })),
     memo: m.memo,
   };
+}
+
+/** sol/data's reference chip: "CoinGecko ref · 12s ago", or "CoinGecko stale · 3m" past the limit. */
+export function referenceChip(at: string, nowMs: number): { stale: boolean; ageSec: number | null; label: string } {
+  const t = Date.parse(at);
+  if (Number.isNaN(t)) return { stale: true, ageSec: null, label: "CoinGecko stale · time unknown" };
+  const age = Math.max(0, Math.floor((nowMs - t) / 1000));
+  const short =
+    age < 60
+      ? `${age}s`
+      : age < 3600
+        ? `${Math.floor(age / 60)}m`
+        : age < 86400
+          ? `${Math.floor(age / 3600)}h`
+          : `${Math.floor(age / 86400)}d`;
+  if (age > REFERENCE_MAX_AGE_SEC) return { stale: true, ageSec: age, label: `CoinGecko stale · ${short}` };
+  return { stale: false, ageSec: age, label: `CoinGecko ref · ${short} ago` };
 }

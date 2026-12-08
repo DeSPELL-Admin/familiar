@@ -125,11 +125,52 @@ describe("council meeting #14 (SPEC numbers)", () => {
     const usdc = t.vault().mints.usdc;
     const info = t.data.tokens[usdc];
     assert.ok(info);
-    info.freezeAuthority = "Fr33zeAuth1111111111111111111111111111111111";
+    info.freezeAuthority = "yes";
     const m = await t.meet();
     assert.ok(m.decisions.every((d) => d.outcome.status === "blocked"));
     assert.equal(t.program.sent.length, 0);
     assert.ok(m.memo, "the blocked meeting is still logged");
+  });
+
+  it("blocks when a token's authority could not be checked (unknown counts as live)", async () => {
+    const t = setup();
+    const info = t.data.tokens[t.vault().mints.jitoSol];
+    assert.ok(info);
+    info.mintAuthority = "unknown";
+    const m = await t.meet();
+    assert.equal(m.checks.find((c) => c.subject === "JitoSOL" && c.name === "mint-authority")?.ok, false);
+    assert.ok(m.decisions.every((d) => d.outcome.status === "blocked"));
+  });
+
+  it("a missing derivatives sample is no risk signal and no fact", async () => {
+    const t = setup();
+    t.data.derivativesNow = { openInterestChange1h: null, fundingHourly: -0.00004, funding7dAvgHourly: null };
+    t.data.hedge = { ...t.data.hedge, justMoved: false, shortSol: 0.88 };
+    t.agent.store.hedge(DEMO_VAULT).shortSol = 0.88;
+    const m = await t.meet();
+    assert.ok(!m.facts.some((f) => f.label.startsWith("Open interest") || f.label.startsWith("Funding vs")));
+    // Without a risk signal the hedge stays at its 25% target instead of going to the tier cap.
+    assert.equal(decision(m, "hedge").choice.kind, "hold");
+  });
+
+  it("every fact says who supplied it and when (demo numbers are never tagged as CoinGecko)", async () => {
+    const t = setup();
+    const m = await t.meet();
+    assert.ok(m.facts.length > 10);
+    for (const f of m.facts) {
+      assert.equal(f.provider, "demo");
+      assert.ok(Number.isFinite(Date.parse(f.fetchedAt)), `${f.label} has a fetch time`);
+    }
+    const ref = m.facts.find((f) => f.label === "CoinGecko reference");
+    assert.equal(ref?.fetchedAt, "2026-12-08T12:59:48.000Z");
+    assert.equal(m.facts.find((f) => f.label === "JitoSOL pool ratio")?.tool, "stake_pool");
+  });
+
+  it("a missing stake pool ratio stakes nothing", async () => {
+    const t = setup();
+    t.data.poolRatioNow = 0;
+    const lst = decision(await t.meet(), "lst");
+    assert.equal(lst.choice.kind, "hold");
   });
 
   it("on a JitoSOL depeg, stakes nothing new and asks the owner about unstaking", async () => {

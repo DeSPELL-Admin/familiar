@@ -13,6 +13,7 @@ export function setup(options: { model?: AgentModel; memoWriter?: MemoWriter | n
   const model = options.model ?? demoModel();
   const agent = new Agent({
     data,
+    stakePool: data,
     program,
     model,
     memoWriter: options.memoWriter ?? null,

@@ -27,6 +27,19 @@ export function isTier(value: unknown): value is Tier {
 /** Devnet: really executed on devnet. Mainnet data: computed from CoinGecko mainnet data. Paper: computed only. */
 export type Source = "devnet" | "mainnet-data" | "paper";
 
+/**
+ * Who supplied a number: CoinGecko (mainnet data), a Solana RPC read, or the in-memory demo (`fake.ts`) while the
+ * data layer and the program client are not wired in. The web shows "demo" numbers with a demo tag, never as mainnet.
+ */
+export type Provider = "coingecko" | "solana" | "demo";
+
+/** Where and when a value came from: what the "Mainnet data" tag and the "CoinGecko ref · 12s ago" chip show. */
+export interface Stamp {
+  provider: Provider;
+  /** ISO time of the response this value came from (a cached value keeps its first fetch time). */
+  fetchedAt: string;
+}
+
 export const AGENTS = ["lumen", "nyx", "kit"] as const;
 export type AgentName = (typeof AGENTS)[number];
 
@@ -88,6 +101,7 @@ export const TOOL_NAMES = [
   "rebalance_economics",
   "hedge_paper",
   "lst_economics",
+  "stake_pool",
   "check_limits",
   "simulate",
 ] as const;
@@ -101,6 +115,8 @@ export interface Fact {
   unit: FactUnit;
   tool: ToolName;
   source: Source;
+  provider: Provider;
+  fetchedAt: string;
 }
 
 // ------------------------------------------------------------------------------------------------------ meetings
@@ -258,7 +274,8 @@ export interface VaultView {
   pool: string;
   feeBps: number;
   price: number;
-  reference: { price: number; at: string; stale: boolean };
+  /** CoinGecko SOL/USD and its chip: "CoinGecko ref · 12s ago", or "CoinGecko stale · 3m" past two minutes. */
+  reference: { price: number; at: string; stale: boolean; ageSec: number | null; label: string } & Stamp;
   valueUsd: number;
   depositUsd: number;
   feesUsd: number;
@@ -309,15 +326,20 @@ export interface TrackRecord {
 export interface SignalsView {
   vault: string;
   at: string;
-  /** CoinGecko derivatives: open interest change in the last hour, as a ratio (+0.24 = +24%). */
-  openInterestChange1h: number;
-  /** Funding per hour (−0.00004 = −0.004%/h; shorts receive when negative is paid to them per the venue). */
+  /**
+   * CoinGecko derivatives: open interest change in the last hour, as a ratio (+0.24 = +24%). null until the data
+   * layer has an hour of samples (CoinGecko keeps no history); a null signal never wakes the council.
+   */
+  openInterestChange1h: number | null;
+  /** Funding per hour as a ratio (−0.00004 = −0.004%/h; negative = shorts pay longs). */
   fundingHourly: number;
-  /** Funding now over its 7-day average. */
-  fundingVs7d: number;
+  /** Funding now over its 7-day average; null until there are seven days of samples. */
+  fundingVs7d: number | null;
   /** A risk signal is on: it wakes the council and makes it more careful, never raises a limit. */
   risk: boolean;
   /** The line that woke the council, if a signal did ("open interest +24% in 1h"). */
   wakeOn: string | null;
-  source: "coingecko";
+  source: "mainnet-data";
+  provider: Provider;
+  fetchedAt: string;
 }

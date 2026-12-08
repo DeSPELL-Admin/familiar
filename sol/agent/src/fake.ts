@@ -13,15 +13,18 @@ import type {
   LstEconomics,
   MarketData,
   PreparedTx,
+  ProgramAction,
   RangeCandidate,
   RebalanceEconomics,
   ReferenceQuote,
   SimulationResult,
+  Sourced,
+  StakePool,
   TokenInfo,
   VaultProgram,
   VaultState,
 } from "./ports.ts";
-import type { Job, ScoredResult } from "./types.ts";
+import type { Job, ScoredResult, Source } from "./types.ts";
 
 export const DEMO_VAULT = "FaMiLiAr1SoLUsDcVau1tPDA111111111111111111";
 const DEMO_MINTS = {
@@ -57,7 +60,14 @@ export function demoVault(): VaultState {
     },
     paused: false,
     lastActionAt: { lp: null, rebalance: null, hedge: null, lst: null },
+    provider: "demo",
+    readAt: "",
   };
+}
+
+/** The demo's envelope: honest about being demo numbers, whatever `source` the real tool would carry. */
+function demo<T>(data: T, source: Source, tool: string, fetchedAt: string): Sourced<T> {
+  return { source, provider: "demo", tool, fetchedAt, cached: false, data };
 }
 
 // ------------------------------------------------------------------------------------------------------ program
@@ -71,8 +81,8 @@ export interface SentTx {
 export class FakeProgram implements VaultProgram {
   readonly vaults = new Map<string, VaultState>();
   readonly sent: SentTx[] = [];
-  /** Owner transactions the tests mark as landed. */
-  readonly ownerConfirmed = new Set<string>();
+  /** Owner transactions that landed: signature -> what it did. Tests add to it for the owner's wallet. */
+  readonly ownerTxs = new Map<string, { vault: string; owner: string; action: ProgramAction }>();
   /** Make the next `send` throw (a lost answer). */
   failNextSend = false;
   #seq = 0;
@@ -86,7 +96,7 @@ export class FakeProgram implements VaultProgram {
   async read(address: string): Promise<VaultState> {
     const vault = this.vaults.get(address);
     if (!vault) throw new Error(`no vault ${address}`);
-    return structuredClone(vault);
+    return { ...structuredClone(vault), readAt: this.#clock.now() };
   }
 
   async prepare(vault: string, action: PreparedTx["action"], signer: "agent" | "owner"): Promise<PreparedTx> {
@@ -163,20 +173,24 @@ export class FakeProgram implements VaultProgram {
     return { signature };
   }
 
-  async status(signature: string): Promise<"confirmed" | "failed" | "not-found"> {
-    if (this.ownerConfirmed.has(signature) || this.sent.some((s) => s.signature === signature)) return "confirmed";
-    return "not-found";
+  async confirmOwnerTx(
+    signature: string,
+    expected: { vault: string; owner: string; action: ProgramAction },
+  ): Promise<"confirmed" | "mismatch" | "failed" | "not-found"> {
+    const landed = this.ownerTxs.get(signature);
+    if (!landed) return this.sent.some((s) => s.signature === signature) ? "mismatch" : "not-found";
+    return JSON.stringify(landed) === JSON.stringify(expected) ? "confirmed" : "mismatch";
   }
 }
 
 // ------------------------------------------------------------------------------------------------------ data
 
 /** CoinGecko data and scoring tools with the SPEC's meeting #14 numbers. Tests change fields directly. */
-export class FakeData implements MarketData {
+export class FakeData implements MarketData, StakePool {
   tokens: Record<string, TokenInfo> = {
-    [DEMO_MINTS.sol]: { mint: DEMO_MINTS.sol, symbol: "SOL", mintAuthority: null, freezeAuthority: null },
-    [DEMO_MINTS.usdc]: { mint: DEMO_MINTS.usdc, symbol: "USDC", mintAuthority: null, freezeAuthority: null },
-    [DEMO_MINTS.jitoSol]: { mint: DEMO_MINTS.jitoSol, symbol: "JitoSOL", mintAuthority: null, freezeAuthority: null },
+    [DEMO_MINTS.sol]: { mint: DEMO_MINTS.sol, symbol: "SOL", mintAuthority: "no", freezeAuthority: "no" },
+    [DEMO_MINTS.usdc]: { mint: DEMO_MINTS.usdc, symbol: "USDC", mintAuthority: "no", freezeAuthority: "no" },
+    [DEMO_MINTS.jitoSol]: { mint: DEMO_MINTS.jitoSol, symbol: "JitoSOL", mintAuthority: "no", freezeAuthority: "no" },
   };
   referenceAgeSec = 12;
   referencePrice = 142.95;
@@ -241,12 +255,13 @@ export class FakeData implements MarketData {
     idleSol: 0.5706,
     needSol: 0,
     jitoSolHeld: 0,
-    apr: 0.072,
+    apy: 0.072,
     unstakeCost: 0.001,
     expectedIdleDays: 7,
     marketRatio: 1.0698,
-    poolRatio: 1.07,
   };
+  /** The stake pool account's ratio (the `StakePool` port, here for convenience). */
+  poolRatioNow = 1.07;
   /** Results the data layer has scored, oldest first. */
   scoredQueue: ScoredResult[] = [];
   readonly #clock: Clock;
@@ -255,31 +270,32 @@ export class FakeData implements MarketData {
     this.#clock = clock;
   }
 
-  async tokenInfo(mint: string): Promise<TokenInfo> {
+  async tokenInfo(mint: string): Promise<Sourced<TokenInfo>> {
     const info = this.tokens[mint];
     if (!info) throw new Error(`unknown mint ${mint}`);
-    return info;
+    return demo(info, "mainnet-data", "coingecko.token_info", this.#clock.now());
   }
-  async reference(): Promise<ReferenceQuote> {
-    return {
-      price: this.referencePrice,
-      at: new Date(Date.parse(this.#clock.now()) - this.referenceAgeSec * 1000).toISOString(),
-    };
+  async reference(): Promise<Sourced<ReferenceQuote>> {
+    const at = new Date(Date.parse(this.#clock.now()) - this.referenceAgeSec * 1000).toISOString();
+    return demo({ price: this.referencePrice, at }, "mainnet-data", "coingecko.simple_price", at);
   }
-  async derivatives(): Promise<Derivatives> {
-    return this.derivativesNow;
+  async derivatives(): Promise<Sourced<Derivatives>> {
+    return demo(this.derivativesNow, "mainnet-data", "coingecko.derivatives", this.#clock.now());
   }
-  async moveEconomics(): Promise<RangeCandidate[]> {
-    return this.candidates;
+  async moveEconomics(): Promise<Sourced<RangeCandidate[]>> {
+    return demo(this.candidates, "mainnet-data", "move_economics", this.#clock.now());
   }
-  async rebalanceEconomics(): Promise<RebalanceEconomics> {
-    return this.rebalance;
+  async rebalanceEconomics(): Promise<Sourced<RebalanceEconomics>> {
+    return demo(this.rebalance, "mainnet-data", "rebalance_economics", this.#clock.now());
   }
-  async hedgePaper(): Promise<HedgePaper> {
-    return this.hedge;
+  async hedgePaper(): Promise<Sourced<HedgePaper>> {
+    return demo(this.hedge, "paper", "hedge_paper", this.#clock.now());
   }
-  async lstEconomics(): Promise<LstEconomics> {
-    return this.lst;
+  async lstEconomics(): Promise<Sourced<LstEconomics>> {
+    return demo(this.lst, "mainnet-data", "lst_economics", this.#clock.now());
+  }
+  async poolRatio(): Promise<Sourced<number>> {
+    return demo(this.poolRatioNow, "devnet", "stake_pool", this.#clock.now());
   }
   async scored(vault: string, since: string | null): Promise<ScoredResult[]> {
     return this.scoredQueue.filter((r) => r.vault === vault && (since === null || r.at > since));

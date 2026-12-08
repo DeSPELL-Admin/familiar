@@ -2,12 +2,30 @@
  * What the council needs from the other Solana parts. Each port is implemented by the folder that owns it:
  *
  *   MarketData   sol/data   (DES-963/964): CoinGecko reads and the scoring tools (move/rebalance/hedge/LST economics)
+ *   StakePool    sol/devnet (DES-962/968): the JitoSOL stake pool account's SOL per JitoSOL, read from the chain
  *   VaultProgram sol/program (DES-961): the Anchor vault program's client (read the vault, build, simulate, send)
  *   MemoLog      here (memo.ts): the public decision log as Memo transactions
  *
- * Until those land, `fake.ts` implements them in memory with the SPEC's demo numbers.
+ * Until those land, `fake.ts` implements them in memory with the SPEC's demo numbers. The adapters that wrap the real
+ * packages live in this folder and convert to these shapes (DES-965: the agent side adapts).
+ *
+ * Data comes in a `Sourced<T>` envelope, the shape sol/data returns: every number in a meeting record keeps where it
+ * came from and when, so the web can tag it ("Mainnet data", "CoinGecko ref · 12s ago").
  */
-import type { Holdings, Job, ProgramErrorName, ScoredResult, Tier } from "./types.ts";
+import type { Holdings, Job, ProgramErrorName, Provider, ScoredResult, Source, Tier } from "./types.ts";
+
+export interface Sourced<T> {
+  source: Source;
+  provider: Provider;
+  /** The provider's tool tag ("coingecko.derivatives"). */
+  tool: string;
+  fetchedAt: string;
+  cached: boolean;
+  data: T;
+}
+
+/** sol/data's token flags. The agent treats "unknown" like "yes": a token it cannot check does not pass. */
+export type Flag = "yes" | "no" | "unknown";
 
 // ------------------------------------------------------------------------------------------------------ data
 
@@ -15,8 +33,8 @@ export interface TokenInfo {
   mint: string;
   symbol: string;
   /** Live authorities block the vault: a mint authority can inflate, a freeze authority can lock the vault's tokens. */
-  mintAuthority: string | null;
-  freezeAuthority: string | null;
+  mintAuthority: Flag;
+  freezeAuthority: Flag;
 }
 
 export interface ReferenceQuote {
@@ -27,11 +45,18 @@ export interface ReferenceQuote {
 }
 
 export interface Derivatives {
-  /** Open interest change over the last hour, ratio. */
-  openInterestChange1h: number;
-  /** Funding per hour now and its 7-day average, as ratios (0.00004 = 0.004%/h; positive = longs pay shorts). */
+  /**
+   * Open interest change over the last hour, ratio. CoinGecko keeps no history, so this is null until the data layer
+   * has collected an hour of samples (DES-970); a null signal never wakes the council or counts as a risk.
+   */
+  openInterestChange1h: number | null;
+  /**
+   * Funding per hour now and its 7-day average, as ratios (0.00004 = 0.004%/h; positive = longs pay shorts). CoinGecko
+   * gives percent per funding period: the adapter divides by 100 and by the period's hours. The average is null until
+   * seven days of samples exist.
+   */
   fundingHourly: number;
-  funding7dAvgHourly: number;
+  funding7dAvgHourly: number | null;
 }
 
 /** move_economics: one range candidate over the next 24 h, priced from 30 days of mainnet Orca trades. */
@@ -83,27 +108,34 @@ export interface LstEconomics {
   /** SOL the LP needs back from JitoSOL now (0 if none). */
   needSol: number;
   jitoSolHeld: number;
-  /** Staking yield per year, from CoinGecko's 30-day JitoSOL/SOL ratio. */
-  apr: number;
+  /**
+   * Staking yield per year as an APY (compounded), from CoinGecko's 30-day JitoSOL/SOL ratio: what the screen shows
+   * as "7.2% a year". The council turns it into a daily rate with ln(1 + apy) / 365.
+   */
+  apy: number;
   /** Instant unstake cost, ratio (0.001). */
   unstakeCost: number;
   /** Days of idle SOL the council expects (from the range position). */
   expectedIdleDays: number;
-  /** JitoSOL/SOL on the market and in the pool. */
+  /** JitoSOL/SOL on the market: sol/data getLstRatio's last ratio. The pool's own ratio comes from `StakePool`. */
   marketRatio: number;
-  poolRatio: number;
 }
 
 export interface MarketData {
-  tokenInfo(mint: string): Promise<TokenInfo>;
-  reference(): Promise<ReferenceQuote>;
-  derivatives(): Promise<Derivatives>;
-  moveEconomics(vault: VaultState): Promise<RangeCandidate[]>;
-  rebalanceEconomics(vault: VaultState): Promise<RebalanceEconomics>;
-  hedgePaper(vault: VaultState): Promise<HedgePaper>;
-  lstEconomics(vault: VaultState): Promise<LstEconomics>;
+  tokenInfo(mint: string): Promise<Sourced<TokenInfo>>;
+  reference(): Promise<Sourced<ReferenceQuote>>;
+  derivatives(): Promise<Sourced<Derivatives>>;
+  moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>>;
+  rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>>;
+  hedgePaper(vault: VaultState): Promise<Sourced<HedgePaper>>;
+  lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>>;
   /** Results scored since `since` (ISO), oldest first: the data layer marks actions out once their window has passed. */
   scored(vault: string, since: string | null): Promise<ScoredResult[]>;
+}
+
+export interface StakePool {
+  /** SOL per JitoSOL in the stake pool account (the pool's exchange rate), read from the chain. */
+  poolRatio(): Promise<Sourced<number>>;
 }
 
 // ------------------------------------------------------------------------------------------------------ program
@@ -131,6 +163,9 @@ export interface VaultState {
   paused: boolean;
   /** Last agent action per job (the program's cooldown clock). */
   lastActionAt: Record<Job, string | null>;
+  /** Who read this state and when (the vault's numbers are "devnet" in the record). */
+  provider: Provider;
+  readAt: string;
 }
 
 export type ProgramAction =
@@ -160,8 +195,15 @@ export interface VaultProgram {
   simulate(tx: PreparedTx): Promise<SimulationResult>;
   /** Signs with the agent key (fee payer only; the program lets it act inside the tier, never withdraw) and sends. */
   send(tx: PreparedTx): Promise<{ signature: string }>;
-  /** What became of a sent transaction, for a send whose answer was lost. */
-  status(signature: string): Promise<"confirmed" | "failed" | "not-found">;
+  /**
+   * Checks the owner's transaction for a signature request: it must be confirmed, call this program on this vault with
+   * the requested instruction (`expected`), and be signed by the vault's owner. Anything else is "mismatch", so a
+   * caller cannot mark a request signed with an unrelated transaction.
+   */
+  confirmOwnerTx(
+    signature: string,
+    expected: { vault: string; owner: string; action: ProgramAction },
+  ): Promise<"confirmed" | "mismatch" | "failed" | "not-found">;
 }
 
 // ------------------------------------------------------------------------------------------------------ memo

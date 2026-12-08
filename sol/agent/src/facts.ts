@@ -2,15 +2,23 @@
  * The facts table. Tools produce numbers; agents only cite them as `{F3}`. An answer that writes a digit itself, or
  * cites an id the table does not have, is rejected and the council falls back to its rules for that agent.
  */
-import type { Fact, FactUnit, Source, ToolName } from "./types.ts";
+import type { Fact, FactUnit, Source, Stamp, ToolName } from "./types.ts";
 
 export class FactTable {
   readonly facts: Fact[] = [];
+  readonly #stamps = new Map<ToolName, Stamp>();
+
+  /** Records who answered a tool and when; every fact from that tool carries it. */
+  stamp(tool: ToolName, stamp: Stamp): void {
+    this.#stamps.set(tool, { provider: stamp.provider, fetchedAt: stamp.fetchedAt });
+  }
 
   add(label: string, value: number, unit: FactUnit, tool: ToolName, source: Source): string {
     if (!Number.isFinite(value)) throw new Error(`fact "${label}" from ${tool} is not a finite number`);
+    const stamp = this.#stamps.get(tool);
+    if (!stamp) throw new Error(`fact "${label}": no stamp for ${tool}`);
     const id = `F${this.facts.length + 1}`;
-    this.facts.push({ id, label, value, unit, tool, source });
+    this.facts.push({ id, label, value, unit, tool, source, ...stamp });
     return id;
   }
 

@@ -218,11 +218,26 @@ export class Executor {
       request.status = "signed";
       return request;
     }
-    if (!answer.signature) throw new ResolveError(400, "a signed request needs the transaction signature");
-    const status = await this.#program.status(answer.signature);
-    if (status !== "confirmed") throw new ResolveError(409, `transaction ${answer.signature} is ${status}`);
+    const signature = answer.signature;
+    if (!signature) throw new ResolveError(400, "a signed request needs the transaction signature");
+    if (this.#store.signatures.some((s) => s.signature === signature)) {
+      throw new ResolveError(409, `transaction ${signature} already answers another request`);
+    }
+    // The transaction must be the one asked for: this vault, this instruction, signed by the vault's owner.
+    const vault = await this.#program.read(request.vault);
+    const status = await this.#program.confirmOwnerTx(signature, {
+      vault: request.vault,
+      owner: vault.owner,
+      action: toAction(request.choice as Exclude<JobChoice, { kind: "hold" }>),
+    });
+    // Re-checked after the awaits: another answer may have landed meanwhile.
+    if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
+    if (this.#store.signatures.some((s) => s.signature === signature)) {
+      throw new ResolveError(409, `transaction ${signature} already answers another request`);
+    }
+    if (status !== "confirmed") throw new ResolveError(409, `transaction ${signature} is ${status}`);
     request.status = "signed";
-    request.signature = answer.signature;
+    request.signature = signature;
     return request;
   }
 }

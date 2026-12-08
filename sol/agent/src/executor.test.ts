@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { DEMO_VAULT } from "./fake.ts";
+import { setup } from "./test-helpers.ts";
+
+const move = { kind: "move_range" as const, candidate: "price", lower: 138.1, upper: 151.2, widthChange: false };
+
+describe("executor", () => {
+  it("does not accept one owner transaction for two requests", async () => {
+    const t = setup();
+    t.vault().tiers.lp.tier = 1;
+    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-1", job: "lp", choice: move, size: 500, base: 1021.8 });
+    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-2", job: "lp", choice: move, size: 500, base: 1021.8 });
+    const [first, second] = t.agent.store.signatures;
+    assert.ok(first && second);
+    const owner = t.vault().owner;
+    t.program.ownerTxs.set("OwnerSig1", {
+      vault: DEMO_VAULT,
+      owner,
+      action: { kind: "move_range", lower: 138.1, upper: 151.2 },
+    });
+    await t.agent.executor.resolve(first.id, { status: "signed", signature: "OwnerSig1" });
+    await assert.rejects(
+      t.agent.executor.resolve(second.id, { status: "signed", signature: "OwnerSig1" }),
+      /already answers another request/,
+    );
+  });
+
+  it("sends an in-tier action once per meeting and job, even when called twice at the same time", async () => {
+    const t = setup();
+    const input = { vault: DEMO_VAULT, meeting: "m-1", job: "lp" as const, choice: move, size: 96.4, base: 1021.8 };
+    const [a, b] = await Promise.all([t.agent.executor.act(input), t.agent.executor.act(input)]);
+    assert.equal(t.program.sent.length, 1);
+    const statuses = [a.outcome.status, b.outcome.status].sort();
+    assert.deepEqual(statuses, ["executed", "failed"]);
+    const again = await t.agent.executor.act(input);
+    assert.equal(again.outcome.status, "executed");
+    assert.equal(t.program.sent.length, 1);
+  });
+
+  it("reads the vault again before sending: an owner's pause turns the action into a signature request", async () => {
+    const t = setup();
+    t.vault().paused = true;
+    const r = await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp",
+      choice: move,
+      size: 50,
+      base: 1021.8,
+    });
+    assert.ok(r.outcome.status === "needs-signature" && r.outcome.reason === "Paused");
+    assert.equal(t.program.sent.length, 0);
+  });
+
+  it("Tier 0 never acts alone", async () => {
+    const t = setup();
+    t.vault().tiers.rebalance.tier = 0;
+    const r = await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "rebalance",
+      choice: { kind: "swap", side: "sell_sol", amountUsd: 1 },
+      size: 1,
+      base: 1021.8,
+    });
+    assert.ok(r.outcome.status === "needs-signature" && r.outcome.reason === "OverTierLimit");
+  });
+
+  it("a NaN size is never inside the limit", async () => {
+    const t = setup();
+    const r = await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp",
+      choice: move,
+      size: Number.NaN,
+      base: 1021.8,
+    });
+    assert.equal(r.outcome.status, "needs-signature");
+    assert.equal(t.program.sent.length, 0);
+  });
+
+  it("does not resend when the send's answer is lost", async () => {
+    const t = setup();
+    t.program.failNextSend = true;
+    const input = { vault: DEMO_VAULT, meeting: "m-1", job: "lp" as const, choice: move, size: 50, base: 1021.8 };
+    const first = await t.agent.executor.act(input);
+    assert.ok(first.outcome.status === "failed" && /not retried/.test(first.outcome.reason));
+    const second = await t.agent.executor.act(input);
+    assert.equal(second.outcome.status, "failed");
+    assert.equal(t.program.sent.length, 0);
+  });
+
+  it("a refused simulation the owner can sign becomes a signature request", async () => {
+    const t = setup();
+    t.program.simulate = async () => ({ ok: false, programError: "OverTierLimit", message: "over", logs: [] });
+    const r = await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp",
+      choice: move,
+      size: 50,
+      base: 1021.8,
+    });
+    assert.ok(r.outcome.status === "needs-signature" && r.outcome.reason === "OverTierLimit");
+    assert.equal(t.program.sent.length, 0);
+  });
+
+  it("any other failed simulation sends nothing and asks nobody", async () => {
+    const t = setup();
+    t.program.simulate = async () => ({ ok: false, programError: "ProgramNotAllowed", message: "no", logs: [] });
+    const r = await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-1",
+      job: "lp",
+      choice: move,
+      size: 50,
+      base: 1021.8,
+    });
+    assert.equal(r.outcome.status, "failed");
+    assert.equal(t.agent.store.signatures.length, 0);
+  });
+
+  it("marks a signature request signed only once the owner's transaction is confirmed", async () => {
+    const t = setup();
+    t.vault().tiers.lp.tier = 1;
+    await t.agent.executor.act({ vault: DEMO_VAULT, meeting: "m-1", job: "lp", choice: move, size: 500, base: 1021.8 });
+    const request = t.agent.store.signatures[0];
+    assert.ok(request);
+    const owner = t.vault().owner;
+    await assert.rejects(
+      t.agent.executor.resolve(request.id, { status: "signed", signature: "OwnerSig1" }),
+      /not-found/,
+    );
+    assert.equal(request.status, "pending");
+    // A confirmed transaction that did something else does not answer the request.
+    t.program.ownerTxs.set("OtherSig", { vault: DEMO_VAULT, owner, action: { kind: "stake", sol: 1 } });
+    await assert.rejects(t.agent.executor.resolve(request.id, { status: "signed", signature: "OtherSig" }), /mismatch/);
+    t.program.ownerTxs.set("NotOwner", {
+      vault: DEMO_VAULT,
+      owner: "someone-else",
+      action: { kind: "move_range", lower: 138.1, upper: 151.2 },
+    });
+    await assert.rejects(t.agent.executor.resolve(request.id, { status: "signed", signature: "NotOwner" }), /mismatch/);
+    t.program.ownerTxs.set("OwnerSig1", {
+      vault: DEMO_VAULT,
+      owner,
+      action: { kind: "move_range", lower: 138.1, upper: 151.2 },
+    });
+    const signed = await t.agent.executor.resolve(request.id, { status: "signed", signature: "OwnerSig1" });
+    assert.equal(signed.status, "signed");
+    await assert.rejects(t.agent.executor.resolve(request.id, { status: "rejected" }), /already signed/);
+  });
+});

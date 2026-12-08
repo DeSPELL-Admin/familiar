@@ -6,6 +6,8 @@
  *   COUNCIL_MODEL                   claude (needs ANTHROPIC_API_KEY) or scripted (fixed answers, no model calls; default)
  *   SOLANA_RPC_URL, SOLANA_WS_URL   RPC for the Memo log (WS defaults to the next port of the RPC URL)
  *   SOLANA_CLUSTER                  devnet (default) or localnet: which Explorer links to write
+ *   SOLANA_EXPLORER_RPC_URL         localnet only: the public RPC the Explorer links point at (default: the RPC URL
+ *                                   without its user, password, query and fragment, so an API key never lands in a link)
  *   AGENT_SOLANA_PRIVATE_KEY        the agent key, base58 64 bytes: fee payer only, the program never lets it withdraw
  */
 import type { Cluster } from "./memo.ts";
@@ -37,7 +39,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
   let solana: AgentConfig["solana"] = null;
   let memoOff: string | null = null;
   if (rpc && secret) {
-    const cluster: Cluster = clusterName === "devnet" ? "devnet" : { custom: rpc };
+    const cluster: Cluster =
+      clusterName === "devnet" ? "devnet" : { custom: publicUrl(env.SOLANA_EXPLORER_RPC_URL?.trim() || rpc) };
     solana = { http: rpc, ws: env.SOLANA_WS_URL?.trim() || wsUrlFor(rpc), cluster, secret };
   } else {
     memoOff = !rpc ? "SOLANA_RPC_URL is not set" : "AGENT_SOLANA_PRIVATE_KEY is not set";
@@ -50,4 +53,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     solana,
     memoOff,
   };
+}
+
+/** The URL without user, password, query or fragment: what may be printed or put in a link. */
+export function publicUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString().replace(/\/$/, "");
+  } catch {
+    return "(invalid URL)";
+  }
+}
+
+/** Only the scheme and host, for logs (a provider's API key often sits in the path). */
+export function hostOf(raw: string): string {
+  try {
+    const url = new URL(raw);
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    return "(invalid URL)";
+  }
 }

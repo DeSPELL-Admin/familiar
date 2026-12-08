@@ -4,7 +4,7 @@
  * Solana when an RPC and the agent key are configured.
  */
 import { Agent } from "./app.ts";
-import { loadConfig } from "./config.ts";
+import { hostOf, loadConfig } from "./config.ts";
 import { DEMO_VAULT, demoModel, demoResults, FakeData, FakeProgram } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
@@ -22,6 +22,7 @@ const memoWriter = config.solana
 
 const agent = new Agent({
   data,
+  stakePool: data,
   program,
   model: config.model === "claude" ? new ClaudeModel() : demoModel(),
   memoWriter,
@@ -35,7 +36,9 @@ server.listen(config.port, config.host, () => {
   console.log(`sol-agent on http://${config.host}:${config.port}`);
   console.log(`  council model: ${config.model}`);
   console.log(`  vault program and data: demo (in memory) until DES-961 and DES-963 land`);
-  console.log(`  memo log: ${config.solana ? `on-chain (${config.solana.http})` : `off-chain, ${config.memoOff}`}`);
+  console.log(
+    `  memo log: ${config.solana ? `on-chain (${hostOf(config.solana.http)})` : `off-chain, ${config.memoOff}`}`,
+  );
   console.log(`  writes: ${config.adminToken ? "on (AGENT_ADMIN_TOKEN)" : "off (no AGENT_ADMIN_TOKEN)"}`);
 });
 
