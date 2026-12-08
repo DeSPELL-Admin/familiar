@@ -1,6 +1,6 @@
 "use client";
 
-import { type ReactNode, useMemo, useState } from "react";
+import { type CSSProperties, type ReactNode, useMemo, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
 import type { Job, MeetingSummary, Source, Stamp, TrackRecord, VaultView } from "../lib/api-types.ts";
 import { csvText, downloadCsv } from "../lib/csv.ts";
@@ -72,7 +72,11 @@ const signedUsd = (n: number) => {
 /** A dollar figure that may be negative: "−$0.18". */
 const plainUsd = (n: number) => (Math.round(n * 100) < 0 ? `−${usd(-n)}` : usd(Math.abs(n)));
 const daysText = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
-const tone = (n: number | null) => (n === null || n === 0 ? "var(--text)" : n > 0 ? "var(--mint)" : "var(--coral)");
+/** Mint up, coral down, plain when the shown figure rounds to zero (`step` is its last shown digit: 0.01 for cents). */
+const tone = (n: number | null, step: number) => {
+  const r = n === null ? 0 : Math.round(n / step);
+  return r === 0 ? "var(--text)" : r > 0 ? "var(--mint)" : "var(--coral)";
+};
 /** "12-08" from an ISO time (UTC, as the agent writes times). */
 const md = (iso: string) => iso.slice(5, 10);
 const mdhm = (iso: string) => `${iso.slice(5, 10)} ${iso.slice(11, 16)}`;
@@ -262,7 +266,7 @@ function Tiles({ ledger }: { ledger: LedgerView }) {
         <div className="l">
           Vault vs. just holding <SectionTag ledger={ledger} section="series" source="devnet" on={gap !== null} />
         </div>
-        <div className="n" style={{ color: tone(gap) }} data-testid="tile-gap">
+        <div className="n" style={{ color: tone(gap, 0.001) }} data-testid="tile-gap">
           {gap === null ? DASH : signedPct(gap)}
         </div>
         <div className="s">Since {md(ledger.startedAt)} · test tokens</div>
@@ -329,6 +333,8 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
     ["Rebalance", b.rebalance, "devnet"],
     ["JitoSOL yield", b.lstYield, "devnet"],
     ["Swap and tx costs", b.costs, "devnet"],
+    // The left-over when it came out as a gain (short-stretch price noise, a deposit): shown only when it isn't zero.
+    ...(Math.round((b.other ?? 0) * 100) !== 0 ? [["Other", b.other ?? 0, "devnet"] as [string, number, Source]] : []),
   ];
   return (
     <div className="card sec" data-card="baseline">
@@ -366,7 +372,9 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
           const v = baseValue(s, last, x.k, unit);
           return (
             <div key={x.k} className={on[x.k] ? "" : "off"} data-base={x.k}>
-              <b style={{ color: x.k === "vault" && v >= 0 ? "var(--mint)" : "var(--text)" }}>{signedPct(v)}</b>
+              <b style={{ color: x.k === "vault" && Math.round(v / 0.001) > 0 ? "var(--mint)" : "var(--text)" }}>
+                {signedPct(v)}
+              </b>
               <span>
                 <i style={{ background: x.color }} />
                 {x.name}
@@ -375,10 +383,10 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
           );
         })}
       </div>
-      <div className="brk" data-testid="breakdown">
+      <div className="brk" data-testid="breakdown" style={{ "--cells": cells.length + 2 } as CSSProperties}>
         <div>
           <small>vs. just holding</small>
-          <b style={{ color: tone(total) }} data-testid="breakdown-total">
+          <b style={{ color: tone(total, 0.01) }} data-testid="breakdown-total">
             {signedPct(gap)} · {signedUsd(total)}
           </b>
         </div>
@@ -388,7 +396,7 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
               {name}
               <SectionTag ledger={ledger} section="breakdown" source={source} />
             </small>
-            <b style={{ color: tone(value) }}>{signedUsd(value)}</b>
+            <b style={{ color: tone(value, 0.01) }}>{signedUsd(value)}</b>
           </div>
         ))}
         <div className="paper">
@@ -401,12 +409,12 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
       </div>
       <div className="note">
         {unit === "USD"
-          ? `In dollars. SOL ${solMove < 0 ? "fell" : "rose"} ${Math.abs(solMove * 100).toFixed(1)}% over ${spanText(s.days)}, so the lines follow it; the vault’s gap to just holding is ${signedPct(gap)}.`
+          ? `In dollars. SOL ${Math.round(solMove * 1000) === 0 ? "barely moved," : solMove < 0 ? "fell" : "rose"} ${Math.abs(solMove * 100).toFixed(1)}% over ${spanText(s.days)}, so the lines follow it; the vault’s gap to just holding is ${signedPct(gap)}.`
           : "In SOL. All SOL is the flat line here; above it means the vault holds more SOL-worth than if you had kept only SOL."}{" "}
         The breakdown adds up to the {signedUsd(total)} gap to just holding. The paper hedge is shown but not added: it
         never traded.{" "}
         {ledger.tags.breakdown?.source === "devnet" ? (
-          "Fees are what the vault’s LP earned on devnet; LVR is what is left once the other parts are counted."
+          `Fees are what the vault’s LP earned on devnet; LVR is what is left once the other parts are counted, when it is a loss${Math.round((b.other ?? 0) * 100) !== 0 ? ", and Other when it came out as a gain (price noise over a short stretch, the devnet pool against mainnet prices, a deposit)" : ""}.`
         ) : (
           <>
             Fees and LVR are scored on mainnet Orca prices
@@ -765,7 +773,7 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
         <JobCard
           job="lp"
           ledger={ledger}
-          big={{ text: gap === null ? DASH : signedPct(gap), color: tone(gap) }}
+          big={{ text: gap === null ? DASH : signedPct(gap), color: tone(gap, 0.001) }}
           line={`${c.lp.scored} scored · ${c.lp.beat} beat holding`}
           extra={
             <>
@@ -795,7 +803,7 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
           ledger={ledger}
           big={{
             text: c.rebalance.scored ? signedPct(rbSum, 2) : DASH,
-            color: tone(c.rebalance.scored ? rbSum : null),
+            color: tone(c.rebalance.scored ? rbSum : null, 0.0001),
           }}
           line={`${c.rebalance.scored} scored · ${c.rebalance.beat} beat not rebalancing`}
           extra={
@@ -810,7 +818,7 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
           ledger={ledger}
           big={{
             text: !c.lst.scored ? DASH : lstInSol ? `${signed(lst, 4)} SOL` : signedPct(lst, 2),
-            color: tone(c.lst.scored ? lst : null),
+            color: tone(c.lst.scored ? lst : null, 0.0001),
           }}
           line={`${c.lst.scored} scored · ${c.lst.beat} beat holding SOL`}
           extra={
@@ -840,6 +848,7 @@ function RangeCard({ range, stamp }: { range: RangeHistory | null; stamp: Stamp 
   if (!range)
     return <NotYet title={title}>Range history comes once the agent keeps the vault’s moves over time.</NotYet>;
   const moves = range.ranges.filter((r) => r.memo !== null).map((r) => `#${r.memo}`);
+  const forced = range.ranges.some((r) => r.forced);
   const first = range.shorts.find((s) => !s.shadow);
   const lastShort = range.shorts.at(-1);
   return (
@@ -889,8 +898,11 @@ function RangeCard({ range, stamp }: { range: RangeHistory | null; stamp: Stamp 
         <RangeChart r={range} />
       </div>
       <div className="note">
-        Each move is one Memo on devnet ({moves.join(", ")}). Holds and rejected moves moved nothing and are logged, not
-        scored.
+        {moves.length > 0 ? `Each move is one Memo on devnet (${moves.join(", ")}). ` : ""}Holds and rejected moves
+        moved nothing and are logged, not scored.
+        {forced
+          ? " A move marked forced was a rehearsal’s, not the formula’s: the tier and your signature still applied, and it is not scored."
+          : ""}
         {first && lastShort
           ? ` After the last move more SOL sat in the LP, and the paper short followed from ${first.sol.toFixed(2)} to ${lastShort.sol.toFixed(2)} SOL.`
           : ""}
@@ -979,7 +991,8 @@ function RangeChart({ r }: { r: RangeHistory }) {
           />
           <circle cx={x(g.h)} cy={y(g.upper)} r="5" fill="var(--ember)" stroke="var(--panel)" strokeWidth="2" />
           <text x={x(g.h)} y={P.t - 8} fill="var(--ember)" fontSize="11" fontWeight="700" textAnchor="middle">
-            #{g.memo}
+            {g.memo !== null ? `#${g.memo}` : "you"}
+            {g.forced ? " · forced" : ""}
           </text>
         </g>
       ))}
@@ -1287,7 +1300,7 @@ function Agents({ ledger }: { ledger: LedgerView }) {
             {a ? (
               <>
                 Right on {a.nyx.right} of {a.nyx.of} objections or shrunk moves. Against doing the original plan on the
-                same mainnet prices: <b style={{ color: tone(a.nyx.savedUsd) }}>{signedUsd(a.nyx.savedUsd)}</b>.
+                same mainnet prices: <b style={{ color: tone(a.nyx.savedUsd, 0.01) }}>{signedUsd(a.nyx.savedUsd)}</b>.
               </>
             ) : (
               "Objection results come once the agent scores Nyx’s calls."
