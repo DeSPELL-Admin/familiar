@@ -3,30 +3,59 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CoinGeckoClient, type FetchLike, JITOSOL_MINT, keylessConfig } from "@familiar/sol-data";
+import {
+  CoinGeckoClient,
+  DEVNET_TEST_JITOSOL_MINT,
+  DEVNET_TEST_USDC_MINT,
+  type FetchLike,
+  JITOSOL_MINT,
+  keylessConfig,
+  type RpcFetch,
+  USDC_MINT,
+  WSOL_MINT,
+} from "@familiar/sol-data";
 import { Agent } from "./app.ts";
-import { CoinGeckoData, mainnetMints } from "./coingecko.ts";
+import { CoinGeckoData } from "./coingecko.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
 
-/** sol/data's recorded CoinGecko answers from 2026-12-08 10:39 UTC, served by a fake fetch (no network). */
+/** sol/data's recorded CoinGecko answers and mint accounts from 2026-12-08, served by fake fetches (no network). */
 const fixtures = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../data/src/fixtures");
 const recording = (file: string) =>
   JSON.parse(readFileSync(path.join(fixtures, file), "utf8")) as { url: string; body: unknown };
 
-function routes(edit?: (pathname: string, body: unknown) => unknown): FetchLike {
+const DEVNET_RPC = "https://api.devnet.solana.com";
+/** Mint accounts by "<cluster> <mint>": our devnet test tokens and the mainnet tokens they stand for. */
+const MINTS: Record<string, string> = {
+  [`devnet ${WSOL_MINT}`]: "mint-sol.json",
+  [`devnet ${DEVNET_TEST_USDC_MINT}`]: "mint-devnet-usdc.json",
+  [`devnet ${DEVNET_TEST_JITOSOL_MINT}`]: "mint-devnet-jitosol.json",
+  [`mainnet ${WSOL_MINT}`]: "mint-sol.json",
+  [`mainnet ${USDC_MINT}`]: "mint-usdc.json",
+  [`mainnet ${JITOSOL_MINT}`]: "mint-jitosol.json",
+};
+
+type Edit = (key: string, body: unknown) => unknown;
+
+function rpc(edit?: Edit): RpcFetch {
+  return async (url, init) => {
+    const mint = (JSON.parse(init.body) as { params: [string] }).params[0];
+    const key = `${url === DEVNET_RPC ? "devnet" : "mainnet"} ${mint}`;
+    const file = MINTS[key];
+    if (!file) throw new Error(`no mint recording for ${key}`);
+    const body = recording(file).body;
+    return { status: 200, text: async () => JSON.stringify(edit ? edit(key, structuredClone(body)) : body) };
+  };
+}
+
+function routes(edit?: Edit): FetchLike {
   const recs = [
     "token-info-usdc.json",
     "token-info-sol.json",
+    "token-info-jitosol.json",
     "simple-price.json",
     "derivatives-sol.json",
     "jitosol-sol-30d.json",
   ].map(recording);
-  // No JitoSOL token-info recording: the USDC one with JitoSOL's address and flags.
-  const usdc = recs[0] as { url: string; body: { data: { attributes: Record<string, unknown> } } };
-  const jito = structuredClone(usdc);
-  jito.url = usdc.url.replace(/tokens\/[^/]+\/info/, `tokens/${JITOSOL_MINT}/info`);
-  Object.assign(jito.body.data.attributes, { address: JITOSOL_MINT, mint_authority: "yes", freeze_authority: "no" });
-  recs.push(jito);
   return async (url) => {
     const u = new URL(url);
     const rec = recs.find((r) => new URL(r.url).pathname === u.pathname);
@@ -36,7 +65,7 @@ function routes(edit?: (pathname: string, body: unknown) => unknown): FetchLike 
   };
 }
 
-function setup(edit?: (pathname: string, body: unknown) => unknown) {
+function setup(edit?: Edit, editMint?: Edit) {
   const clock = fixedClock("2026-12-08T10:39:30.000Z");
   const client = new CoinGeckoClient({
     config: keylessConfig(),
@@ -46,11 +75,17 @@ function setup(edit?: (pathname: string, body: unknown) => unknown) {
   });
   const demo = new FakeData(clock);
   // The demo vault's pool sits at the recorded CoinGecko price, so the pool-vs-reference check passes.
+  // The vault holds our devnet test tokens, as the devnet pool and stake pool do.
   const vault = {
     ...demoVault(),
     price: (recording("simple-price.json").body as { solana: { usd: number } }).solana.usd,
+    mints: { sol: WSOL_MINT, usdc: DEVNET_TEST_USDC_MINT, jitoSol: DEVNET_TEST_JITOSOL_MINT },
   };
-  const data = new CoinGeckoData({ client, mainnetOf: mainnetMints(vault), rest: demo });
+  const data = new CoinGeckoData({
+    client,
+    tokenSafety: { rpcFetch: rpc(editMint), retryDelayMs: 0 },
+    rest: demo,
+  });
   const program = new FakeProgram(clock, [vault]);
   const agent = new Agent({
     data,
@@ -68,17 +103,24 @@ function setup(edit?: (pathname: string, body: unknown) => unknown) {
 const meet = (agent: Agent) => agent.council.meet(DEMO_VAULT, { reason: "scheduled", detail: "hourly" });
 
 describe("CoinGecko adapter (sol/data recordings)", () => {
-  it("passes USDC and JitoSOL on their known issuer authorities, and tags facts as CoinGecko", async () => {
+  it("passes the devnet test tokens and the mainnet tokens they stand for, and tags facts as CoinGecko", async () => {
     const { agent } = setup();
     const m = await meet(agent);
     assert.deepEqual(
       m.checks.filter((c) => !c.ok).map((c) => `${c.subject} ${c.name}: ${c.detail}`),
       [],
     );
-    assert.match(
-      m.checks.find((c) => c.subject === "USDC" && c.name === "freeze-authority")?.detail ?? "",
-      /as expected/,
-    );
+    const tokens = m.checks.filter((c) => c.name === "token-safety").map((c) => c.subject);
+    assert.deepEqual(tokens, [
+      "SOL",
+      "SOL",
+      "USDC (devnet test token)",
+      "USDC",
+      "JitoSOL (devnet test token)",
+      "JitoSOL",
+    ]);
+    // Circle's authorities on mainnet USDC are expected, and said so.
+    assert.match(m.checks.find((c) => c.subject === "USDC")?.detail ?? "", /Circle/);
     const ref = m.facts.find((f) => f.label === "CoinGecko reference");
     assert.equal(ref?.provider, "coingecko");
     assert.equal(ref?.fetchedAt, "2026-12-08T10:39:30.000Z");
@@ -103,35 +145,42 @@ describe("CoinGecko adapter (sol/data recordings)", () => {
     assert.equal(m.decisions.find((d) => d.job === "lst")?.choice.kind, "hold");
   });
 
-  it("blocks when a known token's authorities change from what is expected", async () => {
-    const { agent } = setup((pathname, body) => {
-      if (pathname.includes(JITOSOL_MINT)) {
-        (body as { data: { attributes: Record<string, unknown> } }).data.attributes.freeze_authority = "yes";
+  it("blocks when the chain shows a known token's authority changed", async () => {
+    const { agent } = setup(undefined, (key, body) => {
+      if (key === `mainnet ${JITOSOL_MINT}`) {
+        // A freeze authority appears on mainnet JitoSOL (it has none): bytes 46..50 = option tag 1, then the key.
+        const b = body as { result: { value: { data: [string, string] } } };
+        const raw = Buffer.from(b.result.value.data[0], "base64");
+        raw.writeUInt32LE(1, 46);
+        raw.fill(7, 50, 82);
+        b.result.value.data[0] = raw.toString("base64");
       }
       return body;
     });
     const m = await meet(agent);
-    assert.equal(m.checks.find((c) => c.subject === "JitoSOL" && c.name === "freeze-authority")?.ok, false);
+    const jito = m.checks.find((c) => c.subject === "JitoSOL");
+    assert.equal(jito?.ok, false);
+    assert.match(jito?.detail ?? "", /freeze/i);
     assert.ok(m.decisions.every((d) => d.outcome.status === "blocked"));
   });
 
-  it("blocks when CoinGecko does not say (unknown) or the token cannot be read", async () => {
-    const unknown = setup((pathname, body) => {
-      if (pathname.includes("EPjFWdd5")) {
-        (body as { data: { attributes: Record<string, unknown> } }).data.attributes.freeze_authority = null;
+  it("blocks when CoinGecko disagrees with the chain, or a mint cannot be read", async () => {
+    const disagree = setup((pathname, body) => {
+      if (pathname.includes(USDC_MINT)) {
+        // CoinGecko says USDC has no freeze authority; the chain says Circle holds one.
+        (body as { data: { attributes: Record<string, unknown> } }).data.attributes.freeze_authority = "no";
       }
       return body;
     });
-    const m = await meet(unknown.agent);
-    assert.match(
-      m.checks.find((c) => c.subject === "USDC" && c.name === "freeze-authority")?.detail ?? "",
-      /could not/,
-    );
+    const m = await meet(disagree.agent);
+    assert.equal(m.checks.find((c) => c.subject === "USDC")?.ok, false);
     assert.ok(m.decisions.every((d) => d.outcome.status === "blocked"));
 
-    const broken = setup((pathname, body) => (pathname.includes("/tokens/So111") ? { nope: true } : body));
-    const b = await meet(broken.agent);
-    assert.equal(b.checks.find((c) => c.subject === "SOL")?.ok, false);
+    const unreadable = setup(undefined, (key, body) =>
+      key === `devnet ${DEVNET_TEST_USDC_MINT}` ? { jsonrpc: "2.0", error: { code: -32000, message: "down" } } : body,
+    );
+    const b = await meet(unreadable.agent);
+    assert.equal(b.checks.find((c) => c.subject === "USDC (devnet test token)")?.ok, false);
     assert.ok(b.decisions.every((d) => d.outcome.status === "blocked"));
   });
 });

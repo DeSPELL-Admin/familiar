@@ -32,6 +32,11 @@ export class AgentStore {
     string,
     { from: Tier; to: Tier; reason: string; results: string[]; result: ScoredResult }
   >();
+  /**
+   * When the LP range last moved, per vault (an agent move sent, or an owner-signed move confirmed). Not the program's
+   * `lastActionAt.lp`, which a tier raise also restarts (DES-961).
+   */
+  readonly lastMoveAt = new Map<string, string>();
   /** Index into `results` where each `<vault>:<job>` count restarts (its last tier change). */
   readonly windowStart = new Map<string, number>();
   /** Executor results by `<meeting>:<job>`: the same meeting never acts twice. */

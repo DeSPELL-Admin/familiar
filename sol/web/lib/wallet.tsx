@@ -6,12 +6,20 @@ import {
   WalletProvider as AdapterWalletProvider,
   ConnectionProvider,
   useWallet as useAdapterWallet,
+  useConnection,
 } from "@solana/wallet-adapter-react";
-import { clusterApiUrl } from "@solana/web3.js";
+import {
+  type Connection,
+  clusterApiUrl,
+  type PublicKey,
+  type Signer,
+  type Transaction,
+  type VersionedTransaction,
+} from "@solana/web3.js";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 
 /** Solana devnet RPC; NEXT_PUBLIC_SOLANA_RPC overrides the public endpoint (a keyed RPC is not secret in the browser). */
-const ENDPOINT = process.env.NEXT_PUBLIC_SOLANA_RPC || clusterApiUrl("devnet");
+export const ENDPOINT = process.env.NEXT_PUBLIC_SOLANA_RPC || clusterApiUrl("devnet");
 
 export const PHANTOM_DOWNLOAD = "https://phantom.com/download";
 
@@ -42,11 +50,38 @@ export interface PhantomWallet {
   address: string | null;
   connect(): void;
   disconnect(): void;
+  /** The connected account's key, for building transactions. */
+  publicKey: PublicKey | null;
+  connection: Connection;
+  /** Signs in Phantom and sends; Phantom shows its own window. Null while disconnected. */
+  sendTransaction:
+    | ((tx: Transaction, connection: Connection, options?: { signers?: Signer[] }) => Promise<string>)
+    | null;
+  /** Signs a message in Phantom (the owner check on writes). Null while disconnected or unsupported. */
+  signMessage: ((message: Uint8Array) => Promise<Uint8Array>) | null;
+  /**
+   * Signs a transaction the agent built without sending it, keeping signatures already on it (a new position's mint
+   * key). Null while disconnected or unsupported.
+   */
+  signTransaction: ((tx: VersionedTransaction) => Promise<VersionedTransaction>) | null;
 }
 
 /** The connected Phantom account and a connect that selects Phantom first (or opens its download page). */
 export function usePhantom(): PhantomWallet {
-  const { wallets, wallet, select, connect, disconnect, publicKey, connected, connecting } = useAdapterWallet();
+  const {
+    wallets,
+    wallet,
+    select,
+    connect,
+    disconnect,
+    publicKey,
+    connected,
+    connecting,
+    sendTransaction,
+    signMessage,
+    signTransaction,
+  } = useAdapterWallet();
+  const { connection } = useConnection();
   const phantom = wallets.find((w) => w.adapter.name === PhantomWalletName);
   const ready = phantom?.readyState === WalletReadyState.Installed || phantom?.readyState === WalletReadyState.Loadable;
   // Phantom's injection can land a moment after load. A click before detection settles waits for it: it connects
@@ -99,6 +134,11 @@ export function usePhantom(): PhantomWallet {
     address: connected && publicKey ? publicKey.toBase58() : null,
     connect: doConnect,
     disconnect: doDisconnect,
+    publicKey: connected ? publicKey : null,
+    connection,
+    sendTransaction: connected ? sendTransaction : null,
+    signMessage: connected && signMessage ? signMessage : null,
+    signTransaction: connected && signTransaction ? signTransaction : null,
   };
 }
 

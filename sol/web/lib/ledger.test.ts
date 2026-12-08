@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { MeetingSummary, TrackRecord, VaultView } from "./api-types.ts";
+import {
+  baselineAt,
+  breakdownTotal,
+  demoLedger,
+  filterLog,
+  hedgeTotal,
+  inSol,
+  lastBeats,
+  ledgerFromRecord,
+  logCsv,
+  lstTotalSol,
+  scoredCounts,
+  scoreText,
+  tierSteps,
+} from "./ledger.ts";
+
+const demo = demoLedger();
+
+describe("demo track record", () => {
+  it("the breakdown adds up to the vault's gap to just holding at the end of the chart", () => {
+    const s = demo.series;
+    const b = demo.breakdown;
+    assert.ok(s && b && demo.startUsd);
+    const end = baselineAt(s, s.price.length - 1);
+    const gapUsd = (end.vault - end.hold) * demo.startUsd;
+    assert.equal(Math.round(breakdownTotal(b) * 100), 1635);
+    assert.ok(Math.abs(gapUsd - breakdownTotal(b)) < 0.005, `${gapUsd} vs ${breakdownTotal(b)}`);
+  });
+
+  it("41 scored calls, 32 beat their baseline, split per job as the tiles say", () => {
+    const c = scoredCounts(demo.results);
+    assert.deepEqual(c, {
+      lp: { scored: 24, beat: 18 },
+      rebalance: { scored: 8, beat: 6 },
+      hedge: { scored: 6, beat: 5 },
+      lst: { scored: 3, beat: 3 },
+    });
+  });
+
+  it("each job's last results agree with the log's latest rows", () => {
+    assert.deepEqual(lastBeats(demo.results, "lp", 3), [true, false, true]);
+    const lp = demo.results
+      .filter((r) => r.job === "lp")
+      .slice(-3)
+      .map((r) => r.vsBaseline);
+    const logged = demo.log
+      .filter((r) => r.kind === "lp" && r.score)
+      .reverse()
+      .map((r) => r.score?.value);
+    assert.deepEqual(lp, logged);
+  });
+
+  it("the LST rows add up to the LST card (+0.0021 SOL)", () => {
+    assert.equal(lstTotalSol(demo.log).toFixed(4), "0.0021");
+  });
+
+  it("the paper hedge total is the sum of its days", () => {
+    assert.ok(demo.hedgePnl);
+    assert.equal(hedgeTotal(demo.hedgePnl).toFixed(2), "0.99");
+  });
+
+  it("in SOL, All SOL is flat and All USDC moves against the price", () => {
+    const s = demo.series;
+    assert.ok(s);
+    const i = s.price.length - 1;
+    const b = baselineAt(s, i);
+    assert.ok(Math.abs(inSol(s, i, b.sol)) < 1e-12);
+    const p0 = s.price[0] ?? 0;
+    const pi = s.price[i] ?? 0;
+    assert.ok(Math.abs(inSol(s, i, b.usdc) - (p0 / pi - 1)) < 1e-12);
+  });
+
+  it("tier steps start at each job's first tier and follow its changes in order", () => {
+    const steps = tierSteps(demo.tierChanges, demo.startedAt);
+    assert.deepEqual(
+      steps.lp.map((s) => [s.tier, s.by]),
+      [
+        [0, "start"],
+        [1, "results"],
+        [2, "results"],
+        [1, "owner"],
+        [2, "owner"],
+      ],
+    );
+    assert.deepEqual(
+      steps.hedge.map((s) => s.tier),
+      [0, 1],
+    );
+  });
+});
+
+describe("log", () => {
+  it("filters by job and writes the CSV the table shows", () => {
+    const lst = filterLog(demo.log, "lst");
+    assert.ok(lst.every((r) => r.kind === "lst"));
+    const csv = logCsv(lst);
+    assert.deepEqual(csv[0], ["Time", "Job", "What", "vs. baseline", "Source", "Memo"]);
+    assert.equal(csv.length, lst.length + 1);
+    assert.equal(csv[1]?.[3], "Scored when unstaked");
+    assert.equal(csv[2]?.[3], "+0.0002 SOL");
+    assert.equal(csv[2]?.[4], "Devnet");
+  });
+
+  it("writes each kind of result the way the table does", () => {
+    const row = {
+      at: "",
+      kind: "lp" as const,
+      what: "",
+      unscored: null,
+      source: null,
+      explorer: null,
+      tx: false,
+      memo: null,
+    };
+    assert.equal(scoreText({ ...row, score: { value: -0.0021, unit: "share" } }), "−0.21%");
+    assert.equal(scoreText({ ...row, score: { value: -0.23, unit: "swing" } }), "swing −23%");
+    assert.equal(scoreText({ ...row, score: null, unscored: "failed" }), "Nothing moved · not scored");
+    assert.equal(scoreText({ ...row, score: null }), "—");
+  });
+});
+
+describe("ledgerFromRecord", () => {
+  it("keeps what the API carries and leaves the rest null", () => {
+    const view = {
+      program: "9bA449bDoGxDN1AV4H9bRXmvtoAAAStYtjwK3CdnQG8y",
+      depositUsd: 500,
+      reference: { provider: "coingecko" },
+      tiers: {
+        lp: { tier: 1, cap: 2 },
+        rebalance: { tier: 0, cap: 2 },
+        hedge: { tier: 0, cap: 1 },
+        lst: { tier: 0, cap: 2 },
+      },
+    } as unknown as VaultView;
+    const record: TrackRecord = {
+      vault: "V",
+      results: [
+        { vault: "V", meeting: "m-2", job: "lp", vsBaseline: -0.001, source: "devnet", at: "2026-12-08T02:00:00.000Z" },
+        { vault: "V", meeting: "V-m1", job: "lp", vsBaseline: 0.002, source: "devnet", at: "2026-12-08T01:00:00.000Z" },
+      ],
+      byJob: {
+        lp: { scored: 2, beat: 1 },
+        rebalance: { scored: 0, beat: 0 },
+        hedge: { scored: 0, beat: 0 },
+        lst: { scored: 0, beat: 0 },
+      },
+      tierChanges: [
+        {
+          id: "t1",
+          vault: "V",
+          job: "lp",
+          from: 0,
+          to: 1,
+          by: "results",
+          reason: "4 of 5 beat holding",
+          results: [],
+          at: "2026-12-08T03:00:00.000Z",
+          memo: { seq: 7, signature: null, explorer: null, hash: "h", at: "2026-12-08T03:00:00.000Z" },
+        },
+      ],
+      memos: [
+        {
+          seq: 7,
+          signature: "S",
+          explorer: "https://explorer.solana.com/tx/S?cluster=devnet",
+          hash: "h",
+          at: "2026-12-08T03:00:00.000Z",
+          kind: "tier",
+          vault: "V",
+          text: "",
+        },
+      ],
+    };
+    const meetings = [
+      {
+        id: "V-m1",
+        number: 1,
+        wake: { reason: "owner", detail: "" },
+        endedAt: "2026-12-08T01:00:00.000Z",
+        lines: [],
+        memo: { seq: 1, signature: null, explorer: null, hash: "m", at: "2026-12-08T01:00:00.000Z" },
+      },
+    ] as unknown as MeetingSummary[];
+    const l = ledgerFromRecord(record, view, meetings);
+    assert.deepEqual(scoredCounts(l.results), record.byJob);
+    assert.equal(l.startedAt, "2026-12-08T01:00:00.000Z");
+    assert.deepEqual(
+      l.log.map((r) => r.kind),
+      ["tier", "lp", "lp"],
+    );
+    assert.equal(l.log[0]?.memo?.explorer, "https://explorer.solana.com/tx/S?cluster=devnet");
+    assert.equal(l.log[2]?.memo?.seq, 1, "the result's row carries its meeting's memo");
+    assert.equal(l.log[2]?.what, "LP range · scored from council #1");
+    assert.equal(l.stamp.provider, "solana");
+    for (const k of ["series", "breakdown", "hedge", "range", "lvr", "hedgePnl", "agents", "lst"] as const)
+      assert.equal(l[k], null, k);
+  });
+});

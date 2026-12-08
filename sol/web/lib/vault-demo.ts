@@ -108,8 +108,8 @@ export const SOL_SIGNALS_FUNDING: SignalsView = {
 
 /** Fields the screens show that the API's vault view doesn't carry yet (they come with the data layer). */
 export interface VaultExtras {
-  /** Uncollected fees by token. */
-  feeAmounts: [number, number];
+  /** Uncollected fees by token; null when unknown (shown as "—"). */
+  feeAmounts: [number, number] | null;
   /** Pool price volatility from 1s candles, per hour and over the day (fraction). */
   volatility: { hourly: number; day: number } | null;
   /** JitoSOL's market price against the stake pool's own rate (SOL per JitoSOL), for the peg line. */
@@ -125,6 +125,15 @@ export const SOL_EXTRAS: VaultExtras = {
   peg: { market: 1.0698, pool: 1.07 },
   lst: LST_DEMO,
   hedgeSwing: -0.23,
+};
+
+/** A vault read from the agent API: these fields aren't in its view yet, so the screens show "—". */
+export const NO_EXTRAS: VaultExtras = {
+  feeAmounts: null,
+  volatility: null,
+  peg: null,
+  lst: null,
+  hedgeSwing: null,
 };
 
 export const JUP_EXTRAS: VaultExtras = {

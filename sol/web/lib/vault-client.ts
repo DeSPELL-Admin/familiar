@@ -66,6 +66,8 @@ export interface StepResult {
 }
 
 export interface CreatedVault {
+  /** The vault program account (PDA) in full, for its screen (/vaults/<address>); null while simulated. */
+  address: string | null;
   /** The vault program account (PDA), shortened for display. */
   vaultAccount: string;
   positionNft: string;
@@ -98,6 +100,7 @@ export function createSimulatedVaultClient(confirm: (step: SignStep) => Promise<
     },
     created() {
       return {
+        address: null,
         vaultAccount: "FamV…a1Ks",
         positionNft: "9Pq…x2",
         explorerUrl: null,

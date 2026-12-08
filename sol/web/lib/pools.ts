@@ -40,8 +40,10 @@ export interface PoolOption {
   token1: TokenSymbol;
   /** Fee tier of our devnet Orca pool (fraction): 0.20%, tick spacing 64. The mainnet pool read for data may differ. */
   fee: number;
-  /** Devnet pool price, token1 per token0. */
+  /** Devnet pool price, token1 per token0: the design's demo number until it is read from chain (`withPrice`). */
   price: number;
+  /** Where `price` came from: the pool's Whirlpool account ("solana"), or the demo. */
+  priceStamp?: Stamp;
   priceDecimals: number;
   amountDecimals: number;
   mainnet: MainnetPoolStats;
@@ -137,3 +139,9 @@ export function hasSol(pool: PoolOption): boolean {
 
 /** The value a new vault starts with in the setup (devnet test tokens). */
 export const START_VALUE_USD = 1000;
+
+/** The pool with its price read from chain; the demo pool unchanged while no price was read. */
+export function withPrice(pool: PoolOption, price: number | null, at: Date = new Date()): PoolOption {
+  if (price === null || !(price > 0) || !Number.isFinite(price)) return pool;
+  return { ...pool, price, priceStamp: { provider: "solana", fetchedAt: at.toISOString() } };
+}

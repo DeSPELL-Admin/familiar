@@ -207,7 +207,7 @@ export function SignScreen({ speed, expireIn }: { speed: number; expireIn: numbe
       request
     ) : key === "token" ? (
       <div className="mini safe-mini">
-        <Tool name="coingecko.token_info" />
+        <Tool name="token_safety" />
         <b>JUP</b>
         <span>
           mint authority <b style={{ color: "var(--mint)" }}>none</b>

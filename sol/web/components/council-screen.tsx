@@ -643,7 +643,7 @@ export function CouncilScreen({ scene, speed }: { scene: Scene | null; speed: nu
     <div className="app">
       <Side active="sol-usdc" demo />
       <main className="main">
-        <VaultTop view={view} pool={pool} onOpenPanel={() => setPanelOpen(true)} />
+        <VaultTop view={view} pool={pool} onOpenPanel={() => setPanelOpen(true)} recordHref="/vaults/sol-usdc/record" />
         <Thread items={items} typing={typing} renderCard={renderCard} />
         <div className="composer vc">
           <div className="qr">

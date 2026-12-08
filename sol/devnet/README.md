@@ -62,7 +62,9 @@ tick arrays, position): 0.031 SOL measured on the local validator (`SOL spent` l
 
 - **Orca's devnet config, tick spacing 64.** Only Orca's admin can create a WhirlpoolsConfig, and Orca's devnet config has
   no 0.30% fee tier: its tick-spacing-64 tier charges 0.20%. We use that tier, which has the tick grid of Orca's 0.30%
-  pools on mainnet. Screens show the mainnet pool's 0.30% fee, which is what the scores use.
+  pools on mainnet. Scores do not use either fee for the flow: they read Orca's main SOL/USDC pool on mainnet
+  (`Czfq…44zE`, 0.04%) and price its volume at its own 0.04%; our pool's 0.20% is only the swap fee a move pays (see
+  `sol/data/README.md`).
 - **Test USDC with a fixed supply.** One billion units are minted to the setup key, then the mint authority is
   removed; there is no freeze authority. So the token passes the vault's token safety check (live mint or freeze
   authority blocks).

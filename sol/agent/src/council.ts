@@ -17,7 +17,7 @@ import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type {
   Clock,
   Derivatives,
-  Flag,
+  HedgeInput,
   HedgePaper,
   LstEconomics,
   MarketData,
@@ -26,8 +26,10 @@ import type {
   ReferenceQuote,
   Sourced,
   StakePool,
+  TokenCheck,
   VaultProgram,
   VaultState,
+  VaultTokenSafety,
 } from "./ports.ts";
 import { kitSchema, LUMEN_SCHEMA, nyxSchema, SYSTEM } from "./prompts.ts";
 import type { Scorer } from "./scorer.ts";
@@ -43,6 +45,7 @@ import {
   type MeetingRecord,
   type Outcome,
   type SafetyCheck,
+  type ScoredResult,
   type TierChange,
   type WakeReason,
 } from "./types.ts";
@@ -167,7 +170,8 @@ export class Council {
     const since = store.scoredUntil.get(address) ?? null;
     // Results at exactly `since` come again; the scorer drops the ones it already took in, by id.
     const scored = (await data.scored(address, since)).filter((r) => since === null || r.at >= since);
-    tierChanges.push(...(await this.#o.scorer.apply(vault, scored)));
+    // Lowering now, so this meeting already acts under the lower limit; raising waits for the checks and the end.
+    tierChanges.push(...(await this.#o.scorer.apply(vault, scored, { phase: "start" })));
 
     const number = store.meetingsOf(address).length + 1;
     const id = `${address}-m${number}`;
@@ -221,15 +225,30 @@ export class Council {
       const reason = unsafe.map((c) => `${c.subject}: ${c.detail}`).join("; ");
       say("nyx", null, `Token check failed (${reason}). Nothing moves until it passes.`);
       const decisions = JOBS.map((job) => blocked(job, vault, reason));
-      return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });
+      // No raise on an unsafe vault: those results wait for a meeting whose checks pass.
+      return this.#finish({
+        id,
+        number,
+        vault,
+        wake,
+        startedAt,
+        checks,
+        facts,
+        turns,
+        decisions,
+        tierChanges,
+        scored: [],
+      });
     }
+    // A raise that waited out a running wait goes now, before acting, if that wait has passed.
+    tierChanges.push(...(await this.#o.scorer.apply(vault, scored, { phase: "safe" })));
 
     // ---- tools
     const settled = await Promise.allSettled([
       data.derivatives(),
       data.moveEconomics(vault),
       data.rebalanceEconomics(vault),
-      data.hedgePaper(vault),
+      data.hedgePaper(vault, this.#hedgeInput(vault)),
       data.lstEconomics(vault),
       this.#o.stakePool.poolRatio(),
     ] as const);
@@ -247,7 +266,7 @@ export class Council {
       const reason = `Could not read ${unread.join("; ")}`;
       say("nyx", null, `${reason}. Nothing moves until the tools answer.`);
       const decisions = JOBS.map((job) => blocked(job, vault, reason));
-      return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });
+      return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges, scored });
     }
     const [derivativesEnv, candidatesEnv, rebalanceEnv, hedgeEnv, lstEnv, poolEnv] = settled.map(
       (r) => (r as PromiseFulfilledResult<unknown>).value,
@@ -292,7 +311,7 @@ export class Council {
     // ---- formula gates per job
     const plans: JobPlan[] = [
       this.#lpPlan(lp, proposed),
-      this.#rebalancePlan(facts, vault, rebalance),
+      this.#rebalancePlan(facts, rebalance),
       this.#hedgePlan(facts, vault, hedge, risk),
       this.#lstPlan(facts, lst, poolEnv.data),
     ];
@@ -379,52 +398,43 @@ export class Council {
       const nyx = verdicts.get(plan.job) ?? "skip";
       decisions.push(await this.#act(id, vault, plan, choice, nyx, { stale, quote: reference }, lp, hedge));
     }
-    return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });
+    return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges, scored });
   }
 
   // ------------------------------------------------------------------------------------------------ checks
 
+  /** sol/data's token safety verdict, one check per token. A check that cannot run blocks like a failed one. */
   async #safety(vault: VaultState): Promise<SafetyCheck[]> {
-    const checks: SafetyCheck[] = [];
-    const tokens = [
-      { mint: vault.mints.usdc, symbol: "USDC" },
-      { mint: vault.mints.jitoSol, symbol: "JitoSOL" },
-      { mint: vault.mints.sol, symbol: "SOL" },
-    ];
-    const answers = await Promise.allSettled(tokens.map((t) => this.#o.data.tokenInfo(t.mint)));
-    const describe = (flag: Flag, what: string, expected: Flag | undefined, why: string | undefined) =>
-      flag === "no"
-        ? `no ${what}`
-        : flag === "unknown"
-          ? `${what} could not be checked`
-          : expected === "yes"
-            ? `${what} is live, as expected: ${why ?? ""}`
-            : `${what} is live`;
-    // "unknown" fails like "yes"; a "yes" passes only when it is the token's known, expected issuer authority.
-    const passes = (flag: Flag, expected: Flag | undefined) => flag === "no" || (flag === "yes" && expected === "yes");
-    answers.forEach((answer, i) => {
-      const token = tokens[i] as (typeof tokens)[number];
-      if (answer.status === "rejected") {
-        const detail = `token info could not be read: ${answer.reason instanceof Error ? answer.reason.message : "error"}`;
-        checks.push({ name: "mint-authority", subject: token.symbol, ok: false, detail });
-        checks.push({ name: "freeze-authority", subject: token.symbol, ok: false, detail });
-        return;
-      }
-      const info = answer.value.data;
-      const e = info.expected;
+    let safety: VaultTokenSafety;
+    try {
+      safety = (await this.#o.data.tokenSafety(vault)).data;
+    } catch (error) {
+      return [
+        {
+          name: "token-safety",
+          subject: "Vault tokens",
+          ok: false,
+          detail: `token safety could not be checked: ${message(error)}`,
+        },
+      ];
+    }
+    const checks: SafetyCheck[] = safety.tokens.map((t) => ({
+      name: "token-safety",
+      subject: tokenLabel(t),
+      ok: t.ok,
+      detail: t.ok
+        ? t.notes.join(" ") || "nobody can mint or freeze it"
+        : t.blocks.join(" ") || "the token check did not pass",
+    }));
+    // A verdict that blocks without naming a token (an empty token list) still blocks.
+    if (!safety.ok && checks.every((c) => c.ok)) {
       checks.push({
-        name: "mint-authority",
-        subject: token.symbol,
-        ok: passes(info.mintAuthority, e?.mintAuthority),
-        detail: describe(info.mintAuthority, "mint authority", e?.mintAuthority, e?.why),
+        name: "token-safety",
+        subject: "Vault tokens",
+        ok: false,
+        detail: safety.blocks.join(" ") || "the token check did not pass",
       });
-      checks.push({
-        name: "freeze-authority",
-        subject: token.symbol,
-        ok: passes(info.freezeAuthority, e?.freezeAuthority),
-        detail: describe(info.freezeAuthority, "freeze authority", e?.freezeAuthority, e?.why),
-      });
-    });
+    }
     return checks;
   }
 
@@ -480,24 +490,54 @@ export class Council {
     };
   }
 
-  #rebalancePlan(facts: FactTable, vault: VaultState, rb: RebalanceEconomics): JobPlan {
-    const net = rb.gainUsd - rb.costUsd;
-    const threshold = Math.max(2 * rb.costUsd, 0.001 * vault.valueUsd);
+  /**
+   * Rebalance (DES-966): when the vault's SOL share is off its target, swap in our pool only if the swap's expected
+   * gain is more than twice its cost (rebalance_economics' bar); otherwise hold and say why. The tier limit (0/10/25/
+   * 50% of the vault) is the executor's: a bigger swap goes to the owner.
+   */
+  #rebalancePlan(facts: FactTable, rb: RebalanceEconomics): JobPlan {
+    // DES-966: gain over not swapping above twice the cost, as sol/data's rebalance_economics judges it. No floor of
+    // a share of the vault (unlike the LP move): the cost already holds the pool fee, so a swap must gain over 0.4%
+    // of its own size, and a tiny swap is held by its tiny gain.
+    const bar = 2 * rb.costUsd;
     const ids = [
+      facts.add("SOL share of the vault", rb.solShare, "ratio", "rebalance_economics", "mainnet-data"),
+      facts.add("Target SOL share", rb.targetSolShare, "ratio", "rebalance_economics", "mainnet-data"),
       facts.add("Rebalancing swap", rb.swapUsd, "usd", "rebalance_economics", "mainnet-data"),
       facts.add("Rebalance: gain over not swapping", rb.gainUsd, "usd", "rebalance_economics", "mainnet-data"),
       facts.add("Rebalance: cost", rb.costUsd, "usd", "rebalance_economics", "mainnet-data"),
-      facts.add("Rebalance: bar to clear", threshold, "usd", "rebalance_economics", "mainnet-data"),
+      facts.add("Rebalance: bar to clear", bar, "usd", "rebalance_economics", "mainnet-data"),
     ];
-    const go = net > threshold && rb.swapUsd > 0;
+    const go = rb.swapUsd > 0 && rb.gainUsd > bar;
+    const holdReason = go
+      ? "Kit skipped the swap"
+      : rb.swapUsd > 0
+        ? "The swap does not gain more than twice its cost over leaving the ratio"
+        : rb.limitedByIdle
+          ? "The vault is off its target SOL share, but has no idle token to swap (the LP's are not swapped)"
+          : "The vault is at its target SOL share";
     return {
       job: "rebalance",
       options: go ? ["swap"] : ["hold"],
       choices: { hold: { kind: "hold" }, swap: { kind: "swap", side: rb.side, amountUsd: rb.swapUsd } },
-      close: net < 2 * threshold,
+      close: rb.swapUsd > 0 && rb.gainUsd < 2 * bar,
       forced: false,
       facts: ids,
-      holdReason: go ? "Kit skipped the swap" : "The swap does not gain more than its bar over leaving the ratio",
+      holdReason,
+    };
+  }
+
+  /** The paper short as the store keeps it; the LP moved since it was sized when its last range move is newer. */
+  #hedgeInput(vault: VaultState): HedgeInput {
+    const state = this.#o.store.hedge(vault.address);
+    // The last range move, not the program's LP clock: a tier raise restarts that clock too.
+    const moved = this.#o.store.lastMoveAt.get(vault.address) ?? null;
+    return {
+      shortSol: state.shortSol,
+      targetRatio: state.targetRatio,
+      on: state.on,
+      tier: vault.tiers.hedge.tier,
+      justMoved: moved !== null && (state.updatedAt === null || moved > state.updatedAt),
     };
   }
 
@@ -588,8 +628,8 @@ export class Council {
     // The APY compounds; the daily rate that earns it is ln(1 + apy) / 365.
     const daily = lst.apy > 0 ? Math.log1p(lst.apy) / 365 : 0;
     const breakeven = daily > 0 ? lst.unstakeCost / daily : Number.POSITIVE_INFINITY;
-    // No pool ratio means no depeg check can pass: treat it as a depeg (stake nothing, ask before unstaking).
-    const depeg = poolRatio > 0 ? (poolRatio - lst.marketRatio) / poolRatio : Number.POSITIVE_INFINITY;
+    // Market ratio under the pool's; null without a pool ratio (then nothing new is staked, see below).
+    const depeg = poolRatio > 0 ? (poolRatio - lst.marketRatio) / poolRatio : null;
     const ids = [
       facts.add("Idle SOL", lst.idleSol, "sol", "vault_state", "devnet"),
       facts.add("JitoSOL held", lst.jitoSolHeld, "sol", "vault_state", "devnet"),
@@ -605,7 +645,7 @@ export class Council {
       // Tagged with the range model's stamp, not lst_economics': the estimate comes from the scoring tools (DES-964,
       // demo until then), even when the yield beside it is CoinGecko's.
       facts.add("Expected idle days", lst.expectedIdleDays, "days", "move_economics", "mainnet-data"),
-      ...(Number.isFinite(depeg)
+      ...(depeg !== null
         ? [facts.add("JitoSOL/SOL market vs pool", -depeg, "ratio", "lst_economics", "mainnet-data")]
         : []),
     ];
@@ -626,28 +666,22 @@ export class Council {
       ...(ownerOnly ? { ownerOnly } : {}),
     });
     const heldSol = lst.jitoSolHeld * (poolRatio > 0 ? poolRatio : lst.marketRatio);
-    if (!(poolRatio > 0)) {
+    // What the LP needs back, rounded down; under 0.0001 SOL there is nothing to unstake.
+    const needSol = lst.needSol > 0 ? floor4(Math.min(lst.needSol, heldSol)) : 0;
+    const unstakeNeed = () => plan(["unstake"], { unstake: { kind: "unstake", sol: needSol } }, "", true);
+    if (depeg === null) {
       // No pool ratio to compare with is not a depeg: nothing new is staked, and only the LP's need unstakes.
-      if (lst.needSol > 0 && heldSol > 0) {
-        return plan(
-          ["unstake"],
-          { unstake: { kind: "unstake", sol: floor4(Math.min(lst.needSol, heldSol)) } },
-          "",
-          true,
-        );
-      }
+      if (needSol > 0) return unstakeNeed();
       return plan(["hold"], {}, "No stake pool ratio to check JitoSOL against yet: no new staking");
     }
     if (depeg > DEPEG) {
-      if (heldSol <= 0) return plan(["hold"], {}, "JitoSOL trades under its pool ratio: no new staking");
+      if (floor4(heldSol) <= 0) return plan(["hold"], {}, "JitoSOL trades under its pool ratio: no new staking");
       return plan(["unstake"], { unstake: { kind: "unstake", sol: floor4(heldSol) } }, "", true, {
         reason: "Depeg",
         detail: "JitoSOL trades more than 0.5% under its pool ratio: the owner decides whether to unstake",
       });
     }
-    if (lst.needSol > 0 && heldSol > 0) {
-      return plan(["unstake"], { unstake: { kind: "unstake", sol: floor4(Math.min(lst.needSol, heldSol)) } }, "", true);
-    }
+    if (needSol > 0) return unstakeNeed();
     if (lst.idleSol >= MIN_SOL && lst.expectedIdleDays > breakeven) {
       return plan(["stake"], { stake: { kind: "stake", sol: floor4(lst.idleSol) } }, "Kit kept the idle SOL as SOL");
     }
@@ -816,7 +850,25 @@ export class Council {
     turns: AgentTurn[];
     decisions: JobDecision[];
     tierChanges: TierChange[];
+    scored: readonly ScoredResult[];
   }): Promise<MeetingRecord> {
+    // Raises after the actions: the program raises only once a job's wait has passed and then starts the new tier's
+    // wait, so a raise first would hold this meeting's action (DES-961). Read again for the actions' clocks.
+    if (m.scored.length > 0) {
+      try {
+        const after = await this.#o.program.read(m.vault.address);
+        m.tierChanges.push(...(await this.#o.scorer.apply(after, m.scored, { phase: "end" })));
+      } catch (error) {
+        // Not taken in: the next meeting raises from the same results.
+        m.turns.push({
+          agent: "nyx",
+          job: null,
+          text: `Tier raises wait for the next meeting: ${message(error)}`,
+          template: "Tier raises wait for the next meeting",
+          model: "rules",
+        });
+      }
+    }
     const record: MeetingRecord = {
       id: m.id,
       vault: m.vault.address,
@@ -829,6 +881,14 @@ export class Council {
       turns: m.turns,
       decisions: m.decisions,
       tierChanges: m.tierChanges,
+      state: {
+        price: m.vault.price,
+        valueUsd: m.vault.valueUsd,
+        range: { ...m.vault.range },
+        holdings: { ...m.vault.holdings },
+        targetSolShare: m.vault.targetSolShare,
+        readAt: m.vault.readAt,
+      },
       memo: null,
     };
     const line = `${m.vault.name} meeting ${m.number} (${m.wake.reason}): ${m.decisions
@@ -908,4 +968,10 @@ function moved(d: JobDecision): boolean {
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** "USDC", "USDC (devnet test token)", or the mint's short address for a token not in our table. */
+function tokenLabel(t: TokenCheck): string {
+  const name = t.symbol ?? `${t.mint.slice(0, 4)}…${t.mint.slice(-4)}`;
+  return t.tag ? `${name} (${t.tag})` : name;
 }
