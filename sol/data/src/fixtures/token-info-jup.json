@@ -1,0 +1,47 @@
+{
+  "url": "https://api.geckoterminal.com/api/v2/networks/solana/tokens/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN/info",
+  "recordedAt": "2026-12-08T10:39:47.209Z",
+  "body": {
+    "data": {
+      "id": "solana_JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "type": "token",
+      "attributes": {
+        "address": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+        "name": "Jupiter",
+        "symbol": "JUP",
+        "decimals": 6,
+        "image_url": "https://coin-images.coingecko.com/coins/images/34188/large/jup.png?1704266489",
+        "image": {
+          "thumb": "https://coin-images.coingecko.com/coins/images/34188/thumb/jup.png?1704266489",
+          "small": "https://coin-images.coingecko.com/coins/images/34188/small/jup.png?1704266489",
+          "large": "https://coin-images.coingecko.com/coins/images/34188/large/jup.png?1704266489"
+        },
+        "banner_image_url": "https://assets.geckoterminal.com/x3ybsmezxnrv9d4ughwmt4o38x5p",
+        "coingecko_coin_id": "jupiter-exchange-solana",
+        "websites": [],
+        "discord_url": "https://discord.com/invite/jup",
+        "farcaster_url": null,
+        "zora_url": null,
+        "telegram_handle": "jup_marketing",
+        "twitter_handle": "JupiterExchange",
+        "description": "\nJupiter is a cryptocurrency exchange platform on the Solana blockchain, offering features such as token swapping, limit orders, dollar-cost averaging, and a bridge for asset transfers to Solana. It provides users with tools to find the best trading prices and includes a beta version for perpetual futures trading. Jupiter finds the best price route for your swap by aggregating all the major liquidity sources on Solana.",
+        "gt_score": 89.6103896103896,
+        "gt_score_details": { "pool": 85.714, "transaction": 100, "creation": 100, "info": 100, "holders": 87.5 },
+        "gt_verified": true,
+        "categories": ["Perpetuals Platforms"],
+        "gt_category_ids": ["perpetuals-platforms"],
+        "holders": {
+          "count": 824830,
+          "distribution_percentage": { "top_10": "64.6902", "11_20": "6.4348", "21_40": "5.6208", "rest": "23.2542" },
+          "last_updated": "2026-12-08T10:37:12Z"
+        },
+        "mint_authority": "no",
+        "freeze_authority": "no",
+        "is_honeypot": "unknown",
+        "is_nsfw": false,
+        "developer_address": "PKEzqpwi8GinpsKmUmFFsxhFRa751aZZfJkaN6UjDF2",
+        "developer_holding_percentage": "0.0"
+      }
+    }
+  }
+}
