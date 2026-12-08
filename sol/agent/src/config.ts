@@ -74,7 +74,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
   const scoreHours = Number(env.SOL_AGENT_SCORE_HOURS?.trim() || 24);
   if (!(scoreHours > 0) || scoreHours > 24 * 30) throw new Error("SOL_AGENT_SCORE_HOURS must be hours, up to 720");
   const watchMinutes = Number(env.SOL_AGENT_WATCH_MINUTES?.trim() || 5);
-  if (!(watchMinutes >= 0) || watchMinutes > 60) throw new Error("SOL_AGENT_WATCH_MINUTES must be minutes, 0 to 60");
+  if (!Number.isInteger(watchMinutes) || watchMinutes < 0 || watchMinutes > 60)
+    throw new Error("SOL_AGENT_WATCH_MINUTES must be whole minutes, 0 to 60");
   const samplesFile =
     env.SOL_SIGNALS_SAMPLES?.trim() || join(homedir(), ".familiar", "sol-data", "derivatives-samples.jsonl");
   let solana: AgentConfig["solana"] = null;

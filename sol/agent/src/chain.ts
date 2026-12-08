@@ -20,17 +20,16 @@ export function chainProgram(options: SolanaVaultProgramOptions): VaultProgram {
   return program;
 }
 
-/** Below this, a fall in uncollected fees is rounding, not a collection. */
-const FEE_EPSILON_USD = 0.005;
-
 /**
- * Adds up a vault's fees across moves: when the uncollected fees fall, the last amount seen was collected into the
- * vault. Fees earned between the last read and the collection are missed, so the total errs low. In memory, like the
- * agent's store: a restart starts from the position's uncollected fees.
+ * Adds up a vault's fees across moves. Closing the position collects its fees, and every move closes it and opens a
+ * new range, so when the range changes the last uncollected amount seen was collected into the vault. (A fall in the
+ * USD amount alone is no sign: it is valued at the pool price, which moves.) Fees earned between the last read and the
+ * collection are missed, so the total errs low. In memory, like the agent's store: a restart starts from the
+ * position's uncollected fees.
  */
 export class FeeTotals implements VaultProgram {
   readonly #inner: VaultProgram;
-  readonly #seen = new Map<string, { uncollected: number; collected: number }>();
+  readonly #seen = new Map<string, { uncollected: number; collected: number; range: string }>();
 
   constructor(inner: VaultProgram) {
     this.#inner = inner;
@@ -38,9 +37,11 @@ export class FeeTotals implements VaultProgram {
 
   async read(vault: string, options?: { view?: boolean }): Promise<VaultState> {
     const state = await this.#inner.read(vault, options);
-    const seen = this.#seen.get(vault) ?? { uncollected: state.feesUsd, collected: 0 };
-    if (state.feesUsd < seen.uncollected - FEE_EPSILON_USD) seen.collected += seen.uncollected;
+    const range = `${state.range.lower}:${state.range.upper}`;
+    const seen = this.#seen.get(vault) ?? { uncollected: state.feesUsd, collected: 0, range };
+    if (range !== seen.range) seen.collected += seen.uncollected;
     seen.uncollected = state.feesUsd;
+    seen.range = range;
     this.#seen.set(vault, seen);
     return { ...state, feesUsd: seen.collected + state.feesUsd };
   }

@@ -310,7 +310,7 @@ export class Council {
       this.#lpPlan(lp, proposed),
       this.#rebalancePlan(facts, rebalance),
       this.#hedgePlan(facts, vault, hedge, risk),
-      this.#lstPlan(facts, lst, poolEnv.data),
+      this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null),
     ];
 
     // ---- Nyx
@@ -620,7 +620,8 @@ export class Council {
     };
   }
 
-  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null): JobPlan {
+  /** `stakePoolSet`: the owner has picked the vault's stake pool (the program refuses stake and unstake without one). */
+  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null, stakePoolSet: boolean): JobPlan {
     const poolRatio = pool ?? 0;
     // The APY compounds; the daily rate that earns it is ln(1 + apy) / 365.
     const daily = lst.apy > 0 ? Math.log1p(lst.apy) / 365 : 0;
@@ -666,6 +667,8 @@ export class Council {
     // What the LP needs back, rounded down; under 0.0001 SOL there is nothing to unstake.
     const needSol = lst.needSol > 0 ? floor4(Math.min(lst.needSol, heldSol)) : 0;
     const unstakeNeed = () => plan(["unstake"], { unstake: { kind: "unstake", sol: needSol } }, "", true);
+    // Without a stake pool the vault holds no JitoSOL and has nothing to stake into.
+    if (!stakePoolSet) return plan(["hold"], {}, "No stake pool chosen for this vault yet: nothing to stake into");
     if (depeg === null) {
       // No pool ratio to compare with is not a depeg: nothing new is staked, and only the LP's need unstakes.
       if (needSol > 0) return unstakeNeed();

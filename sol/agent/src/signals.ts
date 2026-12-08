@@ -3,7 +3,8 @@
  *
  * One watcher serves both: the loop calls `check()` every few minutes (the watcher samples CoinGecko, judges and keeps
  * the re-wake state), and a meeting reads the loop's latest reading while it is fresh, checking itself otherwise. A
- * meeting that checks itself consumes a wake (the council is meeting anyway, with the signal in front of it).
+ * wake decided by a meeting's own check is handed to the loop, which meets every vault on it at its next tick, so one
+ * vault's meeting never uses up a wake for the others. The API's view never checks.
  */
 import type { OutsideSignals as DataSignals, Sourced as DataSourced } from "@familiar/sol-data";
 import { MeetingBusyError } from "./council.ts";
@@ -36,6 +37,19 @@ export function outsideSignalsOf(answer: DataSourced<DataSignals>): Sourced<Outs
   });
 }
 
+/** The vault page asked for the signals before any reading exists (the watch loop's first check has not answered). */
+export class NoReadingYetError extends Error {
+  constructor() {
+    super("no outside-signal reading yet");
+    this.name = "NoReadingYetError";
+  }
+}
+
+export interface MissedWake {
+  detail: string;
+  details: string[];
+}
+
 export interface WatcherSignalsOptions {
   watcher: { check(): Promise<DataSourced<DataSignals>> };
   clock: Clock;
@@ -47,6 +61,7 @@ export class WatcherSignals implements SignalFeed {
   readonly #o: WatcherSignalsOptions;
   #latest: { atMs: number; reading: Sourced<OutsideSignals> } | null = null;
   #running: Promise<Sourced<OutsideSignals>> | null = null;
+  #missed: MissedWake | null = null;
 
   constructor(options: WatcherSignalsOptions) {
     this.#o = options;
@@ -68,18 +83,33 @@ export class WatcherSignals implements SignalFeed {
   }
 
   /**
-   * For a meeting: the latest reading while fresh, otherwise a new check (which may use up a wake; the council is
-   * meeting on it anyway). With `view` (the API's unauthenticated read) it never checks once a reading exists, so a
-   * page load cannot use up a wake the watch loop would have met on; its `fetchedAt` says how old it is.
+   * For a meeting: the latest reading while fresh, otherwise a new check; a wake that check decides is kept for the
+   * loop (`takeMissedWake`). With `view` (the API's unauthenticated read) it never checks: the latest reading however
+   * old (its `fetchedAt` says), the check in flight, or NoReadingYetError, so a page load cannot use up a wake.
    */
   async latest(options: { view?: boolean } = {}): Promise<Sourced<OutsideSignals>> {
     const fresh = (this.#o.freshSec ?? SIGNALS_FRESH_SEC) * 1000;
     if (this.#latest && (options.view || Date.parse(this.#o.clock.now()) - this.#latest.atMs <= fresh)) {
       return this.#latest.reading;
     }
-    // The watch loop's first check starts at boot: a view waits for it rather than checking on its own.
-    if (options.view && this.#running) return this.#running;
-    return this.check();
+    if (options.view) {
+      if (this.#running) return this.#running;
+      throw new NoReadingYetError();
+    }
+    const reading = await this.check();
+    const wake = reading.data.wake;
+    if (wake.on && wake.detail !== null) {
+      const details = [...new Set([...(this.#missed?.details ?? []), ...wake.details])];
+      this.#missed = { detail: this.#missed?.detail ?? wake.detail, details };
+    }
+    return reading;
+  }
+
+  /** A wake a meeting's own check decided, for the loop to meet every vault on; cleared once taken. */
+  takeMissedWake(): MissedWake | null {
+    const missed = this.#missed;
+    this.#missed = null;
+    return missed;
   }
 }
 
@@ -123,20 +153,26 @@ export class SignalWatch {
     this.#timer = null;
   }
 
-  /** One check; a tick that finds the last one still running does nothing. */
+  /**
+   * One check; a tick that finds the last one still running does nothing, and so does one with no vault to wake (the
+   * check would use up a wake no meeting is held on, as at boot before the chain's vault list is read).
+   */
   async tick(): Promise<TickResult> {
     const result: TickResult = { woke: false, met: [], busy: [], error: null };
-    if (this.#ticking) return result;
+    if (this.#ticking || this.#o.vaults().length === 0) return result;
     this.#ticking = true;
     try {
       const reading = await this.#o.feed.check();
-      const wake = reading.data.wake;
-      if (!wake.on || wake.detail === null) return result;
+      const now = reading.data.wake;
+      const missed = this.#o.feed.takeMissedWake?.() ?? null;
+      const detail = now.on && now.detail !== null ? now.detail : missed?.detail;
+      if (detail === undefined || detail === null) return result;
+      const details = [...new Set([...(now.on ? now.details : []), ...(missed?.details ?? [])])];
       result.woke = true;
-      this.#o.log?.(`outside signal: ${wake.details.join("; ")}`);
+      this.#o.log?.(`outside signal: ${details.join("; ")}`);
       for (const vault of this.#o.vaults()) {
         try {
-          await this.#o.meet(vault, { reason: "outside", detail: wake.detail, details: wake.details });
+          await this.#o.meet(vault, { reason: "outside", detail, details });
           result.met.push(vault);
         } catch (err) {
           if (err instanceof MeetingBusyError) {

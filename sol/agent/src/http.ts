@@ -8,7 +8,7 @@
  *   GET  /vaults/:vault/meetings/:id             MeetingRecord
  *   GET  /vaults/:vault/tiers                    { tiers, limits, history }
  *   GET  /vaults/:vault/record                   TrackRecord (scored results, tier changes, Memo log)
- *   GET  /vaults/:vault/signals                  SignalsView
+ *   GET  /vaults/:vault/signals                  SignalsView (503 before the first reading)
  *   GET  /vaults/:vault/signatures               SignatureRequest[]
  *   GET  /signatures/:id                         SignatureRequest
  *   POST /vaults/:vault/meetings                 { reason?, detail? } -> MeetingRecord       (admin token)
@@ -23,6 +23,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Agent } from "./app.ts";
 import { MeetingBusyError } from "./council.ts";
 import { ResolveError } from "./executor.ts";
+import { NoReadingYetError } from "./signals.ts";
 import type { WakeReason } from "./types.ts";
 
 const MAX_BODY = 4096;
@@ -81,7 +82,15 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       }
       if (c === "tiers" && parts.length === 3) return send(res, 200, await agent.tiers(b));
       if (c === "record" && parts.length === 3) return send(res, 200, agent.record(b));
-      if (c === "signals" && parts.length === 3) return send(res, 200, await agent.signals(b));
+      if (c === "signals" && parts.length === 3) {
+        try {
+          return send(res, 200, await agent.signals(b));
+        } catch (error) {
+          if (error instanceof NoReadingYetError)
+            return send(res, 503, { error: "no reading yet", message: error.message });
+          throw error;
+        }
+      }
       if (c === "signatures" && parts.length === 3) return send(res, 200, agent.store.signaturesOf(b));
     }
     return send(res, 404, { error: "not found" });

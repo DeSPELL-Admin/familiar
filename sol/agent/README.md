@@ -49,7 +49,9 @@ enough history is null and counts as no signal.
 With live data a watch loop checks every `SOL_AGENT_WATCH_MINUTES` (default 5; 0 = off). When a signal goes off it
 holds a meeting for every vault, woken by "outside" with the first signal's words and the meeting record listing all
 of them. The same signal wakes again only after an hour, or at once if it went off and came back. A meeting uses the
-loop's reading while it is under 10 minutes old and checks itself otherwise.
+loop's reading while it is under 10 minutes old and checks itself otherwise; a wake that check decides goes to the
+loop, which meets every vault on it at its next tick. The loop does not check while there is no vault to wake. The
+vault page's `GET /vaults/:v/signals` never checks: it shows the latest reading with its time, or 503 before the first.
 
 ## Scored results
 

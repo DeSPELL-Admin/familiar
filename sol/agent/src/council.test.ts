@@ -197,6 +197,14 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.equal(lst.choice.kind, "hold");
   });
 
+  it("a vault with no stake pool chosen holds the LST job instead of proposing a stake the program refuses", async () => {
+    const t = setup();
+    t.vault().mints.jitoSol = null;
+    const lst = decision(await t.meet(), "lst");
+    assert.ok(lst.outcome.status === "held" && /No stake pool chosen/.test(lst.outcome.reason));
+    assert.equal(t.agent.store.signatures.filter((s) => s.job === "lst").length, 0);
+  });
+
   it("with no pool ratio, holds JitoSOL as it is: no new staking and no depeg request", async () => {
     const t = setup();
     t.data.poolRatioNow = null;

@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import type { OutsideSignals as DataSignals, Sourced as DataSourced } from "@familiar/sol-data";
 import { MeetingBusyError } from "./council.ts";
 import { demoSignals, FakeData, fixedClock } from "./fake.ts";
-import { SignalWatch, WatcherSignals } from "./signals.ts";
+import { NoReadingYetError, SignalWatch, WatcherSignals } from "./signals.ts";
 import type { MeetingRecord } from "./types.ts";
 
 function reading(oi: number | null): DataSourced<DataSignals> {
@@ -71,6 +71,69 @@ describe("outside signals", () => {
     // A meeting past the fresh window checks again.
     await feed.latest();
     assert.equal(checks, 2);
+  });
+
+  it("the API's view never checks, even before the first reading", async () => {
+    const clock = fixedClock("2026-12-08T13:00:00.000Z");
+    let checks = 0;
+    const feed = new WatcherSignals({
+      watcher: {
+        check: async () => {
+          checks += 1;
+          return reading(0.3);
+        },
+      },
+      clock,
+    });
+    await assert.rejects(feed.latest({ view: true }), NoReadingYetError);
+    assert.equal(checks, 0);
+  });
+
+  it("a wake a meeting's own check decides goes to the loop, which meets every vault on it", async () => {
+    const clock = fixedClock("2026-12-08T13:00:00.000Z");
+    let next = reading(0.3);
+    const feed = new WatcherSignals({ watcher: { check: async () => next }, clock });
+    // The loop's reading went stale (its tick is still meeting other vaults): a meeting checks and the wake is decided.
+    const inMeeting = await feed.latest();
+    assert.equal(inMeeting.data.wake.on, true);
+    // At the loop's next check the watcher no longer wakes on it (already woken), but the loop still meets everyone.
+    next = reading(null);
+    const met: string[] = [];
+    const watch = new SignalWatch({
+      feed,
+      vaults: () => ["A", "B"],
+      meet: async (vault, wake) => {
+        met.push(`${vault}: ${wake.detail}`);
+        return {} as MeetingRecord;
+      },
+      everyMinutes: 5,
+    });
+    const tick = await watch.tick();
+    assert.equal(tick.woke, true);
+    assert.deepEqual(met, [`A: ${inMeeting.data.wake.detail}`, `B: ${inMeeting.data.wake.detail}`]);
+    assert.equal(feed.takeMissedWake(), null);
+    assert.equal((await watch.tick()).woke, false);
+  });
+
+  it("the loop does not check while there is no vault to wake (a wake would be used up on no meeting)", async () => {
+    let checks = 0;
+    let vaults: string[] = [];
+    const watch = new SignalWatch({
+      feed: {
+        check: async () => {
+          checks += 1;
+          return { ...reading(0.3), data: { ...reading(0.3).data } } as never;
+        },
+      },
+      vaults: () => vaults,
+      meet: async () => ({}) as MeetingRecord,
+      everyMinutes: 5,
+    });
+    assert.equal((await watch.tick()).woke, false);
+    assert.equal(checks, 0);
+    vaults = ["A"];
+    await watch.tick();
+    assert.equal(checks, 1);
   });
 
   it("two callers at once share one check, so a wake is decided once", async () => {

@@ -206,6 +206,8 @@ export interface MarketData {
 /** The watch loop's side of the outside signals: sample and judge now, updating the re-wake state. */
 export interface SignalFeed {
   check(): Promise<Sourced<OutsideSignals>>;
+  /** A wake decided outside the loop (by a meeting's own check), for the loop to meet every vault on. */
+  takeMissedWake?(): { detail: string; details: string[] } | null;
 }
 
 export interface StakePool {

@@ -9,7 +9,7 @@ describe("vault program on chain", () => {
     assert.equal(ERROR_NAMES_MATCH, true);
   });
 
-  it("adds up fees across moves: a fall in uncollected fees means they were collected", async () => {
+  it("adds up fees across moves: a new range means the last fees were collected, a price dip does not", async () => {
     const clock = fixedClock("2026-12-08T13:00:00.000Z");
     const fake = new FakeProgram(clock, [demoVault()]);
     const vault = fake.vaults.get(DEMO_VAULT);
@@ -19,14 +19,17 @@ describe("vault program on chain", () => {
     assert.equal((await program.read(DEMO_VAULT)).feesUsd, 2);
     vault.feesUsd = 3.5;
     assert.equal((await program.read(DEMO_VAULT)).feesUsd, 3.5);
-    // A move closed the position: 3.5 collected, a new position starts at 0.
+    // SOL dips: the same fees are worth less. Nothing was collected.
+    vault.feesUsd = 3.4;
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 3.4);
+    // A move closed the position (3.4 collected) and opened a new range at 0.
+    vault.range = { lower: vault.range.lower * 1.03, upper: vault.range.upper * 1.03 };
     vault.feesUsd = 0;
-    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 3.5);
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 3.4);
     vault.feesUsd = 1.25;
-    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 4.75);
-    // Rounding is not a collection.
-    vault.feesUsd = 1.248;
-    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 4.748);
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 4.65);
+    vault.feesUsd = 1.2;
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 4.6);
   });
 
   it("runs only the listed vaults on our pool, at most the limit, first come, reading each vault's pool once", async () => {
