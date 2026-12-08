@@ -166,11 +166,14 @@ function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-/** Meetings and tier changes whose record no longer hashes to the hash in their Memo. */
+/**
+ * Meetings and tier changes whose record no longer hashes to the hash in their Memo. Every kept meeting has a memo
+ * (off-chain too), so one without is wrong as well.
+ */
 export function memoMismatches(meetings: MeetingRecord[], tierChanges: TierChange[]): string[] {
   const wrong: string[] = [];
   for (const m of meetings) {
-    if (m.memo && recordHash({ ...m, memo: undefined }) !== m.memo.hash) wrong.push(m.id);
+    if (!m.memo || recordHash({ ...m, memo: undefined }) !== m.memo.hash) wrong.push(m.id);
   }
   for (const c of tierChanges) {
     if (c.memo && recordHash({ ...c, memo: undefined }) !== c.memo.hash) wrong.push(c.id);

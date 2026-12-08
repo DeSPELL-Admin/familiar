@@ -51,6 +51,15 @@ describe("Memo confirmation over HTTP", () => {
     });
   });
 
+  it("a memo that failed on chain is failed, also when kit decodes the error's numbers as bigint", async () => {
+    const r = rpc([{ err: { InstructionError: [0n, { Custom: 1n }] }, confirmationStatus: "confirmed" }]);
+    await assert.rejects(confirmMemo(r.rpc, SIG, "hash", { pollMs: 0 }), (e: unknown) => {
+      assert.ok(!(e instanceof MemoUnconfirmedError), String(e));
+      assert.match(String(e), /failed on chain: \{"InstructionError":\["0",\{"Custom":"1"\}\]\}/);
+      return true;
+    });
+  });
+
   it("an expired blockhash with nothing landed is a failed memo (no signature kept)", async () => {
     const r = rpc([null], false);
     await assert.rejects(confirmMemo(r.rpc, SIG, "hash", { pollMs: 0 }), (e: unknown) => {

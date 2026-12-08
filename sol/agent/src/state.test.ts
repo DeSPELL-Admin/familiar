@@ -117,6 +117,20 @@ describe("state file (SOL_AGENT_STATE_DIR)", () => {
     assert.ok(readdirSync(at).some((f) => f.startsWith(`${STATE_FILE}.rejected-`)));
   });
 
+  it("a meeting without its memo does not pass the check", async () => {
+    const at = dir();
+    const t = setup();
+    await t.meet();
+    fileFor(t, at).save();
+    const path = join(at, STATE_FILE);
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    delete saved.parts.store.meetings[0].memo;
+    writeFileSync(path, JSON.stringify(saved));
+    const loaded = fileFor(setup(), at).load();
+    assert.equal(loaded.loaded, false);
+    assert.match(loaded.rejected ?? "", /Memo hashes/);
+  });
+
   it("does not load another cluster's records", async () => {
     const at = dir();
     const t = setup();

@@ -89,12 +89,12 @@ export async function confirmMemo(
     let valid: boolean;
     try {
       status = await rpc.status(signature);
-      if (status?.err) throw new Error(`memo ${signature} failed on chain: ${JSON.stringify(status.err)}`);
+      if (status?.err) throw new Error(`memo ${signature} failed on chain: ${stringify(status.err)}`);
       if (landed(status)) return;
       valid = await rpc.blockhashValid(blockhash);
       if (!valid) {
         const last = await rpc.status(signature);
-        if (last?.err) throw new Error(`memo ${signature} failed on chain: ${JSON.stringify(last.err)}`);
+        if (last?.err) throw new Error(`memo ${signature} failed on chain: ${stringify(last.err)}`);
         if (landed(last)) return;
         // Seen but not yet confirmed (or a lagging node saw it earlier): it may still land, so keep the signature.
         if (last !== null || status !== null)
@@ -159,6 +159,11 @@ export function kitMemoWriter(options: { rpc: string; signer: KeyPairSigner; pro
       return { signature };
     },
   };
+}
+
+/** JSON with bigints as text: kit decodes a transaction error's numbers (InstructionError's index) as bigint. */
+function stringify(value: unknown): string {
+  return JSON.stringify(value, (_, v) => (typeof v === "bigint" ? v.toString() : v));
 }
 
 /** A JSON-RPC error answer (codes -32768 to -32000): the node read the request and refused it. */
