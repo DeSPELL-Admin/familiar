@@ -39,9 +39,16 @@ node --env-file=<file with SOLANA_PRIVATE_KEY> sol/devnet/src/bot.ts --cluster d
 ```
 
 Setup writes `deployments/devnet.json`, which is committed so the other packages find the pool.
-**The devnet addresses come after deployment:** the pool is created on devnet once, together with the vault program's
-devnet deploy (DES-961), so devnet SOL is spent only when it is needed. Until then `requireDeployment("devnet")` throws
-and the other packages use the local record.
+Created 2026-12-08 with `--sol 2` (2.011 SOL spent):
+
+| | Address |
+|---|---|
+| Pool (SOL/USDC, 0.20%) | `J4oNgtxVZCJHpwnbFGb1AGqPN9CikWovhw9HbTgAQv5Y` |
+| Test USDC | `8Wtmk6E75sjruyBwaWZmFr5JLotR2FqF88jeAoSrCQiT` |
+| Background position (40.01 – 90.02) | `Dotg3tZDxojt1ZQNjnBUKpw4qrfHRRH9s6ti6ibGh3fq` |
+| Authority (holds the position and the USDC supply) | `7CDaQ4zG2JTVkVSN3D1RpjVdmRzNnoGzWwXEYa3EHsz9` |
+
+The pool follows the reference only while the bot runs with the authority key.
 
 SOL it needs: the background liquidity (`--sol`, default 2) plus about 0.03 SOL of rent and fees (mint, pool, vaults,
 tick arrays, position): 0.031 SOL measured on the local validator (`SOL spent` line). The balance check asks for
