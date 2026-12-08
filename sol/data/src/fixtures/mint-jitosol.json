@@ -1,0 +1,23 @@
+{
+  "url": "https://api.mainnet-beta.solana.com",
+  "address": "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn",
+  "recordedAt": "2026-12-08T11:29:33.260Z",
+  "body": {
+    "jsonrpc": "2.0",
+    "result": {
+      "context": { "apiVersion": "4.5.0-rc.1", "slot": 478975251 },
+      "value": {
+        "data": [
+          "AQAAAFTlniTAUaihSnsel5fw4Szfp0kCFmUxlaalEqbxZmAr+dF5NFwXGwAJAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+          "base64"
+        ],
+        "executable": false,
+        "lamports": 3976883626,
+        "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "rentEpoch": 18446744073709552000,
+        "space": 82
+      }
+    },
+    "id": 1
+  }
+}

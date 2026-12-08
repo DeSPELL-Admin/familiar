@@ -9,6 +9,10 @@ export const WSOL_MINT = "So11111111111111111111111111111111111111112";
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 export const JITOSOL_MINT = "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn";
+/** Our devnet test USDC (sol/devnet/deployments/devnet.json): mint authority removed, no freeze authority. */
+export const DEVNET_TEST_USDC_MINT = "8Wtmk6E75sjruyBwaWZmFr5JLotR2FqF88jeAoSrCQiT";
+/** Our devnet test JitoSOL, minted by our devnet stake pool (sol/devnet/deployments/stake-devnet.json). */
+export const DEVNET_TEST_JITOSOL_MINT = "8yFYe3uBqTUYQzaVQ9zEkqguYGgr9Th9rXVCPg27ND6c";
 
 /** CoinGecko coin ids for the coin endpoints (simple price, market chart, derivatives). */
 export const COIN_IDS = {
