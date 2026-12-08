@@ -41,7 +41,8 @@ export function paper<T>(tool: HedgeTool, inputs: readonly Sourced<unknown>[], d
 export type HedgeContext = Pick<ScoringContext, "ohlcv" | "market">;
 
 export interface HedgeVault extends VaultPosition {
-  hedge: { shortSol: number; targetRatio: number; on: boolean; tier: HedgeTier };
+  /** `manualSol`: the owner's "Hedge now" size while it is in force. */
+  hedge: { shortSol: number; targetRatio: number; on: boolean; tier: HedgeTier; manualSol?: number | null };
   /** The LP range was moved in this meeting (trigger ①). */
   justMoved: boolean;
   /** A risk signal is up (trigger ⑤). */
@@ -51,7 +52,7 @@ export interface HedgeVault extends VaultPosition {
 export interface HedgePaper extends HedgeSizing {
   /** Swing the hedge removed over the last 24 h on the mainnet price path (-0.23 = 23% less); 0 without an LP. */
   swingChange24h: number;
-  /** The same 24 h paper run in full, null without an LP to hedge. */
+  /** The same 24 h paper run in full; null without an LP to hedge, at Tier 0 or with the hedge off. */
   last24h: HedgeBacktest | null;
 }
 
@@ -69,7 +70,7 @@ function runOn(
 ): HedgeBacktest | null {
   const valueUsd = lpValueUsd(vault);
   const bars = lastHours(ctx.market.bars, hours);
-  if (!(valueUsd > 0) || bars.length < 2 || vault.hedge.tier === 0) return null;
+  if (!(valueUsd > 0) || bars.length < 2 || vault.hedge.tier === 0 || !vault.hedge.on) return null;
   return backtestHedge({
     bars,
     position: { price: vault.price, range: vault.range, valueUsd },
@@ -96,6 +97,7 @@ export function hedgePaperOf(
     fundingHourly: derivatives.data.fundingHourly,
     justMoved: vault.justMoved,
     riskSignal: vault.riskSignal,
+    manualSol: vault.hedge.manualSol ?? null,
   });
   const last24h = runOn(ctx, derivatives, vault, 24);
   return paper("hedge_paper", [ctx.ohlcv, derivatives], {
@@ -107,7 +109,7 @@ export function hedgePaperOf(
 
 /**
  * hedge_score: the hedge's paper result over the last `hours` against the unhedged LP, for the Hedge Tier. null data
- * when there is nothing to score (no LP, Tier 0).
+ * when there is nothing to score (no LP, Tier 0, hedge off).
  */
 export function hedgeScoreOf(
   ctx: HedgeContext,

@@ -15,8 +15,12 @@
  *     drift         the short is more than 10% off what it should be       -> target
  *   A state trigger (unwind, out-of-range, risk-signal, funding) only resizes when the short is more than 10% off its
  *   size, so a meeting in the same state does not trade again. after-move always resizes.
+ *   Funding has a band so it does not flip: a short already at half stays at half until funding against it falls below
+ *   half the limit (0.025% a day).
  *
  * The owner's manual "Hedge now" may ask for more than the cap: that needs the owner's signature. Shrinking never does.
+ * While the owner's size is in force (`manualSol`) the automatic triggers leave it alone, except turning the hedge off
+ * and the price going above the range (no SOL left to cover, so the short closes).
  */
 
 /** Hedge Tier caps, as a share of LP delta: Tier 0 hedges nothing, Tier 3 up to 75%. */
@@ -50,6 +54,8 @@ export interface HedgeState {
   justMoved: boolean;
   /** A risk signal is up (trigger ⑤). */
   riskSignal: boolean;
+  /** The owner's "Hedge now" size while it is in force (signed when above the cap); null or absent = automatic. */
+  manualSol?: number | null;
 }
 
 export interface HedgeSizing {
@@ -96,6 +102,11 @@ export function isOff(current: number, desired: number): boolean {
   return Math.abs(current - desired) / desired > HEDGE_DRIFT_LIMIT;
 }
 
+/** The short sits at the halved target (within the drift limit), i.e. the funding rule already halved it. */
+function isHalved(shortSol: number, targetSol: number): boolean {
+  return targetSol > 0 && !isOff(shortSol, targetSol / 2);
+}
+
 export function sizeHedge(state: HedgeState): HedgeSizing {
   const delta = Math.max(0, state.deltaSol);
   const capSol = capShare(state.tier) * delta;
@@ -108,16 +119,21 @@ export function sizeHedge(state: HedgeState): HedgeSizing {
   if (!state.on) {
     desiredSol = 0;
     stateTrigger = "unwind";
-  } else if (side === "below") {
-    desiredSol = capSol;
-    stateTrigger = "out-of-range";
   } else if (side === "above") {
     desiredSol = 0;
+    stateTrigger = "out-of-range";
+  } else if (state.manualSol !== undefined && state.manualSol !== null) {
+    desiredSol = Math.max(0, state.manualSol);
+  } else if (side === "below") {
+    desiredSol = capSol;
     stateTrigger = "out-of-range";
   } else if (state.riskSignal) {
     desiredSol = capSol;
     stateTrigger = "risk-signal";
-  } else if (against > FUNDING_AGAINST_DAILY_LIMIT) {
+  } else if (
+    against > FUNDING_AGAINST_DAILY_LIMIT ||
+    (against > FUNDING_AGAINST_DAILY_LIMIT / 2 && isHalved(state.shortSol, targetSol))
+  ) {
     desiredSol = targetSol / 2;
     stateTrigger = "funding";
   }

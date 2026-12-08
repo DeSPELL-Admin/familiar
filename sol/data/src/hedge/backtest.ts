@@ -3,8 +3,8 @@
  *
  * The LP keeps the vault's range shape and value, placed at the start of the price path: the range edges are the same
  * ratios of the price as now (lower / price, upper / price) and the liquidity gives the LP's value now. Along the path
- * (sol/data OHLCV closes, oldest first) the paper short follows `sizeHedge` every bar: resized right after the start
- * (trigger ①, the move that opened the range), then on drift, out-of-range or the funding rule. Over each bar:
+ * (sol/data OHLCV closes, oldest first) the paper short starts at its target (a hedge already running, so no opening
+ * trade is charged) and follows `sizeHedge` every bar: drift, out-of-range or the funding rule. Over each bar:
  *
  *   unhedged      V(t) = L (2 sqrt(P) - sqrt(Pa) - P / sqrt(Pb))   (math.ts, constant L: fees and LVR are not here)
  *   short P&L     -short x (P(t+1) - P(t))
@@ -14,7 +14,8 @@
  *   hedged end    H(end) - funding paid - costs
  *
  * Measured as shares of the starting LP value:
- *   swing         standard deviation of bar-to-bar value changes, scaled to the window (x sqrt(bars))
+ *   swing         root mean square of bar-to-bar value changes, scaled to the window (x sqrt(changes)); not demeaned,
+ *                 so a steady trend counts as swing too
  *   max drawdown  largest fall from a running peak
  *   Swing and drawdown are measured on V and H, without funding and cost: those are their own terms in the score, so
  *   they are counted once.
@@ -25,7 +26,7 @@
  */
 import type { FlowBar } from "../scoring/flow.ts";
 import { positionAmounts, valuePerLiquidity } from "../scoring/math.ts";
-import { type HedgeTier, type HedgeTrigger, sizeHedge } from "./sizing.ts";
+import { capShare, type HedgeTier, type HedgeTrigger, sizeHedge } from "./sizing.ts";
 
 /** Perp taker fee plus slippage on the resized notional. */
 export const PAPER_TRADE_COST = 0.0005;
@@ -81,17 +82,11 @@ export interface HedgeBacktest {
   paper: true;
 }
 
-function stdev(values: readonly number[]): number {
-  if (values.length < 2) return 0;
-  const mean = values.reduce((s, v) => s + v, 0) / values.length;
-  return Math.sqrt(values.reduce((s, v) => s + (v - mean) ** 2, 0) / (values.length - 1));
-}
-
-/** Window swing: stdev of bar-to-bar changes x sqrt(number of changes). */
+/** Window swing: RMS of bar-to-bar changes x sqrt(number of changes) = sqrt(sum of squared changes). */
 export function windowSwing(values: readonly number[]): number {
-  const changes: number[] = [];
-  for (let i = 1; i < values.length; i++) changes.push((values[i] as number) - (values[i - 1] as number));
-  return stdev(changes) * Math.sqrt(changes.length);
+  let sum = 0;
+  for (let i = 1; i < values.length; i++) sum += ((values[i] as number) - (values[i - 1] as number)) ** 2;
+  return Math.sqrt(sum);
 }
 
 /** Largest fall from a running peak, in the values' own units. */
@@ -129,7 +124,8 @@ export function backtestHedge(input: HedgeBacktestInput): HedgeBacktest {
   /** LP + short P&L, without funding and cost. */
   const hedged: number[] = [];
   const resizes: HedgeResize[] = [];
-  let short = 0;
+  // A hedge already running: the short starts at its target, with no opening trade to charge.
+  let short = Math.min(Math.max(0, input.targetRatio), capShare(input.tier)) * lpSol(p0);
   let shortPnl = 0;
   let fundingPaid = 0;
   let cost = 0;
@@ -153,7 +149,7 @@ export function backtestHedge(input: HedgeBacktestInput): HedgeBacktest {
       price: p,
       range: { lower: Pa, upper: Pb },
       fundingHourly: input.fundingHourly,
-      justMoved: i === 0,
+      justMoved: false,
       riskSignal: false,
     });
     if (sizing.resize && sizing.trigger !== null) {
@@ -199,10 +195,13 @@ export function backtestHedge(input: HedgeBacktestInput): HedgeBacktest {
   };
 }
 
-/** The bars of the last `hours` of a path (all of it when shorter). */
+/**
+ * The bars whose closes span the last `hours` of a path (all of it when shorter): the first one closes `hours` before
+ * the last close, so the window holds `hours` of close-to-close changes.
+ */
 export function lastHours(bars: readonly FlowBar[], hours: number): FlowBar[] {
   const last = bars.at(-1);
   if (last === undefined) return [];
-  const from = last.t + last.seconds - hours * 3_600;
-  return bars.filter((b) => b.t >= from);
+  const endClose = last.t + last.seconds;
+  return bars.filter((b) => b.t + b.seconds >= endClose - hours * 3_600);
 }

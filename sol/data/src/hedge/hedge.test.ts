@@ -5,7 +5,7 @@ import { getPoolOhlcv } from "../ohlcv.ts";
 import { barsFromCandles, type FlowBar } from "../scoring/flow.ts";
 import { liquidityForAmounts, positionAmounts } from "../scoring/math.ts";
 import { recording, routeFor, testClient } from "../test-helpers.ts";
-import { backtestHedge, maxDrawdown, windowSwing } from "./backtest.ts";
+import { backtestHedge, lastHours, maxDrawdown, windowSwing } from "./backtest.ts";
 import { type HedgeContext, type HedgeVault, hedgePaperOf, hedgeScoreOf, hedgeVsBaseline } from "./paper.ts";
 import { FUNDING_AGAINST_DAILY_LIMIT, type HedgeState, manualHedge, sizeHedge } from "./sizing.ts";
 
@@ -93,6 +93,35 @@ describe("hedge sizing (triggers)", () => {
     assert.equal(manualHedge(BASE, 5).needsSignature, false);
     assert.equal(manualHedge({ ...BASE, shortSol: 8 }, 6).needsSignature, false);
   });
+
+  it("a signed Hedge now stays until the owner clears it; off and above the range still close it", () => {
+    const signed = { ...BASE, shortSol: 8, manualSol: 8 };
+    assert.equal(sizeHedge(signed).resize, false);
+    assert.equal(sizeHedge({ ...signed, price: 45 }).resize, false);
+    assert.equal(sizeHedge({ ...signed, justMoved: true }).resize, false);
+    assert.deepEqual(
+      [sizeHedge({ ...signed, on: false }).trigger, sizeHedge({ ...signed, on: false }).nextShortSol],
+      ["unwind", 0],
+    );
+    assert.equal(sizeHedge({ ...signed, deltaSol: 0, price: 75 }).nextShortSol, 0);
+    // Cleared: back to the automatic size.
+    assert.deepEqual(
+      [sizeHedge({ ...signed, manualSol: null }).trigger, sizeHedge({ ...signed, manualSol: null }).nextShortSol],
+      ["drift", 5],
+    );
+  });
+
+  it("④ has a band: a halved short stays half until funding falls below half the limit", () => {
+    const perDay = (x: number) => -x / 24;
+    const halved = { ...BASE, shortSol: 2.5 };
+    // Just under the limit: stays at half (no flip back to 5).
+    assert.equal(sizeHedge({ ...halved, fundingHourly: perDay(FUNDING_AGAINST_DAILY_LIMIT * 0.98) }).resize, false);
+    // Below half the limit: back to the target.
+    const back = sizeHedge({ ...halved, fundingHourly: perDay(FUNDING_AGAINST_DAILY_LIMIT * 0.4) });
+    assert.deepEqual([back.trigger, back.nextShortSol], ["drift", 5]);
+    // A full short with funding between half and the limit is not halved.
+    assert.equal(sizeHedge({ ...BASE, fundingHourly: perDay(FUNDING_AGAINST_DAILY_LIMIT * 0.8) }).resize, false);
+  });
 });
 
 describe("hedge paper P&L", () => {
@@ -107,6 +136,15 @@ describe("hedge paper P&L", () => {
   it("swing and drawdown helpers", () => {
     close(maxDrawdown([1, 1.2, 0.9, 1.1, 0.8]), 0.4);
     assert.equal(windowSwing([1, 1, 1]), 0);
+    // A steady trend is swing too: four steps of 0.1.
+    close(windowSwing([1, 0.9, 0.8, 0.7, 0.6]), 0.2);
+  });
+
+  it("the last 24 h holds 24 h of close-to-close changes", () => {
+    const bars = line(60, 60, 48);
+    const day = lastHours(bars, 24);
+    assert.equal(day.length, 25);
+    assert.equal((day.at(-1)?.t ?? 0) - (day[0]?.t ?? 0), 24 * 3_600);
   });
 
   it("in a fall the short cuts the drawdown, and the values add up", () => {
@@ -119,10 +157,12 @@ describe("hedge paper P&L", () => {
       tradeCost: 0,
     });
     assert.ok(r.maxDrawdownHedged < r.maxDrawdownUnhedged);
+    assert.ok(r.swingHedged < r.swingUnhedged);
     assert.ok(r.shortPnl > 0);
     close(r.endHedged - r.endUnhedged, r.shortPnl - r.funding - r.cost);
     close(r.score, r.swingReduced + r.drawdownReduced - r.funding - r.cost);
-    assert.equal(r.resizes[0]?.trigger, "after-move");
+    // The hedge is already running: no opening trade, the first resize is drift as delta grows in the fall.
+    assert.ok(r.resizes.every((x) => x.trigger === "drift"));
   });
 
   it("funding the short pays and the resize cost count against the score", () => {
@@ -132,11 +172,15 @@ describe("hedge paper P&L", () => {
       targetRatio: 0.5,
       tier: 2 as const,
     };
-    const flat = backtestHedge({ ...args, fundingHourly: -0.00001 });
-    // Flat price: nothing to reduce, so the score is minus funding and cost.
+    const flat = backtestHedge({ ...args, fundingHourly: -0.00001, tradeCost: 0.001 });
+    // Flat price: nothing to reduce and nothing to resize, so the score is minus funding.
     close(flat.swingReduced, 0);
     close(flat.score, -flat.funding - flat.cost);
-    assert.ok(flat.funding > 0 && flat.cost > 0);
+    assert.ok(flat.funding > 0);
+    assert.equal(flat.cost, 0);
+    // A fall makes delta grow, so the short is resized and the cost is charged.
+    const fall = backtestHedge({ ...args, bars: line(60, 54, 24), fundingHourly: 0, tradeCost: 0.001 });
+    assert.ok(fall.cost > 0);
     assert.equal(flat.beatBaseline, false);
     assert.equal(hedgeVsBaseline(flat).beat, false);
   });
@@ -203,11 +247,11 @@ describe("hedge on recorded CoinGecko data", async () => {
     close(r.data.nextShortSol, 0.25 * delta);
   });
 
-  it("scores ten days of the recorded path against the unhedged LP", async () => {
+  it("scores the whole recorded path (about 10.4 days) against the unhedged LP", async () => {
     const { ctx, derivatives } = await inputs();
     const price = ctx.market.bars.at(-1)?.close ?? 0;
     const vault = vaultAt(price, { shortSol: 0, targetRatio: 0.5, on: true, tier: 2 }, false);
-    const r = hedgeScoreOf(ctx, derivatives, vault, 24 * 30);
+    const r = hedgeScoreOf(ctx, derivatives, vault, 24 * 11);
     assert.equal(r.source, "paper");
     assert.equal(r.tool, "hedge_score");
     const s = r.data;
@@ -218,5 +262,9 @@ describe("hedge on recorded CoinGecko data", async () => {
     close(s.score, s.swingReduced + s.drawdownReduced - s.funding - s.cost);
     assert.equal(hedgeVsBaseline(s).beat, s.score > 0);
     assert.equal(hedgeScoreOf(ctx, derivatives, { ...vault, hedge: { ...vault.hedge, tier: 0 } }).data, null);
+    // Hedge off: nothing ran, so nothing is scored and no swing is claimed.
+    const off = { ...vault, hedge: { ...vault.hedge, on: false } };
+    assert.equal(hedgeScoreOf(ctx, derivatives, off).data, null);
+    assert.equal(hedgePaperOf(ctx, derivatives, off).data.swingChange24h, 0);
   });
 });
