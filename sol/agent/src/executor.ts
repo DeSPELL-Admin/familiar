@@ -267,6 +267,7 @@ export class Executor {
         hedge.updatedAt = this.#clock.now();
       }
       request.status = "signed";
+      request.signedAt = this.#clock.now();
       return request;
     }
     const signature = answer.signature?.trim() || null;
@@ -291,6 +292,7 @@ export class Executor {
     if (status !== "confirmed") throw new ResolveError(409, `transaction ${signature} is ${status}`);
     request.status = "signed";
     request.signature = signature;
+    request.signedAt = this.#clock.now();
     if (request.choice.kind === "move_range") this.#store.lastMoveAt.set(request.vault, this.#clock.now());
     return request;
   }

@@ -55,7 +55,10 @@ describe("SOL_AGENT_FORCE_ACTION (rehearsal)", () => {
     // The fact table and the transcript say so.
     const mark = m.facts.find((f) => f.forced);
     assert.ok(mark?.label.includes(FORCED_REASON) && lp.facts.includes(mark.id));
-    assert.ok(m.turns.some((x) => x.agent === "kit" && /^Forced \(rehearsal\)/.test(x.text)));
+    // Kit announces it at Kit's turn, after Nyx.
+    const kitAt = m.turns.findIndex((x) => x.agent === "kit" && /^Forced \(rehearsal\)/.test(x.text));
+    const nyxAt = m.turns.findIndex((x) => x.agent === "nyx");
+    assert.ok(kitAt >= 0 && nyxAt >= 0 && nyxAt < kitAt);
     // Only the LP job is forced.
     for (const job of ["rebalance", "hedge", "lst"] as const) assert.equal(decision(m, job).forced, undefined);
     // The meeting list and the Track record carry the tag.
@@ -159,6 +162,7 @@ describe("SOL_AGENT_FORCE_ACTION (rehearsal)", () => {
     // The owner signs; the vault is seen in the new range at the next read.
     if (!request) throw new Error("no request");
     request.status = "signed";
+    request.signedAt = new Date(Date.parse(t.clock.now()) + 30_000).toISOString();
     t.vault().range = { lower: lp.choice.lower, upper: lp.choice.upper };
     t.clock.advance(60);
     const record = await t.agent.record(DEMO_VAULT);

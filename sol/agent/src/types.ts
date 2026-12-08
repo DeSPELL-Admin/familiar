@@ -317,6 +317,8 @@ export interface SignatureRequest {
   createdAt: string;
   /** After the owner signed: their transaction signature. */
   signature: string | null;
+  /** When the agent saw the owner's answer confirmed; the move landed between `createdAt` and this. */
+  signedAt?: string | null;
   /** A rehearsal's forced choice (`SOL_AGENT_FORCE_ACTION`), not the formula's: the sign screen says "forced (rehearsal)". */
   forced?: true;
 }

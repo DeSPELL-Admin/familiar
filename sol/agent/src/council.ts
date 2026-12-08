@@ -156,6 +156,8 @@ interface JobPlan {
   costOf?: (choice: JobChoice, price: number) => number;
   /** A rehearsal forced the only option (`SOL_AGENT_FORCE_ACTION`). */
   forcedBy?: ForceAction;
+  /** What Kit says of it, at Kit's turn. */
+  forcedLine?: string;
 }
 
 interface LpRow {
@@ -382,8 +384,7 @@ export class Council {
     if (ranged && !drift && lp.moves.length > 0 && this.#o.force?.pendingFor(address) === "range_move") {
       ticket.claimed = this.#o.force.claim();
     }
-    const lpPlan =
-      ticket.claimed === "range_move" ? this.#forcedLpPlan(facts, lp, say) : this.#lpPlan(lp, proposed, ranged);
+    const lpPlan = ticket.claimed === "range_move" ? this.#forcedLpPlan(facts, lp) : this.#lpPlan(lp, proposed, ranged);
     const plans: JobPlan[] = [
       lpPlan,
       this.#rebalancePlan(facts, rebalance),
@@ -459,6 +460,8 @@ export class Council {
     } else {
       say("kit", null, "Nothing clears its bar this meeting, so every job holds.");
     }
+    // A rehearsal's forced choice is Kit's to announce, after Nyx has spoken.
+    for (const plan of plans) if (plan.forcedLine) say("kit", plan.job, plan.forcedLine);
     // ---- act, one job after another (LP first)
     const decisions: JobDecision[] = [];
     for (const plan of plans) {
@@ -569,11 +572,7 @@ export class Council {
    * option (Nyx cannot add a hold and a failed Kit keeps it, like a safety step). Everything after the choosing is as
    * usual.
    */
-  #forcedLpPlan(
-    facts: FactTable,
-    lp: LpFacts,
-    say: (agent: AgentName, job: Job | null, text: string) => void,
-  ): JobPlan {
+  #forcedLpPlan(facts: FactTable, lp: LpFacts): JobPlan {
     const row = lp.moves[0] as LpRow;
     const c = row.c;
     const mark = facts.add(
@@ -583,11 +582,6 @@ export class Council {
       "move_economics",
       "mainnet-data",
       { forced: true },
-    );
-    say(
-      "kit",
-      "lp",
-      `Forced (rehearsal): ${c.label} instead of the formula's choice. The tier, its limit and the owner's signature still apply.`,
     );
     return {
       job: "lp",
@@ -601,6 +595,7 @@ export class Council {
       facts: [...lp.rows.flatMap((r) => r.ids), mark],
       holdReason: "The forced (rehearsal) move could not be made",
       forcedBy: "range_move",
+      forcedLine: `Forced (rehearsal): ${c.label} instead of the formula's choice. The tier, its limit and the owner's signature still apply.`,
     };
   }
 

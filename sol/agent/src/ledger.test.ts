@@ -413,4 +413,32 @@ describe("track record ledger", () => {
     assert.equal(lost.breakdown?.data.other, 0);
     assert.ok(Math.abs((lost.lvr?.data ?? []).reduce((a, d) => a + d.realized, 0) - 30) < 1e-9);
   });
+
+  it("tags only the owner move a signed forced request landed in, not a later ordinary one", () => {
+    const meetings = [
+      meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400, range: [130, 150] }),
+      meeting(1, { h: 3, price: 140, sol: 10, usdc: 1400, range: [131, 151] }), // the forced move, owner-signed
+      meeting(2, { h: 10, price: 140, sol: 10, usdc: 1400, range: [132, 152] }), // the owner's own move later
+      meeting(3, { h: 200, price: 140, sol: 10, usdc: 1400, range: [133, 153] }), // a week on, another of their own
+    ];
+    const asked = { job: "lp" as const, status: "signed" as const, forced: true as const };
+    const request = { ...asked, createdAt: iso(1), signedAt: iso(2) };
+    const l = trackLedger(meetings.slice(0, 3), [], null, [request]);
+    assert.deepEqual(
+      (l.range?.data.ranges ?? []).map((r) => [r.lower, r.forced ?? false]),
+      [
+        [130, false],
+        [131, true],
+        [132, false],
+      ],
+    );
+    // A week on the forced move is before the window: the request must not tag a move inside it.
+    const week = trackLedger(meetings, [], null, [request]);
+    assert.ok(!(week.range?.data.ranges ?? []).some((r) => r.forced));
+    // A request not yet signed tags nothing.
+    const pending = trackLedger(meetings, [], null, [
+      { ...asked, status: "pending", createdAt: iso(1), signedAt: null },
+    ]);
+    assert.ok(!(pending.range?.data.ranges ?? []).some((r) => r.forced));
+  });
 });

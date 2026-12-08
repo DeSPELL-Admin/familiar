@@ -75,7 +75,7 @@ interface Stretch {
 }
 
 /** A signature request, as far as the range history needs it (an owner-signed forced move keeps its tag). */
-type SignedRequest = Pick<SignatureRequest, "job" | "status" | "createdAt" | "forced">;
+type SignedRequest = Pick<SignatureRequest, "job" | "status" | "createdAt" | "signedAt" | "forced">;
 
 export function trackLedger(
   meetings: readonly MeetingRecord[],
@@ -333,11 +333,12 @@ function breakdownOf(stretches: Stretch[]): Breakdown {
 
 /** The last week's ranges; null while the vault has never had one (a new vault before its first range). */
 function rangeOf(points: Point[], requests: readonly SignedRequest[]): RangeHistory | null {
-  // The owner-signed forced LP moves, oldest first: each tags the first range the owner moved to after it was asked.
+  // The owner-signed forced LP moves: each landed between the ask and the confirmed answer, so it tags the first owner
+  // move seen in that span (one move per request). A request outside the window cannot match a move inside it.
   const forcedAsks = requests
-    .filter((r) => r.job === "lp" && r.forced && r.status === "signed")
-    .map((r) => Date.parse(r.createdAt))
-    .sort((a, b) => a - b);
+    .filter((r) => r.job === "lp" && r.forced && r.status === "signed" && r.signedAt)
+    .map((r) => ({ from: Date.parse(r.createdAt), to: Date.parse(r.signedAt as string) }))
+    .sort((a, b) => a.from - b.from);
   const end = points.at(-1) as Point;
   const start = Math.max((points[0] as Point).at, end.at - RANGE_HOURS * HOUR);
   const hours = (end.at - start) / HOUR;
@@ -365,7 +366,8 @@ function rangeOf(points: Point[], requests: readonly SignedRequest[]): RangeHist
     const move = m?.decisions.find((d) => d.job === "lp" && d.outcome.status === "executed");
     const moved = move !== undefined;
     // An owner's move: forced when it answers a forced request asked before the vault was seen in the new range.
-    const ask = moved ? -1 : forcedAsks.findIndex((t) => t <= after.at);
+    // The change happened after `before` and by `after`: it overlaps the span the forced move landed in.
+    const ask = moved ? -1 : forcedAsks.findIndex((a) => a.from <= after.at && a.to > before.at);
     const ownerForced = ask >= 0;
     if (ownerForced) forcedAsks.splice(ask, 1);
     const entry: RangeHistory["ranges"][number] = {
