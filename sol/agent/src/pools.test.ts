@@ -23,7 +23,7 @@ const POOL_BODY = {
   },
 };
 
-function setup(answer: () => { status: number; body: unknown }) {
+function setup(answer: () => { status: number; body: unknown }, refs?: { id: string; ref: typeof ORCA_SOL_USDC }[]) {
   const clock = fixedClock("2026-12-09T03:00:00.000Z");
   const urls: string[] = [];
   const client = new CoinGeckoClient({
@@ -37,12 +37,18 @@ function setup(answer: () => { status: number; body: unknown }) {
     sleep: async () => {},
     maxRetries: 0,
   });
-  return { clock, urls, pools: new CoinGeckoPools(client) };
+  const warnings: string[] = [];
+  const pools = new CoinGeckoPools(client, clock, {
+    warn: (line) => warnings.push(line),
+    ...(refs ? { pools: refs } : {}),
+  });
+  return { clock, urls, warnings, pools };
 }
 
 describe("pool cards (GET /pools)", () => {
   it("reads the mainnet pool's 24 h volume, liquidity and trades, and works out the pool's fee yield", async () => {
     const { clock, urls, pools } = setup(() => ({ status: 200, body: POOL_BODY }));
+    await pools.refresh();
     const [card] = await pools.pools();
     assert.equal(urls.length, 1);
     assert.equal(
@@ -67,22 +73,36 @@ describe("pool cards (GET /pools)", () => {
     assert.ok(Math.abs((card?.feeAprEstimate ?? 0) - 0.6816) < 0.001);
   });
 
-  it("asks CoinGecko at most once in five minutes", async () => {
+  it("answers at once and refreshes in the background, at most once in five minutes", async () => {
     const { clock, urls, pools } = setup(() => ({ status: 200, body: POOL_BODY }));
-    await pools.pools();
-    clock.advance(4);
-    const [cached] = await pools.pools();
+    // Before the first read: nulls at once, and one read started.
+    const [first] = await pools.pools();
+    assert.equal(first?.volume24hUsd, null);
+    assert.equal(first?.fetchedAt, null);
+    await pools.refresh();
     assert.equal(urls.length, 1);
-    assert.equal(cached?.fetchedAt, "2026-12-09T03:00:00.000Z");
+
+    clock.advance(4);
+    for (let i = 0; i < 5; i += 1) await pools.pools();
+    await pools.refresh();
+    assert.equal(urls.length, 1);
+
     clock.advance(2);
-    const [fresh] = await pools.pools();
+    const [stale] = await pools.pools();
+    assert.equal(stale?.fetchedAt, "2026-12-09T03:00:00.000Z");
+    await pools.refresh();
     assert.equal(urls.length, 2);
+    const [fresh] = await pools.pools();
     assert.equal(fresh?.fetchedAt, "2026-12-09T03:06:00.000Z");
   });
 
-  it("keeps the last good numbers through a failed read, and gives nulls before the first", async () => {
+  it("keeps the last good numbers through a failed read, and tries again only after five minutes", async () => {
     let status = 500;
-    const { clock, pools } = setup(() => ({ status, body: status === 200 ? POOL_BODY : { error: "down" } }));
+    const { clock, urls, warnings, pools } = setup(() => ({
+      status,
+      body: status === 200 ? POOL_BODY : { error: "down" },
+    }));
+    await pools.refresh();
     const [none] = await pools.pools();
     assert.equal(none?.volume24hUsd, null);
     assert.equal(none?.tvlUsd, null);
@@ -90,14 +110,51 @@ describe("pool cards (GET /pools)", () => {
     assert.equal(none?.feeAprEstimate, null);
     assert.equal(none?.fetchedAt, null);
     assert.equal(none?.poolFee, 0.0004);
+    assert.equal(warnings.length, 1);
 
+    // The outage costs one read per five minutes, however many pages load.
     status = 200;
+    for (let i = 0; i < 5; i += 1) await pools.pools();
+    await pools.refresh();
+    assert.equal(urls.length, 1);
+
+    clock.advance(6);
+    await pools.refresh();
     const [good] = await pools.pools();
+    assert.equal(good?.fetchedAt, "2026-12-09T03:06:00.000Z");
+
     clock.advance(6);
     status = 429;
+    await pools.refresh();
     const [kept] = await pools.pools();
     assert.deepEqual(kept, good);
-    assert.equal(kept?.fetchedAt, "2026-12-09T03:00:00.000Z");
+    assert.equal(urls.length, 3);
+    assert.equal(warnings.length, 2);
+  });
+
+  it("treats an answer without the numbers as a failed read, not as a fresh empty pool", async () => {
+    let body: unknown = POOL_BODY;
+    const { clock, warnings, pools } = setup(() => ({ status: 200, body }));
+    await pools.refresh();
+    const [good] = await pools.pools();
+    clock.advance(6);
+    body = { data: { attributes: { reserve_in_usd: "14000000" } } };
+    await pools.refresh();
+    const [kept] = await pools.pools();
+    assert.deepEqual(kept, good);
+    assert.match(warnings[0] ?? "", /no 24 h volume, liquidity or trade count/);
+  });
+
+  it("sends nothing for a pool address that is not a Solana address, and says so", async () => {
+    const { urls, warnings, pools } = setup(
+      () => ({ status: 200, body: POOL_BODY }),
+      [{ id: "jup-usdc", ref: { ...ORCA_SOL_USDC, address: "not/an-address" } }],
+    );
+    await pools.refresh();
+    const [card] = await pools.pools();
+    assert.equal(urls.length, 0);
+    assert.equal(card?.volume24hUsd, null);
+    assert.match(warnings[0] ?? "", /jup-usdc: could not read \(not\/an-address: not a Solana address\)/);
   });
 
   it("leaves a number it cannot read as null, and no yield without liquidity", () => {

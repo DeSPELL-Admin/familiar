@@ -61,7 +61,10 @@ if (config.solana) await assertNotMainnet(config.solana.http);
 
 if (live) {
   const client = new CoinGeckoClient({ config: configFromEnv(process.env) });
-  pools = new CoinGeckoPools(client);
+  const cards = new CoinGeckoPools(client, clock);
+  // The first read at start, so the first page load has numbers; GET /pools never waits on it.
+  void cards.refresh();
+  pools = cards;
   if (config.program === "chain" && config.solana) {
     // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
     const chain = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));

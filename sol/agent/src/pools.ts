@@ -18,33 +18,74 @@ export const CARD_POOLS: readonly { id: string; ref: PoolRef }[] = [{ id: "sol-u
 /** Five minutes: the card shows a day's totals, and the public API allows few calls. */
 export const POOL_STATS_TTL_MS = 300_000;
 
+export interface CoinGeckoPoolsOptions {
+  pools?: readonly { id: string; ref: PoolRef }[];
+  /** Where a failed read is reported; console.warn by default. */
+  warn?: (line: string) => void;
+}
+
+/**
+ * Answers at once with the last good numbers (nulls before the first) and refreshes in the background, at most once in
+ * POOL_STATS_TTL_MS whether the read worked or not. A page load never waits on the CoinGecko lane the meetings use,
+ * and an outage costs one read per five minutes, not one per page load.
+ */
 export class CoinGeckoPools implements PoolSource {
   readonly #client: CoinGeckoClient;
+  readonly #clock: Clock;
   readonly #pools: readonly { id: string; ref: PoolRef }[];
+  readonly #warn: (line: string) => void;
   /** The last good reading per pool, kept through a failed read (its fetchedAt says how old it is). */
   readonly #last = new Map<string, PoolStats>();
+  #triedAtMs = Number.NEGATIVE_INFINITY;
+  #refreshing: Promise<void> | null = null;
 
-  constructor(client: CoinGeckoClient, pools: readonly { id: string; ref: PoolRef }[] = CARD_POOLS) {
+  constructor(client: CoinGeckoClient, clock: Clock, options: CoinGeckoPoolsOptions = {}) {
     this.#client = client;
-    this.#pools = pools;
+    this.#clock = clock;
+    this.#pools = options.pools ?? CARD_POOLS;
+    this.#warn = options.warn ?? ((line) => console.warn(line));
   }
 
-  pools(): Promise<PoolStats[]> {
-    return Promise.all(
-      this.#pools.map(async ({ id, ref }) => {
-        try {
-          const path = `/networks/${encodeURIComponent(ref.network)}/pools/${encodeURIComponent(ref.address)}`;
-          const fetched = await this.#client.get("onchain", path, {}, POOL_STATS_TTL_MS);
-          const stats = poolStatsOf(id, ref, readPool(fetched.body), "coingecko", fetched.fetchedAt);
-          this.#last.set(id, stats);
-          return stats;
-        } catch {
-          return this.#last.get(id) ?? poolStatsOf(id, ref, EMPTY, "coingecko", null);
-        }
-      }),
+  async pools(): Promise<PoolStats[]> {
+    void this.refresh();
+    return this.#pools.map(({ id, ref }) => this.#last.get(id) ?? poolStatsOf(id, ref, EMPTY, "coingecko", null));
+  }
+
+  /** Reads every pool again unless a read started less than POOL_STATS_TTL_MS ago. Never throws. */
+  refresh(): Promise<void> {
+    if (this.#refreshing) return this.#refreshing;
+    const now = Date.parse(this.#clock.now());
+    if (now - this.#triedAtMs < POOL_STATS_TTL_MS) return Promise.resolve();
+    this.#triedAtMs = now;
+    this.#refreshing = Promise.all(this.#pools.map((pool) => this.#read(pool))).then(
+      () => {
+        this.#refreshing = null;
+      },
+      () => {
+        this.#refreshing = null;
+      },
     );
+    return this.#refreshing;
+  }
+
+  async #read({ id, ref }: { id: string; ref: PoolRef }): Promise<void> {
+    try {
+      if (!BASE58_ADDRESS.test(ref.address)) throw new RangeError(`${ref.address}: not a Solana address`);
+      const path = `/networks/${encodeURIComponent(ref.network)}/pools/${ref.address}`;
+      const fetched = await this.#client.get("onchain", path, {}, POOL_STATS_TTL_MS);
+      const numbers = readPool(fetched.body);
+      // An answer without the numbers is a failed read: it must not blank out the last good ones as if fresh.
+      if (numbers.volume24hUsd === null || numbers.tvlUsd === null || numbers.trades24h === null) {
+        throw new Error("the answer has no 24 h volume, liquidity or trade count");
+      }
+      this.#last.set(id, poolStatsOf(id, ref, numbers, "coingecko", fetched.fetchedAt));
+    } catch (error) {
+      this.#warn(`[pools] ${id}: could not read (${error instanceof Error ? error.message : String(error)})`);
+    }
   }
 }
+
+const BASE58_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 /** Demo mode: fixed numbers, marked `demo` so they never read as mainnet data. */
 export class DemoPools implements PoolSource {
