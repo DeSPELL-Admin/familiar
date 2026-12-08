@@ -77,8 +77,9 @@ export const MAX_VAULTS = 25;
 /**
  * The vaults to run, out of the chain's vaults that name this agent key. Anyone can create a vault naming any agent,
  * so a listed vault is run only when it is on our pool (the market data, reference price and token checks are for
- * that pool alone), and at most `max` of them. A vault's pool never changes, so each is read once; a failed read
- * leaves it out until the next list.
+ * that pool alone), and at most `max` of them. A vault keeps its place once admitted, so new vaults (spam included)
+ * only fill free places and never push out one already running; it leaves when it is no longer listed. A vault's pool
+ * never changes, so each is read once; a failed read leaves it out until the next list.
  */
 export function enrolledVaults(options: {
   list: () => Promise<string[]>;
@@ -89,14 +90,13 @@ export function enrolledVaults(options: {
 }): () => Promise<string[]> {
   const verdict = new Map<string, boolean>();
   const max = options.max ?? MAX_VAULTS;
+  let admitted: string[] = [];
   return async () => {
     const listed = await options.list();
-    const out: string[] = [];
+    const onChain = new Set(listed);
+    admitted = admitted.filter((v) => onChain.has(v));
     for (const vault of listed) {
-      if (out.length >= max) {
-        options.onSkip?.(vault, `over the ${max}-vault limit`);
-        continue;
-      }
+      if (admitted.includes(vault)) continue;
       let ok = verdict.get(vault);
       if (ok === undefined) {
         try {
@@ -107,8 +107,13 @@ export function enrolledVaults(options: {
           continue;
         }
       }
-      if (ok) out.push(vault);
+      if (!ok) continue;
+      if (admitted.length >= max) {
+        options.onSkip?.(vault, `over the ${max}-vault limit`);
+        continue;
+      }
+      admitted.push(vault);
     }
-    return out;
+    return [...admitted];
   };
 }

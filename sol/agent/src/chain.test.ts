@@ -29,13 +29,14 @@ describe("vault program on chain", () => {
     assert.equal((await program.read(DEMO_VAULT)).feesUsd, 4.748);
   });
 
-  it("runs only the listed vaults on our pool, at most the limit, reading each vault's pool once", async () => {
+  it("runs only the listed vaults on our pool, at most the limit, first come, reading each vault's pool once", async () => {
     const pools: Record<string, string> = { a: "ours", b: "other", c: "ours", d: "ours" };
     let reads = 0;
     let failC = true;
+    let listed = ["a", "b", "c", "d"];
     const skipped: string[] = [];
     const list = enrolledVaults({
-      list: async () => ["a", "b", "c", "d"],
+      list: async () => listed,
       poolOf: async (vault) => {
         reads += 1;
         if (vault === "c" && failC) throw new Error("429");
@@ -50,10 +51,14 @@ describe("vault program on chain", () => {
     assert.deepEqual(skipped, ["b: not on our pool"]);
     assert.equal(reads, 4);
     failC = false;
-    // Known verdicts are not read again; c is read and now fills the second place, d waits over the limit.
-    assert.deepEqual(await list(), ["a", "c"]);
+    // d keeps its place: c, readable now, waits over the limit instead of pushing d out.
+    assert.deepEqual(await list(), ["a", "d"]);
     assert.equal(reads, 5);
-    assert.equal(skipped.at(-1), "d: over the 2-vault limit");
+    assert.equal(skipped.at(-1), "c: over the 2-vault limit");
+    // a is closed (no longer listed): c takes the free place.
+    listed = ["b", "c", "d"];
+    assert.deepEqual(await list(), ["d", "c"]);
+    assert.equal(reads, 5);
   });
 
   it("finds a vault created after start, without reading the list on every unknown address", async () => {

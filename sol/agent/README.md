@@ -84,7 +84,8 @@ With the chain program:
 - The vault list is the chain's vaults whose agent is this key, read at start, every minute, and when a request names
   a vault not on the list (at most every 15 s), so a vault the web just created is found on its first request.
 - Anyone can create a vault naming this key as its agent, so only vaults on our devnet pool run (the data, reference
-  price and token checks are for that pool), 25 at most (`MAX_VAULTS`); the others are logged once and left alone.
+  price and token checks are for that pool), 25 at most (`MAX_VAULTS`), first come: a running vault keeps its place, so new ones only take free places.
+  The others are logged once and left alone.
 - Waits follow the vault's `readyAt` (the wait it stores for the current Tier, which the owner can change).
 - An owner's transaction expires about a minute after it is built. The sign screen asks for a fresh one with
   `POST /signatures/:id/tx` when it opens. When none can be built, the job holds instead of asking the owner.
