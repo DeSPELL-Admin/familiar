@@ -29,7 +29,7 @@ import type { MarketData, StakePool, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
 import { ResultBook } from "./results.ts";
 import { ScoringContexts } from "./scoring.ts";
-import { SignalWatch, WatcherSignals } from "./signals.ts";
+import { SIGNALS_FRESH_SEC, SignalWatch, WatcherSignals } from "./signals.ts";
 import { agentSigner, assertNotMainnet, kitMemoWriter } from "./solana.ts";
 
 const config = loadConfig();
@@ -65,6 +65,8 @@ if (live) {
   signals = new WatcherSignals({
     watcher: new SignalWatcher(client, new ReadOnlySampleStore(new FileSampleStore(config.samplesFile))),
     clock,
+    // A meeting reuses the loop's reading for two intervals, so it does not check (and use up a wake) between them.
+    freshSec: Math.max(SIGNALS_FRESH_SEC, 2 * config.watchMinutes * 60),
   });
   data = new CoinGeckoData({
     client,

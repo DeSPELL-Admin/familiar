@@ -171,7 +171,8 @@ export class Agent {
   }
 
   async signals(vault: string): Promise<SignalsView> {
-    const envelope = await this.#o.data.outsideSignals();
+    // A view: never checks on its own, so an unauthenticated page load cannot use up a wake.
+    const envelope = await this.#o.data.outsideSignals({ view: true });
     const d = envelope.data;
     const avg = d.fundingAverage;
     return {

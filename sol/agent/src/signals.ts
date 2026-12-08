@@ -11,7 +11,7 @@ import type { Clock, OutsideSignals, SignalFeed, Sourced } from "./ports.ts";
 import { envelope } from "./scoring.ts";
 import type { MeetingRecord, WakeReason } from "./types.ts";
 
-/** A reading older than this is checked again before a meeting uses it (two watch intervals). */
+/** A reading older than this is checked again before a meeting uses it (main.ts keeps it at least two intervals). */
 export const SIGNALS_FRESH_SEC = 10 * 60;
 
 /** sol/data's reading in the agent's shape. */
@@ -67,10 +67,18 @@ export class WatcherSignals implements SignalFeed {
     return this.#running;
   }
 
-  /** The latest reading while fresh, otherwise a new check. */
-  async latest(): Promise<Sourced<OutsideSignals>> {
+  /**
+   * For a meeting: the latest reading while fresh, otherwise a new check (which may use up a wake; the council is
+   * meeting on it anyway). With `view` (the API's unauthenticated read) it never checks once a reading exists, so a
+   * page load cannot use up a wake the watch loop would have met on; its `fetchedAt` says how old it is.
+   */
+  async latest(options: { view?: boolean } = {}): Promise<Sourced<OutsideSignals>> {
     const fresh = (this.#o.freshSec ?? SIGNALS_FRESH_SEC) * 1000;
-    if (this.#latest && Date.parse(this.#o.clock.now()) - this.#latest.atMs <= fresh) return this.#latest.reading;
+    if (this.#latest && (options.view || Date.parse(this.#o.clock.now()) - this.#latest.atMs <= fresh)) {
+      return this.#latest.reading;
+    }
+    // The watch loop's first check starts at boot: a view waits for it rather than checking on its own.
+    if (options.view && this.#running) return this.#running;
     return this.check();
   }
 }

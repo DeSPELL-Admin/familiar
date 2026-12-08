@@ -90,8 +90,8 @@ export class CoinGeckoData implements MarketData {
     return envelope(answer, { price: answer.data.price, at: answer.data.priceAt });
   }
 
-  outsideSignals(): Promise<Sourced<OutsideSignals>> {
-    return this.#o.signals ? this.#o.signals.latest() : this.#o.rest.outsideSignals();
+  outsideSignals(options: { view?: boolean } = {}): Promise<Sourced<OutsideSignals>> {
+    return this.#o.signals ? this.#o.signals.latest(options) : this.#o.rest.outsideSignals(options);
   }
 
   async lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>> {

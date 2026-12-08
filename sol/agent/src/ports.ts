@@ -188,9 +188,10 @@ export interface MarketData {
   reference(): Promise<Sourced<ReferenceQuote>>;
   /**
    * The outside signals for a meeting: the watch loop's latest reading while it is fresh, otherwise a new check.
-   * Reading it in a meeting counts as having woken on it (the council is meeting anyway).
+   * Reading it in a meeting counts as having woken on it (the council is meeting anyway). With `view` (the API) it
+   * returns the latest reading without checking, so a page load never uses up a wake.
    */
-  outsideSignals(): Promise<Sourced<OutsideSignals>>;
+  outsideSignals(options?: { view?: boolean }): Promise<Sourced<OutsideSignals>>;
   moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>>;
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>>;
   hedgePaper(vault: VaultState, hedge: HedgeInput): Promise<Sourced<HedgePaper>>;

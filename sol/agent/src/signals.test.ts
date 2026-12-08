@@ -51,6 +51,28 @@ describe("outside signals", () => {
     assert.equal(checks, 2);
   });
 
+  it("the API's view never checks once a reading exists, so a page load cannot use up a wake", async () => {
+    const clock = fixedClock("2026-12-08T13:00:00.000Z");
+    let checks = 0;
+    const feed = new WatcherSignals({
+      watcher: {
+        check: async () => {
+          checks += 1;
+          return reading(0.3);
+        },
+      },
+      clock,
+    });
+    await feed.check();
+    clock.advance(60);
+    const view = await feed.latest({ view: true });
+    assert.equal(checks, 1);
+    assert.equal(view.fetchedAt, "2026-12-08T13:00:00.000Z");
+    // A meeting past the fresh window checks again.
+    await feed.latest();
+    assert.equal(checks, 2);
+  });
+
   it("two callers at once share one check, so a wake is decided once", async () => {
     const clock = fixedClock("2026-12-08T13:00:00.000Z");
     let checks = 0;
