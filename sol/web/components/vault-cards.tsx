@@ -18,6 +18,8 @@ const DASH = "—";
 /** A signed percent: "+24%", "−0.4%". */
 export function signedPct(fraction: number, decimals = 0): string {
   const s = pct(Math.abs(fraction), decimals);
+  // A value that rounds to zero gets no sign ("0.0%", not "−0.0%").
+  if (Number(s.replace(/[^0-9.]/g, "")) === 0) return s;
   return fraction < 0 ? `−${s}` : `+${s}`;
 }
 
@@ -91,7 +93,9 @@ function Time({ t }: { t: string }) {
 
 /** "+0.004% / h" */
 export function fundingText(hourly: number): string {
-  return `${hourly < 0 ? "−" : "+"}${(Math.abs(hourly) * 100).toFixed(3)}% / h`;
+  const p = Math.abs(hourly) * 100;
+  // Quiet funding is a few ten-thousandths of a percent an hour: keep one significant digit instead of "0.000%".
+  return `${hourly < 0 ? "−" : "+"}${p !== 0 && p < 0.001 ? p.toPrecision(1) : p.toFixed(3)}% / h`;
 }
 
 /** Funding over its average: the newer `fundingVsAverage` (with the hours it covers) when the agent sends it. */
@@ -140,7 +144,7 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
       <div className="sig">
         <span>SOL perp open interest</span>
         <span className={`v num${hot("open-interest") || (oi !== null && Math.abs(oi) >= 0.2) ? " hot" : ""}`}>
-          {oi === null ? empty("open-interest") : `${signedPct(oi)} in 1h`}
+          {oi === null ? empty("open-interest") : `${signedPct(oi, Math.abs(oi) < 0.1 ? 1 : 0)} in 1h`}
         </span>
         <span className="src">CoinGecko derivatives · Hyperliquid, Drift, GMX Solana</span>
       </div>
@@ -149,8 +153,14 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
         <span className={`v num${hot("funding") || (avg !== null && avg.ratio >= 2) ? " hot" : ""}`}>
           {f === null ? empty("funding") : fundingText(f)}
           {f !== null && avg !== null && ` · ${fmt(avg.ratio, 1)}× ${avg.label}`}
+          {f !== null && avg === null && waitingText(signals, "funding") && (
+            <span style={{ color: "var(--dim)", fontWeight: 400 }}> · average not ready</span>
+          )}
         </span>
-        <span className="src">CoinGecko derivatives · open-interest weighted</span>
+        <span className="src">
+          CoinGecko derivatives · open-interest weighted
+          {f !== null && avg === null && waitingText(signals, "funding") ? ` · ${waitingText(signals, "funding")}` : ""}
+        </span>
       </div>
       <div className="sig">
         <span>Pool vs. reference</span>
@@ -160,7 +170,7 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
         </span>
       </div>
       <div className="sig">
-        <span>Volatility · 1s candles</span>
+        <span>Volatility · 1m candles</span>
         <span className={`v num${hot("volatility") ? " hot" : ""}`}>
           {vol
             ? `${pct(vol.hourly, 2)} / h · day ${pct(vol.day, 2)}`

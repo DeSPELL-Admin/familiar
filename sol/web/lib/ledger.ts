@@ -264,7 +264,12 @@ export function ledgerFromRecord(
 ): LedgerView {
   const results = [...record.results].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   const changes = [...record.tierChanges].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
-  const times = [...results.map((r) => r.at), ...changes.map((c) => c.at), ...record.memos.map((m) => m.at)];
+  const times = [
+    ...results.map((r) => r.at),
+    ...changes.map((c) => c.at),
+    ...record.memos.map((m) => m.at),
+    ...meetings.map((m) => m.endedAt),
+  ];
   const startedAt = times.sort()[0] ?? new Date().toISOString();
   const memoOf = new Map(record.memos.map((m) => [m.seq, m]));
   const meetingOf = new Map(meetings.map((m) => [m.id, m]));
@@ -281,6 +286,24 @@ export function ledgerFromRecord(
         tx: false,
         memo: meetingOf.get(r.meeting)?.memo ?? null,
       }),
+    ),
+    // Holds and stops are logged, not scored: one row per job line the council held, or a check or send stopped.
+    ...meetings.flatMap((m) =>
+      m.lines
+        .filter((l) => l.status === "held" || l.status === "blocked" || l.status === "failed")
+        .map(
+          (l): LogRow => ({
+            at: m.endedAt,
+            kind: l.job,
+            what: `${JOB_INFO[l.job].name} · ${l.choice === "hold" ? "" : `${l.choice.replace(/_/g, " ")} `}${l.status} · council #${m.number}`,
+            score: null,
+            unscored: l.status === "held" ? "held" : "failed",
+            source: null,
+            explorer: null,
+            tx: false,
+            memo: m.memo,
+          }),
+        ),
     ),
     ...changes.map(
       (c): LogRow => ({

@@ -110,7 +110,7 @@ export const SOL_SIGNALS_FUNDING: SignalsView = {
 export interface VaultExtras {
   /** Uncollected fees by token; null when unknown (shown as "—"). */
   feeAmounts: [number, number] | null;
-  /** Pool price volatility from 1s candles, per hour and over the day (fraction). */
+  /** Pool price volatility from 1m candles (as sol/data judges it), per hour and over the day (fraction). */
   volatility: { hourly: number; day: number } | null;
   /** JitoSOL's market price against the stake pool's own rate (SOL per JitoSOL), for the peg line. */
   peg: { market: number; pool: number } | null;
