@@ -26,7 +26,14 @@ import { DEFAULT_SAMPLES_FILE } from "./sample-derivatives-file.ts";
 const args = process.argv.slice(2).filter((a) => a !== "--");
 function flag(name: string): string | undefined {
   const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : undefined;
+  if (i < 0) return undefined;
+  const value = args[i + 1];
+  // A forgotten value must not fall back to the default file: that could be another sampler's.
+  if (value === undefined || value.startsWith("--")) {
+    console.error(`${name} needs a value`);
+    process.exit(2);
+  }
+  return value;
 }
 const once = args.includes("--once");
 const every = Number(flag("--every") ?? 5);
@@ -78,9 +85,14 @@ async function tick(): Promise<void> {
 console.log(`Sampling CoinGecko derivatives (SOL perps) ${once ? "once" : `every ${every} min`} into ${file}`);
 await tick();
 if (!once) {
-  const timer = setInterval(() => void tick(), every * 60_000);
+  // The next tick is scheduled when this one ends, so two never overlap (prune rewrites the file).
+  let timer: NodeJS.Timeout | undefined;
+  const next = () => {
+    timer = setTimeout(() => void tick().then(next), every * 60_000);
+  };
+  next();
   const stop = () => {
-    clearInterval(timer);
+    clearTimeout(timer);
     console.log("stopped");
     process.exit(0);
   };

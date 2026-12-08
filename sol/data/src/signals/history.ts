@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { PerpSummary } from "../derivatives.ts";
 
@@ -89,7 +89,9 @@ export class FileSampleStore implements SampleStore {
   }
   async append(sample: DerivativeSample): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
-    await appendFile(this.path, `${JSON.stringify(sample)}\n`);
+    // After a crash mid-write the file ends in a torn line: start a new one so this sample is not glued onto it.
+    const lead = (await endsWithNewline(this.path)) ? "" : "\n";
+    await appendFile(this.path, `${lead}${JSON.stringify(sample)}\n`);
   }
   async prune(keepFrom: string): Promise<void> {
     const all = await this.load();
@@ -111,6 +113,24 @@ export class ReadOnlySampleStore implements SampleStore {
   }
   async append(): Promise<void> {}
   async prune(): Promise<void> {}
+}
+
+/** True for a missing or empty file too: nothing to separate from. */
+async function endsWithNewline(path: string): Promise<boolean> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(path, "r");
+    const { size } = await handle.stat();
+    if (size === 0) return true;
+    const last = Buffer.alloc(1);
+    await handle.read(last, 0, 1, size - 1);
+    return last[0] === 0x0a;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw err;
+  } finally {
+    await handle?.close();
+  }
 }
 
 export interface OpenInterestChange {
@@ -200,21 +220,10 @@ export function fundingAverage(
   days = FUNDING_WINDOW_DAYS,
   minHours = MIN_FUNDING_HOURS,
 ): FundingAverage | null {
-  const sorted = byTime(samples).filter((s) => weightedFunding(s) !== null);
-  const last = sorted.at(-1);
-  if (last === undefined) return null;
-  const start = Date.parse(last.at) - days * 86_400_000;
-  // Walk back from the newest sample while samples are close enough together and inside the window.
-  let i = sorted.length - 1;
-  while (i > 0) {
-    const prev = sorted[i - 1] as DerivativeSample;
-    const cur = sorted[i] as DerivativeSample;
-    if (Date.parse(cur.at) - Date.parse(prev.at) > MAX_GAP_HOURS * 3_600_000) break;
-    if (Date.parse(prev.at) < start) break;
-    i--;
-  }
-  const run = sorted.slice(i);
-  const first = run[0] as DerivativeSample;
+  const run = fundingRun(samples, days);
+  const first = run[0];
+  const last = run.at(-1);
+  if (first === undefined || last === undefined) return null;
   const span = Date.parse(last.at) - Date.parse(first.at);
   if (span < minHours * 3_600_000) return null;
   let area = 0;
@@ -226,6 +235,34 @@ export function fundingAverage(
       (((weightedFunding(a) as number) + (weightedFunding(b) as number)) / 2) * (Date.parse(b.at) - Date.parse(a.at));
   }
   return { hourly: area / span, windowHours: span / 3_600_000, fromAt: first.at, toAt: last.at, samples: run.length };
+}
+
+/**
+ * The newest unbroken run of samples with funding: walking back from the newest while samples are at most
+ * MAX_GAP_HOURS apart and inside the window.
+ */
+function fundingRun(samples: readonly DerivativeSample[], days = FUNDING_WINDOW_DAYS): DerivativeSample[] {
+  const sorted = byTime(samples).filter((s) => weightedFunding(s) !== null);
+  const last = sorted.at(-1);
+  if (last === undefined) return [];
+  const start = Date.parse(last.at) - days * 86_400_000;
+  let i = sorted.length - 1;
+  while (i > 0) {
+    const prev = sorted[i - 1] as DerivativeSample;
+    const cur = sorted[i] as DerivativeSample;
+    if (Date.parse(cur.at) - Date.parse(prev.at) > MAX_GAP_HOURS * 3_600_000) break;
+    if (Date.parse(prev.at) < start) break;
+    i--;
+  }
+  return sorted.slice(i);
+}
+
+/** Hours of unbroken funding history behind the newest sample: what the funding average can use. */
+export function fundingRunHours(samples: readonly DerivativeSample[]): number {
+  const run = fundingRun(samples);
+  const first = run[0];
+  const last = run.at(-1);
+  return first === undefined || last === undefined ? 0 : (Date.parse(last.at) - Date.parse(first.at)) / 3_600_000;
 }
 
 /** Hours from the oldest to the newest sample: how much history has been collected. */

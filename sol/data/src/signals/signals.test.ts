@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { readDerivatives, summarize } from "../derivatives.ts";
+import { getDerivatives, readDerivatives, summarize } from "../derivatives.ts";
 import { type Candle, readOhlcv } from "../ohlcv.ts";
 import { SOLANA_PERP_EXCHANGES } from "../pools.ts";
 import { recording, routeFor, testClient } from "../test-helpers.ts";
@@ -133,11 +133,14 @@ describe("derivatives samples", () => {
       await store.append(recordedSample(NOW_MS));
       await writeFile(store.path, `${await readFile(store.path, "utf8")}{"at":"2026-12-08T12:05`);
       assert.equal((await store.load()).length, 2);
+      // The next sample starts a new line rather than being glued onto the torn one.
+      await store.append(scaled(recordedSample(NOW_MS), NOW_MS + 5 * MIN));
+      assert.equal((await store.load()).length, 3);
       await store.prune(new Date(NOW_MS - HOUR).toISOString());
       const kept = await store.load();
       assert.deepEqual(
         kept.map((s) => s.at),
-        [NOW],
+        [NOW, new Date(NOW_MS + 5 * MIN).toISOString()],
       );
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -176,6 +179,20 @@ describe("pool volatility on 1-minute candles", () => {
     assert.ok(v.ratio !== null && v.ratio >= 2, `ratio ${v.ratio}`);
   });
 
+  it("windows end now: with the newest candle over 10 minutes old there is no last-hour reading", () => {
+    const candles = recordedCandles();
+    const end = Math.max(...candles.map((c) => c.t)) + 60;
+    const fresh = volatilityFrom(candles, end + 5 * 60);
+    assert.equal(fresh.stale, false);
+    assert.ok(fresh.lastHourHourly !== null);
+    const lagging = volatilityFrom(candles, end + 30 * 60);
+    assert.equal(lagging.stale, true);
+    assert.equal(lagging.newestAgeMin, 30);
+    assert.equal(lagging.ratio, null);
+    const s = judgeSignals({ oi: null, fundingHourly: null, fundingAvg: null, historyHours: 0, volatility: lagging });
+    assert.equal(s[2]?.waiting, "The pool's newest candle is 30 min old, so the last hour cannot be measured.");
+  });
+
   it("too few trades: no reading", () => {
     const v = volatilityFrom(recordedCandles().slice(0, 10));
     assert.equal(v.lastHourHourly, null);
@@ -205,7 +222,7 @@ describe("outside signals: wake or not (recorded data)", () => {
     assert.equal(out.risk, false);
     const [oi, funding, vol] = out.signals;
     assert.equal(oi?.text, "open interest +3% in 1h");
-    assert.equal(funding?.waiting, "Funding average needs 24 h of samples: 1.0 h so far.");
+    assert.equal(funding?.waiting, "Funding average needs 24 h of unbroken samples: 1.0 h so far.");
     assert.equal(funding?.value, null);
     assert.equal(vol?.on, false);
     assert.match(vol?.text ?? "", /^volatility 0\.\d× the day's$/);
@@ -235,9 +252,45 @@ describe("outside signals: wake or not (recorded data)", () => {
     assert.equal(f(0.00004, 0.0000129, 26)?.on, true);
     assert.equal(f(0.00004, 0.0000129, 168)?.text, "funding 3.1× its 7-day average");
     assert.equal(f(-0.00004, 0.0000129, 168)?.on, true);
-    // 3× of almost nothing is noise.
+    // 3× of almost nothing is noise; so is any multiple of an average near zero.
     assert.equal(f(0.000003, 0.000001, 26)?.on, false);
+    const nearZero = f(0.0000125, 0.0000001, 168);
+    assert.equal(nearZero?.on, false);
+    assert.equal(nearZero?.value, null);
+    assert.equal(nearZero?.waiting, "Funding has averaged near zero, so a multiple of it means little.");
     assert.equal(f(0.00002, 0.0000129, 26)?.on, false);
+  });
+
+  it("shown values round toward zero, so a signal just under its threshold never reads as the threshold", () => {
+    const s = judgeSignals({
+      oi: { change: 0.197, fromAt: "", toAt: "", fromUsd: 1, toUsd: 1.197, markets: 6 },
+      fundingHourly: null,
+      fundingAvg: null,
+      historyHours: 2,
+      volatility: { ...calm, ratio: 1.96 },
+    });
+    assert.equal(s[0]?.on, false);
+    assert.equal(s[0]?.text, "open interest +19% in 1h");
+    assert.equal(s[2]?.on, false);
+    assert.equal(s[2]?.text, "volatility 1.9× the day's");
+  });
+
+  it("the funding wait counts unbroken hours, not all the history", () => {
+    const before = series(NOW_MS - 40 * HOUR, NOW_MS - 27 * HOUR, 10, () => 0.00001);
+    const after = series(NOW_MS - 20 * HOUR, NOW_MS, 10, () => 0.00001);
+    const w = new SignalWatcher(testClient([], NOW).client, new MemorySampleStore());
+    const out = w.judge([...before, ...after], 1, 0.00001, calm, NOW_MS);
+    assert.equal(out.historyHours, 40);
+    assert.equal(out.signals[1]?.waiting, "Funding average needs 24 h of unbroken samples: 20.0 h so far.");
+  });
+
+  it("several signals at once: the chip shows the first, the record lists them all", () => {
+    const now = recordedSample(NOW_MS);
+    const w = new SignalWatcher(testClient([], NOW).client, new MemorySampleStore());
+    const out = w.judge([scaled(now, NOW_MS - HOUR, 1 / 1.24), now], 1, null, { ...calm, ratio: 2.3 }, NOW_MS);
+    assert.equal(out.wake.detail, "open interest +24% in 1h");
+    assert.deepEqual(out.wake.details, ["open interest +24% in 1h", "volatility 2.3× the day's"]);
+    assert.deepEqual(out.wake.kinds, ["open-interest", "volatility"]);
   });
 
   it("volatility 2× the day's wakes", () => {
@@ -271,6 +324,8 @@ describe("outside signals: wake or not (recorded data)", () => {
     const page = ohlcv.body as { data: { attributes: { ohlcv_list: unknown[] } } };
     const empty = { ...page, data: { ...page.data, attributes: { ...page.data.attributes, ohlcv_list: [] } } };
     const candlesRoute = routeFor(ohlcv);
+    // The clock a minute after the newest recorded candle, so the candles are fresh.
+    const endMs = (Math.max(...recordedCandles().map((c) => c.t)) + 120) * 1000;
     const { client } = testClient(
       [
         routeFor(recording("derivatives-sol.json")),
@@ -278,15 +333,27 @@ describe("outside signals: wake or not (recorded data)", () => {
         { match: (u) => candlesRoute.match(u) && !u.searchParams.has("before_timestamp"), body: ohlcv.body },
         { match: (u) => candlesRoute.match(u), body: empty },
       ],
-      NOW,
+      new Date(endMs).toISOString(),
     );
-    const store = new MemorySampleStore([scaled(recordedSample(NOW_MS), NOW_MS - HOUR, 1 / 1.24)]);
+    const store = new MemorySampleStore([scaled(recordedSample(endMs), endMs - HOUR, 1 / 1.24)]);
     const out = await new SignalWatcher(client, store).check();
     assert.equal(out.tool, "outside_signals");
     assert.equal(out.source, "mainnet-data");
     assert.equal(out.data.wake.on, true);
     assert.equal(out.data.wake.detail, "open interest +24% in 1h");
     assert.ok(out.data.volatility?.ratio !== null && out.data.volatility?.ratio !== undefined);
+    assert.equal((await store.load()).length, 2);
+  });
+
+  it("check() stores a cached answer another caller fetched, once", async () => {
+    const { client } = testClient([routeFor(recording("derivatives-sol.json"))], NOW);
+    const store = new MemorySampleStore([scaled(recordedSample(NOW_MS), NOW_MS - HOUR, 1 / 1.24)]);
+    // The meeting reads derivatives first on the same client; the watcher's read is then answered from the cache.
+    await getDerivatives(client);
+    const w = new SignalWatcher(client, store);
+    assert.equal((await w.check()).data.wake.on, true);
+    assert.equal((await store.load()).length, 2);
+    await w.check();
     assert.equal((await store.load()).length, 2);
   });
 

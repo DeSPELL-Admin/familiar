@@ -7,6 +7,7 @@ import {
   type DerivativeSample,
   type FundingAverage,
   fundingAverage,
+  fundingRunHours,
   historyHours,
   KEEP_HOURS,
   type OpenInterestChange,
@@ -30,6 +31,8 @@ export interface WakeThresholds {
   fundingMultiple: number;
   /** Funding per hour must be at least this big for the multiple to count: 3× of almost nothing is noise. */
   minFundingHourly: number;
+  /** The average must be at least this big in size to divide by: near zero, any normal funding is a huge multiple. */
+  minAverageFundingHourly: number;
   /** Last hour's volatility over the day's, on the same 1-minute candles. */
   volatilityMultiple: number;
 }
@@ -39,6 +42,8 @@ export const WAKE_THRESHOLDS: WakeThresholds = {
   fundingMultiple: 3,
   // 0.001%/h, a little under SOL perps' usual 0.00125%/h.
   minFundingHourly: 0.00001,
+  // 0.0002%/h: a sixth of the usual rate.
+  minAverageFundingHourly: 0.000002,
   volatilityMultiple: 2,
 };
 
@@ -77,8 +82,11 @@ export interface OutsideSignals {
   signals: Signal[];
   /** A signal is on: the council should be more careful. Never a reason to raise a limit. */
   risk: boolean;
-  /** Whether to wake the council now, and the chip's words. */
-  wake: { on: boolean; reason: "outside"; detail: string | null; kinds: SignalKind[] };
+  /**
+   * Whether to wake the council now. `detail` is the chip's words, the first waking signal ("open interest +24% in
+   * 1h"); `details` lists every waking signal, for the meeting record.
+   */
+  wake: { on: boolean; reason: "outside"; detail: string | null; details: string[]; kinds: SignalKind[] };
   /** Hours of derivatives samples collected. */
   historyHours: number;
 }
@@ -89,6 +97,8 @@ export interface JudgeInput {
   fundingAvg: FundingAverage | null;
   volatility: VolatilityReading | null;
   historyHours: number;
+  /** Hours of unbroken funding history (no gap over 6 h): the funding average needs 24. */
+  fundingRunHours?: number;
 }
 
 /** Each signal, on or off. Pure. */
@@ -112,7 +122,8 @@ export function judgeSignals(input: JudgeInput, t: WakeThresholds = WAKE_THRESHO
 
   const avg = input.fundingAvg;
   const now = input.fundingHourly;
-  const multiple = avg === null || now === null || avg.hourly === 0 ? null : Math.abs(now / avg.hourly);
+  const tinyAverage = avg !== null && Math.abs(avg.hourly) < t.minAverageFundingHourly;
+  const multiple = avg === null || now === null || tinyAverage ? null : Math.abs(now / avg.hourly);
   out.push({
     kind: "funding",
     on: multiple !== null && now !== null && multiple >= t.fundingMultiple && Math.abs(now) >= t.minFundingHourly,
@@ -121,14 +132,14 @@ export function judgeSignals(input: JudgeInput, t: WakeThresholds = WAKE_THRESHO
     text:
       multiple === null || avg === null
         ? null
-        : `funding ${multiple.toFixed(1)}× its ${windowName(avg.windowHours)} average`,
+        : `funding ${times(multiple)} its ${windowName(avg.windowHours)} average`,
     waiting:
       now === null
         ? "No venue with a known funding interval reported funding."
         : avg === null
-          ? `Funding average needs 24 h of samples: ${input.historyHours.toFixed(1)} h so far.`
-          : avg.hourly === 0
-            ? "Funding averaged exactly zero."
+          ? `Funding average needs 24 h of unbroken samples: ${(input.fundingRunHours ?? input.historyHours).toFixed(1)} h so far.`
+          : tinyAverage
+            ? "Funding has averaged near zero, so a multiple of it means little."
             : null,
   });
 
@@ -139,13 +150,15 @@ export function judgeSignals(input: JudgeInput, t: WakeThresholds = WAKE_THRESHO
     on: ratio !== null && ratio >= t.volatilityMultiple,
     value: ratio,
     threshold: t.volatilityMultiple,
-    text: ratio === null ? null : `volatility ${ratio.toFixed(1)}× the day's`,
+    text: ratio === null ? null : `volatility ${times(ratio)} the day's`,
     waiting:
       ratio !== null
         ? null
         : v === null
           ? "The pool's candles could not be read."
-          : "Too few trades in the last hour or day to measure volatility.",
+          : v.stale
+            ? `The pool's newest candle is ${Math.round(v.newestAgeMin ?? 0)} min old, so the last hour cannot be measured.`
+            : "Too few trades in the last hour or day to measure volatility.",
   });
   return out;
 }
@@ -155,8 +168,13 @@ function windowName(hours: number): string {
   return hours >= 7 * 24 - 1 ? "7-day" : `${Math.round(hours)}-hour`;
 }
 
+// Shown values round toward zero, so a signal just under its threshold never reads as the threshold.
 function signedPct(r: number): string {
-  return `${r >= 0 ? "+" : "−"}${Math.round(Math.abs(r) * 100)}%`;
+  return `${r >= 0 ? "+" : "−"}${Math.trunc(Math.abs(r) * 100 + 1e-9)}%`;
+}
+
+function times(m: number): string {
+  return `${(Math.trunc(m * 10 + 1e-9) / 10).toFixed(1)}×`;
 }
 
 export interface WatcherOptions {
@@ -191,16 +209,18 @@ export class SignalWatcher {
   async check(): Promise<Sourced<OutsideSignals>> {
     const derivatives = await getDerivatives(this.#client);
     const sample = sampleFrom(derivatives.fetchedAt, derivatives.data);
-    // A cached answer is the sample we already have.
-    if (!derivatives.cached) await this.#store.append(sample);
     const nowMs = this.#client.now();
     if (nowMs - this.#lastPrune > 3_600_000) {
       await this.#store.prune(new Date(nowMs - KEEP_HOURS * 3_600_000).toISOString());
       this.#lastPrune = nowMs;
     }
     const samples = await this.#store.load();
-    // A cached answer, or a read-only store: judge with this sample all the same.
-    if (!samples.some((s) => s.at === sample.at)) samples.push(sample);
+    // A cached answer may come from another caller's fetch: store it unless this exact sample is already there.
+    if (!samples.some((s) => s.at === sample.at)) {
+      await this.#store.append(sample);
+      // A read-only store writes nothing: judge with this sample all the same.
+      samples.push(sample);
+    }
 
     let volatility: Sourced<VolatilityReading> | null = null;
     try {
@@ -230,7 +250,14 @@ export class SignalWatcher {
     const avg = fundingAverage(samples);
     const hours = historyHours(samples);
     const signals = judgeSignals(
-      { oi, fundingHourly, fundingAvg: avg, volatility, historyHours: hours },
+      {
+        oi,
+        fundingHourly,
+        fundingAvg: avg,
+        volatility,
+        historyHours: hours,
+        fundingRunHours: fundingRunHours(samples),
+      },
       this.#o.thresholds,
     );
     const waking: Signal[] = [];
@@ -255,7 +282,8 @@ export class SignalWatcher {
         on: first !== undefined,
         reason: "outside",
         // The chip shows the first; the meeting record lists them all.
-        detail: waking.map((s) => s.text).join(" · ") || null,
+        detail: first?.text ?? null,
+        details: waking.flatMap((s) => (s.text === null ? [] : [s.text])),
         kinds: waking.map((s) => s.kind),
       },
       historyHours: hours,

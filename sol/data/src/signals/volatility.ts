@@ -22,15 +22,21 @@ export interface VolatilityReading {
   ratio: number | null;
   candlesLastHour: number;
   candlesDay: number;
-  /** Unix seconds at the end of the newest candle. */
+  /** Unix seconds the windows end at: now. */
   endSec: number | null;
+  /** Minutes from the end of the newest candle to now: CoinGecko's indexer lag, or a quiet pool. */
+  newestAgeMin: number | null;
+  /** The newest candle is older than STALE_MINUTES: no reading, since the last hour would really be an older one. */
+  stale: boolean;
 }
+
+export const STALE_MINUTES = 10;
 
 /** Fewer candles than this in a window and its volatility is not measured: a quiet hour says too little. */
 export const MIN_CANDLES_HOUR = 20;
 export const MIN_CANDLES_DAY = 200;
 
-/** The reading from 1-minute candles, newest last. `endSec` defaults to the end of the newest candle. */
+/** The reading from 1-minute candles, windows ending at `endSec` (now); defaults to the end of the newest candle. */
 export function volatilityFrom(candles: readonly Candle[], endSec?: number): VolatilityReading {
   const sorted = [...candles].sort((a, b) => a.t - b.t);
   const last = sorted.at(-1);
@@ -45,13 +51,17 @@ export function volatilityFrom(candles: readonly Candle[], endSec?: number): Vol
       candlesLastHour: 0,
       candlesDay: 0,
       endSec: null,
+      newestAgeMin: null,
+      stale: false,
     };
   }
   const day = sorted.filter((c) => c.t >= end - 86_400 && c.t < end);
   const hour = day.filter((c) => c.t >= end - 3_600);
   const vol = (cs: readonly Candle[], min: number) =>
     cs.length < min ? null : hourlyVolatility(barsFromCandles(cs, 60));
-  const lastHourHourly = vol(hour, MIN_CANDLES_HOUR);
+  const newestAgeMin = last === undefined ? null : Math.max(0, (end - (last.t + 60)) / 60);
+  const stale = newestAgeMin !== null && newestAgeMin > STALE_MINUTES;
+  const lastHourHourly = stale ? null : vol(hour, MIN_CANDLES_HOUR);
   const dayHourly = vol(day, MIN_CANDLES_DAY);
   const ratio = lastHourHourly === null || dayHourly === null || dayHourly === 0 ? null : lastHourHourly / dayHourly;
   return {
@@ -63,6 +73,8 @@ export function volatilityFrom(candles: readonly Candle[], endSec?: number): Vol
     candlesLastHour: hour.length,
     candlesDay: day.length,
     endSec: end,
+    newestAgeMin,
+    stale,
   };
 }
 
@@ -77,12 +89,6 @@ export async function getVolatility(
     aggregate: 1,
     days: 1,
   });
-  const nowSec = Math.floor(client.now() / 1000);
-  return { ...ohlcv, data: volatilityFrom(ohlcv.data.candles, Math.min(nowSec, endOf(ohlcv.data.candles) ?? nowSec)) };
-}
-
-function endOf(candles: readonly Candle[]): number | null {
-  let end: number | null = null;
-  for (const c of candles) end = Math.max(end ?? 0, c.t + 60);
-  return end;
+  // Windows end now, not at the newest candle: a lagging indexer must not pass off an older hour as the last one.
+  return { ...ohlcv, data: volatilityFrom(ohlcv.data.candles, Math.floor(client.now() / 1000)) };
 }

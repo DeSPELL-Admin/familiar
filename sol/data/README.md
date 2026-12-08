@@ -129,14 +129,15 @@ plain sentence per reason for the screen.
 ## Outside signals (DES-970)
 
 Between scheduled meetings the agent calls `new SignalWatcher(client, store).check()` (every 5 minutes suits it). It
-returns `{ signals, risk, wake: { on, reason: "outside", detail } }` in a `Sourced` envelope tagged `outside_signals`;
-`detail` is the chip's words ("open interest +24% in 1h"). Signals only wake the council and make it more careful:
+returns `{ signals, risk, wake: { on, reason: "outside", detail, details } }` in a `Sourced` envelope tagged
+`outside_signals`; `detail` is the chip's words, the first waking signal ("open interest +24% in 1h"), and `details`
+lists every waking one for the meeting record. Signals only wake the council and make it more careful:
 nothing here raises a limit, and a signal without enough history behind it is null and never wakes anything.
 
 | Signal | Wakes when | From |
 |---|---|---|
 | Open interest | it moves 20% either way within an hour (a drop is longs being liquidated) | CoinGecko derivatives, SOL perps, sampled by us |
-| Funding | it is 3× its average in size, and at least 0.001%/h | the same samples, open-interest weighted |
+| Funding | it is 3× its average in size, at least 0.001%/h, with the average at least 0.0002%/h | the same samples, open-interest weighted |
 | Volatility | the last hour is 2× the day's | the mainnet pool's 1-minute candles |
 
 A signal that stays on wakes again after an hour; one that goes off and comes back wakes at once.
@@ -153,7 +154,8 @@ A signal that stays on wakes again after an hour; one that goes off and comes ba
   3.1× its 26-hour average", then "7-day".
 - **Volatility compares like with like.** An estimate grows as candles shrink (on 2026-12-08 the same day measured
   1.50%/h on 1-minute candles and 0.77%/h on 15-minute ones), so the last hour and the day both use 1-minute candles
-  (two calls). 1-second candles are for paid plans only (keyless answers 401) and a day of them would take 87 calls.
+  (two calls), with both windows ending now; when the newest candle is over 10 minutes old (CoinGecko's indexer
+  lagging) there is no reading rather than an older hour. 1-second candles are for paid plans only (keyless answers 401) and a day of them would take 87 calls.
 
 ## Plans and keys
 
