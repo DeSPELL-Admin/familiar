@@ -477,7 +477,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       case "sign":
         if (!pool || !range) return null;
         return created ? (
-          <LiveCard pool={pool} created={created} simulated={simulated} />
+          <LiveCard pool={pool} created={created} simulated={simulated} simReason={program.reason} />
         ) : (
           <SignCard
             pool={pool}
@@ -489,6 +489,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
             done={signDone}
             busy={busy}
             simulated={simulated}
+            simReason={program.reason}
             onSign={() => void sign()}
           />
         );
@@ -532,6 +533,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
           step={confirming.step}
           address={wallet.address ? shortAddress(wallet.address) : ""}
           simulated={simulated}
+          simReason={program.reason}
           onAnswer={(ok) => {
             const c = confirming;
             setConfirming(null);

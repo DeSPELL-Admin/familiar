@@ -54,7 +54,7 @@ export function MemoLink({ memo }: { memo: MemoRef }) {
 export function ExplorerLink({ url, label = "Solana Explorer · devnet tx" }: { url: string | null; label?: string }) {
   if (!url)
     return (
-      <span className="link off" title="Simulated: nothing was sent to devnet yet">
+      <span className="link off" title="Simulated: nothing was sent">
         {label}
       </span>
     );

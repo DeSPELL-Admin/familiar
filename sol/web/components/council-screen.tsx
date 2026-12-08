@@ -358,10 +358,7 @@ export function CouncilScreen({ scene, speed }: { scene: Scene | null; speed: nu
     const label = what === "add" ? "Add liquidity" : what === "remove" ? "Remove" : "Collect fees";
     void run([
       userLine(label),
-      agentLine(
-        "kit",
-        "Deposits, withdrawals and fee collection go through the vault program, which isn’t on devnet yet. They open here once it is; until then the position is the demo’s.",
-      ),
+      agentLine("kit", "This is the demo vault, so deposits, withdrawals and fee collection aren’t sent from here."),
     ]);
   };
 
