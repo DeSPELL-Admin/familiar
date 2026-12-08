@@ -37,7 +37,7 @@ ran on that setup on 2026-12-08 (see [the rehearsal](#devnet-rehearsal-2026-12-0
 | Scoring on CoinGecko data | With `SOL_AGENT_DATA=coingecko` each meeting's move, rebalance, hedge and LST tables come from sol/data on mainnet data, and each action is scored against its baseline 24 h later | |
 | Outside signals | Checked every 5 minutes; a funding, open-interest or volatility signal wakes the council | The open-interest and funding-average signals need our own derivatives samples to cover their window |
 | Memo log | Every meeting and tier change written on devnet by the agent key | |
-| Owner signature | An action over its tier becomes a request; the vault screen fetches a fresh transaction, the owner signs it in Phantom and the agent confirms it against the chain. Run end to end on a local validator (`pnpm -C sol/agent test:validator`) | On devnet no request has come up yet: in the rehearsal every move scored below holding, so the council held |
+| Owner signature | An action over its tier becomes a request; the vault screen fetches a fresh transaction, the owner signs it in Phantom and the agent confirms it against the chain. Run end to end on a local validator (`pnpm -C sol/agent test:validator`) and once on devnet with a forced move (rehearsal below) | No move has cleared its bar on devnet, so the only devnet request so far was forced; that one was signed with a test key from a script, not Phantom |
 | Council | Scripted answers by default (no model calls); `SOL_AGENT_MODEL=claude` with `ANTHROPIC_API_KEY` uses Claude | |
 | Web app | Start, New vault, the vault screen (meetings, Memo links, signature requests) and Track record, read from the agent through the site's proxy | Track record's value path over time and the paper hedge's results |
 <!-- Sources: sol/agent/src/main.ts and config.ts (demo defaults, chain and coingecko modes), sol/web/components/
@@ -135,13 +135,22 @@ One vault made and run end to end on devnet, with a test owner key and the agent
 | Meeting #1: every job held | Memo [`4CCVMMsa…Pqn48npC8X`](https://explorer.solana.com/tx/4CCVMMsarmQWHW2TkakBhnNy9FpvpSnYwfLmgkoi7DBapySbZDNbe4NPc81W15ChPrhjEqhRUQWPMeqKn48npC8X?cluster=devnet) |
 | Owner: range moved to 64–68, out of the price (59.7) | [`56pvuokN…YNQFUnSGZU`](https://explorer.solana.com/tx/56pvuokNchEt74PuTDfT6ES5gN5TERn91PNgpsNdMWtTHLymwH6YmbkA84cEYbYFQLJbM1mkF1xNSNYNQFUnSGZU?cluster=devnet) |
 | Meeting #2: every job held again | Memo [`61JNXci5…bXJn1y2TA69`](https://explorer.solana.com/tx/61JNXci5Ed4WC4mnHtn3gG4YMkCn55H7jbRhciioxAqLP3nmCR9VRJnWzM2Lb2VPB8f8NyAqMGYFZbXJn1y2TA69?cluster=devnet) |
+| Meeting #3, forced (rehearsal): LP move_range, $5.71 over LP Tier 0's $0 → signature request (`OverTierLimit`) | Memo [`3huR8Xug…GRabTc3J`](https://explorer.solana.com/tx/3huR8XugwoR5A4zDwxEfZETdqpS2C2tQeM8oyogPNvfnf9rh35pEyVyDRVcxgkx5ZisxFGhqRrSFK9gmRGabTc3J?cluster=devnet) |
+| Owner: signed the request's transaction (range 63.81–68.03 → 56.50–60.62); the agent checked it on chain and marked it signed | [`34XxQPar…6JM37aMVKnUvQ`](https://explorer.solana.com/tx/34XxQParszg7DFpL7W128E2ZS6oe2VYGVMg1SS2gRAiLXPFsK4FYoSjVzBtKNExoJVU8yWqe6DK6JM37aMVKnUvQ?cluster=devnet) |
 
 Why the council held in meeting #2, from its facts table: moving back around the price would earn $0.136 of fees in
 24 h but lose $0.154 to LVR (mainnet flow at the 0.04% pool), $0.030 worse than keeping the out-of-range position,
 under a bar of $0.023. The rebalancing swap gained less than twice its cost, and the vault names no stake pool. With no
-action chosen there was nothing over a tier, so no signature request came up on devnet; the owner's signing path is
-shown on a local validator instead (Status above).
-<!-- Source: qa-evidence DES-974/rehearsal (meeting1.json, meeting2.json facts F11–F31, step logs), 2026-12-08T14:23–14:26Z. -->
+action chosen there was nothing over a tier, so meeting #2 raised no signature request; the owner's signing path was
+first shown on a local validator (Status above), then on devnet with meeting #3.
+
+Meeting #3 was forced with the rehearsal-only `SOL_AGENT_FORCE_ACTION=range_move` (sol/agent README), on a fresh agent
+start, so it is the agent's meeting 1: the formula was skipped once and the move tagged "forced (rehearsal)" in the
+API, the Memo and the Track record, and never scored. Tier, limit, reference check and the owner's signature ran as
+usual. Moving back into the price cost the vault $0.089 (from $11.816 to $11.727), counted as LVR on the Track
+record.
+<!-- Source: qa-evidence DES-974/rehearsal (meeting1.json, meeting2.json facts F11–F31, step logs), 2026-12-08T14:23–14:26Z;
+     forced/ (meeting, signature request and answer, record), 2026-12-08T15:43–15:44Z. -->
 
 ## Run it locally
 
