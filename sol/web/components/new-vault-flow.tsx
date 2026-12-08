@@ -1,0 +1,499 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { type Amounts, depositValue, splitValue } from "../lib/deposit.ts";
+import { amount, fmt, pct, usd } from "../lib/format.ts";
+import { DEFAULT_GOAL, type Goal, goalLine } from "../lib/goal.ts";
+import {
+  type Ceilings,
+  ceilingLine,
+  ceilingShort,
+  countWord,
+  DEFAULT_CEILINGS,
+  DEFAULT_SWITCHES,
+  type JobSwitches,
+  jobsFor,
+} from "../lib/jobs.ts";
+import { LST_DEMO } from "../lib/lst.ts";
+import { hasSol, POOLS, type PoolId, poolById, START_VALUE_USD } from "../lib/pools.ts";
+import { sampleHistorySource } from "../lib/price-history.ts";
+import {
+  DEFAULT_RANGE_MODE,
+  type PriceRange,
+  RANGE_PRESETS,
+  type RangeMode,
+  rangeAround,
+  rangeStats,
+} from "../lib/range.ts";
+import { tokenCheckPassed, tokenCheckRows } from "../lib/token-check.ts";
+import { useFollowBottom } from "../lib/use-follow-bottom.ts";
+import {
+  type CreatedVault,
+  createSimulatedVaultClient,
+  runSteps,
+  type SignStep,
+  signSteps,
+  type VaultDraft,
+} from "../lib/vault-client.ts";
+import { saveVault } from "../lib/vault-store.ts";
+import { shortAddress, usePhantom } from "../lib/wallet.tsx";
+import { BrandMark } from "./brand-mark.tsx";
+import { type ChatItem, Thread, useThread } from "./chat.tsx";
+import { Composer } from "./composer.tsx";
+import { RangeCard } from "./range-card.tsx";
+import {
+  AutonomyCard,
+  DepositCard,
+  GoalCard,
+  LiveCard,
+  NewVaultRight,
+  PhantomConfirm,
+  PoolCard,
+  RulesCard,
+  rangeLabel,
+  SafetyCard,
+  SignCard,
+  SLIPPAGE_PCT,
+} from "./setup-cards.tsx";
+import { Side } from "./side.tsx";
+import { Tool } from "./sources.tsx";
+import { OrcaChip, SolanaChip } from "./tokens.tsx";
+
+/** Steps of the new-vault chat (the right column numbers them the same way). */
+const STEP = { pool: 1, range: 2, deposit: 3, safety: 4, goal: 5, auto: 6, sign: 7 } as const;
+
+export function NewVaultFlow({ speed }: { speed: number }) {
+  const wallet = usePhantom();
+  const { items, typing, say } = useThread(speed);
+
+  const [step, setStep] = useState(0);
+  const [poolId, setPoolId] = useState<PoolId | null>(null);
+  const pool = poolId ? poolById(poolId) : null;
+  const [prices, setPrices] = useState<number[] | null>(null);
+  const [range, setRange] = useState<PriceRange | null>(null);
+  const [mode, setMode] = useState<RangeMode>(DEFAULT_RANGE_MODE);
+  const [amounts, setAmounts] = useState<Amounts>([0, 0]);
+  const [goal, setGoal] = useState<Goal>(DEFAULT_GOAL);
+  /** What the owner went on with: null when they skipped the goal. */
+  const [goalSet, setGoalSet] = useState<Goal | null>(null);
+  const [ceilings, setCeilings] = useState<Ceilings>(DEFAULT_CEILINGS);
+  const [switches, setSwitches] = useState<JobSwitches>(DEFAULT_SWITCHES);
+  const [signDone, setSignDone] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [created, setCreated] = useState<CreatedVault | null>(null);
+  const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
+  const talking = useRef(false);
+  const started = useRef(false);
+  /** The account that signed "Create vault". */
+  const signer = useRef<string | null>(null);
+
+  const client = useMemo(
+    () =>
+      createSimulatedVaultClient((s) => new Promise<boolean>((resolve) => setConfirming({ step: s, answer: resolve }))),
+    [],
+  );
+
+  useFollowBottom(items.length * 2 + (typing ? 1 : 0));
+
+  const run = async (list: ChatItem[]) => {
+    talking.current = true;
+    try {
+      await say(list);
+    } finally {
+      talking.current = false;
+    }
+  };
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: plays the opening lines once on mount
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    void (async () => {
+      await run([
+        { kind: "divider", text: "New vault" },
+        {
+          kind: "agent",
+          agent: "kit",
+          mood: "happy",
+          text: "Hey, I’m Kit. Lumen, Nyx and I will look after one Orca position for you on Solana devnet. Let’s set it up together.",
+        },
+      ]);
+      setStep(STEP.pool);
+      await run([
+        {
+          kind: "agent",
+          agent: "lumen",
+          text: (
+            <>
+              I read the mainnet pools through CoinGecko. Fees here are estimated from every real trade, not from our
+              devnet pool
+              <Tool name="coingecko.pool_trades" />
+              <Tool name="coingecko.pool_ohlcv" />. Which one?
+            </>
+          ),
+          card: "pool",
+        },
+      ]);
+    })();
+  }, []);
+
+  const value = pool ? depositValue(amounts, pool.price) : 0;
+  const checkRows = pool ? tokenCheckRows(pool, switches.lst) : [];
+  const checkPassed = tokenCheckPassed(checkRows);
+  const draft: VaultDraft | null =
+    pool && range ? { pool, range, amounts, ceilings, switches, slippagePct: SLIPPAGE_PCT } : null;
+  const steps = draft ? signSteps(draft) : [];
+
+  /* ── handlers ── */
+
+  const pickPool = async (id: PoolId) => {
+    if (step !== STEP.pool || talking.current) return;
+    const p = poolById(id);
+    talking.current = true;
+    setPoolId(id);
+    const r = rangeAround(p.price, RANGE_PRESETS.balanced.halfWidth, p.priceDecimals);
+    setRange(r);
+    setMode("balanced");
+    let history: number[];
+    try {
+      history = await sampleHistorySource.last30Days(p);
+    } finally {
+      talking.current = false;
+    }
+    setPrices(history);
+    setStep(STEP.range);
+    const s = rangeStats(history, p.price, r, p.priceDecimals);
+    await run([
+      { kind: "user", text: `${p.token0} / ${p.token1} on Orca` },
+      {
+        kind: "agent",
+        agent: "lumen",
+        mood: "think",
+        text: (
+          <>
+            I replayed the last 30 days of mainnet trades through a few ranges
+            <Tool name="backtest_range" />. {p.token0} stayed between {fmt(r.lo, p.priceDecimals)} and{" "}
+            {fmt(r.hi, p.priceDecimals)} {pct(s.timeInRange)} of the time. Balanced ±5% is where I’d start. Narrower
+            earns more fees but loses more to fast traders, and we’d move more often.
+          </>
+        ),
+        card: "range",
+      },
+    ]);
+  };
+
+  const acceptRange = async () => {
+    if (!pool || !range || step !== STEP.range || talking.current) return;
+    setAmounts(splitValue(START_VALUE_USD, pool.price, range));
+    setStep(STEP.deposit);
+    await run([
+      { kind: "user", text: rangeLabel(range, pool) },
+      {
+        kind: "agent",
+        agent: "kit",
+        text: "How much goes in? Like any Orca position you deposit both tokens. Type either one and I’ll balance the other. These are devnet test tokens, so nothing here has real value.",
+        card: "deposit",
+      },
+    ]);
+  };
+
+  const continueDeposit = async () => {
+    if (!pool || step !== STEP.deposit || talking.current) return;
+    setStep(STEP.safety);
+    await run([
+      {
+        kind: "user",
+        text: `${amount(amounts[0], pool.amountDecimals)} ${pool.token0} + ${amount(amounts[1], 2)} ${pool.token1} · ${usd(value)}`,
+      },
+      {
+        kind: "agent",
+        agent: "nyx",
+        text: "Before anything goes in, I check every token the vault will hold. If someone can still mint or freeze one, I won’t let the vault hold it.",
+        card: "safety",
+      },
+    ]);
+  };
+
+  const continueSafety = async () => {
+    if (!pool || step !== STEP.safety || !checkPassed || talking.current) return;
+    setStep(STEP.goal);
+    await run([
+      { kind: "user", text: "Looks good" },
+      {
+        kind: "agent",
+        agent: "kit",
+        text: "What are you after? This changes how the three of us judge a move, not what we’re allowed to do.",
+        card: "goal",
+      },
+    ]);
+  };
+
+  const finishGoal = async (chosen: Goal | null) => {
+    if (!pool || step !== STEP.goal || talking.current) return;
+    setGoalSet(chosen);
+    setStep(STEP.auto);
+    await run([
+      {
+        kind: "user",
+        text: chosen ? `Goal: ${goalLine(chosen, pool).replace(" · ", " vs. holding · ")}` : "Skip · no goal",
+      },
+      {
+        kind: "agent",
+        agent: "nyx",
+        text: (
+          <>
+            Now the limits. We do {countWord(jobsFor(pool).length)} jobs here, and each one earns its own room. How far
+            may each go <b>without asking you</b>?
+          </>
+        ),
+        card: "auto",
+      },
+    ]);
+  };
+
+  const confirmAuto = async () => {
+    if (!pool || step !== STEP.auto || talking.current) return;
+    setStep(STEP.sign);
+    await run([
+      { kind: "user", text: ceilingLine(pool, ceilings, switches) },
+      {
+        kind: "agent",
+        agent: "nyx",
+        text: "Everyone starts at Tier 0, where you sign every move. A job moves up when 4 of its last 5 calls beat its baseline, and drops at once if one does more than 1% worse.",
+        card: "rules",
+      },
+      {
+        kind: "agent",
+        agent: "lumen",
+        replyTo: "nyx",
+        text: "And the vault program holds the same limits on-chain. Even if we got it wrong, it refuses anything bigger.",
+      },
+      {
+        kind: "agent",
+        agent: "kit",
+        mood: "happy",
+        text: "All set. Two signatures in Phantom: one creates your vault with these rules, one deposits and opens the position.",
+        card: "sign",
+      },
+    ]);
+  };
+
+  const sign = async () => {
+    if (!pool || !draft || busy || created || talking.current) return;
+    if (wallet.status !== "connected" || !wallet.address) {
+      wallet.connect();
+      await run([{ kind: "agent", agent: "kit", text: "Connect Phantom first, then press sign again." }]);
+      return;
+    }
+    const owner = wallet.address;
+    // A vault belongs to the wallet that signed "Create vault": another account starts again from step 1.
+    let from = signDone;
+    if (from > 0 && signer.current !== owner) {
+      from = 0;
+      setSignDone(0);
+      await run([
+        {
+          kind: "agent",
+          agent: "kit",
+          text: "That’s a different Phantom account from the one that created the vault, so we start again from step 1.",
+        },
+      ]);
+    }
+    signer.current = owner;
+    setBusy(true);
+    let n = from;
+    try {
+      n = await runSteps(client, steps, draft, from, setSignDone);
+    } finally {
+      setBusy(false);
+      setConfirming(null);
+    }
+    if (n < steps.length) {
+      await run([
+        {
+          kind: "agent",
+          agent: "kit",
+          text: n
+            ? "Rejected in Phantom. Nothing changed: your vault exists but holds nothing yet. Press continue to deposit."
+            : "Rejected in Phantom. Nothing changed.",
+        },
+      ]);
+      return;
+    }
+    const made = client.created(draft);
+    setCreated(made);
+    saveVault({
+      id: `${pool.id}-${Date.now()}`,
+      name: `${pool.token0} / ${pool.token1}`,
+      valueUsd: value,
+      // Every job starts at Tier 0; a job switched off has no room at all.
+      tiers: { lp: 0, rebalance: 0, hedge: 0, lst: 0 },
+      pendingSignatures: 0,
+      lastMeetingAt: null,
+      owner,
+      poolId: pool.id,
+      caps: {
+        lp: ceilings.lp,
+        rebalance: ceilings.rebalance,
+        hedge: switches.hedge ? ceilings.hedge : 0,
+        lst: switches.lst && hasSol(pool) ? ceilings.lst : 0,
+      },
+      simulated: client.simulated,
+      createdAt: new Date().toISOString(),
+    });
+    await run([
+      {
+        kind: "agent",
+        agent: "kit",
+        text: "The position NFT sits in your vault, not with us. My key only pays network fees, and the program checks every move against your limits. It can’t withdraw.",
+      },
+      {
+        kind: "agent",
+        agent: "lumen",
+        text: "We wake when the price nears an edge, or when CoinGecko shows the market heating up. I’ll bring the numbers.",
+      },
+      { kind: "agent", agent: "nyx", text: "I’ll bring the limits." },
+    ]);
+  };
+
+  /* ── cards ── */
+
+  const renderCard = (key: string) => {
+    switch (key) {
+      case "pool":
+        return (
+          <PoolCard pools={POOLS} selected={poolId} locked={step !== STEP.pool} onPick={(id) => void pickPool(id)} />
+        );
+      case "range":
+        return pool && range ? (
+          <RangeCard
+            pool={pool}
+            prices={prices}
+            range={range}
+            mode={mode}
+            locked={step !== STEP.range}
+            stamp={sampleHistorySource.stamp}
+            onChange={(r, m) => {
+              if (step !== STEP.range) return;
+              setRange(r);
+              setMode(m);
+            }}
+            onUse={() => void acceptRange()}
+          />
+        ) : null;
+      case "deposit":
+        return pool && range ? (
+          <DepositCard
+            pool={pool}
+            range={range}
+            amounts={amounts}
+            balances={pool.sampleBalances}
+            locked={step !== STEP.deposit}
+            onChange={setAmounts}
+            onContinue={() => void continueDeposit()}
+          />
+        ) : null;
+      case "safety":
+        return (
+          <SafetyCard
+            rows={checkRows}
+            passed={checkPassed}
+            locked={step !== STEP.safety}
+            onContinue={() => void continueSafety()}
+          />
+        );
+      case "goal":
+        return pool ? (
+          <GoalCard
+            pool={pool}
+            goal={goal}
+            locked={step !== STEP.goal}
+            onChange={setGoal}
+            onContinue={() => void finishGoal(goal)}
+            onSkip={() => void finishGoal(null)}
+          />
+        ) : null;
+      case "auto":
+        return pool ? (
+          <AutonomyCard
+            pool={pool}
+            value={value}
+            ceilings={ceilings}
+            switches={switches}
+            lst={LST_DEMO}
+            locked={step !== STEP.auto}
+            onCeiling={(k, t) => setCeilings((c) => ({ ...c, [k]: t }))}
+            onSwitch={(k, on) => setSwitches((s) => ({ ...s, [k]: on }))}
+            onContinue={() => void confirmAuto()}
+          />
+        ) : null;
+      case "rules":
+        return pool ? <RulesCard pool={pool} switches={switches} /> : null;
+      case "sign":
+        if (!pool || !range) return null;
+        return created ? (
+          <LiveCard pool={pool} created={created} simulated={client.simulated} />
+        ) : (
+          <SignCard
+            pool={pool}
+            range={range}
+            amounts={amounts}
+            goalText={goalSet ? goalLine(goalSet, pool) : "No goal"}
+            ceilingText={ceilingLine(pool, ceilings, switches)}
+            steps={steps}
+            done={signDone}
+            busy={busy}
+            simulated={client.simulated}
+            onSign={() => void sign()}
+          />
+        );
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <div className="app">
+      <Side active="new" />
+      <main className="main">
+        <header className="top">
+          <BrandMark size={32} />
+          <div>
+            <div className="title">New vault</div>
+            <div className="sub">Set up with your council</div>
+          </div>
+          <span className="chips">
+            <SolanaChip />
+            <OrcaChip />
+          </span>
+        </header>
+        <Thread items={items} typing={typing} renderCard={renderCard} />
+        <Composer />
+      </main>
+      <NewVaultRight
+        p={{
+          step,
+          pool,
+          rangeText: pool && range ? rangeLabel(range, pool) : null,
+          depositText: usd(value),
+          checkPassed,
+          goalText: pool ? (goalSet ? goalLine(goalSet, pool) : "No goal") : null,
+          autonomyText: pool ? ceilingShort(pool, ceilings, switches) : null,
+          live: created !== null,
+        }}
+      />
+      {confirming && (
+        <PhantomConfirm
+          step={confirming.step}
+          address={wallet.address ? shortAddress(wallet.address) : ""}
+          simulated={client.simulated}
+          onAnswer={(ok) => {
+            const c = confirming;
+            setConfirming(null);
+            c.answer(ok);
+          }}
+        />
+      )}
+    </div>
+  );
+}
