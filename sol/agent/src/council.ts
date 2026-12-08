@@ -170,8 +170,8 @@ export class Council {
     const since = store.scoredUntil.get(address) ?? null;
     // Results at exactly `since` come again; the scorer drops the ones it already took in, by id.
     const scored = (await data.scored(address, since)).filter((r) => since === null || r.at >= since);
-    // Lowering now, so this meeting already acts under the lower limit; raising waits for the end (#finish).
-    tierChanges.push(...(await this.#o.scorer.apply(vault, scored, { raise: false })));
+    // Lowering now, so this meeting already acts under the lower limit; raising waits for the checks and the end.
+    tierChanges.push(...(await this.#o.scorer.apply(vault, scored, { phase: "start" })));
 
     const number = store.meetingsOf(address).length + 1;
     const id = `${address}-m${number}`;
@@ -225,8 +225,23 @@ export class Council {
       const reason = unsafe.map((c) => `${c.subject}: ${c.detail}`).join("; ");
       say("nyx", null, `Token check failed (${reason}). Nothing moves until it passes.`);
       const decisions = JOBS.map((job) => blocked(job, vault, reason));
-      return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges, scored });
+      // No raise on an unsafe vault: those results wait for a meeting whose checks pass.
+      return this.#finish({
+        id,
+        number,
+        vault,
+        wake,
+        startedAt,
+        checks,
+        facts,
+        turns,
+        decisions,
+        tierChanges,
+        scored: [],
+      });
     }
+    // A raise that waited out a running wait goes now, before acting, if that wait has passed.
+    tierChanges.push(...(await this.#o.scorer.apply(vault, scored, { phase: "safe" })));
 
     // ---- tools
     const settled = await Promise.allSettled([
@@ -842,7 +857,7 @@ export class Council {
     if (m.scored.length > 0) {
       try {
         const after = await this.#o.program.read(m.vault.address);
-        m.tierChanges.push(...(await this.#o.scorer.apply(after, m.scored, { raise: true })));
+        m.tierChanges.push(...(await this.#o.scorer.apply(after, m.scored, { phase: "end" })));
       } catch (error) {
         // Not taken in: the next meeting raises from the same results.
         m.turns.push({

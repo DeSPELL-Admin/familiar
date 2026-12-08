@@ -651,6 +651,66 @@ describe("per-job tiers in a meeting", () => {
     assert.ok(second.tierChanges[0]?.memo, "logged as a Memo");
   });
 
+  it("a lost set_tier that lands later never skips an earlier result still waiting (another job's failed send)", async () => {
+    const t = setup();
+    // LP's loss at 01:30 fails to send; the hedge's loss at 05:30 lands but its answer is lost.
+    t.data.scoredQueue = [...results("lp", [-0.0132], 1), ...results("hedge", [-0.0132], 5)];
+    t.program.failNextSend = true;
+    t.program.loseNextAnswer = true;
+    const first = await t.meet();
+    assert.equal(first.tierChanges.length, 0);
+    assert.equal(t.vault().tiers.lp.tier, 2);
+    assert.equal(t.vault().tiers.hedge.tier, 0, "the hedge's set_tier landed");
+    t.clock.advance(60);
+    const second = await t.meet();
+    assert.deepEqual(second.tierChanges.map((c) => [c.job, c.from, c.to]).sort(), [
+      ["hedge", 1, 0],
+      ["lp", 2, 1],
+    ]);
+    assert.equal(t.vault().tiers.lp.tier, 1, "the LP loss is not lost");
+  });
+
+  it("raises nothing while the token check blocks, and raises once a meeting passes it", async () => {
+    const t = setup();
+    t.vault().tiers.rebalance = { tier: 1, cap: 2 };
+    t.data.scoredQueue = results("rebalance", [0.001, 0.002, -0.0005, 0.0007, 0.0004]);
+    const info = t.data.tokens[t.vault().mints.usdc];
+    assert.ok(info);
+    Object.assign(info, { ok: false, blocks: ["Someone can freeze it."] });
+    const blockedMeeting = await t.meet();
+    assert.deepEqual(blockedMeeting.tierChanges, []);
+    assert.ok(!t.program.sent.some((s) => s.tx.action.kind === "set_tier"));
+    assert.equal(t.vault().tiers.rebalance.tier, 1);
+    Object.assign(info, { ok: true, blocks: [] });
+    t.clock.advance(60);
+    const next = await t.meet();
+    assert.deepEqual(
+      next.tierChanges.map((c) => [c.job, c.from, c.to]),
+      [["rebalance", 1, 2]],
+    );
+  });
+
+  it("a raise that waited is not sent at the next start while the token check blocks", async () => {
+    const t = setup();
+    t.vault().tiers.lp = { tier: 2, cap: 3 };
+    t.data.scoredQueue = results("lp", [0.001, 0.002, 0.001, 0.0007, 0.0004]);
+    await t.meet(); // moves the range; the raise waits
+    const info = t.data.tokens[t.vault().mints.usdc];
+    assert.ok(info);
+    Object.assign(info, { ok: false, blocks: ["Someone can freeze it."] });
+    t.clock.advance(20);
+    const blockedMeeting = await t.meet();
+    assert.deepEqual(blockedMeeting.tierChanges, []);
+    assert.equal(t.vault().tiers.lp.tier, 2);
+    Object.assign(info, { ok: true, blocks: [] });
+    t.clock.advance(20);
+    const next = await t.meet();
+    assert.deepEqual(
+      next.tierChanges.map((c) => [c.job, c.from, c.to]),
+      [["lp", 2, 3]],
+    );
+  });
+
   it("hashes a tier change like a meeting: the record without its own memo field", async () => {
     const t = setup();
     t.data.scoredQueue = results("lp", [-0.0132]);

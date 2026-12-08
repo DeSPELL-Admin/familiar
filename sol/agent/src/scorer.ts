@@ -79,7 +79,9 @@ export class Scorer {
         );
         await this.#log(vault, change, null);
         this.#store.taken.add(resultKey(pending.result));
-        this.#store.scoredUntil.set(vault.address, pending.result.at);
+        // Never forward past an earlier result still waiting (another job's failed send or held raise).
+        const cur = this.#store.scoredUntil.get(vault.address);
+        if (cur === undefined || pending.result.at < cur) this.#store.scoredUntil.set(vault.address, pending.result.at);
         changes.push(change);
       } else if (known && known[job] !== now) {
         changes.push(this.#record(vault.address, job, known[job], now, "owner", "Set by the owner", [], null));
@@ -94,19 +96,26 @@ export class Scorer {
    * updated in place so what follows uses the new tiers.
    *
    * The program (DES-961) lets the agent lower a tier at any time, but raise it only once the job's wait at its
-   * current tier has passed, and a raise starts the new tier's wait. So the meeting calls this twice: at its start
-   * with `raise: false` (lowering at once, so this meeting's actions already use the lower limit), and at its end,
-   * after the actions, with `raise: true`. A raise that would hit a running wait is not sent: that job's results stay
-   * out (from that one on) and the next meeting takes them in again, in order, and sends that raise at its start if
-   * the wait has passed by then (so a job that acts in every meeting still rises; its action then waits instead).
+   * current tier has passed, and a raise starts the new tier's wait. So the meeting calls this three times:
+   *   "start"  first thing: lowerings only, so this meeting already acts under the lower limit.
+   *   "safe"   once the safety checks pass, before acting: a raise that waited out a running wait at the end of an
+   *            earlier meeting, now that the wait has passed (so a job that acts every meeting still rises; its
+   *            action then waits instead). Never while a check blocks: no limit goes up on an unsafe vault.
+   *   "end"    after the actions: raises whose wait has passed. One that would hit a running wait is not sent: that
+   *            job's results stay out (from that one on), and a later meeting takes them in again, in order.
    */
-  async apply(vault: VaultState, results: readonly ScoredResult[], options: { raise: boolean }): Promise<TierChange[]> {
+  async apply(
+    vault: VaultState,
+    results: readonly ScoredResult[],
+    options: { phase: "start" | "safe" | "end" },
+  ): Promise<TierChange[]> {
     const changes: TierChange[] = [];
     /** Jobs whose next result waits for a later call; their later results wait too, so the order holds. */
     const deferred = new Set<Job>();
     let firstDeferred: string | null = null;
     let lastTaken: string | null = null;
-    if (!options.raise) for (const job of JOBS) this.#retryNext.delete(`${vault.address}:${job}`);
+    // A failed send is retried by the next meeting, never twice in one.
+    if (options.phase === "start") for (const job of JOBS) this.#retryNext.delete(`${vault.address}:${job}`);
     for (const job of JOBS) if (this.#retryNext.has(`${vault.address}:${job}`)) deferred.add(job);
     const defer = (result: ScoredResult) => {
       deferred.add(result.job);
@@ -124,9 +133,9 @@ export class Scorer {
       const step = ladderStep(current, result, this.#window(vault.address, job));
       if (step.kind === "up") {
         const key = `${vault.address}:${job}`;
-        const allowed = options.raise || this.#raiseWaited.has(key);
+        const allowed = options.phase === "end" || (options.phase === "safe" && this.#raiseWaited.has(key));
         if (!allowed || !this.#ready(vault, job)) {
-          if (options.raise) this.#raiseWaited.add(key);
+          if (options.phase === "end") this.#raiseWaited.add(key);
           this.#store.results.pop();
           defer(result);
           continue;

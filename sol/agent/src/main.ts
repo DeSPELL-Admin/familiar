@@ -7,6 +7,7 @@
  * log goes to Solana when an RPC and the agent key are configured, after checking the RPC is not mainnet.
  */
 import { CoinGeckoClient, configFromEnv, loadScoringContext } from "@familiar/sol-data";
+import { resolveCluster } from "@familiar/sol-devnet";
 import { Agent } from "./app.ts";
 import { CoinGeckoData } from "./coingecko.ts";
 import { hostOf, loadConfig } from "./config.ts";
@@ -39,12 +40,19 @@ if (live) {
   if (!pool) throw new Error("SOL_AGENT_DATA=coingecko needs sol/devnet's devnet deployment record (the devnet pool)");
   // The demo holdings are scaled to the pool's price the first time it is read; reads take the live price after that.
   // Nothing is read at start, so an RPC outage there does not stop the server.
-  const vault = { ...demoVault(), mints: devnetMints(pool) };
+  const vault = {
+    ...demoVault(),
+    pool: pool.address,
+    feeBps: Math.round(pool.feeRate * 10_000),
+    mints: devnetMints(pool),
+  };
   vaultLine = `demo vault on the devnet pool's price (${pool.address.slice(0, 4)}…${pool.address.slice(-4)})`;
   program = new FakeProgram(clock, [vault], poolPriceReader({ pool }), vaultAtPrice);
   const contexts = new ScoringContexts(() => loadScoringContext(client));
   data = new CoinGeckoData({
     client,
+    // The same devnet RPC as the pool and stake pool reads (SOLANA_DEVNET_RPC_URL when set).
+    tokenSafety: { cluster: "devnet", rpcUrl: resolveCluster("devnet").rpcUrl },
     scoring: contexts,
     results: new ResultBook({ contexts, meetings: (v) => meetingsOf(v), clock, windowHours: config.scoreHours }),
     rest: demo,

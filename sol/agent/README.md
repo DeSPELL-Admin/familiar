@@ -15,11 +15,11 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
 
 1. Read the vault. Take in newly scored results: a job's Tier drops one step at once after a loss over 1%, and goes
    up when 4 of its last 5 results beat that job's baseline, never above the owner's cap. Drops are sent here, so this
-   meeting already acts under them. Raises are sent at the end of the meeting, after the actions, and only once that
-   job's wait has passed: the program (DES-961) starts the new Tier's wait with a raise. A raise that would hit a
-   running wait is retried by the next meeting from the same results, at its start if the wait has passed by then
-   (so a job that acts in every meeting still rises; its action then waits). An owner's change restarts that job's
-   count.
+   meeting already acts under them. Raises go out only when the safety checks pass, at the end of the meeting (after
+   the actions) and only once that job's wait has passed: the program (DES-961) starts the new Tier's wait with a
+   raise. A raise that would hit a running wait is retried by the next meeting from the same results, right after
+   its checks pass if the wait is over by then (so a job that acts in every meeting still rises; its action then
+   waits). An owner's change restarts that job's count.
 2. Safety: sol/data's token check (DES-969) on every token the vault holds. It reads each mint account from the chain
    (who can mint or freeze it, risky Token-2022 extensions) and takes CoinGecko's info as a second opinion. A known
    issuer's authority (Circle on USDC, the stake pool on JitoSOL) passes only while it stays as expected. A devnet
