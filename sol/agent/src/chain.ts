@@ -29,7 +29,7 @@ export function chainProgram(options: SolanaVaultProgramOptions): VaultProgram {
  */
 export class FeeTotals implements VaultProgram {
   readonly #inner: VaultProgram;
-  readonly #seen = new Map<string, { uncollected: number; collected: number; range: string }>();
+  readonly #seen = new Map<string, { uncollected: number; collected: number; range: string; readAt: string }>();
 
   constructor(inner: VaultProgram) {
     this.#inner = inner;
@@ -38,10 +38,15 @@ export class FeeTotals implements VaultProgram {
   async read(vault: string, options?: { view?: boolean }): Promise<VaultState> {
     const state = await this.#inner.read(vault, options);
     const range = `${state.range.lower}:${state.range.upper}`;
-    const seen = this.#seen.get(vault) ?? { uncollected: state.feesUsd, collected: 0, range };
+    const prev = this.#seen.get(vault);
+    // An older state (a view's last good read during an RPC outage, or a slow read landing late) must not look like
+    // a move back: it changes nothing, and shows the latest total.
+    if (prev && state.readAt < prev.readAt) return { ...state, feesUsd: prev.collected + prev.uncollected };
+    const seen = prev ?? { uncollected: state.feesUsd, collected: 0, range, readAt: state.readAt };
     if (range !== seen.range) seen.collected += seen.uncollected;
     seen.uncollected = state.feesUsd;
     seen.range = range;
+    seen.readAt = state.readAt;
     this.#seen.set(vault, seen);
     return { ...state, feesUsd: seen.collected + state.feesUsd };
   }
@@ -98,6 +103,11 @@ export function enrolledVaults(options: {
     admitted = admitted.filter((v) => onChain.has(v));
     for (const vault of listed) {
       if (admitted.includes(vault)) continue;
+      // Full: no place to give, so its pool is not read.
+      if (admitted.length >= max) {
+        if (verdict.get(vault) !== false) options.onSkip?.(vault, `over the ${max}-vault limit`);
+        continue;
+      }
       let ok = verdict.get(vault);
       if (ok === undefined) {
         try {
@@ -108,12 +118,7 @@ export function enrolledVaults(options: {
           continue;
         }
       }
-      if (!ok) continue;
-      if (admitted.length >= max) {
-        options.onSkip?.(vault, `over the ${max}-vault limit`);
-        continue;
-      }
-      admitted.push(vault);
+      if (ok) admitted.push(vault);
     }
     return [...admitted];
   };

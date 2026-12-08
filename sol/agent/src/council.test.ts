@@ -197,6 +197,16 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.equal(lst.choice.kind, "hold");
   });
 
+  it("a new vault with no range yet holds the LP job instead of scoring moves against a 0..0 range", async () => {
+    const t = setup();
+    t.vault().range = { lower: 0, upper: 0 };
+    t.vault().holdings.lpSol = 0;
+    const m = await t.meet();
+    const lp = decision(m, "lp");
+    assert.ok(lp.outcome.status === "held" && /No range yet/.test(lp.outcome.reason), JSON.stringify(lp.outcome));
+    assert.ok(m.facts.every((f) => Number.isFinite(f.value)));
+  });
+
   it("a vault with no stake pool chosen holds the LST job instead of proposing a stake the program refuses", async () => {
     const t = setup();
     t.vault().mints.jitoSol = null;

@@ -60,26 +60,45 @@ export interface WatcherSignalsOptions {
 export class WatcherSignals implements SignalFeed {
   readonly #o: WatcherSignalsOptions;
   #latest: { atMs: number; reading: Sourced<OutsideSignals> } | null = null;
-  #running: Promise<Sourced<OutsideSignals>> | null = null;
+  /** The check in flight, and whether the watch loop is waiting on it (then the loop meets on its wake). */
+  #running: { promise: Promise<Sourced<OutsideSignals>>; loop: boolean } | null = null;
   #missed: MissedWake | null = null;
 
   constructor(options: WatcherSignalsOptions) {
     this.#o = options;
   }
 
-  /** Samples and judges now. Two callers at once share one check, so a wake is decided once. */
+  /** The watch loop's check: samples and judges now. Callers at once share one check, so a wake is decided once. */
   check(): Promise<Sourced<OutsideSignals>> {
-    if (this.#running) return this.#running;
-    this.#running = (async () => {
+    return this.#check(true);
+  }
+
+  /**
+   * One check for everyone waiting. A wake it decides is kept for the loop (`takeMissedWake`) unless the loop is
+   * among the waiters, which meets on it itself; that is settled when the check ends, before any waiter resumes.
+   */
+  #check(byLoop: boolean): Promise<Sourced<OutsideSignals>> {
+    if (this.#running) {
+      if (byLoop) this.#running.loop = true;
+      return this.#running.promise;
+    }
+    const running = { promise: null as unknown as Promise<Sourced<OutsideSignals>>, loop: byLoop };
+    running.promise = (async () => {
       try {
         const reading = outsideSignalsOf(await this.#o.watcher.check());
         this.#latest = { atMs: Date.parse(this.#o.clock.now()), reading };
+        const wake = reading.data.wake;
+        if (!running.loop && wake.on && wake.detail !== null) {
+          const details = [...new Set([...(this.#missed?.details ?? []), ...wake.details])];
+          this.#missed = { detail: this.#missed?.detail ?? wake.detail, details };
+        }
         return reading;
       } finally {
         this.#running = null;
       }
     })();
-    return this.#running;
+    this.#running = running;
+    return running.promise;
   }
 
   /**
@@ -93,16 +112,10 @@ export class WatcherSignals implements SignalFeed {
       return this.#latest.reading;
     }
     if (options.view) {
-      if (this.#running) return this.#running;
+      if (this.#running) return this.#running.promise;
       throw new NoReadingYetError();
     }
-    const reading = await this.check();
-    const wake = reading.data.wake;
-    if (wake.on && wake.detail !== null) {
-      const details = [...new Set([...(this.#missed?.details ?? []), ...wake.details])];
-      this.#missed = { detail: this.#missed?.detail ?? wake.detail, details };
-    }
-    return reading;
+    return this.#check(false);
   }
 
   /** A wake a meeting's own check decided, for the loop to meet every vault on; cleared once taken. */

@@ -221,6 +221,11 @@ export interface StakePool {
 // ------------------------------------------------------------------------------------------------------ program
 
 /** The vault as the program holds it, plus prices for valuing it. */
+/** Whether the vault has a range: a new vault has none ({0, 0}) until the owner places the first one. */
+export function hasRange(range: { lower: number; upper: number }): boolean {
+  return range.lower > 0 && range.upper > range.lower;
+}
+
 export interface VaultState {
   address: string;
   name: string;

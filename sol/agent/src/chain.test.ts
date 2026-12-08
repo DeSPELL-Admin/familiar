@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import { Agent, LIST_MIN_GAP_MS } from "./app.ts";
 import { ERROR_NAMES_MATCH, enrolledVaults, FeeTotals } from "./chain.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
+import type { VaultProgram } from "./ports.ts";
 
 describe("vault program on chain", () => {
   it("the agent's error names are the program's", () => {
@@ -32,6 +33,36 @@ describe("vault program on chain", () => {
     assert.equal((await program.read(DEMO_VAULT)).feesUsd, 4.6);
   });
 
+  it("an older state (a view's last good read) is no move back: the fee total stays", async () => {
+    const clock = fixedClock("2026-12-08T13:00:00.000Z");
+    const fake = new FakeProgram(clock, [demoVault()]);
+    const base = await fake.read(DEMO_VAULT);
+    const states = [
+      { ...base, range: { lower: 100, upper: 120 }, feesUsd: 2, readAt: "2026-12-08T13:00:00.000Z" },
+      { ...base, range: { lower: 103, upper: 124 }, feesUsd: 0.5, readAt: "2026-12-08T13:05:00.000Z" },
+      // The old range again, from an older read.
+      { ...base, range: { lower: 100, upper: 120 }, feesUsd: 2, readAt: "2026-12-08T13:00:00.000Z" },
+      { ...base, range: { lower: 103, upper: 124 }, feesUsd: 0.75, readAt: "2026-12-08T13:10:00.000Z" },
+    ];
+    const inner: VaultProgram = {
+      read: async () => {
+        const next = states.shift();
+        assert.ok(next);
+        return next;
+      },
+      list: () => fake.list(),
+      prepare: (...a) => fake.prepare(...a),
+      simulate: (t) => fake.simulate(t),
+      send: (t) => fake.send(t),
+      confirmOwnerTx: (...a) => fake.confirmOwnerTx(...a),
+    };
+    const program = new FeeTotals(inner);
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 2);
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 2.5);
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 2.5);
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 2.75);
+  });
+
   it("runs only the listed vaults on our pool, at most the limit, first come, reading each vault's pool once", async () => {
     const pools: Record<string, string> = { a: "ours", b: "other", c: "ours", d: "ours" };
     let reads = 0;
@@ -54,9 +85,9 @@ describe("vault program on chain", () => {
     assert.deepEqual(skipped, ["b: not on our pool"]);
     assert.equal(reads, 4);
     failC = false;
-    // d keeps its place: c, readable now, waits over the limit instead of pushing d out.
+    // d keeps its place: c waits over the limit instead of pushing d out, and is not read while there is no place.
     assert.deepEqual(await list(), ["a", "d"]);
-    assert.equal(reads, 5);
+    assert.equal(reads, 4);
     assert.equal(skipped.at(-1), "c: over the 2-vault limit");
     // a is closed (no longer listed): c takes the free place.
     listed = ["b", "c", "d"];

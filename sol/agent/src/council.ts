@@ -31,6 +31,7 @@ import type {
   VaultState,
   VaultTokenSafety,
 } from "./ports.ts";
+import { hasRange } from "./ports.ts";
 import { kitSchema, LUMEN_SCHEMA, nyxSchema, SYSTEM } from "./prompts.ts";
 import type { Scorer } from "./scorer.ts";
 import type { AgentStore } from "./store.ts";
@@ -265,7 +266,9 @@ export class Council {
     facts.stamp("lst_economics", lstEnv);
     facts.stamp("stake_pool", poolEnv);
     const outside = signalsEnv.data;
-    const candidates = candidatesEnv.data;
+    // A vault with no range yet has nothing to move (its candidates would be scored against a 0..0 range): LP holds.
+    const ranged = hasRange(vault.range);
+    const candidates = ranged ? candidatesEnv.data : [];
     const rebalance = rebalanceEnv.data;
     const hedge = hedgeEnv.data;
     const lst = lstEnv.data;
@@ -307,7 +310,7 @@ export class Council {
 
     // ---- formula gates per job
     const plans: JobPlan[] = [
-      this.#lpPlan(lp, proposed),
+      this.#lpPlan(lp, proposed, ranged),
       this.#rebalancePlan(facts, rebalance),
       this.#hedgePlan(facts, vault, hedge, risk),
       this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null),
@@ -460,7 +463,7 @@ export class Council {
     return { rows, movable };
   }
 
-  #lpPlan(lp: LpFacts, proposed: readonly string[]): JobPlan {
+  #lpPlan(lp: LpFacts, proposed: readonly string[], ranged: boolean): JobPlan {
     const passing = lp.rows
       .filter((r) => lp.movable.includes(r.c) && proposed.includes(r.c.id))
       .sort((a, b) => b.gain - a.gain);
@@ -482,8 +485,11 @@ export class Council {
       close: best ? best.gain < 2 * best.threshold : false,
       forced: false,
       facts: lp.rows.flatMap((r) => r.ids),
-      holdReason:
-        passing.length > 0 ? "Kit kept the range" : "No candidate range gains more than its bar over keeping the range",
+      holdReason: !ranged
+        ? "No range yet: the owner places the vault's first range"
+        : passing.length > 0
+          ? "Kit kept the range"
+          : "No candidate range gains more than its bar over keeping the range",
     };
   }
 

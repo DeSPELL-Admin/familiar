@@ -115,6 +115,45 @@ describe("outside signals", () => {
     assert.equal((await watch.tick()).woke, false);
   });
 
+  it("a meeting and the loop sharing one check wake every vault once, not again at the next tick", async () => {
+    const clock = fixedClock("2026-12-08T13:00:00.000Z");
+    let release: () => void = () => undefined;
+    let next = reading(0.3);
+    const feed = new WatcherSignals({
+      watcher: {
+        check: async () => {
+          await new Promise<void>((r) => {
+            release = r;
+          });
+          return next;
+        },
+      },
+      clock,
+    });
+    const met: string[] = [];
+    const watch = new SignalWatch({
+      feed,
+      vaults: () => ["A", "B"],
+      meet: async (vault) => {
+        met.push(vault);
+        return {} as MeetingRecord;
+      },
+      everyMinutes: 5,
+    });
+    // Either order: a meeting starts the check and the loop joins it, or the loop starts it and a meeting joins.
+    for (const meetingFirst of [true, false]) {
+      met.length = 0;
+      next = reading(0.3);
+      const both = meetingFirst ? [feed.latest(), watch.tick()] : [watch.tick(), feed.latest()];
+      await new Promise((r) => setTimeout(r, 0));
+      release();
+      await Promise.all(both);
+      assert.deepEqual(met, ["A", "B"]);
+      assert.equal(feed.takeMissedWake(), null);
+      clock.advance(11);
+    }
+  });
+
   it("the loop does not check while there is no vault to wake (a wake would be used up on no meeting)", async () => {
     let checks = 0;
     let vaults: string[] = [];

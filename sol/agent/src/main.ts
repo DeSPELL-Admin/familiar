@@ -168,20 +168,28 @@ server.listen(config.port, config.host, () => {
   console.log(`  writes: ${config.adminToken ? "on (SOL_AGENT_ADMIN_TOKEN)" : "off (no SOL_AGENT_ADMIN_TOKEN)"}`);
 });
 
-watch?.start();
-
 // The chain's vault list: read at start and every minute (a vault the web creates is also found on its first request).
-const refreshVaults = () =>
-  agent.refreshVaults({ force: true }).then(
-    () => undefined,
-    (error: unknown) =>
-      console.log(`[vaults] could not list the vaults: ${error instanceof Error ? error.message : error}`),
-  );
+// The watch loop does not check while it has no vault (a wake would be used up on no meeting), so it starts after the
+// first list, and checks at once whenever the list goes from empty to some vaults.
+let watching = false;
+const refreshVaults = async () => {
+  const before = agent.vaults.length;
+  await agent.refreshVaults({ force: true }).catch((error: unknown) => {
+    console.log(`[vaults] could not list the vaults: ${error instanceof Error ? error.message : error}`);
+  });
+  if (watching && before === 0 && agent.vaults.length > 0) void watch?.tick();
+};
 let listTimer: ReturnType<typeof setInterval> | null = null;
 if (listVaults) {
-  void refreshVaults().then(() => console.log(`[vaults] ${agent.vaults.length} vault(s) on chain for this agent key`));
+  void refreshVaults().then(() => {
+    console.log(`[vaults] ${agent.vaults.length} vault(s) on chain for this agent key`);
+    watch?.start();
+    watching = watch !== null && config.watchMinutes > 0;
+  });
   listTimer = setInterval(() => void refreshVaults(), 60_000);
   listTimer.unref();
+} else {
+  watch?.start();
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
