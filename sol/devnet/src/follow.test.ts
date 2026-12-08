@@ -177,3 +177,34 @@ test("a swap that landed stays a swap when the read after it fails", async () =>
   assert.equal(record.poolPriceAfter, undefined);
   assert.match(record.error ?? "", /read pool after swap: RPC timeout/);
 });
+
+test("a dry run plans the swap but never sends it", async () => {
+  const state: FollowPoolState = {
+    sqrtPriceX64: priceToSqrtPriceX64(102.6, 9, 6),
+    liquidity: 10n ** 11n,
+    feeRate: 2000,
+    decimalsA: 9,
+    decimalsB: 6,
+  };
+  const now = Date.parse("2026-12-08T10:00:00Z");
+  let sent = 0;
+  const bot = new FollowBot(
+    { ...settings, dryRun: true },
+    {
+      readPool: async () => state,
+      fetchReference: async () => ({ price: 100, updatedAtMs: now - 20_000, fetchedAtMs: now, source: "coingecko" }),
+      executeSwap: async () => {
+        sent++;
+        return "sig";
+      },
+      now: () => now,
+    },
+  );
+  const record = await bot.tick();
+  assert.equal(record.action, "dry-run");
+  assert.equal(sent, 0);
+  assert.equal(record.swap?.input, "SOL");
+  assert.equal(record.swap?.signature, "");
+  assert.ok((record.swap?.amount ?? 0) > 0);
+  assert.equal(record.poolPriceAfter, undefined);
+});

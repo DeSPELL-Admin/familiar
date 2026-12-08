@@ -7,8 +7,9 @@
  *
  * Flags: --interval <s> tick (10) · --deadband <pct> no swap within this gap (0.15) · --max-sol <n> largest swap
  * (localnet 10, devnet 0.5; the USDC cap is that much SOL at 1.5x the pool's starting price) · --minutes <n> stop after n minutes (runs until
- * stopped otherwise) · --http <port> serve GET /drift (the live reading from drift.ts) on 127.0.0.1.
- * Env: COINGECKO_API_KEY / COINGECKO_PLAN (optional; keyless uses the public API).
+ * stopped otherwise) · --http <port> serve GET /drift (the live reading from drift.ts) and GET /health on
+ * --http-host (127.0.0.1) · --dry-run read the pool and plan swaps but send nothing (no key needed).
+ * Env: COINGECKO_API_KEY / COINGECKO_PLAN (optional; keyless uses the public API). SOL_BOT_DRY_RUN=true is --dry-run.
  */
 import { appendFileSync, mkdirSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -31,7 +32,11 @@ function describe(record: FollowRecord): string {
     `drift ${drift(record.driftBeforePct)}`,
     record.action,
   ];
-  if (record.swap) {
+  if (record.swap && record.action === "dry-run") {
+    parts.push(
+      `would swap ${record.swap.amount} ${record.swap.input}${record.swap.capped ? " (capped)" : ""}, not sent`,
+    );
+  } else if (record.swap) {
     parts.push(`${record.swap.amount} ${record.swap.input}${record.swap.capped ? " (capped)" : ""}`);
     parts.push(`-> ${record.poolPriceAfter?.toFixed(4)} (${drift(record.driftAfterPct)})`);
     parts.push(record.swap.signature.slice(0, 12));
@@ -45,8 +50,10 @@ async function main(): Promise<void> {
   const cluster = resolveCluster(parseClusterName(flags.get("cluster")));
   const deployment = requireDeployment(cluster.name);
   const chain = connect(cluster);
-  const signer = await loadSigner(cluster);
-  if (signer.address !== deployment.authority) {
+  const dryRun = flags.has("dry-run") || /^(1|true|yes)$/i.test(process.env.SOL_BOT_DRY_RUN?.trim() ?? "");
+  // A dry run only reads, so it never loads a key.
+  const signer = dryRun ? null : await loadSigner(cluster);
+  if (signer && signer.address !== deployment.authority) {
     console.warn(`[bot] key ${signer.address} is not the pool authority ${deployment.authority}; it needs both tokens`);
   }
 
@@ -65,21 +72,56 @@ async function main(): Promise<void> {
       referenceRefreshMs: 30_000,
       maxInputSol: BigInt(Math.round(maxSol * 1e9)),
       maxInputUsdc: BigInt(Math.round(maxSol * deployment.initialPrice * 1.5 * 10 ** deployment.usdcDecimals)),
+      dryRun,
     },
     {
       readPool: () => readPoolState(chain, deployment),
       fetchReference: () => fetchSolUsd(coinGeckoOptionsFromEnv()),
-      executeSwap: (swap) => swapInPool(chain, deployment, signer, swap),
+      executeSwap: (swap) => {
+        if (!signer) throw new Error("dry run: no swaps are sent");
+        return swapInPool(chain, deployment, signer, swap);
+      },
       now: Date.now,
     },
   );
 
   let server: Server | null = null;
+  const startedMs = Date.now();
+  let lastTickMs: number | null = null;
+  let errorsInARow = 0;
+  /** Late when no tick has finished for three intervals (plus slack for a slow RPC). */
+  const lateAfterMs = intervalMs * 3 + 30_000;
+  /** Healthy while ticks keep finishing (the first one within `lateAfterMs` of start) and not every one fails. */
+  const healthy = (now: number) => now - (lastTickMs ?? startedMs) <= lateAfterMs && errorsInARow < 6;
+  // A tick stuck on a hung request never returns to the loop, and compose does not restart an unhealthy container.
+  // So past twice the late limit the bot exits, and the restart policy starts a fresh one.
+  const watchdog = setInterval(() => {
+    const quietMs = Date.now() - (lastTickMs ?? startedMs);
+    if (quietMs > lateAfterMs * 2) {
+      console.error(`[bot] no tick for ${Math.round(quietMs / 1000)} s: exiting`);
+      process.exit(1);
+    }
+  }, 10_000);
+  watchdog.unref();
   if (flags.has("http")) {
     const port = Number(flags.get("http"));
     if (!Number.isInteger(port) || port < 1 || port > 65535)
       throw new Error(`--http needs a port, got "${flags.get("http")}"`);
+    const host = flags.get("http-host") ?? "127.0.0.1";
     server = createServer((request, response) => {
+      if (request.method === "GET" && request.url === "/health") {
+        const ok = healthy(Date.now());
+        response.writeHead(ok ? 200 : 503, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            ok,
+            cluster: cluster.name,
+            dryRun,
+            lastTick: lastTickMs && new Date(lastTickMs).toISOString(),
+            errorsInARow,
+          }),
+        );
+        return;
+      }
       if (request.method !== "GET" || request.url !== "/drift") {
         response.writeHead(404).end();
         return;
@@ -90,10 +132,12 @@ async function main(): Promise<void> {
     });
     // A busy port must not stop the bot: it keeps following the price, only without the HTTP reading.
     server.on("error", (error) => console.error(`[bot] GET /drift not served: ${describeError(error)}`));
-    server.listen(port, "127.0.0.1", () => console.log(`[bot] GET http://127.0.0.1:${port}/drift`));
+    server.listen(port, host, () => console.log(`[bot] GET http://${host}:${port}/drift and /health`));
   }
 
-  console.log(`[bot] ${cluster.name} pool ${deployment.pool} · log ${logPath}`);
+  console.log(
+    `[bot] ${cluster.name} pool ${deployment.pool} · log ${logPath}${dryRun ? " · dry run (no swaps sent)" : ""}`,
+  );
   const stopAt = minutes === null ? Number.POSITIVE_INFINITY : Date.now() + minutes * 60_000;
   let stopping = false;
   process.on("SIGINT", () => {
@@ -106,11 +150,14 @@ async function main(): Promise<void> {
   while (!stopping && Date.now() < stopAt) {
     const started = Date.now();
     const record = await bot.tick();
+    lastTickMs = Date.now();
+    errorsInARow = record.action === "error" ? errorsInARow + 1 : 0;
     appendFileSync(logPath, `${JSON.stringify(record)}\n`);
     console.log(describe(record));
     const wait = intervalMs - (Date.now() - started);
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(wait, Math.max(0, stopAt - Date.now()))));
   }
+  clearInterval(watchdog);
   server?.close();
   console.log("[bot] stopped");
 }

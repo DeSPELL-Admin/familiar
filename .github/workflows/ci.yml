@@ -57,3 +57,19 @@ jobs:
           done
           docker logs familiar-web
           exit 1
+
+  # Familiar on Solana (sol/deploy/compose.yaml): agent, web and the devnet bot in dry run (reads only, no key).
+  sol-images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the sol services, waiting for their health checks
+        run: docker compose -f sol/deploy/compose.yaml up -d --build --wait --wait-timeout 180
+      - name: Check the agent's /health, the web page and the web's way to the agent
+        run: |
+          curl -fsS http://127.0.0.1:3431/health
+          curl -fsS http://127.0.0.1:3411/ | grep -q '<html'
+          curl -fsS http://127.0.0.1:3411/api/agent/health | grep -q '"status":"ok"'
+      - name: Logs
+        if: failure()
+        run: docker compose -f sol/deploy/compose.yaml logs --tail 100
