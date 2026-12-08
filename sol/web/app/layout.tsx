@@ -4,6 +4,7 @@ import { WalletProvider } from "../lib/wallet.tsx";
 import "./globals.css";
 import "./sol.css";
 import "./vault.css";
+import "./record.css";
 
 export const metadata: Metadata = {
   title: "Familiar on Solana",

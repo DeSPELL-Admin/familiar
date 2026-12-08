@@ -1,0 +1,539 @@
+/* Track record (components/record-screen.tsx), after the design's sol-ledger.html. Everything sits under .rec. */
+.rec {
+  padding: 28px 32px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  min-width: 0;
+}
+.rec .tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.rec .tile {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rec .tile .l {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rec .tile .n {
+  font-size: 28px;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+.rec .tile .n .of {
+  font-size: 16px;
+  color: var(--muted);
+}
+.rec .tile .s {
+  font-size: 12px;
+  color: var(--dim);
+}
+.rec .grid2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: 14px;
+}
+.rec .grid2.even {
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+}
+.rec .sec {
+  padding: 18px 20px;
+  position: relative;
+  min-width: 0;
+}
+.rec .sec h3 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.rec .sec h3 .aside {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--dim);
+  font-weight: 500;
+}
+.rec .legend {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.rec .legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.rec .legend .sw {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.rec .note {
+  display: block;
+  font-size: 12px;
+  color: var(--dim);
+  line-height: 1.5;
+  margin-top: 10px;
+}
+.rec .big-dash {
+  font-size: 26px;
+  font-weight: 750;
+  color: var(--dim);
+}
+.rec svg.chart {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.rec .chartx {
+  overflow-x: auto;
+}
+.rec .chartx > svg.chart {
+  min-width: 640px;
+}
+.rec .tw {
+  overflow-x: auto;
+}
+.rec .pill.ember {
+  background: var(--ember-soft);
+  color: var(--ember);
+}
+.rec .pill.sky {
+  background: var(--sky-soft);
+  color: var(--sky);
+}
+.rec .link.off {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* Tooltip on the tier chart's marks */
+.rec .tip {
+  position: absolute;
+  pointer-events: none;
+  background: #222436;
+  border: 1px solid var(--line2);
+  border-radius: 9px;
+  padding: 6px 9px;
+  font-size: 12px;
+  white-space: nowrap;
+  transform: translate(-50%, -110%);
+  z-index: 2;
+}
+
+/* Tables */
+.rec table.t {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.rec table.t th {
+  text-align: left;
+  font-size: 12px;
+  color: var(--dim);
+  font-weight: 600;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.rec table.t td {
+  padding: 12px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.rec table.t.tight th,
+.rec table.t.tight td {
+  padding: 10px 8px;
+}
+.rec table.t tr:last-child td {
+  border-bottom: 0;
+}
+.rec table.t tr.cur td {
+  background: var(--ember-soft);
+}
+.rec table.t tr.sum td {
+  color: var(--muted);
+  font-size: 12px;
+}
+.rec table.t td.num {
+  white-space: nowrap;
+}
+.rec table.t .r {
+  text-align: right;
+}
+.rec table.t .ns {
+  font-size: 12px;
+}
+.rec table.log td:nth-child(3) {
+  min-width: 260px;
+}
+.rec .tiern {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rec .proof {
+  display: flex;
+  gap: 12px;
+  white-space: nowrap;
+}
+.rec .pills {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+.rec .basel {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 12px;
+}
+.rec .basel b {
+  color: var(--text);
+  font-weight: 650;
+}
+
+/* Vault vs. just holding: toggles, unit switch, one card per baseline, the P&L breakdown */
+.rec .tgls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: 12px;
+}
+.rec .tgl {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rec .tgl:disabled {
+  cursor: default;
+}
+.rec .tgl i {
+  width: 13px;
+  height: 13px;
+  border-radius: 4px;
+  border: 1.5px solid currentColor;
+  display: grid;
+  place-items: center;
+  font-style: normal;
+  font-size: 10px;
+  line-height: 1;
+}
+.rec .tgl.on {
+  color: var(--text);
+  border-color: var(--line2);
+}
+.rec .tgl.on i {
+  background: var(--c);
+  border-color: var(--c);
+  color: #111;
+}
+.rec .bcards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+.rec .bcards > div {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rec .bcards > div.off {
+  opacity: 0.4;
+}
+.rec .bcards b {
+  font-size: 22px;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+.rec .bcards span {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rec .bcards span i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.rec .brk {
+  display: grid;
+  grid-template-columns: repeat(7, auto);
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.rec .brk > div {
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-left: 1px solid var(--line);
+  min-width: 0;
+}
+.rec .brk > div:first-child {
+  border-left: 0;
+  background: var(--sunk);
+}
+.rec .brk small {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rec .brk b {
+  font-size: 17px;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.rec .brk .paper {
+  background: var(--sunk);
+}
+.rec .brk .paper b {
+  color: var(--muted);
+}
+
+/* Job cards: the LP hedge hangs under LP range */
+.rec .jobs4 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+}
+.rec .jobcol,
+.rec .lpgrp {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.rec .lpgrp {
+  gap: 0;
+}
+.rec .jobc {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rec .lpgrp .jobc:first-child {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.rec .jobc.sub {
+  border-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  background: var(--sunk);
+  padding-left: 30px;
+  position: relative;
+}
+.rec .jobc.sub::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  top: 0;
+  height: 26px;
+  width: 9px;
+  border-left: 2px solid var(--line2);
+  border-bottom: 2px solid var(--line2);
+  border-bottom-left-radius: 6px;
+}
+.rec .jobc .hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  flex-wrap: wrap;
+}
+.rec .jobc .hd > * {
+  white-space: nowrap;
+}
+.rec .jobc .hd .prot {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.rec .jobc .hd .base {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--dim);
+  font-weight: 500;
+}
+.rec .jobc .bigrow {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.rec .jobc .big {
+  font-size: 26px;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+.rec .jobc .s {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.rec .dotrow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.rec .dots {
+  display: flex;
+  gap: 6px;
+}
+.rec .dots i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+/* By agent */
+.rec .agt {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.rec .agt span {
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.rec .agents {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.rec .agents .card {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rec .agents .hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.rec .agents .hd .big {
+  margin-left: auto;
+  font-size: 22px;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.rec .agents .s {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.rec .agents .hd .s {
+  font-size: 12px;
+}
+
+/* Log */
+.rec .filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.rec .filters .seg {
+  margin-left: auto;
+}
+.rec .recfoot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1200px) {
+  .rec .brk {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .rec .brk > div {
+    border-top: 1px solid var(--line);
+  }
+}
+@media (max-width: 900px) {
+  .rec {
+    padding: 18px 16px 36px;
+    gap: 16px;
+  }
+  .rec .tiles,
+  .rec .bcards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rec .grid2,
+  .rec .grid2.even,
+  .rec .jobs4,
+  .rec .agents {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rec .brk {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rec .brk > div:first-child {
+    grid-column: 1 / -1;
+  }
+  .rec .tgls {
+    margin-left: 0;
+  }
+  .rec .filters .seg {
+    margin-left: 0;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .rec .legend {
+    margin-left: 0;
+  }
+  .rec .jobc .hd .base {
+    margin-left: 0;
+  }
+}

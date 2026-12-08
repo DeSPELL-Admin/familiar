@@ -83,7 +83,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
     <div className="app">
       <Side active={id} />
       <main className="main">
-        <VaultTop view={v} pool={pool} onOpenPanel={() => setPanelOpen(true)} />
+        <VaultTop view={v} pool={pool} onOpenPanel={() => setPanelOpen(true)} recordHref={`${base}/record`} />
         <div className="thread">
           {note && (
             <div className="card cardpad" role="status">
