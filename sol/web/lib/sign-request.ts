@@ -189,3 +189,20 @@ export async function rejectRequest(
   if (!res.ok) throw new VaultTxError(`The agent didn’t take the answer (${res.status}).`, null);
   return (await res.json()) as SignatureRequest;
 }
+
+/** A time as the vault screen shows it: "Dec 9, 12:45 AM". */
+export const when = (iso: string) =>
+  new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+/**
+ * What became of a line's signature request. The meeting's lines are its own record (hashed into its Memo, never
+ * changed), so "needs signature" stays; the owner's answer lives on the request.
+ */
+export function requestText(r: SignatureRequest | undefined): string | null {
+  if (!r) return null;
+  const at = r.signedAt ? ` ${when(r.signedAt)}` : "";
+  if (r.status === "signed") return `signed${at}`;
+  if (r.status === "rejected") return `turned down${at}`;
+  if (r.status === "expired") return "expired unsigned";
+  return "waiting for your signature";
+}

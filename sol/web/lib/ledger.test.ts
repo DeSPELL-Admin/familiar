@@ -8,6 +8,7 @@ import {
   filterLog,
   hedgeTotal,
   inSol,
+  type LogRow,
   lastBeats,
   ledgerFromRecord,
   logCsv,
@@ -264,6 +265,42 @@ describe("ledgerFromRecord", () => {
     assert.deepEqual(l.tags.lvr, { source: "devnet", stamp: { provider: "solana", fetchedAt: at } });
     assert.equal(l.tags.hedgePnl?.source, "paper");
     assert.equal(l.tags.hedge, undefined, "a null section keeps the screen's default tag");
+  });
+
+  it("logs a rehearsal's forced move, unscored, and counts Other in the breakdown", () => {
+    const t = {
+      lp: { tier: 1, cap: 2 },
+      rebalance: { tier: 0, cap: 2 },
+      hedge: { tier: 0, cap: 1 },
+      lst: { tier: 0, cap: 2 },
+    };
+    const view = {
+      reference: { provider: "coingecko" },
+      depositUsd: 12,
+      program: "P",
+      tiers: t,
+    } as unknown as VaultView;
+    const meetings = [
+      {
+        id: "V-m3",
+        number: 3,
+        endedAt: "2026-12-09T01:00:00.000Z",
+        memo: null,
+        wake: { kind: "scheduled", detail: "" },
+        lines: [
+          { job: "lp", choice: "move_range", status: "executed", forced: true },
+          { job: "hedge", choice: "hedge_resize", status: "executed" },
+        ],
+      },
+    ] as unknown as MeetingSummary[];
+    const record = { vault: "V", results: [], byJob: {}, tierChanges: [], memos: [] } as unknown as TrackRecord;
+    const l = ledgerFromRecord(record, view, meetings);
+    const rows = l.log.filter((r) => r.kind !== "tier");
+    assert.equal(rows.length, 1, "only the forced line; a plain executed line has no row until it is scored");
+    assert.equal(rows[0]?.unscored, "forced");
+    assert.equal(scoreText(rows[0] as LogRow), "Forced (rehearsal) · not scored");
+    const total = breakdownTotal({ fees: 1, lvr: -0.5, rebalance: 0, lstYield: 0, costs: -0.1, other: 0.2 });
+    assert.ok(Math.abs(total - 0.6) < 1e-9);
   });
 
   it("logs the council's holds and stops, unscored, with the meeting's Memo", () => {

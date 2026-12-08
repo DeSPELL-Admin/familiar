@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { type Connection, Keypair, SystemProgram, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import type { SignatureRequest } from "./api-types.ts";
-import { approvePaper, expired, freshRequest, rejectRequest, requestTransaction, signRequest } from "./sign-request.ts";
+import {
+  approvePaper,
+  expired,
+  freshRequest,
+  rejectRequest,
+  requestText,
+  requestTransaction,
+  signRequest,
+} from "./sign-request.ts";
 
 const owner = Keypair.generate();
 const mint = Keypair.generate();
@@ -232,5 +240,18 @@ describe("rejectRequest", () => {
     const r = await rejectRequest("sig-1", owner.publicKey, signMessage, fetchImpl);
     assert.equal(r.status, "rejected");
     assert.deepEqual(JSON.parse(body), { status: "rejected" });
+  });
+});
+
+describe("requestText", () => {
+  it("says what became of a meeting line's signature request", () => {
+    assert.equal(requestText(undefined), null);
+    assert.equal(requestText(request()), "waiting for your signature");
+    assert.match(
+      requestText(request({ status: "signed", signedAt: "2026-12-09T03:45:00.000Z" })) ?? "",
+      /^signed Dec 9/,
+    );
+    assert.equal(requestText(request({ status: "signed", signedAt: null })), "signed");
+    assert.equal(requestText(request({ status: "expired" })), "expired unsigned");
   });
 });

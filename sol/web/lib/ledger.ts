@@ -50,7 +50,7 @@ export interface LogRow {
    * Null when the row isn't scored (`unscored` says why) or has no result (a tier change, a re-size).
    */
   score: { value: number; unit: "share" | "swing" | "sol" } | null;
-  unscored: "held" | "failed" | "pending" | null;
+  unscored: "held" | "failed" | "pending" | "forced" | null;
   source: Source | null;
   /** Explorer link of the transaction, or null (simulated, paper, or a demo row). */
   explorer: string | null;
@@ -95,6 +95,9 @@ export interface LedgerView {
 
 // ------------------------------------------------------------------------------------------------- arithmetic
 
+/** How a rehearsal's forced choice reads everywhere on screen (the agent's FORCED_REASON, capitalised). */
+export const FORCED_TEXT = "Forced (rehearsal)";
+
 /** A span for a card title: "7 days", "38 hours", "12 min" (a new vault's history is minutes long). */
 export function spanText(days: number): string {
   const hours = days * 24;
@@ -105,7 +108,7 @@ export function spanText(days: number): string {
 
 /** The gap to just holding that the breakdown explains: everything but the paper hedge. */
 export function breakdownTotal(b: Breakdown): number {
-  return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs;
+  return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs + (b.other ?? 0);
 }
 
 export function hedgeNet(d: HedgeDay): number {
@@ -195,6 +198,7 @@ export function scoreText(r: LogRow): string {
     if (r.score.unit === "swing") return `swing ${sign}${Math.round(Math.abs(v) * 100)}%`;
     return `${sign}${(Math.abs(v) * 100).toFixed(2)}%`;
   }
+  if (r.unscored === "forced") return `${FORCED_TEXT} · not scored`;
   if (r.unscored === "held") return "Held · not scored";
   if (r.unscored === "pending") return "Scored when unstaked";
   if (r.unscored === "failed") return "Nothing moved · not scored";
@@ -259,17 +263,17 @@ export function ledgerFromRecord(
         memo: meetingOf.get(r.meeting)?.memo ?? null,
       }),
     ),
-    // Holds and stops are logged, not scored: one row per job line the council held, or a check or send stopped.
+    // Holds, stops and a rehearsal's forced moves are logged, not scored: one row per such job line.
     ...meetings.flatMap((m) =>
       m.lines
-        .filter((l) => l.status === "held" || l.status === "blocked" || l.status === "failed")
+        .filter((l) => l.forced || l.status === "held" || l.status === "blocked" || l.status === "failed")
         .map(
           (l): LogRow => ({
             at: m.endedAt,
             kind: l.job,
-            what: `${JOB_INFO[l.job].name} · ${l.choice === "hold" ? "" : `${l.choice.replace(/_/g, " ")} `}${l.status} · council #${m.number}`,
+            what: `${JOB_INFO[l.job].name} · ${l.choice === "hold" ? "" : `${l.choice.replace(/_/g, " ")} `}${l.status.replace(/-/g, " ")} · council #${m.number}`,
             score: null,
-            unscored: l.status === "held" ? "held" : "failed",
+            unscored: l.forced ? "forced" : l.status === "held" ? "held" : "failed",
             source: null,
             explorer: null,
             tx: false,

@@ -296,7 +296,7 @@
 }
 .rec .brk {
   display: grid;
-  grid-template-columns: repeat(7, auto);
+  grid-template-columns: repeat(var(--cells, 7), auto);
   margin-top: 14px;
   border: 1px solid var(--line);
   border-radius: 12px;

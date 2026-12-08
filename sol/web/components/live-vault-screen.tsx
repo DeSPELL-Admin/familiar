@@ -14,8 +14,9 @@ import type {
 import { DEMO_STAMP } from "../lib/demo.ts";
 import { explorerTx } from "../lib/devnet-vault-client.ts";
 import { usd } from "../lib/format.ts";
+import { FORCED_TEXT } from "../lib/ledger.ts";
 import { POOLS, type PoolOption, poolById, withPrice } from "../lib/pools.ts";
-import { approvePaper, rejectRequest, signRequest } from "../lib/sign-request.ts";
+import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { Side } from "./side.tsx";
@@ -111,7 +112,15 @@ export function LiveVaultScreen({ id }: { id: string }) {
           ))}
           {signals.state === "ok" && <OutsideCard signals={signals.data} view={v} extras={NO_EXTRAS} />}
           {meetings.state === "ok" && meetings.data.length > 0 ? (
-            meetings.data.map((m, i) => <MeetingRow key={m.id} base={base} meeting={m} latest={i === 0} />)
+            meetings.data.map((m, i) => (
+              <MeetingRow
+                key={m.id}
+                base={base}
+                meeting={m}
+                latest={i === 0}
+                requests={requests.state === "ok" ? requests.data : []}
+              />
+            ))
           ) : (
             <div className="card cardpad" data-card="no-meetings">
               <span className="note">
@@ -157,7 +166,17 @@ export function outcomeReasons(record: MeetingRecord | null): Partial<Record<Job
   return out;
 }
 
-function MeetingRow({ base, meeting, latest }: { base: string; meeting: MeetingSummary; latest: boolean }) {
+function MeetingRow({
+  base,
+  meeting,
+  latest,
+  requests,
+}: {
+  base: string;
+  meeting: MeetingSummary;
+  latest: boolean;
+  requests: SignatureRequest[];
+}) {
   // The summary carries each line's status only: the reasons come from the full meeting, read only when shown.
   const shown = latest ? EXPLAINED_LATEST : EXPLAINED;
   const explain = meeting.lines.some((l) => shown.has(l.status));
@@ -168,19 +187,33 @@ function MeetingRow({ base, meeting, latest }: { base: string; meeting: MeetingS
       <div style={{ display: "flex", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
         <b>Council #{meeting.number}</b>
         <span className="note">
-          {meeting.wake.detail} ·{" "}
-          {new Date(meeting.endedAt).toLocaleString("en-US", {
-            month: "short",
-            day: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-          })}
+          {meeting.wake.detail} · {when(meeting.endedAt)}
         </span>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         {meeting.lines.map((l) => (
           <span key={l.job}>
             {JOB_LABEL[l.job]} · {l.choice.replace(/_/g, " ")} · <b>{l.status.replace(/-/g, " ")}</b>
+            {l.status === "needs-signature" &&
+              (() => {
+                const r = requests.find((q) => q.meeting === meeting.id && q.job === l.job);
+                const text = requestText(r);
+                return text ? (
+                  <span className="note" data-request={r?.status}>
+                    {" "}
+                    · {text}
+                    {r?.signature && (
+                      <>
+                        {" "}
+                        <a href={explorerTx(r.signature, ENDPOINT)} target="_blank" rel="noreferrer">
+                          tx ↗
+                        </a>
+                      </>
+                    )}
+                  </span>
+                ) : null;
+              })()}
+            {l.forced && <ForcedPill />}
             {shown.has(l.status) && reasons[l.job] && (
               <span className="note" data-reason={l.job}>
                 {" "}
@@ -196,6 +229,15 @@ function MeetingRow({ base, meeting, latest }: { base: string; meeting: MeetingS
         </Links>
       )}
     </div>
+  );
+}
+
+/** A rehearsal's forced choice, not the formula's (`SOL_AGENT_FORCE_ACTION`). */
+function ForcedPill() {
+  return (
+    <span className="pill lilac" data-forced="true" style={{ marginLeft: 6 }}>
+      {FORCED_TEXT}
+    </span>
   );
 }
 
@@ -278,7 +320,14 @@ function RequestCard({ request, onDone }: { request: SignatureRequest; onDone(te
           {JOB_LABEL[request.job]} · {paper ? "needs your approval" : "needs your signature"}
         </b>
         <SourceTag source={paper ? "paper" : "devnet"} />
+        {request.forced && <ForcedPill />}
       </div>
+      {request.forced && (
+        <span className="note">
+          A rehearsal forced this move instead of the formula. The tier limit and your signature still apply, and it
+          won’t be scored.
+        </span>
+      )}
       <span style={{ color: "var(--coral)" }}>
         {request.reason}
         {request.detail ? ` · ${request.detail}` : ""}
