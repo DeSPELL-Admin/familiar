@@ -81,12 +81,28 @@ pub fn check_deposit(tier: u8, value: u128, vault_value: u128, budget: u128) -> 
 }
 
 /// The agent raises a tier one step at a time up to the cap, and lowers it freely. The owner sets any tier.
-pub fn check_agent_tier_change(state: &JobState, new_tier: u8) -> Result<()> {
+/// The agent raises a job one step at a time up to the cap, and only once the job's cooldown has passed; the
+/// handler then starts the new tier's cooldown. So raises cannot be chained in one transaction, and a raise cannot
+/// cut a running cooldown short. Lowering is always allowed.
+pub fn check_agent_tier_change(state: &JobState, new_tier: u8, now: i64) -> Result<()> {
     if new_tier > MAX_TIER {
         return err!(FamiliarError::InvalidTier);
     }
-    if new_tier > state.tier && (new_tier != state.tier + 1 || new_tier > state.cap) {
-        return err!(FamiliarError::TierRaiseNotAllowed);
+    if new_tier > state.tier {
+        if new_tier != state.tier + 1 || new_tier > state.cap {
+            return err!(FamiliarError::TierRaiseNotAllowed);
+        }
+        if now < state.ready_at() {
+            return err!(FamiliarError::CooldownActive);
+        }
+    }
+    Ok(())
+}
+
+/// The LST must not be one of the pool's own tokens: its account would then be token A or B, counted twice.
+pub fn check_lst_mint(lst_mint: &Pubkey, mint_a: &Pubkey, mint_b: &Pubkey) -> Result<()> {
+    if lst_mint == mint_a || lst_mint == mint_b {
+        return err!(FamiliarError::WrongPool);
     }
     Ok(())
 }
@@ -224,19 +240,60 @@ mod tests {
 
     #[test]
     fn agent_tier_change() {
-        assert_eq!(code(check_agent_tier_change(&job(1, 2, 0), 2)), 0);
+        let now = 10_000;
+        assert_eq!(code(check_agent_tier_change(&job(1, 2, 0), 2, now)), 0);
         assert_eq!(
-            code(check_agent_tier_change(&job(1, 3, 0), 3)),
+            code(check_agent_tier_change(&job(1, 3, 0), 3, now)),
             n(FamiliarError::TierRaiseNotAllowed)
         );
         assert_eq!(
-            code(check_agent_tier_change(&job(2, 2, 0), 3)),
+            code(check_agent_tier_change(&job(2, 2, 0), 3, now)),
             n(FamiliarError::TierRaiseNotAllowed)
         );
-        assert_eq!(code(check_agent_tier_change(&job(3, 3, 0), 0)), 0);
+        assert_eq!(code(check_agent_tier_change(&job(3, 3, 0), 0, now)), 0);
         assert_eq!(
-            code(check_agent_tier_change(&job(1, 3, 0), 4)),
+            code(check_agent_tier_change(&job(1, 3, 0), 4, now)),
             n(FamiliarError::InvalidTier)
+        );
+        // Tier 1 acted 5 minutes ago (30-minute cooldown): no raise until the cooldown passes, lowering is fine.
+        let acted = job(1, 3, now - 300);
+        assert_eq!(
+            code(check_agent_tier_change(&acted, 2, now)),
+            n(FamiliarError::CooldownActive)
+        );
+        assert_eq!(
+            code(check_agent_tier_change(&acted, 2, now - 300 + 1_800)),
+            0
+        );
+        assert_eq!(code(check_agent_tier_change(&acted, 0, now)), 0);
+        // A raise just now (tier 2, 15 minutes) holds the next one.
+        assert_eq!(
+            code(check_agent_tier_change(&job(2, 3, now), 3, now + 899)),
+            n(FamiliarError::CooldownActive)
+        );
+        assert_eq!(
+            code(check_agent_tier_change(&job(2, 3, now), 3, now + 900)),
+            0
+        );
+        // From tier 0 there is no cooldown to wait for.
+        assert_eq!(code(check_agent_tier_change(&job(0, 1, now), 1, now)), 0);
+    }
+
+    #[test]
+    fn lst_mint() {
+        let (a, b, lst) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        assert_eq!(code(check_lst_mint(&lst, &a, &b)), 0);
+        assert_eq!(
+            code(check_lst_mint(&a, &a, &b)),
+            n(FamiliarError::WrongPool)
+        );
+        assert_eq!(
+            code(check_lst_mint(&b, &a, &b)),
+            n(FamiliarError::WrongPool)
         );
     }
 }

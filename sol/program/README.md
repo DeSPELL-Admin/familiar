@@ -26,12 +26,15 @@ vault's idle SOL within limits the owner sets per job; funds only ever leave to 
 |---|---|---|
 | `create_vault`, `set_stake_pool`, `deposit`, `withdraw`, `set_agent`, `update_limits` | yes | no (`OwnerOnly`) |
 | `set_paused` | pause and resume | pause only |
-| `set_tier` | any tier up to the cap | up one step at a time up to the cap (`TierRaiseNotAllowed`), down freely |
+| `set_tier` | any tier, above the cap too | up one step at a time up to the cap (`TierRaiseNotAllowed`) once the job's cooldown has passed (`CooldownActive`); the raise starts the new tier's cooldown. Down freely |
 | `set_cap` | any | lower only (`CapRaiseNeedsOwner`); lowering pulls the tier down with it |
 | `open_position`, `close_position` | no limits | LP tier, cooldown, same width and shift limit, deposit limit, reference price |
 | `increase_liquidity` | no limits | LP tier, cooldown, deposit limit, reference price |
 | `swap` (job `lp` or `rebalance`) | no limits | job's tier share of the vault's value, cooldown, reference price |
 | `stake`, `unstake` (SPL Stake Pool, SOL side) | no limits | LST tier share, cooldown, reference price |
+
+`set_stake_pool` refuses a stake pool whose token is one of the whirlpool's own tokens (`WrongPool`): the vault would
+count it twice.
 
 `withdraw` sends any of the vault's token accounts only to a token account the owner owns, and sweeps stray lamports
 from the SOL account to the owner. Withdrawing the position NFT hands the position to the owner.
@@ -69,7 +72,8 @@ in the pool's units (`referenceSqrtPriceX64` in the client). There is no oracle 
 
 - `StaleReference`: missing, older than the vault's `max_reference_age_secs` (default 120 s), or more than 60 s in the
   future.
-- `ReferenceMismatch`: the pool price is more than `max_reference_deviation_bps` (default 200) away from it.
+- `ReferenceMismatch`: the pool price is more than `max_reference_deviation_bps` (default 200) away from it, or the
+  reference is outside the prices a whirlpool can have.
 - The agent's swap price limit is held inside that band.
 
 The reference comes from the executor, which also holds the agent key, so it is trusted the way the agent key is. The

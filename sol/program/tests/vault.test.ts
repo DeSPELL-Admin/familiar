@@ -610,6 +610,14 @@ test("agent raises tiers one step up to the cap and lowers freely; anyone lowers
     "TierRaiseNotAllowed",
     send(connection, agent, [await setTierIx(agent, "lp", 3)]),
   );
+  // A raise starts the new tier's cooldown: the next raise (or action) waits, so raises cannot be chained.
+  const raisedAt = (await vaultState()).jobs.rebalance.lastActionAt;
+  assert.ok(raisedAt >= BigInt(await chainTime(connection)) - 60n, "the raise started the cooldown");
+  await expectProgramError(
+    connection,
+    "CooldownActive",
+    send(connection, agent, [await setTierIx(agent, "rebalance", 2)]),
+  );
   // Lowering needs no step rule.
   await send(connection, agent, [await setTierIx(agent, "lst", 0)]);
   await send(connection, agent, [await setTierIx(agent, "lst", 1)]);

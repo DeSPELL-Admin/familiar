@@ -197,6 +197,7 @@ pub fn handle_set_stake_pool(ctx: Context<SetStakePool>) -> Result<()> {
         FamiliarError::WrongPool
     );
     require_keys_eq!(pool.token_program_id, token::ID, FamiliarError::WrongPool);
+    limits::check_lst_mint(&pool.pool_mint, &vault.mint_a, &vault.mint_b)?;
 
     let vault = &mut ctx.accounts.vault;
     vault.stake_pool = ctx.accounts.stake_pool.key();
@@ -434,6 +435,7 @@ pub fn handle_set_paused(ctx: Context<AuthoritySetting>, paused: bool) -> Result
 /// The agent lowers any tier, and raises one a step at a time up to the cap (by its scored results, off-chain).
 /// The owner sets any tier, above the cap too.
 pub fn handle_set_tier(ctx: Context<AuthoritySetting>, job: Job, tier: u8) -> Result<()> {
+    let now = Clock::get()?.unix_timestamp;
     let vault = &mut ctx.accounts.vault;
     let actor = vault.actor(ctx.accounts.authority.key)?;
     let state = *vault.job(job);
@@ -446,10 +448,15 @@ pub fn handle_set_tier(ctx: Context<AuthoritySetting>, job: Job, tier: u8) -> Re
             if vault.paused && tier > state.tier {
                 return err!(FamiliarError::AgentPaused);
             }
-            limits::check_agent_tier_change(&state, tier)?;
+            limits::check_agent_tier_change(&state, tier, now)?;
         }
     }
-    vault.job_mut(job).tier = tier;
+    let slot = vault.job_mut(job);
+    slot.tier = tier;
+    if actor == Actor::Agent && tier > state.tier {
+        // The raise starts the new tier's cooldown: the next raise or action waits for it.
+        slot.last_action_at = now;
+    }
     emit!(TierChanged {
         vault: vault.key(),
         job,

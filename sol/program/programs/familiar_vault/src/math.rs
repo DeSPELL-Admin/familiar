@@ -210,7 +210,9 @@ pub fn a_in_b(amount_a: u64, sqrt_price: u128, round_up: bool) -> Option<u128> {
 
 /// True when the pool price is within `max_bps` of the reference price (prices, not square roots).
 pub fn within_deviation(pool_sqrt_price: u128, reference_sqrt_price: u128, max_bps: u16) -> bool {
-    if reference_sqrt_price == 0 {
+    // Outside the prices a pool can have, it cannot match (and the products below stay within U256).
+    let bounds = MIN_SQRT_PRICE_X64..=MAX_SQRT_PRICE_X64;
+    if !bounds.contains(&reference_sqrt_price) || !bounds.contains(&pool_sqrt_price) {
         return false;
     }
     let pool = U256::from(pool_sqrt_price) * U256::from(pool_sqrt_price) * U256::from(BPS);
@@ -221,6 +223,7 @@ pub fn within_deviation(pool_sqrt_price: u128, reference_sqrt_price: u128, max_b
 
 /// Sqrt prices `max_bps` (in price) below and above the reference, clamped to the pool's bounds.
 pub fn sqrt_price_band(reference_sqrt_price: u128, max_bps: u16) -> (u128, u128) {
+    let reference_sqrt_price = reference_sqrt_price.clamp(MIN_SQRT_PRICE_X64, MAX_SQRT_PRICE_X64);
     let reference = U256::from(reference_sqrt_price) * U256::from(reference_sqrt_price);
     let max = u64::from(max_bps).min(BPS);
     let lower = (reference * U256::from(BPS - max) / U256::from(BPS)).integer_sqrt();
@@ -316,6 +319,20 @@ mod tests {
         assert!(within_deviation(lower + 1, reference, 100));
         assert!(within_deviation(upper, reference, 100));
         assert!(lower < Q64 && upper > Q64);
+        // A reference no pool can have is a mismatch, not an overflow.
+        assert!(!within_deviation(Q64, u128::MAX, 100));
+        assert!(!within_deviation(
+            MAX_SQRT_PRICE_X64,
+            MAX_SQRT_PRICE_X64 + 1,
+            10_000
+        ));
+        assert!(within_deviation(
+            MAX_SQRT_PRICE_X64,
+            MAX_SQRT_PRICE_X64,
+            10_000
+        ));
+        assert_eq!(sqrt_price_band(u128::MAX, 10_000).1, MAX_SQRT_PRICE_X64);
+        assert_eq!(sqrt_price_band(1, 100).0, MIN_SQRT_PRICE_X64);
     }
 
     #[test]

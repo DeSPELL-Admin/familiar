@@ -226,7 +226,11 @@ pub struct IncreaseLiquidity<'info> {
     #[account(mut, address = vault.whirlpool @ FamiliarError::WrongPool)]
     pub whirlpool: UncheckedAccount<'info>,
     /// CHECK: the vault's position.
-    #[account(mut, address = vault.position @ FamiliarError::NoOpenPosition)]
+    #[account(
+        mut,
+        constraint = vault.has_position() @ FamiliarError::NoOpenPosition,
+        address = vault.position @ FamiliarError::NoOpenPosition,
+    )]
     pub position: UncheckedAccount<'info>,
     /// CHECK: the vault's NFT account; Orca checks it holds the position's NFT and that the vault owns it.
     pub position_token_account: UncheckedAccount<'info>,
@@ -359,7 +363,11 @@ pub struct ClosePosition<'info> {
     #[account(mut, address = vault.whirlpool @ FamiliarError::WrongPool)]
     pub whirlpool: UncheckedAccount<'info>,
     /// CHECK: the vault's position.
-    #[account(mut, address = vault.position @ FamiliarError::NoOpenPosition)]
+    #[account(
+        mut,
+        constraint = vault.has_position() @ FamiliarError::NoOpenPosition,
+        address = vault.position @ FamiliarError::NoOpenPosition,
+    )]
     pub position: UncheckedAccount<'info>,
     /// CHECK: the vault's position NFT mint.
     #[account(mut, address = vault.position_mint @ FamiliarError::WrongPosition)]
