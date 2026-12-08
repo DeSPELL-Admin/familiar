@@ -17,6 +17,7 @@ import {
   inSol,
   JOB_INFO,
   JOB_ORDER,
+  type LedgerSection,
   type LedgerView,
   type LogRow,
   lastBeats,
@@ -27,6 +28,7 @@ import {
   type RowKind,
   scoredCounts,
   scoreText,
+  spanText,
   tierSteps,
   type ValueSeries,
 } from "../lib/ledger.ts";
@@ -57,9 +59,19 @@ const KIND_INFO: Record<RowKind, { name: string; pill: string }> = {
   tier: { name: "Tier change", pill: "lilac" },
 };
 
-const signed = (n: number, digits: number) => `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toFixed(digits)}`;
+/** A sign only when the rounded figure isn't zero ("0.0%", not "−0.0%"). */
+const signed = (n: number, digits: number) => {
+  const r = Number(n.toFixed(digits));
+  return `${r > 0 ? "+" : r < 0 ? "−" : ""}${Math.abs(n).toFixed(digits)}`;
+};
 const signedPct = (share: number, digits = 1) => `${signed(share * 100, digits)}%`;
-const signedUsd = (n: number) => `${n > 0 ? "+" : n < 0 ? "−" : ""}${usd(Math.abs(n))}`;
+const signedUsd = (n: number) => {
+  const r = Math.round(n * 100);
+  return `${r > 0 ? "+" : r < 0 ? "−" : ""}${usd(Math.abs(n))}`;
+};
+/** A dollar figure that may be negative: "−$0.18". */
+const plainUsd = (n: number) => (Math.round(n * 100) < 0 ? `−${usd(-n)}` : usd(Math.abs(n)));
+const daysText = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
 const tone = (n: number | null) => (n === null || n === 0 ? "var(--text)" : n > 0 ? "var(--mint)" : "var(--coral)");
 /** "12-08" from an ISO time (UTC, as the agent writes times). */
 const md = (iso: string) => iso.slice(5, 10);
@@ -150,7 +162,7 @@ export function TrackRecordBody({ ledger }: { ledger: LedgerView }) {
         <ClimbTable ledger={ledger} />
       </div>
       <JobCards ledger={ledger} />
-      <RangeCard range={ledger.range} stamp={stamp} />
+      <RangeCard range={ledger.range} stamp={ledger.tags.range?.stamp ?? stamp} />
       <div className="grid2 even">
         <LvrCard ledger={ledger} />
         <HedgeCard ledger={ledger} />
@@ -179,6 +191,22 @@ export function TrackRecordBody({ ledger }: { ledger: LedgerView }) {
 }
 
 /** A source tag; `on={false}` drops it where the value is "—" (a tag on nothing would claim a source for it). */
+/** A section's tag: the agent's own source and stamp when it sent the section, else the design's default. */
+function SectionTag({
+  ledger,
+  section,
+  source,
+  on = true,
+}: {
+  ledger: LedgerView;
+  section: LedgerSection;
+  source: Source;
+  on?: boolean;
+}) {
+  const t = ledger.tags[section];
+  return <Tag source={t?.source ?? source} stamp={t?.stamp ?? ledger.stamp} on={on} />;
+}
+
 function Tag({ source, stamp, on = true }: { source: Source; stamp: Stamp; on?: boolean }) {
   if (!on) return null;
   return <SourceTag source={source} stamp={stamp} />;
@@ -232,7 +260,7 @@ function Tiles({ ledger }: { ledger: LedgerView }) {
       </div>
       <div className="card tile">
         <div className="l">
-          Vault vs. just holding <Tag source="devnet" stamp={ledger.stamp} on={gap !== null} />
+          Vault vs. just holding <SectionTag ledger={ledger} section="series" source="devnet" on={gap !== null} />
         </div>
         <div className="n" style={{ color: tone(gap) }} data-testid="tile-gap">
           {gap === null ? DASH : signedPct(gap)}
@@ -241,7 +269,7 @@ function Tiles({ ledger }: { ledger: LedgerView }) {
       </div>
       <div className="card tile">
         <div className="l">
-          Hedge swing cut <Tag source="paper" stamp={ledger.stamp} on={h !== null} />
+          Hedge swing cut <SectionTag ledger={ledger} section="hedge" source="paper" on={h !== null} />
         </div>
         <div className="n" style={{ color: "var(--amber)" }}>
           {h ? signedPct(h.swingCut, 0) : DASH}
@@ -280,7 +308,8 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
   const ready = Boolean(s && b && ledger.startUsd);
   const title = (
     <>
-      Vault vs. just holding · {s ? Math.round(s.days) : 7} days <Tag source="devnet" stamp={ledger.stamp} on={ready} />
+      Vault vs. just holding · {s ? spanText(s.days) : "7 days"}{" "}
+      <SectionTag ledger={ledger} section="series" source="devnet" on={ready} />
     </>
   );
   if (!s || !b || !ledger.startUsd)
@@ -357,7 +386,7 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
           <div key={name} data-part={name}>
             <small>
               {name}
-              <Tag source={source} stamp={ledger.stamp} />
+              <SectionTag ledger={ledger} section="breakdown" source={source} />
             </small>
             <b style={{ color: tone(value) }}>{signedUsd(value)}</b>
           </div>
@@ -365,18 +394,25 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
         <div className="paper">
           <small>
             LP hedge
-            <Tag source="paper" stamp={ledger.stamp} />
+            <SectionTag ledger={ledger} section="hedgePnl" source="paper" />
           </small>
           <b>{hedge === null ? DASH : signedUsd(hedge)}</b>
         </div>
       </div>
       <div className="note">
         {unit === "USD"
-          ? `In dollars. SOL ${solMove < 0 ? "fell" : "rose"} ${Math.abs(solMove * 100).toFixed(1)}% over these days, so the lines follow it; the vault’s gap to just holding is ${signedPct(gap)}.`
+          ? `In dollars. SOL ${solMove < 0 ? "fell" : "rose"} ${Math.abs(solMove * 100).toFixed(1)}% over ${spanText(s.days)}, so the lines follow it; the vault’s gap to just holding is ${signedPct(gap)}.`
           : "In SOL. All SOL is the flat line here; above it means the vault holds more SOL-worth than if you had kept only SOL."}{" "}
         The breakdown adds up to the {signedUsd(total)} gap to just holding. The paper hedge is shown but not added: it
-        never traded. Fees and LVR are scored on mainnet Orca prices
-        <Tool name="coingecko.pool_trades" />.
+        never traded.{" "}
+        {ledger.tags.breakdown?.source === "devnet" ? (
+          "Fees are what the vault’s LP earned on devnet; LVR is what is left once the other parts are counted."
+        ) : (
+          <>
+            Fees and LVR are scored on mainnet Orca prices
+            <Tool name="coingecko.pool_trades" />.
+          </>
+        )}
       </div>
     </div>
   );
@@ -795,7 +831,8 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
 function RangeCard({ range, stamp }: { range: RangeHistory | null; stamp: Stamp }) {
   const title = (
     <>
-      LP range and hedge · last {range?.hours ?? 38} hours <Tag source="devnet" stamp={stamp} on={range !== null} />
+      LP range and hedge{range ? ` · last ${spanText(range.hours / 24)}` : ""}{" "}
+      <Tag source="devnet" stamp={stamp} on={range !== null} />
       {/* Demo numbers carry one Demo tag, not two. */}
       <Tag source="paper" stamp={stamp} on={range !== null && stamp.provider !== "demo"} />
     </>
@@ -1037,7 +1074,7 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
   const title = (
     <>
       LVR · expected vs. realized
-      <Tag source="mainnet-data" stamp={ledger.stamp} on={Boolean(ledger.lvr?.length)} />
+      <SectionTag ledger={ledger} section="lvr" source="mainnet-data" on={Boolean(ledger.lvr?.length)} />
     </>
   );
   const days = ledger.lvr;
@@ -1118,9 +1155,20 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
         })}
       </svg>
       <div className="note">
-        Realized LVR is a markout estimate: each mainnet trade is valued at the price 5 minutes later
-        <Tool name="markout" />. Exchange candles on our CoinGecko plan are hourly, so this is an estimate, not an exact
-        figure. {days.length} days: expected {usd(exp)}, realized {usd(real)} ({signedPct(real / exp - 1, 0)}).
+        {ledger.tags.lvr?.source === "devnet" ? (
+          <>
+            Expected is the kept range’s next-24 h LVR from mainnet prices <Tool name="move_economics" />. Realized is
+            what is left of the vault’s gap to just holding once fees, rebalancing, yield and costs are counted.
+          </>
+        ) : (
+          <>
+            Realized LVR is a markout estimate: each mainnet trade is valued at the price 5 minutes later
+            <Tool name="markout" />. Exchange candles on our CoinGecko plan are hourly, so this is an estimate, not an
+            exact figure.
+          </>
+        )}{" "}
+        {daysText(days.length)}: expected {plainUsd(exp)}, realized {plainUsd(real)}
+        {exp >= 0.01 ? ` (${signedPct(real / exp - 1, 0)})` : ""}.
       </div>
     </div>
   );
@@ -1130,7 +1178,7 @@ function HedgeCard({ ledger }: { ledger: LedgerView }) {
   const title = (
     <>
       Hedge P&amp;L
-      <Tag source="paper" stamp={ledger.stamp} on={Boolean(ledger.hedgePnl?.length)} />
+      <SectionTag ledger={ledger} section="hedgePnl" source="paper" on={Boolean(ledger.hedgePnl?.length)} />
     </>
   );
   const days = ledger.hedgePnl;
@@ -1175,7 +1223,7 @@ function HedgeCard({ ledger }: { ledger: LedgerView }) {
               </tr>
             ))}
             <tr className="sum">
-              <td colSpan={5}>Net, {days.length} days · not added to the vault’s result</td>
+              <td colSpan={5}>Net, {daysText(days.length)} · not added to the vault’s result</td>
               <td className="num r" style={{ fontWeight: 700 }} data-testid="hedge-total">
                 {signedUsd(total)}
               </td>
