@@ -48,7 +48,22 @@ export function agentWritePath(segments: readonly string[]): string | null {
   return ok ? `/${segments.join("/")}` : null;
 }
 
+/**
+ * `/api/agent/signatures/<id>/tx` for a POST: the agent rebuilds that request's transaction with a fresh blockhash
+ * (the one it built runs out after about a minute). Not owner-checked: it changes nothing the owner decides, and the
+ * transaction it returns is the one anybody can already read at GET /signatures/<id>; a wallet check here would add a
+ * third Phantom prompt to every signature. Bounded instead: same origin, body `{}`, one rebuild per request per
+ * REFRESH_GAP_MS (each one reads the chain). The agent key spends on a rebuild only when a move's lookup table must be
+ * made or extended, at most once per vault per change in its account list (DES-965): repeating the POST adds nothing.
+ */
+export function agentRefreshPath(segments: readonly string[]): string | null {
+  if (!segments.every((s) => SEGMENT.test(s))) return null;
+  const [head, id, sub, ...rest] = segments;
+  return head === "signatures" && id !== undefined && sub === "tx" && rest.length === 0 ? `/signatures/${id}/tx` : null;
+}
+
 const MAX_BODY = 4096;
+export const REFRESH_GAP_MS = 3_000;
 /** A meeting with Claude makes several model calls in a row and may write a Memo: give it minutes, not seconds. */
 const MEETING_WAIT_MS = 300_000;
 const WRITE_WAIT_MS = 60_000;
@@ -144,6 +159,51 @@ export async function forwardWrite(
     { method: "POST", body, headers: { "content-type": "application/json", authorization: `Bearer ${token}` } },
     fetchImpl,
     path.endsWith("/meetings") ? MEETING_WAIT_MS : WRITE_WAIT_MS,
+    agentUrl(env),
+  );
+}
+
+/** When each request's transaction was last rebuilt through this server (pruned as it grows). */
+const lastRefresh = new Map<string, number>();
+
+/**
+ * POSTs `{}` to the agent's /signatures/<id>/tx with the admin token. 403 from another origin, 415 for a non-JSON
+ * body, 400 for any body but `{}`,
+ * 429 when the same request was rebuilt less than REFRESH_GAP_MS ago, 503 when writes are off (no token).
+ */
+export async function forwardRefresh(
+  path: string,
+  req: Request,
+  env: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+  now: number = Date.now(),
+  seen: Map<string, number> = lastRefresh,
+): Promise<Response> {
+  if (!sameOrigin(req)) return Response.json({ error: "forbidden" }, { status: 403 });
+  if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) {
+    return Response.json({ error: "send the body as application/json" }, { status: 415 });
+  }
+  const token = adminToken(env);
+  if (!token)
+    return Response.json(
+      { error: "writes_off", reason: "no SOL_AGENT_ADMIN_TOKEN on the web server" },
+      { status: 503 },
+    );
+  const body = await readSmall(req);
+  if (body === null || !/^\s*(\{\s*\})?\s*$/.test(body)) {
+    return Response.json({ error: "send an empty JSON object" }, { status: 400 });
+  }
+  const last = seen.get(path);
+  if (last !== undefined && now - last < REFRESH_GAP_MS) {
+    return Response.json({ error: "too_soon", reason: "a fresh transaction was built a moment ago" }, { status: 429 });
+  }
+  if (seen.size > 1000) for (const [k, t] of seen) if (now - t >= REFRESH_GAP_MS) seen.delete(k);
+  seen.set(path, now);
+  return send(
+    path,
+    { method: "POST", body: "{}", headers: { "content-type": "application/json", authorization: `Bearer ${token}` } },
+    fetchImpl,
+    WRITE_WAIT_MS,
     agentUrl(env),
   );
 }

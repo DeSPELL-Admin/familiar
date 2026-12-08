@@ -38,7 +38,7 @@ const TOOLS: Record<string, string> = {
   "coingecko.pool_ohlcv": "CoinGecko · pool candles, 1s to 1d",
   token_safety: "Mint and freeze authority read from chain, checked against CoinGecko (GT score)",
   backtest_range: "Replays 30 days of mainnet price history through a range: fees and LVR",
-  "coingecko.derivatives": "CoinGecko · SOL perp price and funding rate across exchanges",
+  outside_signals: "sol/data · SOL perp open interest and funding (CoinGecko derivatives), sampled over time",
   markout: "Each mainnet trade valued at the price 5 minutes later: realized LVR, an estimate",
   hedge_paper: "Paper short against the SOL in the LP: swing, drawdown, funding and cost, never sent",
   rebalance_economics: "Swap cost from mainnet pool depth against the gain of going back to the target mix",

@@ -362,7 +362,7 @@ function councilLines(plan: ReturnType<typeof checkMove>, fit: PriceRange, tierU
           : `${(Math.abs(JUP_VAULT.price / JUP_VAULT.reference.price - 1) * 100).toFixed(1)}%`}{" "}
         off it
         <Tool name="reference_price" />. Open interest across perp venues is up 31% in 4 hours
-        <Tool name="coingecko.derivatives" />, and mainnet Orca JUP/USDC traded 2.4× its 7-day volume today
+        <Tool name="outside_signals" />, and mainnet Orca JUP/USDC traded 2.4× its 7-day volume today
         <Tool name="coingecko.pool_ohlcv" />.
       </>,
       { mood: "think" },

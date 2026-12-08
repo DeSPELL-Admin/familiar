@@ -110,7 +110,7 @@ export function council(s: ScriptInput): ChatItem[] {
         SOL perp open interest {oi !== null && oi >= 0 ? "jumped" : "moved"}{" "}
         <b>{oi === null ? "—" : pct(Math.abs(oi))}</b> in an hour and funding is{" "}
         <b>{signals.fundingVs7d === null ? "—" : `${fmt(signals.fundingVs7d, 1)}×`}</b> its 7-day average
-        <Tool name="coingecko.derivatives" />. Longs are crowding in.
+        <Tool name="outside_signals" />. Longs are crowding in.
       </>,
       { mood: "think", card: "outside" },
     ),
@@ -400,7 +400,7 @@ export function funding(signals: SignalsView): ChatItem[] {
       <>
         SOL funding flipped: shorts now {day !== null && day < 0 ? "pay" : "earn"}{" "}
         <b>{day === null ? "—" : `${pct(Math.abs(day), 2)} a day`}</b>
-        <Tool name="coingecko.derivatives" />. Longs are unwinding.
+        <Tool name="outside_signals" />. Longs are unwinding.
       </>,
       { mood: "think" },
     ),

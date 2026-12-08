@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { type Connection, Keypair, SystemProgram, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import type { SignatureRequest } from "./api-types.ts";
-import { rejectRequest, requestTransaction, signRequest } from "./sign-request.ts";
+import { approvePaper, expired, freshRequest, rejectRequest, requestTransaction, signRequest } from "./sign-request.ts";
 
 const owner = Keypair.generate();
 const mint = Keypair.generate();
@@ -63,12 +63,16 @@ describe("requestTransaction", () => {
 });
 
 describe("signRequest", () => {
-  it("fetches the request fresh, keeps the mint's signature, sends, and tells the agent", async () => {
+  it("asks the agent for a fresh transaction, keeps the mint's signature, sends, and tells the agent", async () => {
     const posts: { url: string; body: string; headers: Headers }[] = [];
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input);
-      if (!init?.method) return Response.json(request());
-      posts.push({ url, body: String(init.body), headers: new Headers(init.headers) });
+      if (url.endsWith("/tx")) {
+        assert.equal(init?.method, "POST");
+        assert.equal(init?.body, "{}");
+        return Response.json(request());
+      }
+      posts.push({ url, body: String(init?.body), headers: new Headers(init?.headers) });
       return Response.json(request({ status: "signed", signature: "SIG" }));
     };
     let sent: VersionedTransaction | null = null;
@@ -103,8 +107,8 @@ describe("signRequest", () => {
 
   it("sends nothing and tells nobody when the owner cancels in Phantom", async () => {
     let posted = false;
-    const fetchImpl: typeof fetch = async (_input, init) => {
-      if (init?.method) posted = true;
+    const fetchImpl: typeof fetch = async (input) => {
+      if (!String(input).endsWith("/tx")) posted = true;
       return Response.json(request());
     };
     const connection = {
@@ -135,6 +139,86 @@ describe("signRequest", () => {
       }),
       /already expired/,
     );
+  });
+
+  it("sends nothing when the transaction ran out while Phantom was open", async () => {
+    const fetchImpl: typeof fetch = async () =>
+      Response.json(request({ transactionExpiresAt: "2026-12-08T00:01:00.000Z" }));
+    const connection = { sendRawTransaction: async () => assert.fail("nothing is sent") } as unknown as Connection;
+    await assert.rejects(
+      signRequest("sig-1", {
+        connection,
+        owner: owner.publicKey,
+        signTransaction: async (t) => t,
+        signMessage,
+        fetchImpl,
+        now: () => Date.parse("2026-12-08T00:01:30.000Z"),
+      }),
+      /ran out while it waited in Phantom/,
+    );
+  });
+
+  it("words devnet's expired blockhash the same way", async () => {
+    const fetchImpl: typeof fetch = async () => Response.json(request());
+    const connection = {
+      sendRawTransaction: async () => {
+        throw new Error("Transaction simulation failed: Blockhash not found");
+      },
+    } as unknown as Connection;
+    await assert.rejects(
+      signRequest("sig-1", {
+        connection,
+        owner: owner.publicKey,
+        signTransaction: async (t) => t,
+        signMessage,
+        fetchImpl,
+      }),
+      /ran out while it waited in Phantom/,
+    );
+  });
+});
+
+describe("freshRequest", () => {
+  const answer = (status: number, body: object) => (async () => Response.json(body, { status })) as typeof fetch;
+
+  it("says why there is nothing to sign", async () => {
+    await assert.rejects(freshRequest("sig-1", answer(404, { error: "no signature request sig-1" })), /no longer has/);
+    await assert.rejects(
+      freshRequest("sig-1", answer(409, { error: "request sig-1 is already signed" })),
+      /Nothing to sign: request sig-1 is already signed/,
+    );
+    await assert.rejects(
+      freshRequest(
+        "sig-1",
+        answer(502, { error: "the owner's transaction could not be built: this agent key is not the vault's agent" }),
+      ),
+      /couldn’t build the transaction: this agent key is not the vault's agent/,
+    );
+    await assert.rejects(
+      freshRequest("sig-1", answer(502, { error: "agent_unavailable", reason: "the agent is unreachable" })),
+      /can’t be reached/,
+    );
+    await assert.rejects(freshRequest("sig-1", answer(429, { error: "too_soon" })), /just built/);
+  });
+
+  it("knows when a transaction has run out", () => {
+    const r = request({ transactionExpiresAt: "2026-12-08T00:01:00.000Z" });
+    assert.equal(expired(r, Date.parse("2026-12-08T00:00:30.000Z")), false);
+    assert.equal(expired(r, Date.parse("2026-12-08T00:00:56.000Z")), true, "inside the send margin");
+    assert.equal(expired(request({ transactionExpiresAt: null }), Date.parse("2030-01-01")), false);
+  });
+});
+
+describe("approvePaper", () => {
+  it("posts an owner-signed approval with no transaction signature", async () => {
+    let body = "";
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      body = String(init?.body);
+      return Response.json(request({ job: "hedge", status: "signed" }));
+    };
+    const r = await approvePaper("sig-1", owner.publicKey, signMessage, fetchImpl);
+    assert.equal(r.status, "signed");
+    assert.deepEqual(JSON.parse(body), { status: "signed" });
   });
 });
 

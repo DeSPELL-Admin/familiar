@@ -94,12 +94,40 @@ export function fundingText(hourly: number): string {
   return `${hourly < 0 ? "−" : "+"}${(Math.abs(hourly) * 100).toFixed(3)}% / h`;
 }
 
+/** Funding over its average: the newer `fundingVsAverage` (with the hours it covers) when the agent sends it. */
+export function fundingAverage(s: SignalsView): { ratio: number; label: string } | null {
+  if (s.fundingVsAverage != null) {
+    const h = s.fundingAverageHours ?? null;
+    return { ratio: s.fundingVsAverage, label: h === null || h >= 168 ? "7-day avg" : `${Math.round(h)}h avg` };
+  }
+  return s.fundingVs7d === null ? null : { ratio: s.fundingVs7d, label: "7-day avg" };
+}
+
+/** Why a signal has no value yet, in sol/data's words ("needs an hour of samples: 35 min so far"). */
+export function waitingText(s: SignalsView, kind: "open-interest" | "funding" | "volatility"): string | null {
+  return s.signals?.find((x) => x.kind === kind)?.waiting ?? null;
+}
+
 export function OutsideCard({ signals, view, extras }: { signals: SignalsView; view: VaultView; extras: VaultExtras }) {
   const ref = view.reference.price;
   const gap = ref === null ? null : view.price / ref - 1;
   const oi = signals.openInterestChange1h;
   const f = signals.fundingHourly;
+  const avg = fundingAverage(signals);
   const vol = extras.volatility;
+  const volVsDay = signals.volatilityVsDay ?? null;
+  const hot = (kind: "open-interest" | "funding" | "volatility") =>
+    signals.signals?.find((x) => x.kind === kind)?.on === true;
+  const empty = (kind: "open-interest" | "funding" | "volatility") => {
+    const w = waitingText(signals, kind);
+    return w ? (
+      <span title={w} style={{ color: "var(--dim)", fontWeight: 400 }}>
+        {`${DASH} · ${w.replace(/\.$/, "")}`}
+      </span>
+    ) : (
+      DASH
+    );
+  };
   return (
     <div className="outside" data-card="outside">
       <div className="ttl">
@@ -111,16 +139,16 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
       </div>
       <div className="sig">
         <span>SOL perp open interest</span>
-        <span className={`v num${oi !== null && Math.abs(oi) >= 0.2 ? " hot" : ""}`}>
-          {oi === null ? DASH : `${signedPct(oi)} in 1h`}
+        <span className={`v num${hot("open-interest") || (oi !== null && Math.abs(oi) >= 0.2) ? " hot" : ""}`}>
+          {oi === null ? empty("open-interest") : `${signedPct(oi)} in 1h`}
         </span>
         <span className="src">CoinGecko derivatives · Hyperliquid, Drift, GMX Solana</span>
       </div>
       <div className="sig">
         <span>SOL perp funding</span>
-        <span className={`v num${signals.fundingVs7d !== null && signals.fundingVs7d >= 2 ? " hot" : ""}`}>
-          {f === null ? DASH : fundingText(f)}
-          {signals.fundingVs7d !== null && ` · ${fmt(signals.fundingVs7d, 1)}× 7-day avg`}
+        <span className={`v num${hot("funding") || (avg !== null && avg.ratio >= 2) ? " hot" : ""}`}>
+          {f === null ? empty("funding") : fundingText(f)}
+          {f !== null && avg !== null && ` · ${fmt(avg.ratio, 1)}× ${avg.label}`}
         </span>
         <span className="src">CoinGecko derivatives · open-interest weighted</span>
       </div>
@@ -133,7 +161,13 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
       </div>
       <div className="sig">
         <span>Volatility · 1s candles</span>
-        <span className="v num">{vol ? `${pct(vol.hourly, 2)} / h · day ${pct(vol.day, 2)}` : DASH}</span>
+        <span className={`v num${hot("volatility") ? " hot" : ""}`}>
+          {vol
+            ? `${pct(vol.hourly, 2)} / h · day ${pct(vol.day, 2)}`
+            : volVsDay !== null
+              ? `last hour ${fmt(volVsDay, 1)}× the day's`
+              : empty("volatility")}
+        </span>
         <span className="src">CoinGecko pool OHLCV · mainnet Orca SOL/USDC</span>
       </div>
       <div className="note">
