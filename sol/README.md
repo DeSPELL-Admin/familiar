@@ -286,13 +286,15 @@ then the VM's secret files, which win. Names only below; values never go in the 
 | `SOL_AGENT_ADMIN_TOKEN` | agent, web | Turns the agent's writes on; the web adds it to its two writes | unset = read-only |
 | `ANTHROPIC_API_KEY` | agent | For `SOL_AGENT_MODEL=claude` | unset |
 | `SOL_AGENT_PRIVATE_KEY` | agent | Agent fee payer for the Memo log (base58, 64 bytes) | unset = Memo log off-chain |
-| `SOL_AGENT_RPC_URL`, `SOL_AGENT_WS_URL` | agent | Devnet RPC for the Memo log (on-chain only with an RPC and `SOL_AGENT_PRIVATE_KEY`) | `SOLANA_DEVNET_RPC_URL` |
+| `SOL_AGENT_RPC_URL` | agent | Devnet RPC for the Memo log (on-chain only with an RPC and `SOL_AGENT_PRIVATE_KEY`); HTTP only, confirmations are polled | `SOLANA_DEVNET_RPC_URL` |
+| `SOL_AGENT_STATE_DIR` | agent | Folder for `state.json` (meetings, signature requests, scores, Memo log) kept across restarts | memory only; compose: `/data/state` |
+| `SOL_AGENT_MEETING_EVERY_MINUTES` | agent | Every vault meets at least this often, signal or not; 0 = off | `60` |
 | `COINGECKO_API_KEY`, `COINGECKO_PLAN` | agent, bot | CoinGecko key and plan (`demo` for a Demo key; a key without a plan is taken as paid) | unset = keyless public API |
 | `SOL_AGENT_URL` | web | Where `/api/agent` sends requests | `http://sol-agent:3431` (compose) |
 | `NEXT_PUBLIC_SOLANA_RPC` | web | Browser RPC. Read at build time (Next inlines it), so set it when building | public devnet |
 | `SOL_BOT_DRY_RUN` | bot | `true` reads only; `false` swaps | `true` (settings file) |
 | `SOLANA_PRIVATE_KEY` | bot | Bot key (base58, 64 bytes); the pool authority in `devnet/deployments/devnet.json` | unset (dry run needs none) |
-| `SOLANA_DEVNET_RPC_URL`, `SOLANA_DEVNET_WS_URL` | bot, agent | Devnet RPC and websocket. Keep the websocket on the public devnet: a provider's websocket that sends binary frames crashes the client's confirmations | `https://api.devnet.solana.com`, `wss://api.devnet.solana.com` (settings file) |
+| `SOLANA_DEVNET_RPC_URL`, `SOLANA_DEVNET_WS_URL` | bot, agent (RPC only) | Devnet RPC and websocket. Keep the websocket on the public devnet: a provider's websocket that sends binary frames crashes the client's confirmations | `https://api.devnet.solana.com`, `wss://api.devnet.solana.com` (settings file) |
 | `SOL_SIGNALS_SAMPLES` | agent, sampler | The derivatives samples file | `/data/signals/derivatives-samples.jsonl` on the `sol_signals` volume (settings file) |
 | `SOL_SITE_ADDRESS` | Ethereum Caddy | The Solana site's domain, in `~/familiar/site.env` | unset = `http://sol.localhost` only |
 
