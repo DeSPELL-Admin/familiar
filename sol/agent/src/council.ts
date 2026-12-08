@@ -495,7 +495,8 @@ export class Council {
     };
   }
 
-  #lstPlan(facts: FactTable, lst: LstEconomics, poolRatio: number): JobPlan {
+  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null): JobPlan {
+    const poolRatio = pool ?? 0;
     // The APY compounds; the daily rate that earns it is ln(1 + apy) / 365.
     const daily = lst.apy > 0 ? Math.log1p(lst.apy) / 365 : 0;
     const breakeven = daily > 0 ? lst.unstakeCost / daily : Number.POSITIVE_INFINITY;
@@ -505,7 +506,7 @@ export class Council {
       facts.add("Idle SOL", lst.idleSol, "sol", "vault_state", "devnet"),
       facts.add("JitoSOL held", lst.jitoSolHeld, "sol", "vault_state", "devnet"),
       facts.add("Staking yield, per year", lst.apy, "ratio", "lst_economics", "mainnet-data"),
-      facts.add("JitoSOL pool ratio", poolRatio, "multiple", "stake_pool", "devnet"),
+      ...(pool !== null && pool > 0 ? [facts.add("JitoSOL pool ratio", pool, "multiple", "stake_pool", "devnet")] : []),
       facts.add(
         "Break-even idle days",
         Number.isFinite(breakeven) ? breakeven : 9999,

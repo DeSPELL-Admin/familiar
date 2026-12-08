@@ -139,8 +139,11 @@ export interface MarketData {
 }
 
 export interface StakePool {
-  /** SOL per JitoSOL in the stake pool account (the pool's exchange rate), read from the chain. */
-  poolRatio(): Promise<Sourced<number>>;
+  /**
+   * SOL per JitoSOL in the stake pool account (the pool's exchange rate), read from the chain. null when there is no
+   * pool to read yet: the depeg check cannot pass, so nothing is staked.
+   */
+  poolRatio(): Promise<Sourced<number | null>>;
 }
 
 // ------------------------------------------------------------------------------------------------------ program

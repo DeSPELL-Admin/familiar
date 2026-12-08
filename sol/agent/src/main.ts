@@ -8,7 +8,7 @@ import { CoinGeckoClient, configFromEnv } from "@familiar/sol-data";
 import { Agent } from "./app.ts";
 import { CoinGeckoData, mainnetMints } from "./coingecko.ts";
 import { hostOf, loadConfig } from "./config.ts";
-import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } from "./fake.ts";
+import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram, NO_STAKE_POOL } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
 import { systemClock } from "./ports.ts";
@@ -35,7 +35,8 @@ const memoWriter = config.solana
 
 const agent = new Agent({
   data,
-  stakePool: demo,
+  // Demo data keeps the SPEC's pool ratio; real CoinGecko ratios are never compared with a made-up pool ratio.
+  stakePool: config.data === "coingecko" ? NO_STAKE_POOL : demo,
   program,
   model: config.model === "claude" ? new ClaudeModel() : demoModel(),
   memoWriter,

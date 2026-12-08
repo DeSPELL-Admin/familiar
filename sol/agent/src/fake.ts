@@ -261,7 +261,7 @@ export class FakeData implements MarketData, StakePool {
     marketRatio: 1.0698,
   };
   /** The stake pool account's ratio (the `StakePool` port, here for convenience). */
-  poolRatioNow = 1.07;
+  poolRatioNow: number | null = 1.07;
   /** Results the data layer has scored, oldest first. */
   scoredQueue: ScoredResult[] = [];
   readonly #clock: Clock;
@@ -300,7 +300,7 @@ export class FakeData implements MarketData, StakePool {
     };
     return demo(lst, "mainnet-data", "lst_economics", this.#clock.now());
   }
-  async poolRatio(): Promise<Sourced<number>> {
+  async poolRatio(): Promise<Sourced<number | null>> {
     return demo(this.poolRatioNow, "devnet", "stake_pool", this.#clock.now());
   }
   async scored(vault: string, since: string | null): Promise<ScoredResult[]> {
@@ -389,3 +389,10 @@ export function demoResults(vault: string, day = "2026-12-08"): ScoredResult[] {
     { vault, meeting: `${vault.slice(0, 8)}-m12`, job: "hedge", vsBaseline: 0.0023, source: "paper", at: at("12") },
   ] satisfies ScoredResult[];
 }
+
+/** No stake pool to read yet (DES-962/968): the council stakes nothing rather than compare against a made-up ratio. */
+export const NO_STAKE_POOL: StakePool = {
+  async poolRatio() {
+    return demo(null, "devnet", "stake_pool", new Date().toISOString());
+  },
+};

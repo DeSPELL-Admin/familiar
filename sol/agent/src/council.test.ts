@@ -176,7 +176,7 @@ describe("council meeting #14 (SPEC numbers)", () => {
 
   it("a missing stake pool ratio stakes nothing", async () => {
     const t = setup();
-    t.data.poolRatioNow = 0;
+    t.data.poolRatioNow = null;
     const lst = decision(await t.meet(), "lst");
     assert.equal(lst.choice.kind, "hold");
   });
