@@ -14,6 +14,7 @@ export * from "./ohlcv.ts";
 export * from "./pools.ts";
 export * from "./price.ts";
 export * from "./scoring/index.ts";
+export * from "./signals/index.ts";
 export * from "./solana-rpc.ts";
 export * from "./sourced.ts";
 export * from "./token-info.ts";

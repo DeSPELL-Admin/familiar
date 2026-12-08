@@ -13,7 +13,8 @@
     "live": "node --env-file-if-exists=.env.local --env-file-if-exists=../../.env.local scripts/live.ts",
     "record": "node scripts/record.ts",
     "score": "node --env-file-if-exists=.env.local --env-file-if-exists=../../.env.local scripts/score.ts",
-    "safety": "node --env-file-if-exists=.env.local --env-file-if-exists=../../.env.local scripts/safety.ts"
+    "safety": "node --env-file-if-exists=.env.local --env-file-if-exists=../../.env.local scripts/safety.ts",
+    "sample": "node scripts/sample-derivatives.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.4"
