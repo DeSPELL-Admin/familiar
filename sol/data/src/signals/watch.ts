@@ -199,7 +199,8 @@ export class SignalWatcher {
       this.#lastPrune = nowMs;
     }
     const samples = await this.#store.load();
-    if (derivatives.cached && !samples.some((s) => s.at === sample.at)) samples.push(sample);
+    // A cached answer, or a read-only store: judge with this sample all the same.
+    if (!samples.some((s) => s.at === sample.at)) samples.push(sample);
 
     let volatility: Sourced<VolatilityReading> | null = null;
     try {

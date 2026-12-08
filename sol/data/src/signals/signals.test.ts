@@ -13,6 +13,7 @@ import {
   fundingAverage,
   MemorySampleStore,
   openInterestChange,
+  ReadOnlySampleStore,
   sampleFrom,
 } from "./history.ts";
 import { volatilityFrom } from "./volatility.ts";
@@ -287,5 +288,16 @@ describe("outside signals: wake or not (recorded data)", () => {
     assert.equal(out.data.wake.detail, "open interest +24% in 1h");
     assert.ok(out.data.volatility?.ratio !== null && out.data.volatility?.ratio !== undefined);
     assert.equal((await store.load()).length, 2);
+  });
+
+  it("check() on a read-only store judges with the new sample but writes nothing", async () => {
+    const { client } = testClient([routeFor(recording("derivatives-sol.json"))], NOW);
+    const inner = new MemorySampleStore([scaled(recordedSample(NOW_MS), NOW_MS - HOUR, 1 / 1.24)]);
+    // No candle route: the volatility signal waits, the others still count.
+    const out = await new SignalWatcher(client, new ReadOnlySampleStore(inner)).check();
+    assert.equal(out.data.wake.detail, "open interest +24% in 1h");
+    assert.equal(out.data.volatility, null);
+    assert.equal(out.data.signals[2]?.waiting, "The pool's candles could not be read.");
+    assert.equal((await inner.load()).length, 1);
   });
 });

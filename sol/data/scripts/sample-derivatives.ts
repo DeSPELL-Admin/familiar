@@ -10,8 +10,6 @@
  * file is one JSON line per sample, kept for 8 days; copy it to the agent's machine to carry the history over.
  * Read only: nothing is sent to any chain.
  */
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { CoinGeckoClient } from "../src/client.ts";
 import { getDerivatives } from "../src/derivatives.ts";
 import {
@@ -23,8 +21,7 @@ import {
   openInterestChange,
   sampleFrom,
 } from "../src/signals/history.ts";
-
-export const DEFAULT_SAMPLES_FILE = join(homedir(), ".familiar", "sol-data", "derivatives-samples.jsonl");
+import { DEFAULT_SAMPLES_FILE } from "./sample-derivatives-file.ts";
 
 const args = process.argv.slice(2).filter((a) => a !== "--");
 function flag(name: string): string | undefined {

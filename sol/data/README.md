@@ -126,6 +126,35 @@ plain sentence per reason for the screen.
 - **Sentences say why, not who.** For an unknown token: "Not on our token list, and someone can still freeze it: it
   could lock the vault's tokens." The authority's address is in the data (`freezeAuthority.address`).
 
+## Outside signals (DES-970)
+
+Between scheduled meetings the agent calls `new SignalWatcher(client, store).check()` (every 5 minutes suits it). It
+returns `{ signals, risk, wake: { on, reason: "outside", detail } }` in a `Sourced` envelope tagged `outside_signals`;
+`detail` is the chip's words ("open interest +24% in 1h"). Signals only wake the council and make it more careful:
+nothing here raises a limit, and a signal without enough history behind it is null and never wakes anything.
+
+| Signal | Wakes when | From |
+|---|---|---|
+| Open interest | it moves 20% either way within an hour (a drop is longs being liquidated) | CoinGecko derivatives, SOL perps, sampled by us |
+| Funding | it is 3× its average in size, and at least 0.001%/h | the same samples, open-interest weighted |
+| Volatility | the last hour is 2× the day's | the mainnet pool's 1-minute candles |
+
+A signal that stays on wakes again after an hour; one that goes off and comes back wakes at once.
+
+- **CoinGecko keeps no derivatives history.** `/derivatives` answers with right now only, so the open interest change
+  and the funding average exist only once we have sampled them. `pnpm -C sol/data sample` collects on its own
+  (keyless, one call every 5 minutes) into `~/.familiar/sol-data/derivatives-samples.jsonl`, outside the repo; copy
+  the file to carry the history to another machine. One writer per file: `ReadOnlySampleStore` reads someone else's.
+- **Every market is kept apart** by venue and symbol (GMX lists three SOL markets), and the hour-ago comparison uses
+  only the markets both samples have, so a venue missing from one answer does not look like open interest vanishing.
+  The hour-ago sample must be within 10 minutes of the hour mark.
+- **Funding average** is time-weighted over the newest unbroken run of samples (no gap over 6 hours), at most 7 days.
+  Before 7 days it is the average of what has been collected, from 24 hours on, and `windowHours` names it: "funding
+  3.1× its 26-hour average", then "7-day".
+- **Volatility compares like with like.** An estimate grows as candles shrink (on 2026-12-08 the same day measured
+  1.50%/h on 1-minute candles and 0.77%/h on 15-minute ones), so the last hour and the day both use 1-minute candles
+  (two calls). 1-second candles are for paid plans only (keyless answers 401) and a day of them would take 87 calls.
+
 ## Plans and keys
 
 Set `COINGECKO_API_KEY` (and optionally `COINGECKO_PLAN`) in the environment; see `.env.example`. Never commit a key.
@@ -162,6 +191,8 @@ pnpm -C sol/data test     # offline: recorded responses in src/fixtures, no netw
 pnpm -C sol/data live     # one real call per function, printed as a summary
 pnpm -C sol/data record   # re-record src/fixtures from the live keyless API and RPC (pass file names to pick)
 pnpm -C sol/data score    # one live scoring run on 30 days of mainnet data, for a demo vault around today's price
+pnpm -C sol/data sample   # collect derivatives samples every 5 minutes, forever (-- --every N, -- --file PATH, -- --once)
+pnpm -C sol/data signals  # one outside-signals check on live data and the collected samples
 pnpm -C sol/data safety   # one live token safety run: the vault's tokens pass, USDT and a USDC look-alike block
 ```
 

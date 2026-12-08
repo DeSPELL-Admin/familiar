@@ -58,7 +58,10 @@ export class MemorySampleStore implements SampleStore {
   }
 }
 
-/** One JSON sample per line. A torn last line (a crash mid-write) is skipped, not fatal. */
+/**
+ * One JSON sample per line. A torn last line (a crash mid-write) is skipped, not fatal. One writer per file: prune
+ * rewrites it, so a second writer's append could be lost (read another writer's file with `ReadOnlySampleStore`).
+ */
 export class FileSampleStore implements SampleStore {
   readonly path: string;
   constructor(path: string) {
@@ -95,6 +98,19 @@ export class FileSampleStore implements SampleStore {
     if (kept.length === all.length) return;
     await writeFile(this.path, kept.map((s) => `${JSON.stringify(s)}\n`).join(""));
   }
+}
+
+/** Reads another process's samples (the sampler's file) without writing to it. */
+export class ReadOnlySampleStore implements SampleStore {
+  readonly #inner: SampleStore;
+  constructor(inner: SampleStore) {
+    this.#inner = inner;
+  }
+  load(): Promise<DerivativeSample[]> {
+    return this.#inner.load();
+  }
+  async append(): Promise<void> {}
+  async prune(): Promise<void> {}
 }
 
 export interface OpenInterestChange {

@@ -14,7 +14,8 @@
     "record": "node scripts/record.ts",
     "score": "node --env-file-if-exists=.env.local --env-file-if-exists=../../.env.local scripts/score.ts",
     "safety": "node --env-file-if-exists=.env.local --env-file-if-exists=../../.env.local scripts/safety.ts",
-    "sample": "node scripts/sample-derivatives.ts"
+    "sample": "node scripts/sample-derivatives.ts",
+    "signals": "node scripts/signals.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.4"
