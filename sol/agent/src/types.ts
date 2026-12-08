@@ -40,6 +40,32 @@ export interface Stamp {
   fetchedAt: string;
 }
 
+/**
+ * A pool card (`GET /pools`): the mainnet pool whose data drives the scores and its last 24 h from CoinGecko. Each
+ * number is null until the first good read. `fetchedAt` is the response time (null before any), kept through a failed
+ * read so the card can say how old the numbers are.
+ */
+export interface PoolStats {
+  /** Stable card id, e.g. "sol-usdc". */
+  id: string;
+  name: string;
+  dex: string;
+  network: string;
+  /** The mainnet pool address. */
+  pool: string;
+  /** The pool's own swap fee as a fraction (0.0004 = 0.04%). */
+  poolFee: number;
+  volume24hUsd: number | null;
+  /** The pool's liquidity in USD (CoinGecko reserve_in_usd). */
+  tvlUsd: number | null;
+  /** Buys plus sells in the last 24 h. */
+  tradesPerDay: number | null;
+  /** volume24h × poolFee × 365 / tvl: the whole pool's fee yield, not one position's. */
+  feeAprEstimate: number | null;
+  provider: "coingecko" | "demo";
+  fetchedAt: string | null;
+}
+
 export const AGENTS = ["lumen", "nyx", "kit"] as const;
 export type AgentName = (typeof AGENTS)[number];
 
