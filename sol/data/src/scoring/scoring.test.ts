@@ -43,9 +43,9 @@ function flatBars(hours: number, price = 100, volume = 1_000): FlowBar[] {
 }
 
 const PARAMS: ScoringParams = {
-  feeRate: 0.002,
+  feeRate: 0.0004,
   tickSpacing: 64,
-  sourceFeeRate: 0.0004,
+  ourFeeRate: 0.002,
   activeLiquidity: 1_000_000,
   networkCostUsd: 0.001,
   horizonHours: 24,
@@ -141,7 +141,7 @@ describe("flow backtest", () => {
 });
 
 describe("move_economics", () => {
-  const bars = flatBars(24 * 10, 60, 100_000);
+  const bars = flatBars(24 * 10, 60, 2_000_000);
   const market: Market = { bars, stats: { ...marketStats(bars), hourlyVol: 0.01, twap1h: 61 }, reference: 59.5 };
   const vault: VaultPosition = {
     price: 60,
@@ -150,14 +150,14 @@ describe("move_economics", () => {
     idle: { amountA: 0, amountB: 0 },
   };
 
-  it("hold: fees = volume in range x our fee x our share, LVR = sigma^2/4 L sqrt(P) H, no cost", () => {
+  it("hold: fees = volume in range x the mainnet pool's fee x our share, LVR = sigma^2/4 L sqrt(P) H, no cost", () => {
     const t = scoreRanges(vault, market, PARAMS);
     const hold = t.rows[0];
     assert.ok(hold !== undefined && hold.id === "hold");
     close(hold.liquidity, 1000);
     close(hold.poolShare, 1000 / 1_001_000);
-    close(hold.feeUsd, 24 * 100_000 * 0.002 * (1000 / 1_001_000));
-    close(hold.feeUsdAtSourceRate, hold.feeUsd / 5);
+    close(hold.feeUsd, 24 * 2_000_000 * 0.0004 * (1000 / 1_001_000));
+    close(hold.feeUsdAtOurRate, hold.feeUsd * 5);
     close(hold.lvrUsd, expectedLvr(1000, 60, 0.01, 1, 24));
     close(hold.lvrUsd, (0.0001 / 4) * 1000 * Math.sqrt(60) * 24);
     assert.equal(hold.costUsd, 0);
@@ -174,12 +174,24 @@ describe("move_economics", () => {
     const twap = t.rows.find((r) => r.id === "twap");
     assert.ok(twap !== undefined);
     close(twap.costUsd, twap.swapFeeUsd + twap.slippageUsd + 0.001);
-    close(twap.swapFeeUsd, twap.swapUsd * 0.002);
+    close(twap.swapFeeUsd, twap.swapUsd * 0.0004);
     close(twap.thresholdUsd, Math.max(2 * twap.costUsd, 0.001 * t.vaultValueUsd));
     assert.equal(twap.passes, twap.gainOverHoldUsd > twap.thresholdUsd);
     // On a flat price every range holds it the whole time, so no move beats holding by enough: pick hold.
     assert.equal(t.pick, "hold");
     assert.equal(t.estimate, true);
+  });
+
+  it("a tie between centers that snap to the same ticks goes to the vault's own price", () => {
+    // The vault's range sits wholly above the price: holding earns nothing, so every re-centering passes.
+    const stale: VaultPosition = {
+      ...vault,
+      range: { lower: tickToPrice(-27200), upper: tickToPrice(-26304) },
+      lp: { amountA: 16, amountB: 0 },
+    };
+    const t = scoreRanges(stale, { ...market, stats: { ...market.stats, twap1h: 60 }, reference: 60 }, PARAMS);
+    assert.ok(t.rows.filter((r) => r.id !== "hold").every((r) => r.passes));
+    assert.equal(t.pick, "price");
   });
 
   it("leaves the reference row out when there is no reference", () => {
@@ -192,7 +204,7 @@ describe("move_economics", () => {
 });
 
 describe("rebalance_economics", () => {
-  const bars = flatBars(24 * 10, 60, 100_000);
+  const bars = flatBars(24 * 10, 60, 2_000_000);
   const market: Market = { bars, stats: { ...marketStats(bars), hourlyVol: 0.01 }, reference: 60 };
   const lower = 55;
   const upper = 65;
@@ -230,7 +242,9 @@ describe("rebalance_economics", () => {
     assert.equal(r.worthIt, r.gainUsd > 2 * r.costUsd);
     close(
       r.costUsd,
-      r.swapUsd * 0.002 + slippageUsd({ amountUsd: r.swapUsd, amountIn: r.swapUsd / 60, sellA: true }, 60, 1e6) + 0.001,
+      r.swapUsd * 0.0004 +
+        slippageUsd({ amountUsd: r.swapUsd, amountIn: r.swapUsd / 60, sellA: true }, 60, 1e6) +
+        0.001,
     );
   });
 
@@ -406,8 +420,8 @@ describe("scoring on recorded mainnet data (numbers reproduce)", () => {
     close(ctx.market.stats.volumePerHourUsd, 4828851.959914683);
     close(ctx.market.stats.twap1h, 59.980658055948254);
     close(ctx.params.activeLiquidity, 9752811.775906935);
-    assert.equal(ctx.params.sourceFeeRate, 0.0004);
-    assert.equal(ctx.params.feeRate, 0.002);
+    assert.equal(ctx.params.feeRate, 0.0004);
+    assert.equal(ctx.params.ourFeeRate, 0.002);
     assert.equal(ctx.params.tickSpacing, 64);
     assert.equal(posts[0], rpcBody("Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE"));
   });
@@ -424,23 +438,26 @@ describe("scoring on recorded mainnet data (numbers reproduce)", () => {
     const [hold, twap, price, reference] = t.rows;
     assert.ok(hold && twap && price && reference);
     close(hold.timeInRange, 0.8459638374560141);
-    close(hold.feeUsd, 37.96793848643937);
+    close(hold.feeUsd, 7.593587697287873);
     close(hold.lvrUsd, 10.619152438991662);
-    close(hold.scoreUsd, 27.34878604744771);
+    close(hold.scoreUsd, -3.025564741703789);
     assert.equal(hold.backtest.samples, 217);
     assert.equal(twap.tickLower, -28736);
     assert.equal(twap.tickUpper, -27584);
-    close(twap.feeUsd, 41.32284374391721);
-    close(twap.lvrUsd, 11.557003070526132);
-    close(twap.costUsd, 0.0025155260291221003);
+    close(twap.feeUsd, 8.264577577507868);
+    close(twap.lvrUsd, 11.557015419282408);
+    close(twap.costUsd, 0.0014599745821661037);
     close(twap.swapUsd, 0.6597196543474979);
-    close(twap.gainOverHoldUsd, 2.414539099914247);
+    close(twap.gainOverHoldUsd, -0.26833307465291645);
     close(twap.thresholdUsd, 0.987875);
-    assert.equal(twap.passes, true);
-    // All three centers snap to the same ticks at spacing 64; the tie goes to the vault's own price.
+    // At the pool's own 0.04% the LVR outweighs the fees, so re-centering gains nothing over holding.
+    assert.equal(twap.passes, false);
+    // All three centers snap to the same ticks at spacing 64.
     assert.equal(price.tickLower, twap.tickLower);
     assert.equal(reference.tickLower, twap.tickLower);
-    assert.equal(t.pick, "price");
+    assert.equal(t.pick, "hold");
+    assert.match(t.note, /^Fees as if this position sat in Orca's main SOL\/USDC pool \(0\.04%\) · Mainnet data$/);
+    close(hold.feeUsdAtOurRate, hold.feeUsd * 5);
   });
 
   it("rebalance_economics and lst_economics", async () => {
@@ -449,9 +466,9 @@ describe("scoring on recorded mainnet data (numbers reproduce)", () => {
     assert.equal(rb.tool, "rebalance_economics");
     assert.equal(rb.data.side, "sell_sol");
     close(rb.data.swapUsd, 13.9375);
-    close(rb.data.gainUsd, 0.8648380535348004);
-    close(rb.data.costUsd, 0.029073667061761264);
-    assert.equal(rb.data.worthIt, true);
+    close(rb.data.gainUsd, -0.09591094853109894);
+    close(rb.data.costUsd, 0.006773667061761262);
+    assert.equal(rb.data.worthIt, false);
     const lst = lstEconomicsOf(ctx, { ...vault, jitoSolHeld: 0, needSol: 0 }, 1.3135);
     assert.equal(lst.tool, "lst_economics");
     close(lst.data.apy, 0.036980719699324094);

@@ -30,8 +30,8 @@ The mainnet pool is Orca Whirlpool SOL/USDC `Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4c
 SOL/USDC pool with the most volume on CoinGecko (about $79M a day). Its fee is 0.04%, tick spacing 4 (read from the
 Whirlpool account). Our devnet pool charges 0.20% at tick spacing 64, a tier no mainnet Orca SOL/USDC pool has; the
 tick-spacing-64 pools charge 0.30% and are thin (`ORCA_SOL_USDC_TS64`, about $55k a day). So scores read the busy
-pool's flow and price path, and the scorer (DES-964) applies our own fee rate. Fee numbers are therefore labelled as
-an estimate: mainnet trade flow with our pool's fee rate applied.
+pool's flow and price path, and the scorer (DES-964) prices that flow at the pool's own 0.04%: fees as if our
+position sat in Orca's main SOL/USDC pool.
 
 ## Scoring (DES-964)
 
@@ -55,9 +55,12 @@ Same formula as the ETH version (`server/src/agents/math.ts`, DES-819):
 What is approximated, and how:
 
 - **Fees.** CoinGecko has no pool fees or liquidity. Fees = volume traded inside the range (from the mainnet pool's
-  candles) × **our** pool's fee rate (0.20%) × our share of the mainnet pool's active liquidity. Our devnet pool's fee
-  tier does not exist on mainnet, so this is an estimate: mainnet trade flow with our pool's fee rate applied. Each row
-  also gives `feeUsdAtSourceRate`, the same flow at the mainnet pool's own 0.04%, which is five times lower.
+  candles) × the mainnet pool's own fee rate (0.04%) × our share of its active liquidity: fees as if this position sat
+  in Orca's main SOL/USDC pool. That volume is the flow a 0.04% fee drew, so it is priced at 0.04%. Our devnet pool
+  charges 0.20%, a tier mainnet does not have; the same flow at 0.20% would be five times the fees (on 2026-12-08,
+  $28.66 a day on $1,000, over 1,000% a year), which no pool would earn. That figure is kept as `feeUsdAtOurRate`
+  for reference and is not shown. Swaps in a move are priced at 0.04% too. Screen line: "Fees as if this position sat
+  in Orca's main SOL/USDC pool (0.04%) · Mainnet data" (`feeNote`).
 - **Active liquidity.** Read from the Whirlpool account now and held for the whole history. Our position is added on
   top (`share = L / (active L + L)`).
 - **Backtest.** From every hour of the history, the range is placed the same way relative to that hour's price and run

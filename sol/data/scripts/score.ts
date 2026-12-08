@@ -79,9 +79,9 @@ console.log(
   `Demo vault: value ${usd(t.vaultValueUsd)}, range ${vault.range.lower.toFixed(4)} – ${vault.range.upper.toFixed(4)}` +
     ` (${t.widthTicks} ticks), LP ${vault.lp.amountA.toFixed(4)} SOL + ${vault.lp.amountB.toFixed(2)} USDC, idle ${vault.idle.amountA.toFixed(4)} SOL`,
 );
-console.log(`\nmove_economics (${t.horizonHours} h, our fee ${pct(t.inputs.feeRate)}) — ${t.note}`);
+console.log(`\nmove_economics (${t.horizonHours} h) — ${t.note}`);
 console.log(
-  "candidate            | lower    | upper    | in range | fee    | fee@0.04% | LVR    | cost  | score  | gain   | bar   | pass",
+  "candidate            | lower    | upper    | in range | fee    | (ref 0.20%) | LVR    | cost  | score  | gain   | bar   | pass",
 );
 for (const r of t.rows) {
   console.log(
@@ -91,7 +91,7 @@ for (const r of t.rows) {
       r.upper.toFixed(4).padStart(8),
       pct(r.timeInRange, 1).padStart(8),
       r.feeUsd.toFixed(2).padStart(6),
-      r.feeUsdAtSourceRate.toFixed(2).padStart(9),
+      r.feeUsdAtOurRate.toFixed(2).padStart(11),
       r.lvrUsd.toFixed(2).padStart(6),
       r.costUsd.toFixed(3).padStart(5),
       r.scoreUsd.toFixed(2).padStart(6),

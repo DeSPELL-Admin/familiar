@@ -25,8 +25,10 @@ import {
  *   score = expected fees - expected LVR - move cost
  *   move only if score - hold score > max(2 x move cost, 0.1% of the vault value)
  *
- * Fees are an estimate: the mainnet pool's flow in range, at our pool's fee rate, times our share of the mainnet
- * pool's active liquidity (read from the Whirlpool account now and held for the whole history).
+ * Fees are an estimate: as if this position sat in Orca's main SOL/USDC pool. The pool's flow in range, at that
+ * pool's own fee rate (0.04%), times our share of its active liquidity (read from the Whirlpool account now and held
+ * for the whole history). The pool's volume is the flow its own fee drew, so it is priced at that fee; our devnet
+ * pool's 0.20% would price the same flow five times higher, and is kept only as a reference field.
  */
 
 export type CandidateId = "hold" | "twap" | "price" | "reference";
@@ -50,12 +52,12 @@ export interface VaultPosition {
 }
 
 export interface ScoringParams {
-  /** Our pool's fee rate (0.002 for the devnet pool, DES-962). */
+  /** The fee rate fees and swaps are scored at: the mainnet pool's own (0.0004). */
   feeRate: number;
   /** Our pool's tick spacing (64). */
   tickSpacing: number;
-  /** The mainnet pool's fee rate (0.0004), for the comparison column. */
-  sourceFeeRate: number;
+  /** Our devnet pool's fee rate (0.002, DES-962), for the reference field only. */
+  ourFeeRate: number;
   /** The mainnet pool's active liquidity in human units (whirlpool.ts). */
   activeLiquidity: number;
   /** Network fees for a move, USD (Solana base and priority fees; position rent is refunded when the old one closes). */
@@ -80,10 +82,10 @@ export interface RangeRow {
   upper: number;
   tickLower: number;
   tickUpper: number;
-  /** Over the horizon, USD. */
+  /** Over the horizon, USD, at the mainnet pool's own fee rate. */
   feeUsd: number;
-  /** The same flow at the mainnet pool's own fee rate: what the fee would be if our rate drove no flow away. */
-  feeUsdAtSourceRate: number;
+  /** Reference only, not for the screen: the same flow at our devnet pool's fee rate (five times higher). */
+  feeUsdAtOurRate: number;
   lvrUsd: number;
   costUsd: number;
   scoreUsd: number;
@@ -127,7 +129,7 @@ export interface RangeTable {
     volumePerHourUsd: number;
     activeLiquidity: number;
     feeRate: number;
-    sourceFeeRate: number;
+    ourFeeRate: number;
     historyHours: number;
   };
   estimate: true;
@@ -136,8 +138,10 @@ export interface RangeTable {
 
 const TIE_ORDER: Readonly<Record<CandidateId, number>> = { price: 0, twap: 1, reference: 2, hold: 3 };
 
-export const RANGE_NOTE =
-  "Estimate: mainnet Orca SOL/USDC trade flow with our pool's fee rate applied, our share of the pool's active liquidity now.";
+/** The screen's line under fee numbers. */
+export function feeNote(feeRate: number): string {
+  return `Fees as if this position sat in Orca's main SOL/USDC pool (${+(feeRate * 100).toFixed(4)}%) · Mainnet data`;
+}
 
 export function scoreRanges(vault: VaultPosition, market: Market, params: ScoringParams): RangeTable {
   const P = vault.price;
@@ -189,11 +193,11 @@ export function scoreRanges(vault: VaultPosition, market: Market, params: Scorin
       volumePerHourUsd: market.stats.volumePerHourUsd,
       activeLiquidity: params.activeLiquidity,
       feeRate: params.feeRate,
-      sourceFeeRate: params.sourceFeeRate,
+      ourFeeRate: params.ourFeeRate,
       historyHours: market.stats.hours,
     },
     estimate: true,
-    note: RANGE_NOTE,
+    note: feeNote(params.feeRate),
   };
 
   function row(
@@ -231,7 +235,7 @@ export function scoreRanges(vault: VaultPosition, market: Market, params: Scorin
       tickLower,
       tickUpper,
       feeUsd: fee,
-      feeUsdAtSourceRate: bt.volumeInRangeUsd * params.sourceFeeRate * share,
+      feeUsdAtOurRate: bt.volumeInRangeUsd * params.ourFeeRate * share,
       lvrUsd: lvr,
       costUsd: cost,
       scoreUsd: fee - lvr - cost,

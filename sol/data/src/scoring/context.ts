@@ -17,7 +17,10 @@ import { type RebalanceEconomics, type RebalanceVault, rebalanceEconomics } from
  * pure; these wrappers put each result in the same `Sourced` envelope as the data, stamped with the oldest input.
  */
 
-/** Our devnet pool (DES-962): 0.20% fee, tick spacing 64. Its own volume is never scored. */
+/**
+ * Our devnet pool (DES-962): 0.20% fee, tick spacing 64. Its own volume is never scored, and its fee rate only fills
+ * the reference field: fees are scored at the mainnet pool's own rate.
+ */
 export const DEVNET_POOL = { feeRate: 0.002, tickSpacing: 64 } as const;
 
 /** Network fees for one move, SOL: a few transactions at the 5,000-lamport base fee plus a small priority fee. */
@@ -39,7 +42,8 @@ export interface ContextOptions {
   pool?: PoolRef;
   days?: number;
   horizonHours?: number;
-  feeRate?: number;
+  /** Our devnet pool's fee rate, for the reference field. Default 0.002. */
+  ourFeeRate?: number;
   tickSpacing?: number;
   networkFeeSol?: number;
   thresholdMultiple?: number;
@@ -73,9 +77,10 @@ export async function loadScoringContext(
     lst,
     whirlpool,
     params: {
-      feeRate: options.feeRate ?? DEVNET_POOL.feeRate,
+      // Fees are scored at the mainnet pool's own rate (as if the position sat there); ours is a reference field.
+      feeRate: whirlpool.feeRate > 0 ? whirlpool.feeRate : pool.feeRate,
+      ourFeeRate: options.ourFeeRate ?? DEVNET_POOL.feeRate,
       tickSpacing: options.tickSpacing ?? DEVNET_POOL.tickSpacing,
-      sourceFeeRate: whirlpool.feeRate > 0 ? whirlpool.feeRate : pool.feeRate,
       activeLiquidity: whirlpool.liquidity,
       networkCostUsd: (options.networkFeeSol ?? MOVE_NETWORK_FEE_SOL) * solPrice,
       horizonHours: options.horizonHours ?? DEFAULT_HORIZON_HOURS,
@@ -149,7 +154,7 @@ export function markoutOf(
 ): Sourced<Markout> {
   const input: MarkoutInput = {
     trades: trades.data.trades,
-    sourceFeeRate: ctx.params.sourceFeeRate,
+    sourceFeeRate: ctx.params.feeRate,
     activeLiquidity: ctx.params.activeLiquidity,
     hourlyVol: ctx.market.stats.hourlyVol,
     ...(ours === undefined ? {} : { ours }),
