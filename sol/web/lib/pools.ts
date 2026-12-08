@@ -1,4 +1,4 @@
-import type { Stamp } from "./api-types.ts";
+import type { PoolStats, Stamp } from "./api-types.ts";
 import { DEMO_STAMP } from "./demo.ts";
 import type { Amounts } from "./deposit.ts";
 import { pct } from "./format.ts";
@@ -10,7 +10,8 @@ import { pct } from "./format.ts";
  * - Mainnet data: the mainnet Orca pool read through CoinGecko (volume, TVL, trades, fee APR estimate).
  * - Devnet: our own Orca Whirlpool on Solana devnet, where the vault actually runs (test tokens).
  *
- * Until the agent API serves them (sol/agent), these are the fixed numbers from the Solana plan (SPEC).
+ * The mainnet numbers come from the agent (`GET /pools`, `withStats`); the fixed numbers here are the Solana plan's
+ * (SPEC), shown with the Demo tag while the agent has no read for a pool.
  */
 
 export type TokenSymbol = "SOL" | "USDC" | "JUP" | "JitoSOL";
@@ -141,6 +142,30 @@ export function hasSol(pool: PoolOption): boolean {
 export const START_VALUE_USD = 1000;
 
 /** The pool with its price read from chain; the demo pool unchanged while no price was read. */
+/**
+ * The pools with the agent's mainnet numbers (`GET /pools`) in place of the demo ones. A pool keeps its demo numbers
+ * while the agent has no card for it or has not read it yet (`fetchedAt` null, the first seconds after it starts). A
+ * failed read keeps the last good numbers with their read time, so the tag tells how old they are.
+ */
+export function withStats(pools: readonly PoolOption[], stats: readonly PoolStats[] | null): PoolOption[] {
+  return pools.map((pool) => {
+    const s = stats?.find((x) => x.id === pool.id);
+    if (!s || s.fetchedAt === null) return pool;
+    return {
+      ...pool,
+      mainnet: {
+        pool: shortKey(s.pool),
+        poolFee: s.poolFee,
+        feeAprEstimate: s.feeAprEstimate,
+        volume24hUsd: s.volume24hUsd,
+        tvlUsd: s.tvlUsd,
+        tradesPerDay: s.tradesPerDay,
+        stamp: { provider: s.provider, fetchedAt: s.fetchedAt },
+      },
+    };
+  });
+}
+
 export function withPrice(pool: PoolOption, price: number | null, at: Date = new Date()): PoolOption {
   if (price === null || !(price > 0) || !Number.isFinite(price)) return pool;
   return { ...pool, price, priceStamp: { provider: "solana", fetchedAt: at.toISOString() } };

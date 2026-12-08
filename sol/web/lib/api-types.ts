@@ -19,6 +19,7 @@ export type {
   MeetingSummary,
   MemoEntry,
   MemoRef,
+  PoolStats,
   ProgramErrorName,
   Provider,
   RangeHistory,
