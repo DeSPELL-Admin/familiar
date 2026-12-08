@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DEMO_VAULT, demoModel } from "./fake.ts";
+import { recordHash } from "./memo.ts";
 import { ScriptedModel } from "./model.ts";
 import { setup } from "./test-helpers.ts";
 import type { Job, JobDecision, MeetingRecord, ScoredResult } from "./types.ts";
@@ -281,9 +282,14 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.equal(m.checks.find((c) => c.name === "reference-near-pool")?.ok, false);
     for (const job of ["lp", "lst"] as const) {
       const d = decision(m, job);
-      assert.ok(d.outcome.status === "blocked" && /off CoinGecko/.test(d.outcome.reason), job);
+      assert.ok(d.outcome.status === "held" && /off CoinGecko/.test(d.outcome.reason), job);
       assert.equal(d.nyx, "oppose");
+      assert.ok(d.facts.length > 0 && d.limitUsd > 0, `${job} keeps its facts and limit`);
     }
+    // Nyx holds them before Kit chooses: Kit is never shown them as options.
+    const nyxAt = m.turns.findIndex((x) => x.agent === "nyx" && /off CoinGecko/.test(x.text));
+    const kitAt = m.turns.findIndex((x) => x.agent === "kit");
+    assert.ok(nyxAt >= 0 && (kitAt === -1 || nyxAt < kitAt));
     assert.equal(decision(m, "hedge").outcome.status, "executed", "the paper hedge is no trade");
     assert.equal(t.agent.store.signatures.length, 0);
     assert.equal(t.program.sent.length, 0);
@@ -292,6 +298,16 @@ describe("council meeting #14 (SPEC numbers)", () => {
     t.data.referencePrice = 142.6; // back within 0.2%
     const next = await t.meet();
     assert.equal(decision(next, "lp").outcome.status, "executed");
+  });
+
+  it("a stale reference is not read as a pool gap: it stays the owner's StaleReference case", async () => {
+    const t = setup();
+    t.data.referencePrice = 150;
+    t.data.referenceAgeSec = 600;
+    const m = await t.meet();
+    assert.ok(!m.checks.some((c) => c.name === "reference-near-pool"));
+    const lp = decision(m, "lp");
+    assert.ok(lp.outcome.status === "needs-signature" && lp.outcome.reason === "StaleReference");
   });
 
   it("blocks every job when a tool cannot be read, and still keeps the meeting and its tier changes", async () => {
@@ -435,6 +451,42 @@ describe("per-job tiers in a meeting", () => {
       second.tierChanges.map((c) => [c.job, c.from, c.to]),
       [["lp", 2, 1]],
     );
+  });
+
+  it("a lost set_tier answer that landed after all is the result's change, never a second step down", async () => {
+    const t = setup();
+    t.data.scoredQueue = results("lp", [-0.0132]);
+    t.program.loseNextAnswer = true; // set_tier lands, its answer is lost
+    const first = await t.meet();
+    assert.equal(first.tierChanges.length, 0);
+    assert.equal(t.vault().tiers.lp.tier, 1, "it landed on chain");
+    t.clock.advance(60);
+    const second = await t.meet();
+    assert.deepEqual(
+      second.tierChanges.map((c) => [c.job, c.from, c.to, c.by]),
+      [["lp", 2, 1, "results"]],
+    );
+    assert.equal(t.vault().tiers.lp.tier, 1, "not 0: the loss is applied once");
+    assert.ok(second.tierChanges[0]?.memo, "logged as a Memo");
+  });
+
+  it("hashes a tier change like a meeting: the record without its own memo field", async () => {
+    const t = setup();
+    t.data.scoredQueue = results("lp", [-0.0132]);
+    const m = await t.meet();
+    const change = m.tierChanges[0];
+    assert.ok(change?.memo);
+    assert.equal(change.memo.hash, recordHash({ ...change, memo: undefined }));
+    assert.equal(m.memo?.hash, recordHash({ ...m, memo: undefined }));
+  });
+
+  it("shows a tier the owner changed in their wallet as set by the owner, before the next meeting", async () => {
+    const t = setup();
+    t.data.scoredQueue = results("lp", [-0.0132]);
+    await t.meet();
+    t.vault().tiers.lp.tier = 2; // the owner raises it back
+    const view = await t.agent.vaultView(DEMO_VAULT);
+    assert.equal(view.tiers.lp.setBy, "owner");
   });
 
   it("counts a result that arrives later with the same time as one already taken in", async () => {

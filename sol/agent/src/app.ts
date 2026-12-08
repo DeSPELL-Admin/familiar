@@ -48,7 +48,7 @@ export class Agent {
   constructor(options: AgentOptions) {
     this.#o = options;
     this.vaults = [...options.vaults];
-    this.memo = new MemoLog({ writer: options.memoWriter, cluster: options.cluster, now: options.clock.now });
+    this.memo = new MemoLog({ writer: options.memoWriter, cluster: options.cluster, now: () => options.clock.now() });
     this.executor = new Executor({
       program: options.program,
       store: this.store,
@@ -76,9 +76,12 @@ export class Agent {
 
   async vaultView(address: string): Promise<VaultView> {
     const vault = await this.#o.program.read(address);
-    const envelope = await this.#o.data.reference();
-    const reference = envelope.data;
-    const chip = referenceChip(reference.at, Date.parse(this.#o.clock.now()));
+    // A CoinGecko outage must not take the vault page down: the chip says the reference could not be read.
+    const envelope = await this.#o.data.reference().catch(() => null);
+    const reference = envelope?.data ?? null;
+    const chip = reference
+      ? referenceChip(reference.at, Date.parse(this.#o.clock.now()))
+      : { stale: true, ageSec: null, label: "CoinGecko ref · could not read" };
     const hedge = this.store.hedge(address);
     return {
       id: vault.address,
@@ -90,11 +93,11 @@ export class Agent {
       feeBps: vault.feeBps,
       price: vault.price,
       reference: {
-        price: reference.price,
-        at: reference.at,
+        price: reference?.price ?? null,
+        at: reference?.at ?? null,
         ...chip,
-        provider: envelope.provider,
-        fetchedAt: envelope.fetchedAt,
+        provider: envelope?.provider ?? "coingecko",
+        fetchedAt: envelope?.fetchedAt ?? this.#o.clock.now(),
       },
       valueUsd: vault.valueUsd,
       depositUsd: vault.depositUsd,

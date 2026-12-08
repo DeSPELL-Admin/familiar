@@ -46,6 +46,23 @@ describe("http api", () => {
     assert.equal(vault.reference.provider, "demo");
   });
 
+  it("still serves the vault when CoinGecko is down, with a chip that says so", async () => {
+    const reference = t.data.reference;
+    t.data.reference = async () => {
+      throw new Error("CoinGecko 429");
+    };
+    try {
+      const res = await get(`/vaults/${DEMO_VAULT}`);
+      assert.equal(res.status, 200);
+      const view = res.body as VaultView;
+      assert.equal(view.reference.price, null);
+      assert.equal(view.reference.stale, true);
+      assert.equal(view.reference.label, "CoinGecko ref · could not read");
+    } finally {
+      t.data.reference = reference;
+    }
+  });
+
   it("refuses writes without the token", async () => {
     assert.equal((await post(`/vaults/${DEMO_VAULT}/meetings`, {}, null)).status, 401);
     assert.equal((await post(`/vaults/${DEMO_VAULT}/meetings`, {}, "wrong-token-xxxx")).status, 401);

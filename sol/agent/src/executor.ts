@@ -120,11 +120,13 @@ export class Executor {
     const action = toAction(input.choice);
     const vault = await this.#program.read(input.vault);
     const tier = vault.tiers[input.job].tier;
+    // The share applies to the vault's value now, like the program's check, not the value the meeting started with.
+    const base = vault.valueUsd;
     const check = checkLimits({
       job: input.job,
       tier,
       paused: vault.paused,
-      base: input.base,
+      base,
       size: input.size,
       narrowsWidth: input.narrowsWidth ?? false,
       referenceStale: input.referenceStale ?? false,
@@ -240,7 +242,7 @@ export class Executor {
       request.status = "signed";
       return request;
     }
-    const signature = answer.signature;
+    const signature = answer.signature?.trim() || null;
     if (!signature) throw new ResolveError(400, "a signed request needs the transaction signature");
     if (this.#store.signatures.some((s) => s.signature === signature)) {
       throw new ResolveError(409, `transaction ${signature} already answers another request`);

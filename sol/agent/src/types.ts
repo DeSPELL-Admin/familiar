@@ -283,7 +283,8 @@ export interface VaultView {
   feeBps: number;
   price: number;
   /** CoinGecko SOL/USD and its chip: "CoinGecko ref · 12s ago", or "CoinGecko stale · 3m" past two minutes. */
-  reference: { price: number; at: string; stale: boolean; ageSec: number | null; label: string } & Stamp;
+  /** `price` and `at` are null when CoinGecko could not be read; the chip then says so and counts as stale. */
+  reference: { price: number | null; at: string | null; stale: boolean; ageSec: number | null; label: string } & Stamp;
   valueUsd: number;
   depositUsd: number;
   feesUsd: number;

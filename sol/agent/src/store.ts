@@ -24,6 +24,14 @@ export class AgentStore {
   readonly scoredUntil = new Map<string, string>();
   /** Scored results already taken in, by `<vault>:<meeting>:<job>`: a result is counted once, whatever its time. */
   readonly taken = new Set<string>();
+  /**
+   * A set_tier whose send threw: it may still land. By `<vault>:<job>`, with the result that caused it, so a landing
+   * seen on a later read is recorded as that result's change (not the owner's) and the result is not applied twice.
+   */
+  readonly pendingTier = new Map<
+    string,
+    { from: Tier; to: Tier; reason: string; results: string[]; result: ScoredResult }
+  >();
   /** Index into `results` where each `<vault>:<job>` count restarts (its last tier change). */
   readonly windowStart = new Map<string, number>();
   /** Executor results by `<meeting>:<job>`: the same meeting never acts twice. */

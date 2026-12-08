@@ -83,8 +83,10 @@ export class FakeProgram implements VaultProgram {
   readonly sent: SentTx[] = [];
   /** Owner transactions that landed: signature -> what it did. Tests add to it for the owner's wallet. */
   readonly ownerTxs = new Map<string, { vault: string; owner: string; action: ProgramAction }>();
-  /** Make the next `send` throw (a lost answer). */
+  /** Make the next `send` throw before it lands. */
   failNextSend = false;
+  /** Make the next `send` land and then throw (the answer is lost, the transaction is not). */
+  loseNextAnswer = false;
   /** The program's allowed gap between the pool price and the reference (DES-961's default, 2%). */
   maxReferenceDeviation = 0.02;
   readonly #references = new WeakMap<PreparedTx, ReferenceQuote | null>();
@@ -188,6 +190,10 @@ export class FakeProgram implements VaultProgram {
       case "set_tier":
         vault.tiers[a.job].tier = a.tier;
         break;
+    }
+    if (this.loseNextAnswer) {
+      this.loseNextAnswer = false;
+      throw new Error("timed out waiting for the answer");
     }
     return { signature };
   }

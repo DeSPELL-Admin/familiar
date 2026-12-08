@@ -44,6 +44,11 @@ describe("executor", () => {
       t.agent.executor.resolve(second.id, { status: "signed", signature: "OwnerSig1" }),
       /already answers another request/,
     );
+    // Padding does not make it a different transaction.
+    await assert.rejects(
+      t.agent.executor.resolve(second.id, { status: "signed", signature: " OwnerSig1 " }),
+      /already answers another request/,
+    );
   });
 
   it("expires a job's older request when a newer one is filed, so the owner signs only the latest need", async () => {

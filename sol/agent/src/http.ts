@@ -108,7 +108,9 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
     }
     if (a === "signatures" && b && parts.length === 2) {
       const status = body.status;
-      const signature = typeof body.signature === "string" ? body.signature : null;
+      // Trimmed, and empty means none: a padded copy of a used signature must not pass the reuse check.
+      const signature =
+        typeof body.signature === "string" && body.signature.trim() !== "" ? body.signature.trim() : null;
       if (status !== "signed" && status !== "rejected") return send(res, 400, { error: "status: signed or rejected" });
       try {
         const answer = status === "signed" ? { status: "signed" as const, signature } : { status: "rejected" as const };

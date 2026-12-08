@@ -7,7 +7,7 @@
  */
 import { ladderStep } from "./ladder.ts";
 import type { MemoLog } from "./memo.ts";
-import type { Clock, VaultProgram, VaultState } from "./ports.ts";
+import type { Clock, PreparedTx, VaultProgram, VaultState } from "./ports.ts";
 import type { AgentStore } from "./store.ts";
 import { JOBS, type Job, type JobTier, type JobTiers, type ScoredResult, type TierChange } from "./types.ts";
 
@@ -30,27 +30,51 @@ export class Scorer {
     const out = {} as JobTiers;
     for (const job of JOBS) {
       const last = this.#store.tierChangesOf(vault.address, job).at(-1);
+      const tier = vault.tiers[job].tier;
+      // A tier that no longer matches the last recorded change was set in the owner's wallet since then.
+      const recorded = last && last.to === tier;
       out[job] = {
         job,
-        tier: vault.tiers[job].tier,
+        tier,
         cap: vault.tiers[job].cap,
-        setBy: last?.by ?? "owner",
-        changedAt: last?.at ?? "",
+        setBy: recorded ? last.by : "owner",
+        changedAt: recorded ? last.at : "",
       };
     }
     return out;
   }
 
-  /** Records tier changes the owner made outside the agent (their wallet), so they restart that job's count. */
-  syncOwnerChanges(vault: VaultState): TierChange[] {
+  /**
+   * Records tier changes made outside this meeting so they restart that job's count: the owner's (their wallet), or
+   * an earlier set_tier of ours whose answer was lost and that landed after all.
+   */
+  async syncOwnerChanges(vault: VaultState): Promise<TierChange[]> {
     const known = this.#store.knownTiers.get(vault.address);
     const changes: TierChange[] = [];
-    if (known) {
-      for (const job of JOBS) {
-        const now = vault.tiers[job].tier;
-        if (known[job] !== now) {
-          changes.push(this.#record(vault.address, job, known[job], now, "owner", "Set by the owner", [], null));
-        }
+    for (const job of JOBS) {
+      const now = vault.tiers[job].tier;
+      const key = `${vault.address}:${job}`;
+      const pending = this.#store.pendingTier.get(key);
+      this.#store.pendingTier.delete(key);
+      if (pending && now === pending.to && (!known || known[job] !== now)) {
+        // Our lost set_tier landed: it is the result's change, and the result is taken in now (never applied again).
+        this.#store.results.push(pending.result);
+        const change = this.#record(
+          vault.address,
+          job,
+          pending.from,
+          now,
+          "results",
+          pending.reason,
+          pending.results,
+          null,
+        );
+        await this.#log(vault, change, null);
+        this.#store.taken.add(resultKey(pending.result));
+        this.#store.scoredUntil.set(vault.address, pending.result.at);
+        changes.push(change);
+      } else if (known && known[job] !== now) {
+        changes.push(this.#record(vault.address, job, known[job], now, "owner", "Set by the owner", [], null));
       }
     }
     this.#remember(vault);
@@ -72,27 +96,26 @@ export class Scorer {
       if (step.kind !== "stay") {
         const sent = await this.#sendTier(vault, job, step.to);
         if (!sent.ok) {
-          // The tier did not change on chain: give the result back and stop, so the next meeting takes it in again
-          // (in order) and retries the change. A single loss over 1% must not be lost to a failed send.
+          // The tier did not change on chain (as far as we know): give the result back and stop, so the next meeting
+          // takes it in again (in order) and retries. A single loss over 1% must not be lost to a failed send.
           this.#store.results.pop();
+          if (sent.maybeSent) {
+            // The send threw: it may land later. The next read tells, and then it is this result's change.
+            const resultIds = step.results.map((r) => `${r.meeting}:${r.job}`);
+            this.#store.pendingTier.set(`${vault.address}:${job}`, {
+              from: step.from,
+              to: step.to,
+              reason: step.reason,
+              results: resultIds,
+              result,
+            });
+          }
           break;
         }
         vault.tiers[job].tier = step.to;
         const resultIds = step.results.map((r) => `${r.meeting}:${r.job}`);
         const change = this.#record(vault.address, job, step.from, step.to, "results", step.reason, resultIds, null);
-        const memo = await this.#memo.write(
-          "tier",
-          vault.address,
-          change,
-          `${vault.name} ${job} Tier ${step.from}→${step.to} by results tx ${sent.signature.slice(0, 8)}`,
-        );
-        change.memo = {
-          seq: memo.seq,
-          signature: memo.signature,
-          explorer: memo.explorer,
-          hash: memo.hash,
-          at: memo.at,
-        };
+        await this.#log(vault, change, sent.signature);
         changes.push(change);
       }
       this.#store.taken.add(resultKey(result));
@@ -102,21 +125,43 @@ export class Scorer {
     return changes;
   }
 
+  /** One Memo per tier change. The hash covers the record without its own memo field, like a meeting's. */
+  async #log(vault: VaultState, change: TierChange, signature: string | null): Promise<void> {
+    const tx = signature ? ` tx ${signature.slice(0, 8)}` : "";
+    const memo = await this.#memo.write(
+      "tier",
+      vault.address,
+      { ...change, memo: undefined },
+      `${vault.name} ${change.job} Tier ${change.from}→${change.to} by results${tx}`,
+    );
+    change.memo = { seq: memo.seq, signature: memo.signature, explorer: memo.explorer, hash: memo.hash, at: memo.at };
+  }
+
   /** This job's results since its last tier change. */
   #window(vault: string, job: Job): ScoredResult[] {
     const start = this.#store.windowStart.get(`${vault}:${job}`) ?? 0;
     return this.#store.results.slice(start).filter((r) => r.vault === vault && r.job === job);
   }
 
-  async #sendTier(vault: VaultState, job: Job, tier: VaultState["tiers"][Job]["tier"]) {
+  async #sendTier(
+    vault: VaultState,
+    job: Job,
+    tier: VaultState["tiers"][Job]["tier"],
+  ): Promise<{ ok: true; signature: string } | { ok: false; maybeSent: boolean }> {
+    let tx: PreparedTx;
     try {
-      const tx = await this.#program.prepare(vault.address, { kind: "set_tier", job, tier }, "agent", null);
+      tx = await this.#program.prepare(vault.address, { kind: "set_tier", job, tier }, "agent", null);
       const simulation = await this.#program.simulate(tx);
-      if (!simulation.ok) return { ok: false as const };
-      const { signature } = await this.#program.send(tx);
-      return { ok: true as const, signature };
+      if (!simulation.ok) return { ok: false, maybeSent: false };
     } catch {
-      return { ok: false as const };
+      return { ok: false, maybeSent: false };
+    }
+    try {
+      const { signature } = await this.#program.send(tx);
+      return { ok: true, signature };
+    } catch {
+      // The answer was lost, not necessarily the transaction.
+      return { ok: false, maybeSent: true };
     }
   }
 

@@ -163,7 +163,7 @@ export class Council {
     const vault = await program.read(address);
 
     // Scored results first: the tiers this meeting uses already include them.
-    const tierChanges: TierChange[] = this.#o.scorer.syncOwnerChanges(vault);
+    const tierChanges: TierChange[] = await this.#o.scorer.syncOwnerChanges(vault);
     const since = store.scoredUntil.get(address) ?? null;
     // Results at exactly `since` come again; the scorer drops the ones it already took in, by id.
     const scored = (await data.scored(address, since)).filter((r) => since === null || r.at >= since);
@@ -198,17 +198,20 @@ export class Council {
     if (reference && !(referenceEnvelope instanceof Error)) {
       facts.stamp("simple_price", referenceEnvelope as Sourced<ReferenceQuote>);
       facts.add("CoinGecko reference", reference.price, "price", "simple_price", "mainnet-data");
-      const gap = Math.abs(vault.price / reference.price - 1);
-      const near = gap <= REFERENCE_MAX_GAP;
-      facts.add("Pool vs reference gap", gap, "ratio", "simple_price", "mainnet-data");
-      checks.push({
-        name: "reference-near-pool",
-        subject: "Pool vs CoinGecko SOL/USD",
-        ok: near,
-        detail: `${(gap * 100).toFixed(2)}% apart (limit ${REFERENCE_MAX_GAP * 100}%)`,
-      });
-      if (!near) {
-        drift = `Pool price is ${(gap * 100).toFixed(2)}% off CoinGecko (over ${REFERENCE_MAX_GAP * 100}%): a trade now would be at an off price. Nyx holds it until the next meeting`;
+      // Only a fresh reference says the pool is off: a stale one is the StaleReference case (the owner may sign).
+      if (!stale && reference.price > 0 && vault.price > 0) {
+        const gap = Math.abs(vault.price / reference.price - 1);
+        const near = gap <= REFERENCE_MAX_GAP;
+        facts.add("Pool vs reference gap", gap, "ratio", "simple_price", "mainnet-data");
+        checks.push({
+          name: "reference-near-pool",
+          subject: "Pool vs CoinGecko SOL/USD",
+          ok: near,
+          detail: `${(gap * 100).toFixed(2)}% apart (limit ${REFERENCE_MAX_GAP * 100}%)`,
+        });
+        if (!near) {
+          drift = `Pool price is ${(gap * 100).toFixed(2)}% off CoinGecko (over ${REFERENCE_MAX_GAP * 100}%): a trade now would be at an off price, so on-chain jobs hold until the next meeting`;
+        }
       }
     }
     facts.add("Vault value", vault.valueUsd, "usd", "vault_state", "devnet");
@@ -295,8 +298,21 @@ export class Council {
     ];
 
     // ---- Nyx
-    const active = plans.filter((p) => p.options.some((o) => o !== "hold"));
     const verdicts = new Map<Job, "pass" | "oppose">();
+    if (drift) {
+      // The pool is off the reference: no on-chain trade, by the agent or the owner (the owner would trade at the off
+      // price). Nyx holds those jobs before Kit chooses; the paper hedge is no trade and goes on.
+      const held = plans.filter((p) => p.job !== "hedge" && p.options.some((o) => o !== "hold"));
+      for (const plan of held) {
+        plan.options = ["hold"];
+        plan.forced = false;
+        plan.holdReason = drift;
+        delete plan.ownerOnly;
+        verdicts.set(plan.job, "oppose");
+      }
+      if (held.length > 0) say("nyx", null, `${drift}: ${held.map((p) => p.job).join(", ")}.`);
+    }
+    const active = plans.filter((p) => p.options.some((o) => o !== "hold"));
     if (active.length > 0) {
       const nyx = await this.#ask(
         "nyx",
@@ -361,12 +377,6 @@ export class Council {
       }
       const choice = plan.choices[option] ?? { kind: "hold" };
       const nyx = verdicts.get(plan.job) ?? "skip";
-      // The pool is off the reference: no on-chain trade, by the agent or the owner. The paper hedge is no trade.
-      if (drift && plan.job !== "hedge" && choice.kind !== "hold") {
-        say("nyx", plan.job, drift);
-        decisions.push({ ...blocked(plan.job, vault, drift), options: [...plan.options], choice, nyx: "oppose" });
-        continue;
-      }
       decisions.push(await this.#act(id, vault, plan, choice, nyx, { stale, quote: reference }, lp, hedge));
     }
     return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });
