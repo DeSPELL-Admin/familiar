@@ -195,7 +195,10 @@ export interface MeetingRecord {
   facts: Fact[];
   turns: AgentTurn[];
   decisions: JobDecision[];
-  /** Tier changes the scorer made at the start of this meeting from newly scored results. */
+  /**
+   * Tier changes from newly scored results, in order: lowerings (and owner changes) from the start of the meeting,
+   * before the actions; raises from its end, after them (DES-961: a raise restarts the job's wait).
+   */
   tierChanges: TierChange[];
   /** The vault as the meeting found it, before acting: what each action is scored from once its window has passed. */
   state: VaultSnapshot;

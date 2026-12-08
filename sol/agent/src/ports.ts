@@ -230,7 +230,12 @@ export type SimulationResult =
   | { ok: false; programError: ProgramErrorName | null; message: string; logs: string[] };
 
 export interface VaultProgram {
-  read(vault: string): Promise<VaultState>;
+  /**
+   * The vault now. A failed read throws: the council and the executor never act on old numbers. With `view` (the
+   * screens' reads) the last state read may come back instead, its `readAt` saying how old it is, so an RPC outage does
+   * not take the vault page down.
+   */
+  read(vault: string, options?: { view?: boolean }): Promise<VaultState>;
   /**
    * Builds the transaction for the vault. The agent's transaction is signed by the agent key when sent.
    *

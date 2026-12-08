@@ -141,6 +141,18 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.ok(m.memo, "the blocked meeting is still logged");
   });
 
+  it("a failed token with no reason still says why the meeting is blocked", async () => {
+    const t = setup();
+    const info = t.data.tokens[t.vault().mints.usdc];
+    assert.ok(info);
+    Object.assign(info, { ok: false, blocks: [] });
+    const m = await t.meet();
+    const failed = m.checks.filter((c) => c.name === "token-safety" && !c.ok);
+    assert.ok(failed.length > 0);
+    assert.ok(failed.every((c) => c.detail.length > 0));
+    assert.ok(m.decisions.every((d) => d.outcome.status === "blocked"));
+  });
+
   it("blocks every job when the token check itself cannot run", async () => {
     const t = setup();
     t.data.tokenSafety = async () => {
@@ -419,7 +431,7 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.equal(m.state.valueUsd, before.valueUsd);
   });
 
-  it("tells the hedge tool the LP moved when its last action is newer than the short's sizing", async () => {
+  it("tells the hedge tool the LP moved when its last range move is newer than the short's sizing", async () => {
     const t = setup();
     const seen: boolean[] = [];
     const real = t.data.hedgePaper.bind(t.data);
@@ -427,15 +439,28 @@ describe("council meeting #14 (SPEC numbers)", () => {
       seen.push(hedge.justMoved);
       return real(vault, hedge);
     };
-    const store = t.agent.store.hedge(DEMO_VAULT);
-    store.updatedAt = "2026-12-08T12:00:00.000Z";
-    t.vault().lastActionAt.lp = "2026-12-08T11:00:00.000Z";
-    await t.meet();
-    t.agent.store.hedge(DEMO_VAULT).updatedAt = "2026-12-08T12:00:00.000Z";
+    const again = async (sizedAt: string) => {
+      t.agent.store.hedge(DEMO_VAULT).updatedAt = sizedAt;
+      t.clock.advance(60);
+      await t.agent.council.meet(DEMO_VAULT, { reason: "scheduled", detail: "hourly" });
+    };
+    t.agent.store.lastMoveAt.set(DEMO_VAULT, "2026-12-08T11:00:00.000Z");
+    await again("2026-12-08T12:00:00.000Z");
+    // A tier raise restarts the program's LP clock, but the range did not move.
+    t.agent.store.lastMoveAt.set(DEMO_VAULT, "2026-12-08T11:00:00.000Z");
     t.vault().lastActionAt.lp = "2026-12-08T12:30:00.000Z";
-    t.clock.advance(60);
-    await t.agent.council.meet(DEMO_VAULT, { reason: "scheduled", detail: "hourly" });
-    assert.deepEqual(seen, [false, true]);
+    await again("2026-12-08T12:00:00.000Z");
+    t.agent.store.lastMoveAt.set(DEMO_VAULT, "2026-12-08T12:30:00.000Z");
+    await again("2026-12-08T12:00:00.000Z");
+    assert.deepEqual(seen, [false, false, true]);
+  });
+
+  it("records the range move time when the agent moves it, not when a tier raise restarts the LP clock", async () => {
+    const t = setup();
+    const m = await t.meet();
+    assert.equal(decision(m, "lp").outcome.status, "executed");
+    assert.equal(t.agent.store.lastMoveAt.get(DEMO_VAULT), t.clock.now());
+    assert.equal((await t.agent.vaultView(DEMO_VAULT)).lastMoveAt, t.clock.now());
   });
 
   it("rejects an answer that writes digits itself", async () => {
@@ -536,7 +561,8 @@ describe("per-job tiers in a meeting", () => {
     assert.ok(!t.program.sent.some((s) => s.tx.action.kind === "set_tier"));
     assert.equal(t.vault().tiers.lp.tier, 2);
 
-    // 20 minutes later the wait is over: the raise goes out at the end of the next meeting, from the same results.
+    // 20 minutes later the wait is over: the next meeting sends the raise from the same results (at its start: it
+    // already waited once).
     t.clock.advance(20);
     for (const c of t.data.candidates) if (c.id !== "hold") c.lvrUsd = 99; // nothing to move this time
     const second = await t.meet();
@@ -551,6 +577,24 @@ describe("per-job tiers in a meeting", () => {
     t.data.candidates = new FakeData(t.clock).candidates;
     const third = await t.meet();
     assert.equal(decision(third, "lp").outcome.status, "waiting");
+  });
+
+  it("a job that acts in every meeting still rises: a raise that waited goes out at the next meeting's start", async () => {
+    const t = setup();
+    t.vault().tiers.lp = { tier: 2, cap: 3 };
+    t.data.scoredQueue = results("lp", [0.001, 0.002, 0.001, 0.0007, 0.0004]);
+    const first = await t.meet();
+    assert.equal(decision(first, "lp").outcome.status, "executed");
+    assert.deepEqual(first.tierChanges, []);
+    // The next meeting would move again; the raise goes first, and the move then waits out the new tier's wait.
+    t.clock.advance(20);
+    const second = await t.meet();
+    assert.deepEqual(
+      second.tierChanges.map((c) => [c.job, c.from, c.to]),
+      [["lp", 2, 3]],
+    );
+    assert.equal(t.vault().tiers.lp.tier, 3);
+    assert.equal(decision(second, "lp").outcome.status, "waiting");
   });
 
   it("the demo program refuses an agent raise that skips a step, goes over the cap or cuts a wait short", async () => {

@@ -20,6 +20,11 @@ export class Scorer {
   #seq = 0;
   /** `<vault>:<job>` whose set_tier failed or lost its answer in this meeting: retried by the next one, not at its end. */
   readonly #retryNext = new Set<string>();
+  /**
+   * `<vault>:<job>` whose raise waited out a running wait at the end of a meeting. The next meeting raises it at its
+   * start if the wait has passed by then, before acting: otherwise a job that acts every meeting would never rise.
+   */
+  readonly #raiseWaited = new Set<string>();
 
   constructor(options: { program: VaultProgram; store: AgentStore; memo: MemoLog; clock: Clock }) {
     this.#program = options.program;
@@ -92,7 +97,8 @@ export class Scorer {
    * current tier has passed, and a raise starts the new tier's wait. So the meeting calls this twice: at its start
    * with `raise: false` (lowering at once, so this meeting's actions already use the lower limit), and at its end,
    * after the actions, with `raise: true`. A raise that would hit a running wait is not sent: that job's results stay
-   * out (from that one on) and the next meeting takes them in again, in order.
+   * out (from that one on) and the next meeting takes them in again, in order, and sends that raise at its start if
+   * the wait has passed by then (so a job that acts in every meeting still rises; its action then waits instead).
    */
   async apply(vault: VaultState, results: readonly ScoredResult[], options: { raise: boolean }): Promise<TierChange[]> {
     const changes: TierChange[] = [];
@@ -116,10 +122,16 @@ export class Scorer {
       const job = result.job;
       const current: JobTier = this.tiers(vault)[job];
       const step = ladderStep(current, result, this.#window(vault.address, job));
-      if (step.kind === "up" && (!options.raise || !this.#ready(vault, job))) {
-        this.#store.results.pop();
-        defer(result);
-        continue;
+      if (step.kind === "up") {
+        const key = `${vault.address}:${job}`;
+        const allowed = options.raise || this.#raiseWaited.has(key);
+        if (!allowed || !this.#ready(vault, job)) {
+          if (options.raise) this.#raiseWaited.add(key);
+          this.#store.results.pop();
+          defer(result);
+          continue;
+        }
+        this.#raiseWaited.delete(key);
       }
       if (step.kind !== "stay") {
         const sent = await this.#sendTier(vault, job, step.to);

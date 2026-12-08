@@ -119,6 +119,30 @@ describe("scored results (sol/data raw functions)", () => {
     assert.deepEqual(await book.scored("other", null), []);
   });
 
+  it("scores in order: a later action waits while an earlier one's data is short, so neither is lost", async () => {
+    const clock = fixedClock(new Date((T0 + DAY + 1) * 1000).toISOString());
+    // The JitoSOL ratio lags: its last point is before the stake's window ends.
+    const lagging = context();
+    const points = [
+      { t: T0 - DAY, ratio: 1.2 },
+      { t: T0 + DAY - 7_200, ratio: 1.21 },
+    ];
+    let ctx: ScoringContext = { ...lagging, lst: { data: { points, last: points[1] } } } as unknown as ScoringContext;
+    const contexts = new ScoringContexts(async () => ctx, { ttlMs: 0 });
+    const stake = { ...meeting({ kind: "stake", sol: 1 }, "lst"), id: "m-stake" };
+    stake.endedAt = new Date((T0 - 3_600) * 1000).toISOString();
+    const swap = meeting({ kind: "swap", side: "sell_sol", amountUsd: 100 }, "rebalance");
+    const book = new ResultBook({ contexts, meetings: () => [swap, stake], clock, windowHours: 24 });
+    // The swap's data is there, but it is not taken before the stake: the scorer would read past the stake.
+    assert.deepEqual(await book.scored("V", null), []);
+    ctx = context();
+    const results = await book.scored("V", null);
+    assert.deepEqual(
+      results.map((r) => r.job),
+      ["lst", "rebalance"],
+    );
+  });
+
   it("scores only executed LP moves, swaps and stakes", () => {
     const hedge = meeting({ kind: "hedge_resize", fromSol: 0, toSol: 1, trigger: "drift" }, "hedge");
     assert.equal(scoreDecision(context(), hedge, only(hedge), WINDOW_MS), null);

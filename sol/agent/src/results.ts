@@ -55,13 +55,18 @@ export class ResultBook {
     const due = this.#o
       .meetings(vault)
       .flatMap((m) => m.decisions.map((d) => ({ m, d })))
-      .filter(({ m, d }) => scorable(d) && !this.#done.has(`${m.id}:${d.job}`))
-      .filter(({ m }) => Date.parse(m.endedAt) + windowMs <= now);
+      .filter(({ m, d }) => scorable(m, d) && !this.#done.has(`${m.id}:${d.job}`))
+      .filter(({ m }) => Date.parse(m.endedAt) + windowMs <= now)
+      .sort((a, b) => a.m.endedAt.localeCompare(b.m.endedAt));
     if (due.length > 0) {
       const ctx = await this.#o.contexts.get();
       for (const { m, d } of due) {
         const result = scoreDecision(ctx, m, d, windowMs);
-        if (result) this.#done.set(`${m.id}:${d.job}`, result);
+        // Scored in order: while one action's data does not reach the end of its window, the later ones wait too.
+        // Otherwise a later result would be taken in first and the scorer, reading from its time on, would never
+        // see the earlier one.
+        if (!result) break;
+        this.#done.set(`${m.id}:${d.job}`, result);
       }
     }
     return [...this.#done.values()]
@@ -70,8 +75,10 @@ export class ResultBook {
   }
 }
 
-function scorable(d: JobDecision): boolean {
+/** An executed LP move, swap or stake from a meeting whose vault had a value and a price. */
+function scorable(meeting: MeetingRecord, d: JobDecision): boolean {
   if (d.outcome.status !== "executed") return false;
+  if (!(meeting.state.valueUsd > 0) || !(meeting.state.price > 0)) return false;
   return d.choice.kind === "move_range" || d.choice.kind === "swap" || d.choice.kind === "stake";
 }
 

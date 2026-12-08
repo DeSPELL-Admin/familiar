@@ -17,7 +17,9 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
    up when 4 of its last 5 results beat that job's baseline, never above the owner's cap. Drops are sent here, so this
    meeting already acts under them. Raises are sent at the end of the meeting, after the actions, and only once that
    job's wait has passed: the program (DES-961) starts the new Tier's wait with a raise. A raise that would hit a
-   running wait is retried by the next meeting from the same results. An owner's change restarts that job's count.
+   running wait is retried by the next meeting from the same results, at its start if the wait has passed by then
+   (so a job that acts in every meeting still rises; its action then waits). An owner's change restarts that job's
+   count.
 2. Safety: sol/data's token check (DES-969) on every token the vault holds. It reads each mint account from the chain
    (who can mint or freeze it, risky Token-2022 extensions) and takes CoinGecko's info as a second opinion. A known
    issuer's authority (Circle on USDC, the stake pool on JitoSOL) passes only while it stays as expected. A devnet
@@ -40,7 +42,9 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
 default 24) has passed, from sol/data's raw functions: the mainnet price path, the pool math and the JitoSOL ratio.
 A move is scored against keeping the old range (end value plus in-range fees at the mainnet pool's 0.04%, minus the
 cost); a swap against not swapping; a stake against plain SOL. The vault's devnet prices move by the mainnet path's
-ratio. Scores are kept, so a result never changes. The paper hedge and unstaking are not scored.
+ratio. Scores are kept, so a result never changes. Actions are scored in order: while one action's data does not
+reach the end of its window yet, the later ones wait too, so none is skipped. The paper hedge and unstaking are not
+scored.
 
 ## Ports
 

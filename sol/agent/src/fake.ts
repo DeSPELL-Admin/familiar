@@ -95,6 +95,8 @@ export class FakeProgram implements VaultProgram {
   #seq = 0;
   readonly #clock: Clock;
   readonly #price: (() => Promise<{ price: number; readAt: string }>) | null;
+  /** When each vault's price was last read from the pool. */
+  readonly #pricedAt = new Map<string, string>();
 
   /**
    * `price`, when given, is read on every `read`: the vault takes that pool price and is valued at it (the demo vault
@@ -110,15 +112,22 @@ export class FakeProgram implements VaultProgram {
     for (const v of vaults) this.vaults.set(v.address, v);
   }
 
-  async read(address: string): Promise<VaultState> {
+  async read(address: string, options: { view?: boolean } = {}): Promise<VaultState> {
     const vault = this.vaults.get(address);
     if (!vault) throw new Error(`no vault ${address}`);
     if (this.#price) {
-      const { price } = await this.#price();
-      if (!(price > 0)) throw new Error(`the pool price ${price} is not a price`);
-      vault.price = price;
-      const h = vault.holdings;
-      vault.valueUsd = (h.lpSol + h.idleSol + h.jitoSolInSol) * price + h.usdc;
+      try {
+        const { price } = await this.#price();
+        if (!(price > 0)) throw new Error(`the pool price ${price} is not a price`);
+        vault.price = price;
+        const h = vault.holdings;
+        vault.valueUsd = (h.lpSol + h.idleSol + h.jitoSolInSol) * price + h.usdc;
+        this.#pricedAt.set(address, this.#clock.now());
+      } catch (error) {
+        if (!options.view) throw error;
+        // The screens get the last state, dated when its price was read (the start price if never).
+        return { ...structuredClone(vault), readAt: this.#pricedAt.get(address) ?? vault.readAt };
+      }
     }
     return { ...structuredClone(vault), readAt: this.#clock.now() };
   }

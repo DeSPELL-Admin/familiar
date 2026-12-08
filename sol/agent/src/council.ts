@@ -407,11 +407,18 @@ export class Council {
       name: "token-safety",
       subject: tokenLabel(t),
       ok: t.ok,
-      detail: t.ok ? t.notes.join(" ") || "nobody can mint or freeze it" : t.blocks.join(" "),
+      detail: t.ok
+        ? t.notes.join(" ") || "nobody can mint or freeze it"
+        : t.blocks.join(" ") || "the token check did not pass",
     }));
     // A verdict that blocks without naming a token (an empty token list) still blocks.
     if (!safety.ok && checks.every((c) => c.ok)) {
-      checks.push({ name: "token-safety", subject: "Vault tokens", ok: false, detail: safety.blocks.join(" ") });
+      checks.push({
+        name: "token-safety",
+        subject: "Vault tokens",
+        ok: false,
+        detail: safety.blocks.join(" ") || "the token check did not pass",
+      });
     }
     return checks;
   }
@@ -474,6 +481,9 @@ export class Council {
    * 50% of the vault) is the executor's: a bigger swap goes to the owner.
    */
   #rebalancePlan(facts: FactTable, rb: RebalanceEconomics): JobPlan {
+    // DES-966: gain over not swapping above twice the cost, as sol/data's rebalance_economics judges it. No floor of
+    // a share of the vault (unlike the LP move): the cost already holds the pool fee, so a swap must gain over 0.4%
+    // of its own size, and a tiny swap is held by its tiny gain.
     const bar = 2 * rb.costUsd;
     const ids = [
       facts.add("SOL share of the vault", rb.solShare, "ratio", "rebalance_economics", "mainnet-data"),
@@ -502,10 +512,11 @@ export class Council {
     };
   }
 
-  /** The paper short as the store keeps it; the LP moved since it was sized when its last action is newer. */
+  /** The paper short as the store keeps it; the LP moved since it was sized when its last range move is newer. */
   #hedgeInput(vault: VaultState): HedgeInput {
     const state = this.#o.store.hedge(vault.address);
-    const moved = vault.lastActionAt.lp;
+    // The last range move, not the program's LP clock: a tier raise restarts that clock too.
+    const moved = this.#o.store.lastMoveAt.get(vault.address) ?? null;
     return {
       shortSol: state.shortSol,
       targetRatio: state.targetRatio,

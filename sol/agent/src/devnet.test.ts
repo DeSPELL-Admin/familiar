@@ -63,4 +63,20 @@ describe("devnet pieces (read only)", () => {
     price = 0;
     await assert.rejects(program.read(DEMO_VAULT));
   });
+
+  it("a failed pool read fails the council's read, but the screens get the last state, dated when it was read", async () => {
+    const clock = fixedClock("2026-12-08T11:00:00.000Z");
+    let down = false;
+    const program = new FakeProgram(clock, [demoVault()], async () => {
+      if (down) throw new Error("fetch failed");
+      return { price: 60, readAt: clock.now() };
+    });
+    const read = await program.read(DEMO_VAULT);
+    clock.advance(5);
+    down = true;
+    await assert.rejects(program.read(DEMO_VAULT), /fetch failed/);
+    const view = await program.read(DEMO_VAULT, { view: true });
+    assert.equal(view.price, 60);
+    assert.equal(view.readAt, read.readAt);
+  });
 });
