@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import type { VaultView } from "../lib/api-types.ts";
 import { pct } from "../lib/format.ts";
@@ -36,11 +37,18 @@ export function VaultTop({
   view,
   pool,
   onOpenPanel,
+  tab = "council",
+  councilHref = null,
+  recordHref = null,
 }: {
   view: VaultView;
   pool: PoolOption;
-  /** Phones: opens the right column over the screen. */
-  onOpenPanel(): void;
+  /** Phones: opens the right column over the screen (the council; the track record has no right column). */
+  onOpenPanel?: () => void;
+  tab?: "council" | "record";
+  councilHref?: string | null;
+  /** The Track record page; null keeps the tab greyed (a vault with nothing scored yet). */
+  recordHref?: string | null;
 }) {
   const [menu, setMenu] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -67,16 +75,14 @@ export function VaultTop({
         </div>
       </div>
       <nav className="tabs" aria-label="Vault views">
-        <span className="tab on" aria-current="page">
-          Council
-        </span>
-        <span className="tab dis" title="Track record comes next (DES-973)">
-          Track record
-        </span>
+        <TabLink on={tab === "council"} href={councilHref} label="Council" />
+        <TabLink on={tab === "record"} href={recordHref} label="Track record" />
       </nav>
-      <button type="button" className="btn sm posbtn" onClick={onOpenPanel}>
-        Position
-      </button>
+      {onOpenPanel && (
+        <button type="button" className="btn sm posbtn" onClick={onOpenPanel}>
+          Position
+        </button>
+      )}
       <div className="menuw" ref={ref}>
         <button
           type="button"
@@ -104,5 +110,25 @@ export function VaultTop({
         )}
       </div>
     </header>
+  );
+}
+
+function TabLink({ on, href, label }: { on: boolean; href: string | null; label: string }) {
+  if (on)
+    return (
+      <span className="tab on" aria-current="page">
+        {label}
+      </span>
+    );
+  if (!href)
+    return (
+      <span className="tab dis" title="Nothing scored for this vault yet">
+        {label}
+      </span>
+    );
+  return (
+    <Link className="tab" href={href}>
+      {label}
+    </Link>
   );
 }
