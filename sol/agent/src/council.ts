@@ -355,13 +355,15 @@ export class Council {
       }
       return { c, gain, threshold, ids };
     });
-    const movable = rows.filter((r) => r.c.id !== "hold" && r.gain > r.threshold).map((r) => r.c);
+    // A candidate that is the range the vault already has is no move, whatever the tool says it gains.
+    const same = (c: RangeCandidate) => c.lower === vault.range.lower && c.upper === vault.range.upper;
+    const movable = rows.filter((r) => r.c.id !== "hold" && !same(r.c) && r.gain > r.threshold).map((r) => r.c);
     return { rows, movable };
   }
 
   #lpPlan(lp: LpFacts, proposed: readonly string[]): JobPlan {
     const passing = lp.rows
-      .filter((r) => r.c.id !== "hold" && r.gain > r.threshold && proposed.includes(r.c.id))
+      .filter((r) => lp.movable.includes(r.c) && proposed.includes(r.c.id))
       .sort((a, b) => b.gain - a.gain);
     const choices: Record<string, JobChoice> = { hold: { kind: "hold" } };
     for (const r of passing) {
@@ -552,7 +554,12 @@ export class Council {
       facts: plan.facts,
     });
     if (choice.kind === "hold") {
-      return decision({ status: "held", reason: plan.holdReason }, 0, shareAt(job, tier) * vault.valueUsd);
+      const limit = shareAt(job, tier) * base;
+      return decision(
+        { status: "held", reason: plan.holdReason },
+        0,
+        POLICIES[job].base === "lp-delta" ? limit * vault.price : limit,
+      );
     }
     let size: number;
     let narrowsWidth = false;

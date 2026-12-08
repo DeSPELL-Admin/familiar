@@ -39,7 +39,7 @@ server.listen(config.port, config.host, () => {
   console.log(
     `  memo log: ${config.solana ? `on-chain (${hostOf(config.solana.http)})` : `off-chain, ${config.memoOff}`}`,
   );
-  console.log(`  writes: ${config.adminToken ? "on (AGENT_ADMIN_TOKEN)" : "off (no AGENT_ADMIN_TOKEN)"}`);
+  console.log(`  writes: ${config.adminToken ? "on (SOL_AGENT_ADMIN_TOKEN)" : "off (no SOL_AGENT_ADMIN_TOKEN)"}`);
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

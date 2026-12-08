@@ -53,9 +53,9 @@ describe("config", () => {
   it("never puts RPC credentials in an Explorer link or a log line", async () => {
     const { hostOf, loadConfig } = await import("./config.ts");
     const config = loadConfig({
-      SOLANA_CLUSTER: "localnet",
-      SOLANA_RPC_URL: "http://user:pw@127.0.0.1:8931/path?api-key=abc#x",
-      AGENT_SOLANA_PRIVATE_KEY: "not-read-here",
+      SOL_AGENT_CLUSTER: "localnet",
+      SOL_AGENT_RPC_URL: "http://user:pw@127.0.0.1:8931/path?api-key=abc#x",
+      SOL_AGENT_PRIVATE_KEY: "not-read-here",
     });
     assert.deepEqual(config.solana?.cluster, { custom: "http://127.0.0.1:8931/path" });
     assert.equal(hostOf("https://rpc.example.com/v2/abc?api-key=abc"), "https://rpc.example.com");
@@ -63,6 +63,6 @@ describe("config", () => {
 
   it("refuses mainnet", async () => {
     const { loadConfig } = await import("./config.ts");
-    assert.throws(() => loadConfig({ SOLANA_CLUSTER: "mainnet-beta" }), /never runs on mainnet/);
+    assert.throws(() => loadConfig({ SOL_AGENT_CLUSTER: "mainnet-beta" }), /never runs on mainnet/);
   });
 });

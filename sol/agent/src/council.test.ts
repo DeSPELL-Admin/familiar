@@ -99,6 +99,14 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.ok(lp.outcome.status === "needs-signature" && lp.outcome.reason === "WidthNeedsOwner");
   });
 
+  it("never moves to the range the vault already has", async () => {
+    const t = setup();
+    t.vault().range = { lower: 138.1, upper: 151.2 };
+    t.data.candidates = t.data.candidates.filter((c) => c.id === "hold" || c.id === "price");
+    const lp = decision(await t.meet(), "lp");
+    assert.equal(lp.choice.kind, "hold");
+  });
+
   it("waits out the LP cooldown instead of sending", async () => {
     const t = setup();
     await t.meet();

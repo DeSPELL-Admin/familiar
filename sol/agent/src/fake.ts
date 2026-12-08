@@ -291,8 +291,14 @@ export class FakeData implements MarketData, StakePool {
   async hedgePaper(): Promise<Sourced<HedgePaper>> {
     return demo(this.hedge, "paper", "hedge_paper", this.#clock.now());
   }
-  async lstEconomics(): Promise<Sourced<LstEconomics>> {
-    return demo(this.lst, "mainnet-data", "lst_economics", this.#clock.now());
+  async lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>> {
+    // Follows the vault: SOL staked in an earlier meeting is not idle any more.
+    const lst = {
+      ...this.lst,
+      idleSol: Math.min(this.lst.idleSol, vault.holdings.idleSol),
+      jitoSolHeld: Math.max(this.lst.jitoSolHeld, vault.holdings.jitoSol),
+    };
+    return demo(lst, "mainnet-data", "lst_economics", this.#clock.now());
   }
   async poolRatio(): Promise<Sourced<number>> {
     return demo(this.poolRatioNow, "devnet", "stake_pool", this.#clock.now());

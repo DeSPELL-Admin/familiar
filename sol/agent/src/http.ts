@@ -14,7 +14,7 @@
  *   POST /vaults/:vault/meetings                 { reason?, detail? } -> MeetingRecord       (admin token)
  *   POST /signatures/:id                         { status, signature? } -> SignatureRequest   (admin token)
  *
- * Writes need `Authorization: Bearer <AGENT_ADMIN_TOKEN>`: a meeting spends model credits and devnet fees, and the
+ * Writes need `Authorization: Bearer <SOL_AGENT_ADMIN_TOKEN>`: a meeting spends model credits and devnet fees, and the
  * web's server side holds the token. Without a token configured, writes are off (403).
  */
 import { timingSafeEqual } from "node:crypto";

@@ -39,7 +39,7 @@ describe("Claude model", () => {
     assert.equal(opus?.fallbacks, "default");
     assert.deepEqual(opus?.betas, ["server-side-fallback-2026-07-01"]);
     assert.equal(haiku?.fallbacks, undefined);
-    assert.equal((haiku?.output_config as { effort: string }).effort, "low");
+    assert.equal((haiku?.output_config as { effort: string } | undefined)?.effort, "low");
   });
 
   it("throws on a refusal", async () => {
