@@ -144,7 +144,7 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
   );
 }
 
-/* ── Token check (coingecko.token_info) ─────────────────────────────────── */
+/* ── Token check (token_safety) ─────────────────────────────────── */
 
 export function TokenCheckCard({ stamp }: { stamp: Stamp }) {
   return (
@@ -154,7 +154,7 @@ export function TokenCheckCard({ stamp }: { stamp: Stamp }) {
           <Icon.check />
           Token check passed
         </span>
-        <Tool name="coingecko.token_info" />
+        <Tool name="token_safety" />
         <span className="r">
           <SourceTag source="mainnet-data" stamp={stamp} />
         </span>
@@ -194,7 +194,7 @@ export function TokenBlockedCard({ memo }: { memo: MemoRef }) {
           <Icon.x />
           Blocked · token check
         </span>
-        <Tool name="coingecko.token_info" />
+        <Tool name="token_safety" />
         <span className="r">
           <Time t="14:00:12" />
         </span>

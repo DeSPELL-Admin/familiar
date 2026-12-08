@@ -6,6 +6,13 @@
 !pnpm-workspace.yaml
 !tsconfig.base.json
 !sol/web
+!sol/data/package.json
+!sol/agent/package.json
+!sol/agent/src/types.ts
+!sol/program/package.json
+!sol/program/client
+!sol/program/tests/support.ts
+sol/program/client/*.test.ts
 sol/web/AGENTS.md
 **/.env*
 **/node_modules

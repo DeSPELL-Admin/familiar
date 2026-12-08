@@ -10,11 +10,20 @@ WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 
 # The root package is included for TypeScript, which `next build` uses to type-check.
+# Workspace packages the web uses: sol/program (familiar_vault IDL, PDAs, error names), sol/agent (API types only)
+# and sol/data (a dependency of sol/agent, so its manifest is needed for the install).
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY sol/data/package.json sol/data/
+COPY sol/agent/package.json sol/agent/
+COPY sol/program/package.json sol/program/
 COPY sol/web/package.json sol/web/
 RUN pnpm install --frozen-lockfile --filter familiar --filter @familiar/sol-web...
 
 COPY tsconfig.base.json ./
+COPY sol/program/client/ sol/program/client/
+# scripts/local-vault.ts (type-checked with the app) reuses the program tests' Orca helpers.
+COPY sol/program/tests/support.ts sol/program/tests/
+COPY sol/agent/src/types.ts sol/agent/src/
 COPY sol/web/ sol/web/
 RUN pnpm --filter @familiar/sol-web build
 

@@ -215,8 +215,14 @@ export function VaultPanel(p: PanelProps) {
               {usd(view.feesUsd)}
             </div>
             <div className="num" style={{ fontSize: 12, color: "var(--dim)" }}>
-              {fmt(extras.feeAmounts[0], pool.token0 === "SOL" ? 4 : 2)} {pool.token0} · {fmt(extras.feeAmounts[1], 2)}{" "}
-              {pool.token1}
+              {extras.feeAmounts ? (
+                <>
+                  {fmt(extras.feeAmounts[0], pool.token0 === "SOL" ? 4 : 2)} {pool.token0} ·{" "}
+                  {fmt(extras.feeAmounts[1], 2)} {pool.token1}
+                </>
+              ) : (
+                DASH
+              )}
             </div>
           </div>
           <button type="button" className="btn sm" style={{ marginLeft: "auto" }} onClick={() => p.onFunds("collect")}>

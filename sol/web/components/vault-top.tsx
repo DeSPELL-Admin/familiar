@@ -10,18 +10,23 @@ import { PairIcon, SolanaLogo } from "./tokens.tsx";
 /** The reference chip from the API's label: green while fresh, amber when stale or unread. */
 export function ReferenceChip({ reference }: { reference: VaultView["reference"] }) {
   const stale = reference.stale || reference.price === null;
+  const demo = reference.provider === "demo";
   return (
     <span
       className={`psrc ${stale ? "stale" : "live"}`}
       data-testid="reference-chip"
+      data-source={demo ? "demo" : "mainnet-data"}
       title={
-        stale
-          ? "CoinGecko price is older than 2 min. Moves need your signature until it updates."
-          : "Mainnet SOL/USD from CoinGecko. Our devnet pool is kept near it by a price-follow bot."
+        demo
+          ? "Sample reference price until the agent reads CoinGecko, not mainnet data"
+          : stale
+            ? "CoinGecko price is older than 2 min. Moves need your signature until it updates."
+            : "Mainnet SOL/USD from CoinGecko. Our devnet pool is kept near it by a price-follow bot."
       }
     >
       <i className="dot" />
-      {reference.label}
+      {/* The agent's in-memory demo data stands in for CoinGecko: the chip says Demo, not CoinGecko. */}
+      {demo ? reference.label.replace(/^CoinGecko\b/, "Demo") : reference.label}
     </span>
   );
 }
