@@ -476,8 +476,9 @@ export function LstCard(p: LstCardProps) {
         Idle SOL → JitoSOL
         <Tool name="lst_economics" />
         <span className="r">
+          {/* Demo numbers get one "Demo" tag, not one per source. */}
           <SourceTag source="devnet" stamp={f.stamp} />
-          <SourceTag source="mainnet-data" stamp={f.stamp} />
+          {f.stamp.provider !== "demo" && <SourceTag source="mainnet-data" stamp={f.stamp} />}
         </span>
       </div>
       <div className="apy2">
