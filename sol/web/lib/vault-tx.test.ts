@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { BorshInstructionCoder } from "@anchor-lang/core";
 import { idl } from "@familiar/sol-program";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import {
+  associatedTokenAddress,
   createVaultInstructions,
+  DEVNET_STAKE_POOL,
   decodeWhirlpool,
   depositAndOpenInstructions,
   liquidityFor,
@@ -12,6 +15,7 @@ import {
   priceToTick,
   rangeTickArrays,
   rangeTicks,
+  STAKE_POOL_PROGRAM,
   tickArrayStart,
   toRaw,
   VAULT_PROGRAM,
@@ -90,6 +94,57 @@ describe("vault instructions", () => {
     const ixs = createVaultInstructions(plan, starts);
     assert.equal(ixs.length, 1 + starts.length);
     for (const ix of ixs.slice(1)) assert.equal(ix.programId.toBase58(), "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
+  });
+
+  it("with the LST job on, sets our devnet stake pool in the same signature and still fits one transaction", () => {
+    // A wide range needs two new tick arrays: the largest signature 1.
+    const withStake: VaultPlan = { ...plan, caps: [2, 2, 3, 2], stake: DEVNET_STAKE_POOL, range: { lo: 90, hi: 220 } };
+    const starts = rangeTickArrays(withStake);
+    assert.equal(starts.length, 2);
+    const ixs = createVaultInstructions(withStake, starts);
+    assert.deepEqual(
+      ixs.filter((ix) => ix.programId.equals(VAULT_PROGRAM)).map((ix) => decode(ix.data).name),
+      ["create_vault", "set_stake_pool"],
+    );
+    const set = ixs[1];
+    assert.ok(set);
+    const a = vaultAccounts(withStake);
+    const keys = set.keys.map((k) => [k.pubkey.toBase58(), k.isWritable, k.isSigner]);
+    assert.deepEqual(keys.slice(0, 5), [
+      [plan.owner.toBase58(), true, true],
+      [a.vault.toBase58(), true, false],
+      [DEVNET_STAKE_POOL.stakePool.toBase58(), false, false],
+      [DEVNET_STAKE_POOL.poolMint.toBase58(), false, false],
+      [associatedTokenAddress(DEVNET_STAKE_POOL.poolMint, a.vault).toBase58(), true, false],
+    ]);
+    const tx = new Transaction({
+      feePayer: plan.owner,
+      recentBlockhash: "GHtXQBsoZHVnNFa9YevAzFr17DJjgHXk3ycTKD5xD3Zi",
+    });
+    tx.add(...ixs);
+    const size = tx.serialize({ requireAllSignatures: false, verifySignatures: false }).length;
+    assert.ok(size <= 1232, `signature 1 is ${size} bytes`);
+  });
+
+  it("leaves the stake pool out when the LST job is off, there is none, or the pool has no SOL", () => {
+    const off = createVaultInstructions({ ...plan, caps: [2, 2, 3, 0], stake: DEVNET_STAKE_POOL }, []);
+    const none = createVaultInstructions({ ...plan, caps: [2, 2, 3, 2], stake: null }, []);
+    const noSol = createVaultInstructions(
+      { ...plan, pool: { ...pool, mintA: key(7) }, caps: [2, 2, 3, 2], stake: DEVNET_STAKE_POOL },
+      [],
+    );
+    assert.equal(off.length, 1);
+    assert.equal(none.length, 1);
+    assert.equal(noSol.length, 1);
+  });
+
+  it("names the stake pool recorded in sol/devnet/deployments/stake-devnet.json", () => {
+    const recorded = JSON.parse(
+      readFileSync(new URL("../../devnet/deployments/stake-devnet.json", import.meta.url), "utf8"),
+    ) as { stakePool: string; poolMint: string; program: string };
+    assert.equal(DEVNET_STAKE_POOL.stakePool.toBase58(), recorded.stakePool);
+    assert.equal(DEVNET_STAKE_POOL.poolMint.toBase58(), recorded.poolMint);
+    assert.equal(STAKE_POOL_PROGRAM.toBase58(), recorded.program);
   });
 
   it("wraps SOL, deposits both tokens and opens the position as the owner", () => {

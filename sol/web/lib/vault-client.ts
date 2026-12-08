@@ -1,12 +1,17 @@
 import type { MemoRef } from "./api-types.ts";
 import { fmt } from "./format.ts";
 import { allowedPrograms, type Ceilings, ceilingLine, type JobSwitches } from "./jobs.ts";
-import type { PoolOption } from "./pools.ts";
+import { hasSol, type PoolOption } from "./pools.ts";
+import { DEVNET_STAKE_POOL } from "./vault-tx.ts";
+
+const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
+
 import type { PriceRange } from "./range.ts";
 
 /**
  * Making a vault takes two Phantom signatures:
- * 1. Create vault: the vault program records its rules (allowed programs, owner-only withdrawals, tier caps per job).
+ * 1. Create vault: the vault program records its rules (allowed programs, owner-only withdrawals, tier caps per job)
+ *    and, with the LST job on, the stake pool idle SOL may go into.
  * 2. Deposit and open position: the tokens go in and the position NFT is held by the vault PDA, not by us.
  */
 
@@ -44,6 +49,9 @@ export function signSteps(d: VaultDraft): SignStep[] {
         ["Funds leave to", "owner only"],
         ["Tier caps per job", ceilingLine(pool, d.ceilings, d.switches)],
         ["Width change needs", "owner signature"],
+        ...(hasSol(pool) && d.switches.lst && d.ceilings.lst > 0
+          ? ([["Stake pool", `test JitoSOL · ${short(DEVNET_STAKE_POOL.stakePool.toBase58())}`]] as [string, string][])
+          : []),
       ],
     },
     {
