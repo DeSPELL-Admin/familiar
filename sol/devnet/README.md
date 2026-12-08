@@ -14,6 +14,9 @@ data (sol/data). The pool only has to sit at the right price so the vault's move
 | `src/drift.ts` | `readDrift()`: the live gap between the pool and the reference, for the council (and a CLI that prints it) |
 | `src/nudge.ts` | One big test swap that pushes the pool off its price (to check the bot and scene 2e) |
 | `src/report.ts` | Sums up the bot's log: ticks, swaps, largest gap |
+| `src/stake-setup.ts` | Creates our test JitoSOL: an SPL Stake Pool with its own pool mint, its ratio set to Jito's mainnet pool ratio; prints `STAKE_POOL=<address>` |
+| `src/stake.ts` | `ratio` (what `StakePool.poolRatio()` returns), `deposit --sol`, `withdraw --jitosol`, `update` |
+| `src/stake-ratio.ts` | `createStakePoolReader()`: sol/agent's `StakePool` port, reading SOL per test JitoSOL from the chain |
 
 ## Run it locally
 
@@ -84,3 +87,56 @@ CoinGecko fails with no older bot price to fall back on). Treat a throw as `guar
 
 `bot.ts --http <port>` serves the same reading at `GET /drift`. `readDrift` reads the bot's log from this machine, so
 the agent and the bot should run on the same host; elsewhere `bot` is just `null` and the gap is still read live.
+
+## Test JitoSOL (DES-968)
+
+Idle vault SOL goes into JitoSOL. Devnet has no Jito pool, so we run our own SPL Stake Pool (program
+`SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy`, the program Jito's pool runs on) and call its pool token test JitoSOL.
+
+```sh
+node sol/devnet/src/stake-setup.ts --cluster localnet          # STAKE_POOL=...
+node sol/devnet/src/stake.ts deposit --cluster localnet --sol 0.5
+node sol/devnet/src/stake.ts withdraw --cluster localnet --jitosol 0.2
+node sol/devnet/src/stake.ts ratio --cluster localnet   # tool "solana.stake_pool.localnet" on a local validator
+```
+
+- **The ratio copies Jito's.** Setup reads Jito's mainnet pool account (`Jito4APy…Awbb`, a read, no transaction) and
+  sets our pool to the same SOL per JitoSOL: the reserve starts with `--seed` SOL (devnet 0.05) minted 1:1 to the
+  manager, then `seed × (ratio − 1)` SOL is sent to the reserve and `UpdateStakePoolBalance` counts it as rewards.
+  So the depeg check (CoinGecko's JitoSOL/SOL market price against the pool ratio) compares like with like.
+  On devnet this costs `seed × ratio` + about 0.012 SOL of rent: about 0.08 SOL.
+- **No validators, no fees.** Every deposit stays in the reserve, so the ratio does not move and `WithdrawSol` can
+  always pay out (the vault can take SOL back when the LP needs it). Mainnet Jito's ratio grows about 0.02% a day;
+  ours stays where setup put it, far under the 0.5% depeg line for the length of the hackathon.
+- **Update once per epoch.** `DepositSol` and `WithdrawSol` fail with `StakeListAndPoolOutOfDate` until
+  `UpdateStakePoolBalance` has run in the current epoch. `stake.ts` always puts it first (no signer, no fee, harmless
+  to repeat, and an epoch can turn while a transaction is in flight); the vault program should do the same before
+  its CPI, or something runs `stake.ts update` each epoch.
+- Instructions are encoded in `src/stake-pool.ts` from the program's source: the JS client `@solana/spl-stake-pool` has
+  no Initialize and is built on web3.js v1. The program on devnet leaves `pool_token_supply` at 0 after Initialize and
+  fills it from the mint on the next update, so setup runs one update before topping up.
+
+On devnet (created 2026-12-08, 0.0705 SOL spent; record in `deployments/stake-devnet.json`):
+
+| | Address |
+|---|---|
+| Stake pool (ratio 1.315573) | `32eBnkov7JATom3nLbJHnSrnKguDEobUk41AN8V2hiW7` |
+| Test JitoSOL mint | `8yFYe3uBqTUYQzaVQ9zEkqguYGgr9Th9rXVCPg27ND6c` |
+| Withdraw authority (PDA, mints test JitoSOL) | `8ML6XcYtGcYk14osY76eLvRCKHZT4qBex8Tdp4Ayb1ry` |
+| Reserve stake | `Aur3YB5mDrZkpo4LzjXrxdsic46NbFaD3HPg46EFrshq` |
+| Validator list | `Em7LJrLkVZCz1DdndB72bbXSXUCDrMEm7NcM3MsWwjmy` |
+| Manager fee account | `H4CVBU3zsCcRVRgFbXDhCnBT5zziZQiEiqoYX1a294XK` |
+
+For the council:
+
+```ts
+import { createStakePoolReader } from "@familiar/sol-devnet";
+
+const stake = createStakePoolReader();            // reads deployments/stake-devnet.json
+const { data: ratio } = await stake.poolRatio();  // SOL per test JitoSOL, null while there is no pool
+```
+
+Accounts for the vault program's `DepositSol` CPI, in order: stake pool (w), withdraw authority, reserve stake (w),
+SOL from (w, signer), pool tokens to (w), manager fee account (w), referral account (w; the manager fee account),
+pool mint (w), system program, token program. All addresses are in the stake pool record.
+

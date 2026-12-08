@@ -59,3 +59,45 @@ export function followLogPath(cluster: ClusterName): string {
     ? join(LOCAL_LEDGER_DIR, "familiar-follow.log")
     : join(PACKAGE_DIR, "logs", `follow-${cluster}.log`);
 }
+
+/** What stake-setup created: our test JitoSOL stake pool. Devnet's record is committed next to the Whirlpool's. */
+export interface StakePoolDeployment {
+  cluster: ClusterName;
+  createdAt: string;
+  /** The SPL Stake Pool program (the one Jito's pool runs on). */
+  program: string;
+  stakePool: string;
+  /** Test JitoSOL: the pool token, 9 decimals, minted only by the pool's withdraw authority. */
+  poolMint: string;
+  withdrawAuthority: string;
+  reserveStake: string;
+  validatorList: string;
+  /** Manager's pool token account; all fees are 0, so it only holds the seed tokens. */
+  managerFeeAccount: string;
+  manager: string;
+  /** SOL per test JitoSOL set at creation, and where that number came from. */
+  initialRatio: number;
+  ratioSource: string;
+}
+
+export function stakeDeploymentPath(cluster: ClusterName): string {
+  return cluster === "localnet"
+    ? join(LOCAL_LEDGER_DIR, "familiar-stake-localnet.json")
+    : join(PACKAGE_DIR, "deployments", `stake-${cluster}.json`);
+}
+
+export function readStakeDeployment(
+  cluster: ClusterName,
+  path = stakeDeploymentPath(cluster),
+): StakePoolDeployment | null {
+  if (!existsSync(path)) return null;
+  return JSON.parse(readFileSync(path, "utf8")) as StakePoolDeployment;
+}
+
+export function writeStakeDeployment(
+  deployment: StakePoolDeployment,
+  path = stakeDeploymentPath(deployment.cluster),
+): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(deployment, null, 2)}\n`);
+}

@@ -1,0 +1,14 @@
+{
+  "cluster": "devnet",
+  "createdAt": "2026-12-08T11:19:50.361Z",
+  "program": "SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy",
+  "stakePool": "32eBnkov7JATom3nLbJHnSrnKguDEobUk41AN8V2hiW7",
+  "poolMint": "8yFYe3uBqTUYQzaVQ9zEkqguYGgr9Th9rXVCPg27ND6c",
+  "withdrawAuthority": "8ML6XcYtGcYk14osY76eLvRCKHZT4qBex8Tdp4Ayb1ry",
+  "reserveStake": "Aur3YB5mDrZkpo4LzjXrxdsic46NbFaD3HPg46EFrshq",
+  "validatorList": "Em7LJrLkVZCz1DdndB72bbXSXUCDrMEm7NcM3MsWwjmy",
+  "managerFeeAccount": "H4CVBU3zsCcRVRgFbXDhCnBT5zziZQiEiqoYX1a294XK",
+  "manager": "7CDaQ4zG2JTVkVSN3D1RpjVdmRzNnoGzWwXEYa3EHsz9",
+  "initialRatio": 1.315573095754,
+  "ratioSource": "Jito mainnet pool (Jito4APy…Awbb)"
+}
