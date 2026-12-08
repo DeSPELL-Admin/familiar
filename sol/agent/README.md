@@ -63,6 +63,21 @@ ratio. Scores are kept, so a result never changes. Actions are scored in order: 
 reach the end of its window yet, the later ones wait too, so none is skipped. The paper hedge and unstaking are not
 scored.
 
+## Rehearsal: a forced choice
+
+On devnet a range move rarely clears its bar, so a rehearsal would never reach the owner's signature.
+`SOL_AGENT_FORCE_ACTION=range_move` (unset by default; never set it in production) makes the next meeting that can
+move the range choose a move instead of the formula, once: the candidate that gains the most over keeping the range,
+bar or no bar. Only the choosing is forced. Nyx's reference check, the LP tier and its limit, the cooldown and the
+owner's signature all apply as usual, so a move over the tier still becomes a signature request.
+
+- The decision carries `forced: true` and `forcedReason: "forced (rehearsal)"`, so do the meeting list's line, the
+  fact table's marked row (`forced: true`), Kit's line in the transcript and the Track record's range entry.
+- It is never scored, so it moves no tier.
+- A meeting that cannot make it (no range yet, no other candidate, the pool off CoinGecko, the LP cooldown, an error)
+  leaves it for the next one. Once it was tried (sent, sent to the owner or failed) it is spent; restart the agent to
+  force again.
+
 ## Track record
 
 `GET /vaults/:v/record` carries `ledger` (`src/ledger.ts`): the Track record's history, worked out from the vault

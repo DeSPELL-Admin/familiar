@@ -3,10 +3,13 @@ import { Agent } from "./app.ts";
 import { DEMO_VAULT, demoModel, FakeData, FakeProgram, fixedClock } from "./fake.ts";
 import type { AgentModel } from "./model.ts";
 import type { MemoWriter } from "./ports.ts";
+import type { ForceAction } from "./types.ts";
 
 export const START = "2026-12-08T13:00:00.000Z";
 
-export function setup(options: { model?: AgentModel; memoWriter?: MemoWriter | null } = {}) {
+export function setup(
+  options: { model?: AgentModel; memoWriter?: MemoWriter | null; forceAction?: ForceAction | null } = {},
+) {
   const clock = fixedClock(START);
   const data = new FakeData(clock);
   const program = new FakeProgram(clock);
@@ -20,6 +23,7 @@ export function setup(options: { model?: AgentModel; memoWriter?: MemoWriter | n
     cluster: "devnet",
     clock,
     vaults: [DEMO_VAULT],
+    forceAction: options.forceAction ?? null,
   });
   // The SPEC's paper short before meeting #14.
   agent.store.hedge(DEMO_VAULT).shortSol = 0.78;

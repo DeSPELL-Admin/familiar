@@ -78,6 +78,8 @@ export class ResultBook {
 /** An executed LP move, swap or stake from a meeting whose vault had a value and a price. */
 function scorable(meeting: MeetingRecord, d: JobDecision): boolean {
   if (d.outcome.status !== "executed") return false;
+  // A rehearsal's forced choice is not the agent's judgment: it is never scored, so it moves no tier.
+  if (d.forced) return false;
   if (!(meeting.state.valueUsd > 0) || !(meeting.state.price > 0)) return false;
   return d.choice.kind === "move_range" || d.choice.kind === "swap" || d.choice.kind === "stake";
 }
@@ -94,6 +96,8 @@ export function scoreDecision(
   const state = meeting.state;
   const value = state.valueUsd;
   if (decision.outcome.status !== "executed" || !(value > 0) || !(state.price > 0)) return null;
+  // A rehearsal's forced choice is never scored (see `scorable`).
+  if (decision.forced) return null;
   const source = decision.outcome.source;
   const result = (gainUsd: number): ScoredResult => ({
     vault: meeting.vault,

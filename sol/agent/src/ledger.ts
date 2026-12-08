@@ -346,12 +346,14 @@ function rangeOf(points: Point[]): RangeHistory | null {
     if (!hasRange(after.range) || (current && sameRange(after.range, current))) continue;
     // A move this agent sent: at its meeting's end, with its Memo. Otherwise (the owner signed one): when it was seen.
     const m = before.meeting;
-    const moved = m?.decisions.some((d) => d.job === "lp" && d.outcome.status === "executed") ?? false;
-    const entry = {
+    const move = m?.decisions.find((d) => d.job === "lp" && d.outcome.status === "executed");
+    const moved = move !== undefined;
+    const entry: RangeHistory["ranges"][number] = {
       h: moved && m ? h(Date.parse(m.endedAt)) : h(after.at),
       lower: after.range.lower,
       upper: after.range.upper,
       memo: moved ? (m?.memo?.seq ?? null) : null,
+      ...(move?.forced ? { forced: true as const } : {}),
     };
     // A move that ended before the window shows as the range at its start, not a second entry at hour 0.
     if (entry.h === 0) ranges.splice(0, ranges.length, entry);

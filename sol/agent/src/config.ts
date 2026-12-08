@@ -25,11 +25,16 @@
  *                                    (default 5; 0 turns the watch loop off). The derivatives history is sol/data's
  *                                    collector file (SOL_SIGNALS_SAMPLES, default ~/.familiar/sol-data/
  *                                    derivatives-samples.jsonl), read only
+ *   SOL_AGENT_FORCE_ACTION           rehearsals only, never in production: range_move makes the next meeting that can
+ *                                    move the range choose a move instead of the formula, once. Tagged "forced
+ *                                    (rehearsal)" everywhere and never scored; the tier, limits and owner's signature
+ *                                    still apply. Unset (default) for none
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Cluster } from "./memo.ts";
 import { wsUrlFor } from "./solana.ts";
+import { FORCE_ACTIONS, type ForceAction } from "./types.ts";
 
 export interface AgentConfig {
   host: string;
@@ -45,6 +50,8 @@ export interface AgentConfig {
   solana: { http: string; ws: string; cluster: Cluster; secret: string } | null;
   /** Why the Memo log is off-chain, when it is. */
   memoOff: string | null;
+  /** A rehearsal's one forced choice, or null (the default). */
+  forceAction: ForceAction | null;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
@@ -76,6 +83,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
   const watchMinutes = Number(env.SOL_AGENT_WATCH_MINUTES?.trim() || 5);
   if (!Number.isInteger(watchMinutes) || watchMinutes < 0 || watchMinutes > 60)
     throw new Error("SOL_AGENT_WATCH_MINUTES must be whole minutes, 0 to 60");
+  const rawForce = env.SOL_AGENT_FORCE_ACTION?.trim().toLowerCase() || null;
+  if (rawForce !== null && !(FORCE_ACTIONS as readonly string[]).includes(rawForce)) {
+    throw new Error(`SOL_AGENT_FORCE_ACTION must be ${FORCE_ACTIONS.join(" or ")}, or unset`);
+  }
+  const forceAction = rawForce as ForceAction | null;
   const samplesFile =
     env.SOL_SIGNALS_SAMPLES?.trim() || join(homedir(), ".familiar", "sol-data", "derivatives-samples.jsonl");
   let solana: AgentConfig["solana"] = null;
@@ -104,6 +116,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     samplesFile,
     solana,
     memoOff,
+    forceAction,
   };
 }
 
