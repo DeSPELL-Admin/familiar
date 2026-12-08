@@ -45,7 +45,8 @@ function meeting(i: number, s: Snap): MeetingRecord {
       }),
     ),
     turns: [],
-    decisions: s.decisions ?? [],
+    // A council meeting always decides every job; by default the LP job held (not blocked).
+    decisions: s.decisions ?? [heldLp],
     tierChanges: [],
     state: {
       price: s.price,
@@ -61,6 +62,18 @@ function meeting(i: number, s: Snap): MeetingRecord {
     memo: s.memo === null ? null : { seq: s.memo ?? 100 + i, signature: null, explorer: null, hash: "", at: iso(s.h) },
   };
 }
+
+const heldLp: JobDecision = {
+  job: "lp",
+  tier: 2,
+  options: [],
+  choice: { kind: "hold" },
+  sizeUsd: 0,
+  limitUsd: 0,
+  nyx: "pass",
+  outcome: { status: "held", reason: "no candidate beat the threshold" },
+  facts: [],
+};
 
 const executed = (job: JobDecision["job"], choice: JobDecision["choice"], costUsd: number): JobDecision => ({
   job,
@@ -257,7 +270,15 @@ describe("track record ledger", () => {
           facts: [["Funding against the short, per day", 0.001]],
         }),
         outage,
-        meeting(2, { h: 24, price: 130, sol: 10, usdc: 1400, facts: [["Paper short now", 5]] }),
+        // A meeting that ran: its hedge job re-sized the short to 4 SOL.
+        meeting(2, {
+          h: 24,
+          price: 130,
+          sol: 10,
+          usdc: 1400,
+          decisions: [executed("hedge", { kind: "hedge_resize", fromSol: 5, toSol: 4, trigger: "drift" }, 0)],
+          facts: [["Paper short now", 5]],
+        }),
       ],
       [],
       null,
@@ -271,7 +292,8 @@ describe("track record ledger", () => {
     assert.ok(Math.abs((l.lvr?.data ?? []).reduce((a, d) => a + d.expected, 0) - 0.6) < 1e-9);
     assert.deepEqual(
       l.range?.data.shorts.map((x) => x.sol),
-      [5],
+      [5, 4],
+      "the blocked meeting is skipped, the one that ran is drawn",
     );
     assert.deepEqual(l.range?.data.events, []);
   });
@@ -320,5 +342,50 @@ describe("track record ledger", () => {
       r.ranges.map((x) => [x.h, x.lower, x.upper]),
       [[0, 128, 146]],
     );
+  });
+
+  it("draws no range for a new vault until its first range opens, and none at all before", () => {
+    const none = trackLedger(
+      [
+        meeting(0, { h: 0, price: 140, sol: 0, usdc: 2800, range: [0, 0] }),
+        meeting(1, { h: 2, price: 141, sol: 0, usdc: 2800, range: [0, 0] }),
+      ],
+      [],
+      null,
+    );
+    assert.equal(none.range, null);
+    assert.ok(none.series, "the value path is still drawn");
+    const opened = trackLedger(
+      [
+        meeting(0, { h: 0, price: 140, sol: 0, usdc: 2800, range: [0, 0] }),
+        meeting(1, { h: 2, price: 141, sol: 10, usdc: 1390, range: [130, 150] }),
+      ],
+      [],
+      null,
+    );
+    assert.deepEqual(
+      opened.range?.data.ranges.map((x) => [x.h, x.lower, x.upper]),
+      [[2, 130, 150]],
+    );
+  });
+
+  it("leaves out a last read older than the newest meeting", () => {
+    const meetings = [
+      meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400, fees: 0, memo: 1 }),
+      meeting(1, { h: 4, price: 141, sol: 10, usdc: 1400, fees: 2, memo: 2 }),
+    ];
+    const stale = {
+      ...(meetings[0]?.state as MeetingRecord["state"]),
+      readAt: iso(2),
+      feesUsd: 2,
+      provider: "solana" as const,
+      vault: "V",
+    } as unknown as Parameters<typeof trackLedger>[2];
+    const l = trackLedger(meetings, [], stale);
+    assert.equal(l.series?.data.vaultUsd.length, 5, "the two meetings only: 4 h at a point an hour");
+    // Between the meetings the price is their straight line, not the stale read's 140.
+    assert.equal(l.series?.data.price[2], 140.5);
+    assert.equal(l.breakdown?.data.fees, 2);
+    assert.equal(l.startUsd?.data, 2800);
   });
 });

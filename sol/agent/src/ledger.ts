@@ -13,7 +13,7 @@
  * drawn as straight lines.
  */
 
-import type { VaultState } from "./ports.ts";
+import { hasRange, type VaultState } from "./ports.ts";
 import type {
   Breakdown,
   HedgeDay,
@@ -105,7 +105,8 @@ export function trackLedger(
 
   ledger.series = stamp(seriesOf(points, s0), "devnet");
   ledger.breakdown = stamp(breakdownOf(stretches), "devnet");
-  ledger.range = stamp(rangeOf(points), "devnet");
+  const range = rangeOf(points);
+  ledger.range = range ? stamp(range, "devnet") : null;
   const lvr = lvrDays(stretches);
   ledger.lvr = lvr.length > 0 ? stamp(lvr, "devnet") : null;
 
@@ -137,7 +138,10 @@ function pointsOf(meetings: readonly MeetingRecord[], last: VaultState | null): 
       meeting: m,
     });
   }
-  if (last) {
+  // The last read only extends the history: a view read older than the newest meeting (an RPC outage returns the last
+  // good state) is left out, so it cannot land between meetings.
+  const newest = points.reduce((a, p) => Math.max(a, p.at), Number.NEGATIVE_INFINITY);
+  if (last && Date.parse(last.readAt) > newest) {
     points.push({
       at: Date.parse(last.readAt),
       price: last.price,
@@ -221,7 +225,7 @@ function carriedOf(points: Point[]): Carried[] {
   let last: Carried = { shortSol: 0, fundingDaily: 0, lvr24hUsd: 0 };
   return points.map((p) => {
     const m = p.meeting;
-    if (m && !m.decisions.every((d) => d.outcome.status === "blocked")) {
+    if (m && !wasBlocked(m)) {
       last = {
         shortSol: shortAfter(m),
         fundingDaily: factOf(m, "Funding against the short, per day") ?? last.fundingDaily,
@@ -258,6 +262,11 @@ function rebalanceOf(points: Point[], results: readonly ScoredResult[]): number[
     }
   }
   return out;
+}
+
+/** A meeting stopped before any job (a tool outage, the token check): every job's decision is blocked. */
+function wasBlocked(m: MeetingRecord): boolean {
+  return m.decisions.length > 0 && m.decisions.every((d) => d.outcome.status === "blocked");
 }
 
 function factOf(m: MeetingRecord | null, label: string): number | null {
@@ -311,7 +320,8 @@ function breakdownOf(stretches: Stretch[]): Breakdown {
   };
 }
 
-function rangeOf(points: Point[]): RangeHistory {
+/** The last week's ranges; null while the vault has never had one (a new vault before its first range). */
+function rangeOf(points: Point[]): RangeHistory | null {
   const end = points.at(-1) as Point;
   const start = Math.max((points[0] as Point).at, end.at - RANGE_HOURS * HOUR);
   const hours = (end.at - start) / HOUR;
@@ -324,12 +334,16 @@ function rangeOf(points: Point[]): RangeHistory {
   // The range in force at the start: the last snapshot at or before it.
   let startIndex = 0;
   for (let i = 0; i < points.length; i++) if ((points[i] as Point).at <= start) startIndex = i;
-  let current = (points[startIndex] as Point).range;
-  const ranges: RangeHistory["ranges"] = [{ h: 0, lower: current.lower, upper: current.upper, memo: null }];
+  // A snapshot with no range (0..0, before the first one) is not a range: it is never drawn.
+  const opening = (points[startIndex] as Point).range;
+  let current = hasRange(opening) ? opening : null;
+  const ranges: RangeHistory["ranges"] = current
+    ? [{ h: 0, lower: current.lower, upper: current.upper, memo: null }]
+    : [];
   for (let i = startIndex; i + 1 < points.length; i++) {
     const before = points[i] as Point;
     const after = points[i + 1] as Point;
-    if (sameRange(after.range, current)) continue;
+    if (!hasRange(after.range) || (current && sameRange(after.range, current))) continue;
     // A move this agent sent: at its meeting's end, with its Memo. Otherwise (the owner signed one): when it was seen.
     const m = before.meeting;
     const moved = m?.decisions.some((d) => d.job === "lp" && d.outcome.status === "executed") ?? false;
@@ -350,7 +364,7 @@ function rangeOf(points: Point[]): RangeHistory {
   for (const p of points) {
     const m = p.meeting;
     // A blocked meeting changed nothing (and read no hedge): the short carries on.
-    if (!m || m.decisions.every((d) => d.outcome.status === "blocked")) continue;
+    if (!m || wasBlocked(m)) continue;
     const ended = Date.parse(m.endedAt);
     const hedge = m.decisions.find((d) => d.job === "hedge");
     const short = { h: h(ended), sol: shortAfter(m), shadow: (hedge?.tier ?? 0) === 0 };
@@ -371,6 +385,7 @@ function rangeOf(points: Point[]): RangeHistory {
       events.push({ h: h(ended), kind: "held", memo: m.memo.seq, text: line(`Held by Nyx · ${o.reason}`) });
     }
   }
+  if (ranges.length === 0) return null;
   return { start: new Date(start).toISOString(), hours, price, ranges, events, shorts };
 }
 
