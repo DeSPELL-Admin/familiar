@@ -87,13 +87,14 @@ export class CoinGeckoClient {
   private readonly maxCacheEntries: number;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, Promise<Fetched>>();
-  /** Per host: when the last request was sent, and the tail of the queue of requests waiting for their turn. */
-  private readonly lanes = new Map<string, { lastAtMs: number; tail: Promise<void> }>();
+  /** Per host: when the last request was sent, and the tail of the queue of requests waiting for the host. */
+  private readonly lanes = new Map<string, { lastAtMs: number; tail: Promise<unknown> }>();
   readonly stats: CacheStats = { hits: 0, misses: 0, requests: 0 };
 
   constructor(options: ClientOptions = {}) {
     this.config = options.config ?? configFromEnv();
-    this.fetchImpl = options.fetch ?? (globalThis.fetch as unknown as FetchLike);
+    // Called through a wrapper so `this` is the global object: an unbound fetch throws "Illegal invocation" in browsers.
+    this.fetchImpl = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.minIntervalMs = options.minIntervalMs ?? this.config.minIntervalMs;
@@ -128,7 +129,7 @@ export class CoinGeckoClient {
       return { ...shared, cached: true };
     }
     this.stats.misses += 1;
-    const request = this.fetchWithRetry(url).then((body) => {
+    const request = this.inLane(url, () => this.fetchWithRetry(url)).then((body) => {
       const fetchedAtMs = this.now();
       this.remember(url, { body, fetchedAtMs, expiresAtMs: fetchedAtMs + ttlMs });
       return { body, fetchedAt: new Date(fetchedAtMs).toISOString(), cached: false };
@@ -169,9 +170,15 @@ export class CoinGeckoClient {
     }
   }
 
+  /** Runs inside the host's lane: retries and their waits hold the lane, so a 429 pauses every request to that host. */
   private async fetchWithRetry(url: string): Promise<unknown> {
+    const lane = this.lanes.get(new URL(url).host);
     for (let attempt = 0; ; attempt += 1) {
-      await this.waitForTurn(url);
+      if (lane !== undefined) {
+        const wait = lane.lastAtMs + this.minIntervalMs - this.now();
+        if (wait > 0) await this.sleep(wait);
+        lane.lastAtMs = this.now();
+      }
       this.stats.requests += 1;
       let status: number;
       let text: string;
@@ -214,18 +221,14 @@ export class CoinGeckoClient {
     }
   }
 
-  /** Requests to one host go one at a time, at least `minIntervalMs` apart. */
-  private async waitForTurn(url: string): Promise<void> {
+  /** Requests to one host run one at a time (with their retries), each send at least `minIntervalMs` after the last. */
+  private inLane<T>(url: string, run: () => Promise<T>): Promise<T> {
     const host = new URL(url).host;
     const lane = this.lanes.get(host) ?? { lastAtMs: Number.NEGATIVE_INFINITY, tail: Promise.resolve() };
     this.lanes.set(host, lane);
-    const turn = lane.tail.then(async () => {
-      const wait = lane.lastAtMs + this.minIntervalMs - this.now();
-      if (wait > 0) await this.sleep(wait);
-      lane.lastAtMs = this.now();
-    });
+    const turn = lane.tail.then(run);
     lane.tail = turn.catch(() => undefined);
-    await turn;
+    return turn;
   }
 }
 

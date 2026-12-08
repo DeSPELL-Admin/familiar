@@ -1,5 +1,5 @@
 import type { CoinGeckoClient } from "./client.ts";
-import { numOrNull, obj, str, strOrNull } from "./parse.ts";
+import { numOrNull, obj, segment, solanaAddress, str, strOrNull } from "./parse.ts";
 import { SOLANA_NETWORK } from "./pools.ts";
 import type { Sourced } from "./sourced.ts";
 
@@ -47,7 +47,8 @@ export async function getTokenInfo(
   options: TokenInfoOptions = {},
 ): Promise<Sourced<TokenInfo>> {
   const network = options.network ?? SOLANA_NETWORK;
-  const fetched = await client.get("onchain", `/networks/${network}/tokens/${address}/info`, {}, TOKEN_INFO_TTL_MS);
+  const path = `/networks/${segment(network)}/tokens/${solanaAddress(address, "token")}/info`;
+  const fetched = await client.get("onchain", path, {}, TOKEN_INFO_TTL_MS);
   return client.sourced("coingecko.token_info", fetched, readTokenInfo(fetched.body, network));
 }
 

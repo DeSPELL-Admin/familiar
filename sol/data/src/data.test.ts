@@ -4,7 +4,7 @@ import { analystConfig } from "./config.ts";
 import { getDerivatives } from "./derivatives.ts";
 import { getLstRatio, logSlopePerDay } from "./lst.ts";
 import { getPoolOhlcv } from "./ohlcv.ts";
-import { COIN_IDS, ORCA_SOL_USDC, USDC_MINT, WSOL_MINT } from "./pools.ts";
+import { COIN_IDS, JUP_MINT, ORCA_SOL_USDC, ORCA_SOL_USDC_TS64, USDC_MINT, WSOL_MINT } from "./pools.ts";
 import { getSimplePrices, priceChip } from "./price.ts";
 import { type Recording, recording, routeFor, testClient } from "./test-helpers.ts";
 import { getTokenInfo } from "./token-info.ts";
@@ -88,6 +88,53 @@ describe("pool trades (coingecko.pool_trades)", () => {
     assert.equal(r.plan, "analyst");
   });
 
+  it("asks for our base token by mint, since the API's own base is USDC on some Orca SOL/USDC pools", async () => {
+    const t = testClient([{ match: () => true, body: rec.body }], rec.recordedAt);
+    await getPoolTrades(t.client, { pool: ORCA_SOL_USDC_TS64 });
+    const url = new URL(t.calls[0]?.url ?? "");
+    assert.equal(url.searchParams.get("token"), WSOL_MINT);
+    assert.ok(url.pathname.includes(ORCA_SOL_USDC_TS64.address));
+  });
+
+  it("skips anomalous trades and trades with a zero amount", async () => {
+    const body = structuredClone(bodyOf<{ data: Array<{ attributes: Record<string, unknown> }> }>(rec));
+    const [a, b] = body.data;
+    assert.ok(a !== undefined && b !== undefined);
+    a.attributes.is_anomalous = true;
+    b.attributes.to_token_amount = "0";
+    const t = testClient([{ match: () => true, body }], rec.recordedAt);
+    const { trades } = (await getPoolTrades(t.client)).data;
+    assert.equal(trades.length, 298);
+    assert.ok(trades.every((x) => x.price > 0));
+  });
+
+  it("on Analyst ends the window at the start of the minute and drops trades before it begins", async () => {
+    const data = bodyOf<TradesBody>(rec).data;
+    const t = testClient(
+      [{ match: () => true, body: { data, meta: { next_cursor: null } } }],
+      rec.recordedAt,
+      analystConfig("test-key-not-real"),
+    );
+    // A window that starts in the middle of the recorded trades: the API would round `from` down to the minute.
+    const newest = Date.parse(data[0]?.attributes.block_timestamp ?? "");
+    t.clock.ms = newest + 30_000;
+    const days = 5 / 1440;
+    const r = await getPoolTrades(t.client, { days });
+    const fromMs = t.clock.ms - days * 86_400_000;
+    assert.ok(r.data.trades.length > 0 && r.data.trades.length < 300);
+    assert.ok(r.data.trades.every((x) => x.atSec * 1000 >= fromMs));
+    assert.equal(r.data.coverage.requestedTo, new Date(Math.floor(t.clock.ms / 60_000) * 60_000).toISOString());
+  });
+
+  it("refuses a pool address that is not a Solana address, without a request", async () => {
+    const t = testClient([routeFor(rec)], rec.recordedAt);
+    await assert.rejects(
+      getPoolTrades(t.client, { pool: { ...ORCA_SOL_USDC, address: "../tokens/x?y=1" } }),
+      RangeError,
+    );
+    assert.equal(t.calls.length, 0);
+  });
+
   it("rejects a window over 30 days", async () => {
     const t = testClient([routeFor(rec)], rec.recordedAt);
     await assert.rejects(getPoolTrades(t.client, { days: 31 }), RangeError);
@@ -163,6 +210,12 @@ describe("pool OHLCV (coingecko.pool_ohlcv)", () => {
     assert.match(coverage.note ?? "", /no older candles/);
   });
 
+  it("asks for SOL candles by mint on the tick-spacing-64 pool, whose API base is USDC", async () => {
+    const t = testClient([{ match: () => true, body: rec.body }], rec.recordedAt);
+    await getPoolOhlcv(t.client, { pool: ORCA_SOL_USDC_TS64 });
+    assert.equal(new URL(t.calls[0]?.url ?? "").searchParams.get("token"), WSOL_MINT);
+  });
+
   it("refuses an aggregate the API does not offer", async () => {
     const t = testClient([routeFor(rec)], rec.recordedAt);
     await assert.rejects(getPoolOhlcv(t.client, { timeframe: "hour", aggregate: 15 }), RangeError);
@@ -184,10 +237,21 @@ describe("derivatives (coingecko.derivatives)", () => {
     assert.equal(typeof hl.fundingRatePct, "number");
     const sum = tickers.reduce((s, x) => s + (x.openInterestUsd ?? 0), 0);
     assert.ok(Math.abs(r.data.openInterestUsd - sum) < 1e-6);
-    assert.ok(r.data.fundingRatePct !== null);
+    assert.ok(r.data.fundingHourly !== null);
+    assert.ok(hl.fundingRatePct !== null);
+    assert.equal(hl.fundingHourly, hl.fundingRatePct / 100);
+    for (const gmx of tickers.filter((x) => x.exchangeId.startsWith("gmx"))) assert.equal(gmx.fundingHourly, null);
     const q = new URL(t.calls[0]?.url ?? "").searchParams;
     assert.equal(q.get("coin_ids"), COIN_IDS.sol);
     assert.equal(q.get("contract_type"), "perpetual");
+  });
+
+  it("keeps only the asked coins even if the API returns others", async () => {
+    const extra = { ...(bodyOf<Array<Record<string, unknown>>>(rec)[0] ?? {}), coin_id: "bitcoin", open_interest: 9e9 };
+    const t = testClient([{ match: () => true, body: [...bodyOf<unknown[]>(rec), extra] }], rec.recordedAt);
+    const r = await getDerivatives(t.client);
+    assert.ok(r.data.tickers.every((x) => x.coinId === COIN_IDS.sol));
+    assert.ok(r.data.openInterestUsd < 9e9);
   });
 
   it("lists venues that returned nothing (no trade in 24 h)", async () => {
@@ -220,6 +284,13 @@ describe("token info (coingecko.token_info)", () => {
     assert.equal(r.data.freezeAuthority, "yes");
   });
 
+  it("refuses a token address that is not a Solana address, without a request", async () => {
+    const rec = recording("token-info-sol.json");
+    const t = testClient([routeFor(rec)], rec.recordedAt);
+    await assert.rejects(getTokenInfo(t.client, `${WSOL_MINT}/../../pools`), RangeError);
+    assert.equal(t.calls.length, 0);
+  });
+
   it("treats a missing or odd authority value as unknown, not safe", async () => {
     const rec = recording("token-info-jup.json");
     const body = structuredClone(bodyOf<TokenBody>(rec));
@@ -227,7 +298,7 @@ describe("token info (coingecko.token_info)", () => {
     body.data.attributes.freeze_authority = "maybe";
     body.data.attributes.is_honeypot = true;
     const t = testClient([{ match: () => true, body }], rec.recordedAt);
-    const r = await getTokenInfo(t.client, "anything");
+    const r = await getTokenInfo(t.client, JUP_MINT);
     assert.equal(r.data.mintAuthority, "unknown");
     assert.equal(r.data.freezeAuthority, "unknown");
     assert.equal(r.data.isHoneypot, "yes");

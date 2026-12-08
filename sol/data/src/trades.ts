@@ -1,5 +1,5 @@
 import { type CoinGeckoClient, CoinGeckoShapeError } from "./client.ts";
-import { arr, isoFromSec, minuteIso, num, obj, str, strOrNull } from "./parse.ts";
+import { arr, isoFromSec, minuteIso, num, obj, segment, solanaAddress, str, strOrNull } from "./parse.ts";
 import { ORCA_SOL_USDC, type PoolRef } from "./pools.ts";
 import type { Sourced } from "./sourced.ts";
 
@@ -77,20 +77,22 @@ export async function getPoolTrades(
   const pool = options.pool ?? ORCA_SOL_USDC;
   const days = options.days ?? 1;
   if (!(days > 0 && days <= MAX_RANGE_DAYS)) throw new RangeError(`days must be in (0, ${MAX_RANGE_DAYS}]`);
-  const path = `/networks/${pool.network}/pools/${pool.address}/trades`;
+  const path = `/networks/${segment(pool.network)}/pools/${solanaAddress(pool.address, "pool")}/trades`;
   const nowMs = client.now();
   const fromMs = nowMs - days * DAY_MS;
   const requestedFrom = new Date(fromMs).toISOString();
-  const requestedTo = new Date(nowMs).toISOString();
   const minVolume = options.minVolumeUsd;
+  // The API's "base" is its own choice per pool (USDC on some Orca pools), so name our base token by its mint.
+  const token = pool.base.mint;
 
   if (client.config.plan !== "analyst") {
     const fetched = await client.get(
       "onchain",
       path,
-      { trade_volume_in_usd_greater_than: minVolume, token: "base" },
+      { trade_volume_in_usd_greater_than: minVolume, token },
       TRADES_TTL_MS,
     );
+    const requestedTo = new Date(nowMs).toISOString();
     const page = readTradesPage(fetched.body, pool);
     const trades = page.trades.filter((t) => t.atSec * 1000 >= fromMs).sort(byTime);
     // Complete only when the API gave us something older than the window, or fewer than its 300-trade cap of a
@@ -100,6 +102,10 @@ export async function getPoolTrades(
     return client.sourced("coingecko.pool_trades", fetched, { pool, trades, coverage });
   }
 
+  // The range endpoint takes whole minutes and no time past the server's now, so the window ends at the start of
+  // this minute; the coverage reports that end, not our clock.
+  const toMs = Math.floor(nowMs / 60_000) * 60_000;
+  const requestedTo = new Date(toMs).toISOString();
   const maxPages = options.maxPages ?? 100;
   const seen = new Set<string>();
   const trades: PoolTrade[] = [];
@@ -112,18 +118,19 @@ export async function getPoolTrades(
       `${path}/range`,
       {
         from: minuteIso(fromMs),
-        to: minuteIso(nowMs),
+        to: minuteIso(toMs),
         per_page: 300,
         cursor,
         trade_volume_in_usd_greater_than: minVolume,
-        token: "base",
+        token,
       },
       TRADES_TTL_MS,
     );
     first ??= fetched;
     const page = readTradesPage(fetched.body, pool);
     for (const t of page.trades) {
-      if (seen.has(t.id)) continue;
+      // The API rounds `from` down to the minute: drop the seconds before the window.
+      if (seen.has(t.id) || t.atSec * 1000 < fromMs) continue;
       seen.add(t.id);
       trades.push(t);
     }
@@ -167,17 +174,24 @@ function byTime(a: PoolTrade, b: PoolTrade): number {
   return a.atSec - b.atSec || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
+/**
+ * One page of trades. Skips trades CoinGecko flags as anomalous (the API leaves them out by default; this holds even if
+ * a caller or plan returns them) and trades with a zero amount on either side, which have no price.
+ */
 export function readTradesPage(body: unknown, pool: PoolRef): { trades: PoolTrade[]; nextCursor: string | null } {
   const root = obj(body, "trades");
   const data = arr(root.data, "trades.data");
   const meta = root.meta === undefined || root.meta === null ? {} : obj(root.meta, "trades.meta");
-  const trades = data.map((item, i) => readTrade(item, pool, `trades.data[${i}]`));
+  const trades = data
+    .map((item, i) => readTrade(item, pool, `trades.data[${i}]`))
+    .filter((t): t is PoolTrade => t !== null);
   return { trades, nextCursor: strOrNull(meta.next_cursor) };
 }
 
-function readTrade(item: unknown, pool: PoolRef, what: string): PoolTrade {
+function readTrade(item: unknown, pool: PoolRef, what: string): PoolTrade | null {
   const row = obj(item, what);
   const a = obj(row.attributes, `${what}.attributes`);
+  if (a.is_anomalous === true) return null;
   const fromToken = str(a.from_token_address, `${what}.from_token_address`);
   const toToken = str(a.to_token_address, `${what}.to_token_address`);
   const fromAmount = num(a.from_token_amount, `${what}.from_token_amount`);
@@ -196,6 +210,7 @@ function readTrade(item: unknown, pool: PoolRef, what: string): PoolTrade {
   } else {
     throw new CoinGeckoShapeError(`${what}: tokens ${fromToken} -> ${toToken} are not the pool's`);
   }
+  if (!(baseAmount > 0 && quoteAmount > 0)) return null;
   const at = str(a.block_timestamp, `${what}.block_timestamp`);
   const atMs = Date.parse(at);
   if (Number.isNaN(atMs)) throw new CoinGeckoShapeError(`${what}.block_timestamp: not a time`);
@@ -209,7 +224,7 @@ function readTrade(item: unknown, pool: PoolRef, what: string): PoolTrade {
     kind,
     baseAmount,
     quoteAmount,
-    price: baseAmount > 0 ? quoteAmount / baseAmount : 0,
+    price: quoteAmount / baseAmount,
     volumeUsd: num(a.volume_in_usd, `${what}.volume_in_usd`),
     trader: strOrNull(a.tx_from_address) ?? "",
   };

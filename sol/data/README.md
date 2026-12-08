@@ -21,7 +21,7 @@ Every function returns `Sourced<T>`:
 |---|---|---|---|
 | `getPoolTrades` | `coingecko.pool_trades` | `/onchain/networks/{network}/pools/{pool}/trades` (Analyst: `/trades/range`) | Trades oldest first, with side, SOL and USDC amounts, price, USD volume, and how much of the asked window they cover |
 | `getPoolOhlcv` | `coingecko.pool_ohlcv` | `/onchain/networks/{network}/pools/{pool}/ohlcv/{timeframe}` | Candles oldest first; pages back with `before_timestamp` to cover `days` |
-| `getDerivatives` | `coingecko.derivatives` | `/derivatives?coin_ids=solana&exchange_ids=...&contract_type=perpetual` | SOL perps on Hyperliquid, Drift, GMX (Solana), Pacifica and Lighter, total open interest and OI-weighted funding |
+| `getDerivatives` | `coingecko.derivatives` | `/derivatives?coin_ids=solana&exchange_ids=...&contract_type=perpetual` | SOL perps on Hyperliquid, Drift, GMX (Solana), Pacifica and Lighter, total open interest, and funding per hour (ratio) weighted by open interest over the venues with a known funding interval (not GMX) |
 | `getTokenInfo` | `coingecko.token_info` | `/onchain/networks/{network}/tokens/{address}/info` | Mint and freeze authority, honeypot flag, GT score, holders. Name and symbol sit apart under `untrusted` |
 | `getSimplePrice(s)` | `coingecko.simple_price` | `/simple/price?include_last_updated_at=true` | Price and CoinGecko's own update time, for the "CoinGecko ref · 12s ago" chip (`priceChip`) |
 | `getLstRatio` | `coingecko.market_chart` | `/coins/jito-staked-sol/market_chart?vs_currency=sol` | Hourly JitoSOL/SOL ratios for 30 days and the staking yield from a log-linear fit |
@@ -56,7 +56,11 @@ What changes with an Analyst key:
 
 `CoinGeckoClient` keeps a TTL cache per URL (15 s prices, 30 s trades, 60 s candles and derivatives, 10 min token
 info, 1 h JitoSOL ratio), shares one request between callers asking at the same moment, sends one request at a time
-per host (6 s apart keyless, 0.65 s Demo, 0.13 s Analyst), and retries 429 and 5xx (Retry-After when given).
+per host (6 s apart keyless, 0.65 s Demo, 0.13 s Analyst), and retries 429 and 5xx (Retry-After when given). A
+request waiting out a 429 holds its host, so the requests behind it do not draw more 429s.
+
+Pool candles and trades name the base token by mint (`token=<SOL mint>`), because the API's own "base" is USDC on
+some Orca SOL/USDC pools. Trades CoinGecko flags as anomalous, and trades with a zero amount, are dropped.
 
 ## Scripts
 

@@ -10,7 +10,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"src/**/*.test.ts\"",
     "build": "tsc -p tsconfig.json",
-    "live": "node --env-file-if-exists=../../.env.local scripts/live.ts",
+    "live": "node --env-file-if-exists=.env.local --env-file-if-exists=../../.env.local scripts/live.ts",
     "record": "node scripts/record.ts"
   },
   "devDependencies": {

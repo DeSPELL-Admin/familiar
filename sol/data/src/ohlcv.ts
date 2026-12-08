@@ -1,6 +1,6 @@
 import type { CoinGeckoClient } from "./client.ts";
 import { CoinGeckoShapeError } from "./client.ts";
-import { arr, isoFromSec, num, obj } from "./parse.ts";
+import { arr, isoFromSec, num, obj, segment, solanaAddress } from "./parse.ts";
 import { ORCA_SOL_USDC, type PoolRef } from "./pools.ts";
 import type { Sourced } from "./sourced.ts";
 import type { Coverage } from "./trades.ts";
@@ -80,7 +80,7 @@ export async function getPoolOhlcv(
   const maxPages = options.maxPages ?? 50;
   const endSec = options.beforeSec ?? Math.floor(client.now() / 1000);
   const startSec = options.days === undefined ? null : endSec - Math.round(options.days * 86_400);
-  const path = `/networks/${pool.network}/pools/${pool.address}/ohlcv/${timeframe}`;
+  const path = `/networks/${segment(pool.network)}/pools/${solanaAddress(pool.address, "pool")}/ohlcv/${timeframe}`;
 
   const byTime = new Map<number, Candle>();
   let before = options.beforeSec;
@@ -96,7 +96,8 @@ export async function getPoolOhlcv(
         before_timestamp: before,
         limit,
         currency,
-        token: "base",
+        // Our base token by mint: the API's own "base" is USDC on some Orca SOL/USDC pools.
+        token: pool.base.mint,
         include_empty_intervals: options.includeEmpty === true ? true : undefined,
       },
       OHLCV_TTL_MS,

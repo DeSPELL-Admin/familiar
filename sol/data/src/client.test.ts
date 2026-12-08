@@ -191,3 +191,44 @@ describe("rate limit backoff", () => {
     assert.deepEqual(t.sleeps, [10_000, 20_000]);
   });
 });
+
+describe("host lane", () => {
+  it("holds the host while a request waits out a 429, so the next request goes after it", async () => {
+    let aCalls = 0;
+    const t = testClient(
+      [
+        {
+          match: (u) => u.searchParams.get("ids") === "a" && aCalls++ === 0,
+          status: 429,
+          body: { status: { error_code: 429 } },
+        },
+        { match: () => true, body: { a: { usd: 1 }, b: { usd: 2 } } },
+      ],
+      NOW,
+    );
+    await Promise.all([
+      t.client.get("core", "/simple/price", { ids: "a" }, 0),
+      t.client.get("core", "/simple/price", { ids: "b" }, 0),
+    ]);
+    assert.deepEqual(
+      t.calls.map((c) => new URL(c.url).searchParams.get("ids")),
+      ["a", "a", "b"],
+    );
+  });
+
+  it("calls the global fetch with the global object as this", async () => {
+    const original = globalThis.fetch;
+    let self: unknown;
+    globalThis.fetch = function (this: unknown) {
+      self = this;
+      return Promise.resolve(new Response(JSON.stringify({ solana: { usd: 1 } }), { status: 200 }));
+    } as typeof fetch;
+    try {
+      const client = new CoinGeckoClient({ config: keylessConfig(), minIntervalMs: 0 });
+      await client.get("core", "/simple/price", { ids: "solana" }, 0);
+      assert.equal(self, globalThis);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});

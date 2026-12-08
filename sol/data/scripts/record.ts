@@ -21,12 +21,12 @@ const recordings: Array<{
   query: Record<string, string | number | boolean>;
   trim?: (body: unknown) => unknown;
 }> = [
-  { file: "pool-trades.json", kind: "onchain", path: `${pool}/trades`, query: { token: "base" } },
+  { file: "pool-trades.json", kind: "onchain", path: `${pool}/trades`, query: { token: WSOL_MINT } },
   {
     file: "pool-ohlcv-15m.json",
     kind: "onchain",
     path: `${pool}/ohlcv/minute`,
-    query: { aggregate: 15, currency: "usd", limit: 1000, token: "base" },
+    query: { aggregate: 15, currency: "usd", limit: 1000, token: WSOL_MINT },
   },
   {
     file: "derivatives-sol.json",

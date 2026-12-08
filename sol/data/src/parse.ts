@@ -47,3 +47,16 @@ export function isoFromSec(sec: number): string {
 export function minuteIso(ms: number): string {
   return new Date(ms).toISOString().slice(0, 16);
 }
+
+const BASE58_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+/** A Solana address checked as base58 (32-44 characters), safe to put in a URL path. */
+export function solanaAddress(value: string, what: string): string {
+  if (!BASE58_ADDRESS.test(value)) throw new RangeError(`${what}: not a Solana address`);
+  return value;
+}
+
+/** A URL path segment: network ids and the like, encoded. */
+export function segment(value: string): string {
+  return encodeURIComponent(value);
+}

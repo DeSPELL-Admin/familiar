@@ -35,9 +35,9 @@ console.log(
 );
 
 const perps = await getDerivatives(client);
-const fr = perps.data.fundingRatePct;
+const fr = perps.data.fundingHourly;
 console.log(
-  `derivatives    ${perps.data.tickers.length} SOL perps (${perps.data.tickers.map((t) => t.exchangeId).join(", ")})  OI $${(perps.data.openInterestUsd / 1e6).toFixed(1)}M  funding ${fr === null ? "n/a" : `${fr.toFixed(5)}%`}  missing [${perps.data.missing.join(", ")}]  fetched ${perps.fetchedAt}`,
+  `derivatives    ${perps.data.tickers.length} SOL perps (${perps.data.tickers.map((t) => t.exchangeId).join(", ")})  OI $${(perps.data.openInterestUsd / 1e6).toFixed(1)}M  funding ${fr === null ? "n/a" : `${(fr * 100).toFixed(5)}%/h`}  missing [${perps.data.missing.join(", ")}]  fetched ${perps.fetchedAt}`,
 );
 
 for (const [label, mint] of [
