@@ -1,0 +1,28 @@
+export const FamiliarVaultErrorCode = {
+  OverTierLimit: 6000,
+  CooldownActive: 6001,
+  ProgramNotAllowed: 6002,
+  StaleReference: 6003,
+  WidthNeedsOwner: 6004,
+  ReferenceMismatch: 6005,
+  Unauthorized: 6006,
+  OwnerOnly: 6007,
+  AgentPaused: 6008,
+  InvalidTier: 6009,
+  TierRaiseNotAllowed: 6010,
+  CapRaiseNeedsOwner: 6011,
+  InvalidJob: 6012,
+  InvalidSettings: 6013,
+  PositionAlreadyOpen: 6014,
+  NoOpenPosition: 6015,
+  WrongPosition: 6016,
+  WrongPool: 6017,
+  WrongTokenAccount: 6018,
+  NotSolPool: 6019,
+  StakePoolNotSet: 6020,
+  SlippageExceeded: 6021,
+  MathOverflow: 6022,
+  LpSwapOutsideMove: 6023,
+};
+
+export type FamiliarVaultErrorName = keyof typeof FamiliarVaultErrorCode;

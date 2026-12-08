@@ -1,0 +1,111 @@
+# @familiar/sol-program
+
+The `familiar_vault` Anchor program and its TypeScript client. An AI agent manages one Orca Whirlpool position and the
+vault's idle SOL within limits the owner sets per job; funds only ever leave to the owner.
+
+| Path | What it is |
+|---|---|
+| `programs/familiar_vault/` | The program (Anchor 1.2.2) |
+| `client/` | `@familiar/sol-program`: IDL, TS types, addresses, PDAs, `decodeVault`, reference price, error names |
+| `tests/vault.test.ts` | Integration tests on a local validator with Orca Whirlpool and SPL Stake Pool cloned from devnet |
+| `scripts/` | `anchor-test.mjs` (the `test` script), `idl.mjs` (rebuild and copy the IDL into `client/idl`) |
+
+## Accounts
+
+| Account | Address |
+|---|---|
+| Vault | PDA `["vault", owner, whirlpool]` |
+| SOL account (holds SOL only inside `stake`/`unstake`) | PDA `["sol", vault]` |
+| Staging wSOL account (created and closed inside `stake`) | PDA `["stage", vault]` |
+| Token A, token B, LST | the vault's associated token accounts |
+| Position NFT | the vault's associated token account for the position mint (the vault owns the position) |
+
+## Who does what
+
+| Instruction | Owner | Agent |
+|---|---|---|
+| `create_vault`, `set_stake_pool`, `deposit`, `withdraw`, `set_agent`, `update_limits` | yes | no (`OwnerOnly`) |
+| `set_paused` | pause and resume | pause only |
+| `set_tier` | any tier up to the cap | up one step at a time up to the cap (`TierRaiseNotAllowed`), down freely |
+| `set_cap` | any | lower only (`CapRaiseNeedsOwner`); lowering pulls the tier down with it |
+| `open_position`, `close_position` | no limits | LP tier, cooldown, same width and shift limit, reference price |
+| `increase_liquidity` | no limits | LP tier above 0, reference price |
+| `swap` (job `lp` or `rebalance`) | no limits | job's tier share of the vault's value, cooldown, reference price |
+| `stake`, `unstake` (SPL Stake Pool, SOL side) | no limits | LST tier share, cooldown, reference price |
+
+`withdraw` sends any of the vault's token accounts only to a token account the owner owns, and sweeps stray lamports
+from the SOL account to the owner. Withdrawing the position NFT hands the position to the owner.
+
+## Limits per job
+
+Share of the vault's value per action, by tier 0/1/2/3 (tier 0 is off). Cooldowns are per job and tier, set by the
+owner (the client's defaults: 30/15/5 min for tiers 1/2/3).
+
+| Job | Tier 1 | Tier 2 | Tier 3 |
+|---|---|---|---|
+| LP (range move shift, in range widths) | 1 width | 2 widths | 4 widths |
+| LP swap inside a move | 10% | 25% | 50% |
+| Rebalance swap | 10% | 25% | 50% |
+| Hedge (paper only, not used on chain) | 25% | 50% | 75% |
+| LST stake/unstake | 5% | 10% | 20% |
+
+A range move by the agent is three instructions: `close_position` → at most one `swap` with job `lp` →
+`open_position` with the same width (`WidthNeedsOwner` otherwise). The first range, and any width change, is the
+owner's. The cooldown runs from the last `open_position`.
+
+The vault is valued in token B raw units at the pool price: idle A and B, the position's amounts (pass `position`),
+and LST at the stake pool's own ratio (pass `vault_lst` and `stake_pool`). Leaving optional accounts out only makes the
+agent's limit smaller.
+
+## Reference price
+
+Every agent action takes the executor's off-chain reference (CoinGecko) as an argument: `{ sqrt_price_x64, observed_at }`
+in the pool's units (`referenceSqrtPriceX64` in the client). There is no oracle on chain.
+
+- `StaleReference`: missing, older than the vault's `max_reference_age_secs` (default 120 s), or more than 60 s in the
+  future.
+- `ReferenceMismatch`: the pool price is more than `max_reference_deviation_bps` (default 200) away from it.
+- The agent's swap price limit is held inside that band.
+
+## Errors
+
+The first five are the named ones the executor and the sign screen use; the rest follow in order (see
+`client/idl/familiar_vault_errors.ts`).
+
+| Code | Name |
+|---|---|
+| 6000 | `OverTierLimit` |
+| 6001 | `CooldownActive` |
+| 6002 | `ProgramNotAllowed` |
+| 6003 | `StaleReference` |
+| 6004 | `WidthNeedsOwner` |
+
+`errorFromLogs(logs)` reads the vault's own error from a failed transaction's logs (and `null` when Orca or the stake
+pool failed inside the call).
+
+## Test
+
+```sh
+pnpm -C sol/program test         # client tests, cargo unit tests, then anchor test on a local validator
+pnpm -C sol/program test:client  # client tests only (no Solana toolchain needed)
+pnpm -C sol/program idl          # anchor build, then copy the IDL and types into client/idl
+```
+
+`test` needs the Solana CLI and Anchor (`anchor test --validator legacy`). Without them it warns and skips the program
+tests (CI has no Solana toolchain); `FAMILIAR_REQUIRE_ANCHOR=1` makes that an error. The validator uses RPC 8911,
+faucet 9911, gossip 8011 and ports 8100-8130, and clones Orca Whirlpool, Orca's devnet config and tick-spacing-64 fee
+tier, SPL Stake Pool and Memo from devnet. A throwaway localnet wallet is created in `.anchor/` (ignored by git).
+
+Compute units the tests measured (most per instruction, `opt-level = "z"` build): `open_position` 108k, `swap` 103k,
+`stake` 89k, `unstake` 84k, `close_position` 77k, `create_vault` 78k, the rest under 40k. A range move in one
+transaction (close, swap, open) needs a compute limit of about 300k.
+
+## Known limits
+
+- `close_position` does not collect Orca reward emissions, so a pool with active rewards would need it added.
+- The stake pool needs its epoch update crank (`UpdateValidatorListBalance`, `UpdateStakePoolBalance`); `stake` and
+  `unstake` fail in an epoch the pool has not been updated for.
+- The program keypair behind `declare_id!` is local; a deploy under another key re-syncs the ID (`anchor keys sync`)
+  and the client's IDL (`pnpm idl`).
+- The integration tests use a SOL (A) / USDC (B) pool, like the devnet pool; a pool with SOL as token B is not run
+  end to end.

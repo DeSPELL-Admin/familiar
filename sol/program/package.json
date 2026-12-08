@@ -1,0 +1,25 @@
+{
+  "name": "@familiar/sol-program",
+  "private": true,
+  "description": "Familiar on Solana: the familiar_vault Anchor program (vault PDA, per-job tier limits, owner-only withdrawals, Orca Whirlpool and SPL Stake Pool CPI) and its client: IDL, types, addresses, Vault decoder, reference price and error names.",
+  "type": "module",
+  "exports": {
+    ".": "./client/index.ts",
+    "./idl": "./client/idl/familiar_vault.json"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"client/*.test.ts\" && node scripts/anchor-test.mjs",
+    "test:client": "node --test \"client/*.test.ts\"",
+    "idl": "node scripts/idl.mjs"
+  },
+  "dependencies": {
+    "@solana/kit": "8.6.0"
+  },
+  "devDependencies": {
+    "@anchor-lang/core": "1.2.2",
+    "@solana/spl-token": "0.4.15",
+    "@solana/web3.js": "1.99.0",
+    "@types/node": "24.19.4"
+  }
+}
