@@ -75,7 +75,7 @@ export class Agent {
   }
 
   async vaultView(address: string): Promise<VaultView> {
-    const vault = await this.#o.program.read(address);
+    const vault = await this.#o.program.read(address, { view: true });
     // A CoinGecko outage must not take the vault page down: the chip says the reference could not be read.
     const envelope = await this.#o.data.reference().catch(() => null);
     const reference = envelope?.data ?? null;
@@ -114,7 +114,7 @@ export class Agent {
       },
       goal: vault.goal,
       paused: vault.paused,
-      lastMoveAt: vault.lastActionAt.lp,
+      lastMoveAt: this.store.lastMoveAt.get(address) ?? null,
       pendingSignatures: this.store.signaturesOf(address).filter((s) => s.status === "pending").length,
     };
   }
@@ -122,7 +122,7 @@ export class Agent {
   async vaultSummaries(): Promise<VaultSummary[]> {
     return Promise.all(
       this.vaults.map(async (address) => {
-        const vault = await this.#o.program.read(address);
+        const vault = await this.#o.program.read(address, { view: true });
         return {
           id: vault.address,
           name: vault.name,
@@ -162,7 +162,7 @@ export class Agent {
   }
 
   async tiers(vault: string) {
-    const state = await this.#o.program.read(vault);
+    const state = await this.#o.program.read(vault, { view: true });
     const tiers = this.scorer.tiers(state);
     const limits = Object.fromEntries(
       JOBS.map((job) => [job, ([0, 1, 2, 3] as Tier[]).map((t) => shareAt(job, t))]),

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type Amounts, depositValue, splitValue } from "../lib/deposit.ts";
+import { agentAddress, createDevnetVaultClient, VaultTxError } from "../lib/devnet-vault-client.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { DEFAULT_GOAL, type Goal, goalLine } from "../lib/goal.ts";
 import {
@@ -15,7 +16,7 @@ import {
   jobsFor,
 } from "../lib/jobs.ts";
 import { LST_DEMO } from "../lib/lst.ts";
-import { hasSol, POOLS, type PoolId, poolById, START_VALUE_USD } from "../lib/pools.ts";
+import { hasSol, POOLS, type PoolId, poolById, START_VALUE_USD, withPrice } from "../lib/pools.ts";
 import { sampleHistorySource } from "../lib/price-history.ts";
 import {
   DEFAULT_RANGE_MODE,
@@ -27,16 +28,18 @@ import {
 } from "../lib/range.ts";
 import { tokenCheckPassed, tokenCheckRows } from "../lib/token-check.ts";
 import { useFollowBottom } from "../lib/use-follow-bottom.ts";
+import { readPoolPrice, useVaultProgram } from "../lib/use-vault-program.ts";
 import {
   type CreatedVault,
   createSimulatedVaultClient,
   runSteps,
   type SignStep,
   signSteps,
+  type VaultClient,
   type VaultDraft,
 } from "../lib/vault-client.ts";
 import { saveVault } from "../lib/vault-store.ts";
-import { shortAddress, usePhantom } from "../lib/wallet.tsx";
+import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { BrandMark } from "./brand-mark.tsx";
 import { type ChatItem, Thread, useThread } from "./chat.tsx";
 import { Composer } from "./composer.tsx";
@@ -62,13 +65,17 @@ import { OrcaChip, SolanaChip } from "./tokens.tsx";
 /** Steps of the new-vault chat (the right column numbers them the same way). */
 const STEP = { pool: 1, range: 2, deposit: 3, safety: 4, goal: 5, auto: 6, sign: 7 } as const;
 
-export function NewVaultFlow({ speed }: { speed: number }) {
+/** `agentKey`: the agent's public key from the server (`SOL_AGENT_ADDRESS`); null keeps signing simulated. */
+export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentKey?: string | null }) {
   const wallet = usePhantom();
   const { items, typing, say } = useThread(speed);
 
   const [step, setStep] = useState(0);
   const [poolId, setPoolId] = useState<PoolId | null>(null);
-  const pool = poolId ? poolById(poolId) : null;
+  const program = useVaultProgram(wallet, agentKey);
+  /** With the program on devnet, the pool's own price from chain; the design's demo price otherwise. */
+  const [livePrice, setLivePrice] = useState<number | null>(null);
+  const pool = poolId ? withPrice(poolById(poolId), livePrice) : null;
   const [prices, setPrices] = useState<number[] | null>(null);
   const [range, setRange] = useState<PriceRange | null>(null);
   const [mode, setMode] = useState<RangeMode>(DEFAULT_RANGE_MODE);
@@ -87,11 +94,31 @@ export function NewVaultFlow({ speed }: { speed: number }) {
   /** The account that signed "Create vault". */
   const signer = useRef<string | null>(null);
 
-  const client = useMemo(
+  const simulatedClient = useMemo(
     () =>
       createSimulatedVaultClient((s) => new Promise<boolean>((resolve) => setConfirming({ step: s, answer: resolve }))),
     [],
   );
+  /** The devnet client for the account that signs; kept across a rejected step so step 2 knows step 1's vault. */
+  const devnetClient = useRef<{ owner: string; client: VaultClient } | null>(null);
+  const simulated = program.mode !== "devnet";
+  const clientFor = (owner: string): VaultClient => {
+    const agent = agentAddress(agentKey);
+    if (simulated || !agent || !wallet.publicKey || !wallet.sendTransaction) return simulatedClient;
+    if (devnetClient.current?.owner !== owner) {
+      devnetClient.current = {
+        owner,
+        client: createDevnetVaultClient({
+          connection: wallet.connection,
+          endpoint: ENDPOINT,
+          owner: wallet.publicKey,
+          agent,
+          sendTransaction: wallet.sendTransaction,
+        }),
+      };
+    }
+    return devnetClient.current.client;
+  };
 
   useFollowBottom(items.length * 2 + (typing ? 1 : 0));
 
@@ -148,8 +175,10 @@ export function NewVaultFlow({ speed }: { speed: number }) {
 
   const pickPool = async (id: PoolId) => {
     if (step !== STEP.pool || talking.current) return;
-    const p = poolById(id);
     talking.current = true;
+    const live = program.mode === "devnet" ? await readPoolPrice(wallet, poolById(id)) : null;
+    const p = withPrice(poolById(id), live);
+    setLivePrice(live);
     setPoolId(id);
     const r = rangeAround(p.price, RANGE_PRESETS.balanced.halfWidth, p.priceDecimals);
     setRange(r);
@@ -171,7 +200,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         mood: "think",
         text: (
           <>
-            I replayed the last 30 days of mainnet trades through a few ranges
+            I replayed the last 30 days of mainnet prices through a few ranges
             <Tool name="backtest_range" />. {p.token0} stayed between {fmt(r.lo, p.priceDecimals)} and{" "}
             {fmt(r.hi, p.priceDecimals)} {pct(s.timeInRange)} of the time. Balanced ±5% is where I’d start. Narrower
             earns more fees but loses more to fast traders, and we’d move more often.
@@ -302,11 +331,26 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     signer.current = owner;
     setBusy(true);
     let n = from;
+    const client = clientFor(owner);
+    let failed: string | null = null;
     try {
       n = await runSteps(client, steps, draft, from, setSignDone);
+    } catch (error) {
+      failed = error instanceof VaultTxError ? error.message : error instanceof Error ? error.message : String(error);
     } finally {
       setBusy(false);
       setConfirming(null);
+    }
+    if (failed !== null) {
+      await run([
+        {
+          kind: "agent",
+          agent: "kit",
+          mood: "alert",
+          text: `That didn’t go through on devnet: ${failed}. Nothing moved from that step; press sign to try again.`,
+        },
+      ]);
+      return;
     }
     if (n < steps.length) {
       await run([
@@ -323,7 +367,8 @@ export function NewVaultFlow({ speed }: { speed: number }) {
     const made = client.created(draft);
     setCreated(made);
     saveVault({
-      id: `${pool.id}-${Date.now()}`,
+      // A real vault is kept under its account address, which its screen (/vaults/<address>) reads from the agent.
+      id: made.address ?? `${pool.id}-${Date.now()}`,
       name: `${pool.token0} / ${pool.token1}`,
       valueUsd: value,
       // Every job starts at Tier 0; a job switched off has no room at all.
@@ -338,7 +383,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         hedge: switches.hedge ? ceilings.hedge : 0,
         lst: switches.lst && hasSol(pool) ? ceilings.lst : 0,
       },
-      simulated: client.simulated,
+      simulated,
       createdAt: new Date().toISOString(),
     });
     await run([
@@ -432,7 +477,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
       case "sign":
         if (!pool || !range) return null;
         return created ? (
-          <LiveCard pool={pool} created={created} simulated={client.simulated} />
+          <LiveCard pool={pool} created={created} simulated={simulated} />
         ) : (
           <SignCard
             pool={pool}
@@ -443,7 +488,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
             steps={steps}
             done={signDone}
             busy={busy}
-            simulated={client.simulated}
+            simulated={simulated}
             onSign={() => void sign()}
           />
         );
@@ -486,7 +531,7 @@ export function NewVaultFlow({ speed }: { speed: number }) {
         <PhantomConfirm
           step={confirming.step}
           address={wallet.address ? shortAddress(wallet.address) : ""}
-          simulated={client.simulated}
+          simulated={simulated}
           onAnswer={(ok) => {
             const c = confirming;
             setConfirming(null);

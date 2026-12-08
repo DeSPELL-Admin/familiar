@@ -2,6 +2,7 @@
 
 import { type PointerEvent, type ReactNode, useMemo, useRef, useState } from "react";
 import type { Stamp } from "../lib/api-types.ts";
+import { DEMO_STAMP } from "../lib/demo.ts";
 import { pct } from "../lib/format.ts";
 import { feeBasis, type PoolOption } from "../lib/pools.ts";
 import { priceFromShown, priceUnit, shownEdges, shownPrice } from "../lib/price-unit.ts";
@@ -143,7 +144,8 @@ export function RangeCard({
         <b style={{ fontSize: 14, whiteSpace: "nowrap" }}>{title}</b>
         {badge}
         <span className="num" style={{ marginLeft: "auto", color: "var(--muted)", fontSize: 12, whiteSpace: "nowrap" }}>
-          Current <b style={{ color: "var(--text)" }}>{shownPrice(price, flipped, dp === 0 ? 1 : dp)}</b>
+          Current <b style={{ color: "var(--text)" }}>{shownPrice(price, flipped, dp === 0 ? 1 : dp)}</b>{" "}
+          <SourceTag source="devnet" stamp={pool.priceStamp ?? DEMO_STAMP} />
         </span>
         <button
           type="button"
@@ -284,7 +286,7 @@ export function RangeCard({
         >
           <SourceTag source="mainnet-data" {...(stamp ? { stamp } : {})} />
           <span className="cgnote">
-            Backtest on 30 days of mainnet trades · {feeBasis(pool).replace(/^Fees/, "fees")} · Data provided by
+            Backtest on 30 days of mainnet prices · {feeBasis(pool).replace(/^Fees/, "fees")} · Data provided by
             CoinGecko
           </span>
           <button type="button" className="btn primary sm" onClick={onUse}>

@@ -19,7 +19,8 @@ export interface FollowRecord {
   poolPriceBefore: number;
   /** Signed gap before the swap, percent (+ = pool above the reference). */
   driftBeforePct: number | null;
-  action: "hold" | "swap" | "stale-reference" | "error";
+  /** dry-run: a swap was due but the bot only reads (`swap` holds the plan, with no signature). */
+  action: "hold" | "swap" | "dry-run" | "stale-reference" | "error";
   swap?: { input: "SOL" | "USDC"; amount: number; capped: boolean; signature: string };
   poolPriceAfter?: number;
   driftAfterPct?: number;
@@ -37,6 +38,8 @@ export interface FollowSettings {
   /** Largest single swap, raw units: SOL lamports and USDC base units. */
   maxInputSol: bigint;
   maxInputUsdc: bigint;
+  /** Plan swaps but never send them (no key needed). */
+  dryRun?: boolean;
 }
 
 export interface FollowDeps {
@@ -118,6 +121,17 @@ export class FollowBot {
       maxInputB: this.settings.maxInputUsdc,
     });
     if (!plan) return record;
+    if (this.settings.dryRun) {
+      const decimals = plan.input === "a" ? pool.decimalsA : pool.decimalsB;
+      record.action = "dry-run";
+      record.swap = {
+        input: plan.input === "a" ? "SOL" : "USDC",
+        amount: round(Number(plan.amount) / 10 ** decimals, decimals),
+        capped: plan.capped,
+        signature: "",
+      };
+      return record;
+    }
 
     let signature: string;
     try {

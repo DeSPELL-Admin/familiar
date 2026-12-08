@@ -13,18 +13,38 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
 
 ## How a meeting runs
 
-1. Read the vault. Take in newly scored results: a job's Tier goes up when 4 of its last 5 results beat that job's
-   baseline, and drops one step at once after a loss over 1%. It never goes above the owner's cap. An owner's change
-   restarts that job's count.
-2. Safety: mint and freeze authority of USDC, JitoSOL and SOL. "unknown" counts as live. A known issuer's authority
-   (Circle on USDC, the stake pool on JitoSOL) passes only while it stays as expected. Also checks that the
-   CoinGecko reference is at most 120 s old.
+1. Read the vault. Take in newly scored results: a job's Tier drops one step at once after a loss over 1%, and goes
+   up when 4 of its last 5 results beat that job's baseline, never above the owner's cap. Drops are sent here, so this
+   meeting already acts under them. Raises go out only when the safety checks pass, at the end of the meeting (after
+   the actions) and only once that job's wait has passed: the program (DES-961) starts the new Tier's wait with a
+   raise. A raise that would hit a running wait is retried by the next meeting from the same results, right after
+   its checks pass if the wait is over by then (so a job that acts in every meeting still rises; its action then
+   waits). An owner's change restarts that job's count.
+2. Safety: sol/data's token check (DES-969) on every token the vault holds. It reads each mint account from the chain
+   (who can mint or freeze it, risky Token-2022 extensions) and takes CoinGecko's info as a second opinion. A known
+   issuer's authority (Circle on USDC, the stake pool on JitoSOL) passes only while it stays as expected. A devnet
+   test token is checked on devnet and as the mainnet token it stands for. Anything that blocks, or a check that
+   cannot run, blocks every job. Also checks that the CoinGecko reference is at most 120 s old and the pool within 2%
+   of it (else the on-chain jobs hold).
 3. Tools fill a facts table. Agents cite facts as `{F3}` and never write digits; an answer that does falls back to
    cautious rules. Every fact keeps its source, provider and fetch time for the screen's tags.
-4. Formula gates per job (LP: gain over keeping the range must beat max(2 × cost, 0.1% of value)). Nyx reviews
-   each active job; on a close call her objection adds "hold". Kit picks.
+4. Formula gates per job. LP: gain over keeping the range must beat max(2 × cost, 0.1% of value). Rebalance
+   (DES-966): when the vault is off its target SOL share, a swap in the same pool only when its gain over not swapping
+   beats 2 × its cost; the held card says why (gain too small, no idle token to swap, at target). Nyx reviews each
+   active job; on a close call her objection adds "hold". Kit picks.
 5. The executor reads the vault again, checks the Tier limit, simulates and sends with the agent key. Otherwise it
-   files a signature request with the owner's unsigned transaction. The hedge is paper only: nothing is sent.
+   files a signature request with the owner's unsigned transaction. A running wait (CooldownActive) is a waiting
+   card, not a request. The hedge is paper only: nothing is sent.
+
+## Scored results
+
+`results.ts` scores each executed LP move, rebalancing swap and stake once its window (`SOL_AGENT_SCORE_HOURS`,
+default 24) has passed, from sol/data's raw functions: the mainnet price path, the pool math and the JitoSOL ratio.
+A move is scored against keeping the old range (end value plus in-range fees at the mainnet pool's 0.04%, minus the
+cost); a swap against not swapping; a stake against plain SOL. The vault's devnet prices move by the mainnet path's
+ratio. Scores are kept, so a result never changes. Actions are scored in order: while one action's data does not
+reach the end of its window yet, the later ones wait too, so none is skipped. The paper hedge and unstaking are not
+scored.
 
 ## Ports
 
@@ -32,9 +52,9 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
 
 | Port | Owner | Now |
 |---|---|---|
-| `MarketData` | sol/data (DES-963/964) | `coingecko.ts` over `@familiar/sol-data` for token info, reference, derivatives, JitoSOL yield; scoring tools are demo until DES-964 |
-| `StakePool` | sol/devnet (DES-962/968) | demo ratio, or none (no staking) with live data |
-| `VaultProgram` | sol/program (DES-961) | in-memory demo vault that checks the same Tier limits and, like the program, refuses an agent instruction without a fresh reference near the pool price |
+| `MarketData` | sol/data (DES-963/964/967/969) | `coingecko.ts` over `@familiar/sol-data`: token safety, reference, derivatives, the scoring tools (move, rebalance, LST), the paper hedge and scored results (`scoring.ts`, `results.ts`) |
+| `StakePool` | sol/devnet (DES-962/968) | live data: our devnet test JitoSOL stake pool's ratio, read from the chain; demo: a fixed ratio |
+| `VaultProgram` | sol/program (DES-961) | in-memory demo vault that checks the same Tier rules and, like the program, refuses an agent instruction without a fresh reference near the pool price. With live data it holds our devnet test tokens and takes the devnet pool's price on every read (`devnet.ts`) |
 
 ## HTTP API
 

@@ -1,0 +1,2257 @@
+{
+  "address": "9bA449bDoGxDN1AV4H9bRXmvtoAAAStYtjwK3CdnQG8y",
+  "metadata": {
+    "name": "familiar_vault",
+    "version": "0.1.0",
+    "spec": "0.1.0",
+    "description": "Familiar vault: an agent manages an Orca Whirlpool position and idle SOL within per-job tier limits; funds only ever go to the owner."
+  },
+  "instructions": [
+    {
+      "name": "close_position",
+      "docs": ["Owner or agent: takes the position's liquidity and fees into the vault and closes it."],
+      "discriminator": [123, 134, 81, 0, 49, 68, 98, 98],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "whirlpool",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "position_mint",
+          "writable": true
+        },
+        {
+          "name": "position_token_account",
+          "writable": true
+        },
+        {
+          "name": "vault_token_a",
+          "writable": true
+        },
+        {
+          "name": "vault_token_b",
+          "writable": true
+        },
+        {
+          "name": "token_vault_a",
+          "writable": true
+        },
+        {
+          "name": "token_vault_b",
+          "writable": true
+        },
+        {
+          "name": "tick_array_lower",
+          "writable": true
+        },
+        {
+          "name": "tick_array_upper",
+          "writable": true
+        },
+        {
+          "name": "position_funder",
+          "writable": true
+        },
+        {
+          "name": "whirlpool_program"
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": [
+        {
+          "name": "token_min_a",
+          "type": "u64"
+        },
+        {
+          "name": "token_min_b",
+          "type": "u64"
+        },
+        {
+          "name": "reference",
+          "type": {
+            "option": {
+              "defined": {
+                "name": "Reference"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "create_vault",
+      "docs": [
+        "Owner: creates the vault for one Orca pool, with the agent's key and each job's cap and cooldowns. Every",
+        "tier starts at 0."
+      ],
+      "discriminator": [29, 237, 247, 208, 193, 82, 54, 135],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "whirlpool"
+        },
+        {
+          "name": "mint_a"
+        },
+        {
+          "name": "mint_b"
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              },
+              {
+                "kind": "account",
+                "path": "whirlpool"
+              }
+            ]
+          }
+        },
+        {
+          "name": "sol_vault",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [115, 111, 108]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault_token_a",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "account",
+                "path": "token_program"
+              },
+              {
+                "kind": "account",
+                "path": "mint_a"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218, 255, 16,
+                132, 4, 142, 123, 216, 219, 233, 248, 89
+              ]
+            }
+          }
+        },
+        {
+          "name": "vault_token_b",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "account",
+                "path": "token_program"
+              },
+              {
+                "kind": "account",
+                "path": "mint_b"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218, 255, 16,
+                132, 4, 142, 123, 216, 219, 233, 248, 89
+              ]
+            }
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "settings",
+          "type": {
+            "defined": {
+              "name": "VaultSettings"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "deposit",
+      "docs": ["Owner: moves tokens into the vault's token A, token B or LST account."],
+      "discriminator": [242, 35, 198, 137, 82, 225, 242, 182],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": ["vault"]
+        },
+        {
+          "name": "vault",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "from",
+          "writable": true
+        },
+        {
+          "name": "to",
+          "docs": ["The vault's token A, token B or LST account."],
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "increase_liquidity",
+      "docs": ["Owner or agent: adds liquidity to the vault's position in the same range."],
+      "discriminator": [46, 156, 243, 118, 13, 205, 251, 178],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "whirlpool",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "position_token_account"
+        },
+        {
+          "name": "vault_token_a",
+          "writable": true
+        },
+        {
+          "name": "vault_token_b",
+          "writable": true
+        },
+        {
+          "name": "token_vault_a",
+          "writable": true
+        },
+        {
+          "name": "token_vault_b",
+          "writable": true
+        },
+        {
+          "name": "tick_array_lower",
+          "writable": true
+        },
+        {
+          "name": "tick_array_upper",
+          "writable": true
+        },
+        {
+          "name": "whirlpool_program"
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": [
+        {
+          "name": "liquidity",
+          "type": "u128"
+        },
+        {
+          "name": "token_max_a",
+          "type": "u64"
+        },
+        {
+          "name": "token_max_b",
+          "type": "u64"
+        },
+        {
+          "name": "reference",
+          "type": {
+            "option": {
+              "defined": {
+                "name": "Reference"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "open_position",
+      "docs": [
+        "Owner or agent: opens an Orca position held by the vault and adds liquidity. The agent keeps the last",
+        "range's width and shifts it within the LP tier."
+      ],
+      "discriminator": [135, 128, 47, 77, 15, 152, 240, 49],
+      "accounts": [
+        {
+          "name": "authority",
+          "docs": ["The owner or the agent. Pays the position's rent and gets it back when the position closes."],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "whirlpool",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "position_mint",
+          "docs": ["A fresh keypair for the position NFT."],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "position_token_account",
+          "writable": true
+        },
+        {
+          "name": "vault_token_a",
+          "writable": true
+        },
+        {
+          "name": "vault_token_b",
+          "writable": true
+        },
+        {
+          "name": "token_vault_a",
+          "writable": true
+        },
+        {
+          "name": "token_vault_b",
+          "writable": true
+        },
+        {
+          "name": "tick_array_lower",
+          "writable": true
+        },
+        {
+          "name": "tick_array_upper",
+          "writable": true
+        },
+        {
+          "name": "whirlpool_program"
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "rent",
+          "address": "SysvarRent111111111111111111111111111111111"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        }
+      ],
+      "args": [
+        {
+          "name": "tick_lower",
+          "type": "i32"
+        },
+        {
+          "name": "tick_upper",
+          "type": "i32"
+        },
+        {
+          "name": "liquidity",
+          "type": "u128"
+        },
+        {
+          "name": "token_max_a",
+          "type": "u64"
+        },
+        {
+          "name": "token_max_b",
+          "type": "u64"
+        },
+        {
+          "name": "reference",
+          "type": {
+            "option": {
+              "defined": {
+                "name": "Reference"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "set_agent",
+      "docs": ["Owner: replaces the agent's key."],
+      "discriminator": [154, 74, 121, 91, 137, 19, 101, 166],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": ["vault"]
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "agent",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
+      "name": "set_cap",
+      "docs": ["Owner raises or lowers a cap; the agent only lowers. A lower cap pulls the tier down."],
+      "discriminator": [209, 207, 121, 129, 115, 39, 220, 4],
+      "accounts": [
+        {
+          "name": "authority",
+          "docs": ["The owner or the agent."],
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "job",
+          "type": {
+            "defined": {
+              "name": "Job"
+            }
+          }
+        },
+        {
+          "name": "cap",
+          "type": "u8"
+        }
+      ]
+    },
+    {
+      "name": "set_paused",
+      "docs": ["Owner pauses or resumes the agent; the agent can only pause."],
+      "discriminator": [91, 60, 125, 192, 176, 225, 166, 218],
+      "accounts": [
+        {
+          "name": "authority",
+          "docs": ["The owner or the agent."],
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "paused",
+          "type": "bool"
+        }
+      ]
+    },
+    {
+      "name": "set_stake_pool",
+      "docs": ["Owner: picks the stake pool for idle SOL (the pool must have a SOL side)."],
+      "discriminator": [245, 211, 90, 23, 121, 135, 168, 217],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": ["vault"]
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "stake_pool"
+        },
+        {
+          "name": "pool_mint"
+        },
+        {
+          "name": "vault_lst",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "account",
+                "path": "token_program"
+              },
+              {
+                "kind": "account",
+                "path": "pool_mint"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218, 255, 16,
+                132, 4, 142, 123, 216, 219, 233, 248, 89
+              ]
+            }
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "set_tier",
+      "docs": ["Agent: lowers a tier, or raises it one step up to the cap. Owner: any tier."],
+      "discriminator": [197, 250, 253, 88, 170, 70, 237, 66],
+      "accounts": [
+        {
+          "name": "authority",
+          "docs": ["The owner or the agent."],
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "job",
+          "type": {
+            "defined": {
+              "name": "Job"
+            }
+          }
+        },
+        {
+          "name": "tier",
+          "type": "u8"
+        }
+      ]
+    },
+    {
+      "name": "stake",
+      "docs": ["Owner or agent: stakes idle wSOL into the stake pool."],
+      "discriminator": [206, 176, 202, 18, 200, 209, 179, 108],
+      "accounts": [
+        {
+          "name": "authority",
+          "docs": [
+            "The owner or the agent. Lends the temporary account's rent and gets it back in the same instruction."
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "whirlpool"
+        },
+        {
+          "name": "vault_token_a",
+          "writable": true
+        },
+        {
+          "name": "vault_token_b",
+          "writable": true
+        },
+        {
+          "name": "stage",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [115, 116, 97, 103, 101]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "sol_vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [115, 111, 108]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "native_mint",
+          "address": "So11111111111111111111111111111111111111112"
+        },
+        {
+          "name": "stake_pool",
+          "writable": true
+        },
+        {
+          "name": "stake_pool_withdraw_authority"
+        },
+        {
+          "name": "reserve_stake",
+          "writable": true
+        },
+        {
+          "name": "manager_fee_account",
+          "writable": true
+        },
+        {
+          "name": "pool_mint",
+          "writable": true
+        },
+        {
+          "name": "vault_lst",
+          "docs": ["The vault's LST account; it also takes the referral fee."],
+          "writable": true
+        },
+        {
+          "name": "stake_pool_program"
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "position",
+          "optional": true
+        }
+      ],
+      "args": [
+        {
+          "name": "lamports",
+          "type": "u64"
+        },
+        {
+          "name": "min_pool_tokens",
+          "type": "u64"
+        },
+        {
+          "name": "reference",
+          "type": {
+            "option": {
+              "defined": {
+                "name": "Reference"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "swap",
+      "docs": [
+        "Owner or agent: swaps between the vault's two tokens in its pool (exact input), for the LP move or a",
+        "rebalance."
+      ],
+      "discriminator": [248, 198, 158, 145, 225, 117, 135, 200],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "whirlpool",
+          "writable": true
+        },
+        {
+          "name": "vault_token_a",
+          "writable": true
+        },
+        {
+          "name": "vault_token_b",
+          "writable": true
+        },
+        {
+          "name": "token_vault_a",
+          "writable": true
+        },
+        {
+          "name": "token_vault_b",
+          "writable": true
+        },
+        {
+          "name": "tick_array_0",
+          "writable": true
+        },
+        {
+          "name": "tick_array_1",
+          "writable": true
+        },
+        {
+          "name": "tick_array_2",
+          "writable": true
+        },
+        {
+          "name": "oracle",
+          "writable": true
+        },
+        {
+          "name": "whirlpool_program"
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "position",
+          "optional": true
+        },
+        {
+          "name": "vault_lst",
+          "docs": ["Optional, for valuing the vault: its LST account, with `stake_pool`."],
+          "optional": true
+        },
+        {
+          "name": "stake_pool",
+          "optional": true
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "other_amount_threshold",
+          "type": "u64"
+        },
+        {
+          "name": "sqrt_price_limit",
+          "type": "u128"
+        },
+        {
+          "name": "a_to_b",
+          "type": "bool"
+        },
+        {
+          "name": "job",
+          "type": {
+            "defined": {
+              "name": "Job"
+            }
+          }
+        },
+        {
+          "name": "reference",
+          "type": {
+            "option": {
+              "defined": {
+                "name": "Reference"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "unstake",
+      "docs": ["Owner or agent: takes SOL back out of the stake pool into the vault's wSOL."],
+      "discriminator": [90, 95, 107, 42, 205, 124, 50, 225],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "whirlpool"
+        },
+        {
+          "name": "vault_token_a",
+          "writable": true
+        },
+        {
+          "name": "vault_token_b",
+          "writable": true
+        },
+        {
+          "name": "sol_vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [115, 111, 108]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "stake_pool",
+          "writable": true
+        },
+        {
+          "name": "stake_pool_withdraw_authority"
+        },
+        {
+          "name": "reserve_stake",
+          "writable": true
+        },
+        {
+          "name": "manager_fee_account",
+          "writable": true
+        },
+        {
+          "name": "pool_mint",
+          "writable": true
+        },
+        {
+          "name": "vault_lst",
+          "writable": true
+        },
+        {
+          "name": "clock",
+          "address": "SysvarC1ock11111111111111111111111111111111"
+        },
+        {
+          "name": "stake_history",
+          "address": "SysvarStakeHistory1111111111111111111111111"
+        },
+        {
+          "name": "stake_program",
+          "address": "Stake11111111111111111111111111111111111111"
+        },
+        {
+          "name": "stake_pool_program"
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "position",
+          "optional": true
+        }
+      ],
+      "args": [
+        {
+          "name": "pool_tokens",
+          "type": "u64"
+        },
+        {
+          "name": "min_lamports",
+          "type": "u64"
+        },
+        {
+          "name": "reference",
+          "type": {
+            "option": {
+              "defined": {
+                "name": "Reference"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "update_limits",
+      "docs": ["Owner: cooldowns per job and tier, and the reference price's age and deviation limits."],
+      "discriminator": [89, 37, 137, 60, 75, 70, 48, 194],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": ["vault"]
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "cooldowns",
+          "type": {
+            "array": [
+              {
+                "array": ["u32", 3]
+              },
+              4
+            ]
+          }
+        },
+        {
+          "name": "max_reference_age_secs",
+          "type": "u32"
+        },
+        {
+          "name": "max_reference_deviation_bps",
+          "type": "u16"
+        }
+      ]
+    },
+    {
+      "name": "withdraw",
+      "docs": [
+        "Owner: moves tokens out of any vault token account to an account the owner owns, and sweeps stray lamports."
+      ],
+      "discriminator": [183, 18, 70, 156, 148, 109, 161, 34],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": ["vault"]
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [118, 97, 117, 108, 116]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.whirlpool",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "sol_vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [115, 111, 108]
+              },
+              {
+                "kind": "account",
+                "path": "vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "from",
+          "docs": ["Any token account the vault owns: token A, token B, the LST or the position NFT."],
+          "writable": true
+        },
+        {
+          "name": "to",
+          "docs": ["Funds leave the vault only to an account the owner owns."],
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    }
+  ],
+  "accounts": [
+    {
+      "name": "Vault",
+      "discriminator": [211, 8, 232, 43, 2, 152, 117, 119]
+    }
+  ],
+  "events": [
+    {
+      "name": "AgentChanged",
+      "discriminator": [248, 6, 169, 87, 197, 255, 16, 191]
+    },
+    {
+      "name": "CapChanged",
+      "discriminator": [59, 142, 65, 41, 18, 245, 114, 162]
+    },
+    {
+      "name": "Deposited",
+      "discriminator": [111, 141, 26, 45, 161, 35, 100, 57]
+    },
+    {
+      "name": "LimitsChanged",
+      "discriminator": [124, 11, 98, 161, 150, 103, 33, 110]
+    },
+    {
+      "name": "LiquidityAdded",
+      "discriminator": [154, 26, 221, 108, 238, 64, 217, 161]
+    },
+    {
+      "name": "PausedChanged",
+      "discriminator": [12, 10, 153, 247, 60, 115, 137, 69]
+    },
+    {
+      "name": "PositionClosed",
+      "discriminator": [157, 163, 227, 228, 13, 97, 138, 121]
+    },
+    {
+      "name": "PositionOpened",
+      "discriminator": [237, 175, 243, 230, 147, 117, 101, 121]
+    },
+    {
+      "name": "StakePoolSet",
+      "discriminator": [6, 180, 197, 220, 156, 64, 235, 217]
+    },
+    {
+      "name": "Staked",
+      "discriminator": [11, 146, 45, 205, 230, 58, 213, 240]
+    },
+    {
+      "name": "Swapped",
+      "discriminator": [217, 52, 52, 83, 147, 135, 96, 109]
+    },
+    {
+      "name": "TierChanged",
+      "discriminator": [126, 9, 150, 127, 199, 123, 136, 1]
+    },
+    {
+      "name": "Unstaked",
+      "discriminator": [27, 179, 156, 215, 47, 71, 195, 7]
+    },
+    {
+      "name": "VaultCreated",
+      "discriminator": [117, 25, 120, 254, 75, 236, 78, 115]
+    },
+    {
+      "name": "Withdrawn",
+      "discriminator": [20, 89, 223, 198, 194, 124, 219, 13]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "OverTierLimit",
+      "msg": "Over the tier limit for this job; the owner must sign"
+    },
+    {
+      "code": 6001,
+      "name": "CooldownActive",
+      "msg": "The job's cooldown has not ended"
+    },
+    {
+      "code": 6002,
+      "name": "ProgramNotAllowed",
+      "msg": "The vault only calls Orca Whirlpool and SPL Stake Pool"
+    },
+    {
+      "code": 6003,
+      "name": "StaleReference",
+      "msg": "The reference price is too old (or missing); the owner must sign"
+    },
+    {
+      "code": 6004,
+      "name": "WidthNeedsOwner",
+      "msg": "Changing the range width needs the owner"
+    },
+    {
+      "code": 6005,
+      "name": "ReferenceMismatch",
+      "msg": "The pool price is too far from the reference price"
+    },
+    {
+      "code": 6006,
+      "name": "Unauthorized",
+      "msg": "Signer is neither the vault owner nor its agent"
+    },
+    {
+      "code": 6007,
+      "name": "OwnerOnly",
+      "msg": "Only the vault owner can do this"
+    },
+    {
+      "code": 6008,
+      "name": "AgentPaused",
+      "msg": "The owner paused the agent"
+    },
+    {
+      "code": 6009,
+      "name": "InvalidTier",
+      "msg": "Tiers run from 0 to 3"
+    },
+    {
+      "code": 6010,
+      "name": "TierRaiseNotAllowed",
+      "msg": "The agent raises a tier one step at a time, up to the owner's cap"
+    },
+    {
+      "code": 6011,
+      "name": "CapRaiseNeedsOwner",
+      "msg": "Only the owner raises a cap"
+    },
+    {
+      "code": 6012,
+      "name": "InvalidJob",
+      "msg": "This job cannot do that"
+    },
+    {
+      "code": 6013,
+      "name": "InvalidSettings",
+      "msg": "Setting out of range"
+    },
+    {
+      "code": 6014,
+      "name": "PositionAlreadyOpen",
+      "msg": "The vault already holds a position; close it first"
+    },
+    {
+      "code": 6015,
+      "name": "NoOpenPosition",
+      "msg": "The vault holds no position"
+    },
+    {
+      "code": 6016,
+      "name": "WrongPosition",
+      "msg": "Not the vault's position"
+    },
+    {
+      "code": 6017,
+      "name": "WrongPool",
+      "msg": "Not the vault's pool"
+    },
+    {
+      "code": 6018,
+      "name": "WrongTokenAccount",
+      "msg": "Not the vault's token account"
+    },
+    {
+      "code": 6019,
+      "name": "NotSolPool",
+      "msg": "The pool has no SOL side"
+    },
+    {
+      "code": 6020,
+      "name": "StakePoolNotSet",
+      "msg": "The vault has no stake pool"
+    },
+    {
+      "code": 6021,
+      "name": "SlippageExceeded",
+      "msg": "Received less than the minimum"
+    },
+    {
+      "code": 6022,
+      "name": "MathOverflow",
+      "msg": "Math overflow"
+    },
+    {
+      "code": 6023,
+      "name": "LpSwapOutsideMove",
+      "msg": "An LP swap runs once per range move, between closing the old position and opening the new one"
+    }
+  ],
+  "types": [
+    {
+      "name": "Actor",
+      "docs": ["Who signed an action."],
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Owner"
+          },
+          {
+            "name": "Agent"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AgentChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "from",
+            "type": "pubkey"
+          },
+          {
+            "name": "to",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "CapChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "job",
+            "type": {
+              "defined": {
+                "name": "Job"
+              }
+            }
+          },
+          {
+            "name": "from",
+            "type": "u8"
+          },
+          {
+            "name": "to",
+            "type": "u8"
+          },
+          {
+            "name": "by",
+            "type": {
+              "defined": {
+                "name": "Actor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Deposited",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Job",
+      "docs": ["The vault's jobs. Each has its own tier, cap and cooldown."],
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Lp"
+          },
+          {
+            "name": "Rebalance"
+          },
+          {
+            "name": "Hedge"
+          },
+          {
+            "name": "Lst"
+          }
+        ]
+      }
+    },
+    {
+      "name": "JobState",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "tier",
+            "docs": [
+              "Current tier, 0 to 3. Every job starts at 0: nothing alone until the record or the owner raises it."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "cap",
+            "docs": ["Highest tier the agent may raise the job to. The owner may set the tier above it."],
+            "type": "u8"
+          },
+          {
+            "name": "cooldowns",
+            "docs": ["Cooldown in seconds after the job's last action, at tiers 1, 2 and 3."],
+            "type": {
+              "array": ["u32", 3]
+            }
+          },
+          {
+            "name": "last_action_at",
+            "docs": ["Unix time of the job's last action (0: none yet)."],
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "LimitsChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "cooldowns",
+            "type": {
+              "array": [
+                {
+                  "array": ["u32", 3]
+                },
+                4
+              ]
+            }
+          },
+          {
+            "name": "max_reference_age_secs",
+            "type": "u32"
+          },
+          {
+            "name": "max_reference_deviation_bps",
+            "type": "u16"
+          }
+        ]
+      }
+    },
+    {
+      "name": "LiquidityAdded",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "position_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "liquidity",
+            "type": "u128"
+          },
+          {
+            "name": "amount_a",
+            "docs": ["Tokens the vault put in."],
+            "type": "u64"
+          },
+          {
+            "name": "amount_b",
+            "type": "u64"
+          },
+          {
+            "name": "by",
+            "type": {
+              "defined": {
+                "name": "Actor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "PausedChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "paused",
+            "type": "bool"
+          },
+          {
+            "name": "by",
+            "type": {
+              "defined": {
+                "name": "Actor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "PositionClosed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "position_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount_a",
+            "type": "u64"
+          },
+          {
+            "name": "amount_b",
+            "type": "u64"
+          },
+          {
+            "name": "by",
+            "type": {
+              "defined": {
+                "name": "Actor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "PositionOpened",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "position_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "tick_lower",
+            "type": "i32"
+          },
+          {
+            "name": "tick_upper",
+            "type": "i32"
+          },
+          {
+            "name": "liquidity",
+            "type": "u128"
+          },
+          {
+            "name": "amount_a",
+            "docs": ["Tokens the vault put in."],
+            "type": "u64"
+          },
+          {
+            "name": "amount_b",
+            "type": "u64"
+          },
+          {
+            "name": "by",
+            "type": {
+              "defined": {
+                "name": "Actor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Reference",
+      "docs": [
+        "A reference price the executor read off-chain (CoinGecko), in the pool's own unit: the square root of",
+        "token B per token A in raw units, Q64.64, like `Whirlpool.sqrt_price`. There is no oracle; the program checks",
+        "that the reference is recent and that the pool price agrees with it."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "sqrt_price_x64",
+            "type": "u128"
+          },
+          {
+            "name": "observed_at",
+            "docs": ["Unix time the price was observed (CoinGecko `last_updated_at`)."],
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "StakePoolSet",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "stake_pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "lst_mint",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Staked",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "lamports",
+            "type": "u64"
+          },
+          {
+            "name": "pool_tokens",
+            "type": "u64"
+          },
+          {
+            "name": "by",
+            "type": {
+              "defined": {
+                "name": "Actor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Swapped",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "job",
+            "type": {
+              "defined": {
+                "name": "Job"
+              }
+            }
+          },
+          {
+            "name": "a_to_b",
+            "type": "bool"
+          },
+          {
+            "name": "amount_in",
+            "type": "u64"
+          },
+          {
+            "name": "amount_out",
+            "type": "u64"
+          },
+          {
+            "name": "value_in",
+            "docs": [
+              "Value of the input in token B raw units and the vault's value, at the pool price (agent only, else 0)."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "vault_value",
+            "type": "u128"
+          },
+          {
+            "name": "by",
+            "type": {
+              "defined": {
+                "name": "Actor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "TierChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "job",
+            "type": {
+              "defined": {
+                "name": "Job"
+              }
+            }
+          },
+          {
+            "name": "from",
+            "type": "u8"
+          },
+          {
+            "name": "to",
+            "type": "u8"
+          },
+          {
+            "name": "by",
+            "type": {
+              "defined": {
+                "name": "Actor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Unstaked",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "pool_tokens",
+            "type": "u64"
+          },
+          {
+            "name": "lamports",
+            "type": "u64"
+          },
+          {
+            "name": "by",
+            "type": {
+              "defined": {
+                "name": "Actor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Vault",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "agent",
+            "docs": ["The agent's key: it pays fees and signs actions within the limits. It can never withdraw."],
+            "type": "pubkey"
+          },
+          {
+            "name": "whirlpool",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint_a",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint_b",
+            "type": "pubkey"
+          },
+          {
+            "name": "decimals_a",
+            "type": "u8"
+          },
+          {
+            "name": "decimals_b",
+            "type": "u8"
+          },
+          {
+            "name": "token_a",
+            "docs": ["The vault's associated token accounts for token A and token B. Agent actions use only these."],
+            "type": "pubkey"
+          },
+          {
+            "name": "token_b",
+            "type": "pubkey"
+          },
+          {
+            "name": "allowed_programs",
+            "docs": ["Programs the vault calls: `[Orca Whirlpool, SPL Stake Pool]`."],
+            "type": {
+              "array": ["pubkey", 2]
+            }
+          },
+          {
+            "name": "stake_pool",
+            "docs": ["Stake pool for idle SOL, its pool token (the LST) and the vault's LST account (default: none)."],
+            "type": "pubkey"
+          },
+          {
+            "name": "lst_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "lst_account",
+            "type": "pubkey"
+          },
+          {
+            "name": "jobs",
+            "docs": ["Per job: `[Lp, Rebalance, Hedge, Lst]`."],
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "JobState"
+                  }
+                },
+                4
+              ]
+            }
+          },
+          {
+            "name": "max_reference_age_secs",
+            "type": "u32"
+          },
+          {
+            "name": "max_reference_deviation_bps",
+            "type": "u16"
+          },
+          {
+            "name": "paused",
+            "docs": ["When set, the agent can do nothing but lower tiers and caps."],
+            "type": "bool"
+          },
+          {
+            "name": "position",
+            "docs": ["The Orca position the vault holds and the mint of its NFT (default: none)."],
+            "type": "pubkey"
+          },
+          {
+            "name": "position_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "position_funder",
+            "docs": ["Who paid the position's rent; it gets the rent back when the position closes."],
+            "type": "pubkey"
+          },
+          {
+            "name": "has_range",
+            "docs": [
+              "Last range the vault placed liquidity in. The agent keeps its width and shifts it within the tier."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "tick_lower",
+            "type": "i32"
+          },
+          {
+            "name": "tick_upper",
+            "type": "i32"
+          },
+          {
+            "name": "lp_swap_used",
+            "docs": ["An LP swap ran since the position was closed; the next one waits for a new position."],
+            "type": "bool"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "sol_bump",
+            "type": "u8"
+          },
+          {
+            "name": "move_budget",
+            "docs": [
+              "Value (token B raw units) the agent's last close took out of the pool. The agent's next open may put that back",
+              "plus its LP tier share. Any open clears it, and so does the owner closing, withdrawing, or changing the agent,",
+              "a tier, a cap, the limits or the pause."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "reserved",
+            "type": {
+              "array": ["u8", 48]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "VaultCreated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "agent",
+            "type": "pubkey"
+          },
+          {
+            "name": "whirlpool",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "VaultSettings",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "agent",
+            "docs": ["The agent's key (fee payer; acts within the limits, never withdraws)."],
+            "type": "pubkey"
+          },
+          {
+            "name": "caps",
+            "docs": ["Highest tier the agent may raise each job to, `[Lp, Rebalance, Hedge, Lst]`."],
+            "type": {
+              "array": ["u8", 4]
+            }
+          },
+          {
+            "name": "cooldowns",
+            "docs": ["Cooldown seconds at tiers 1, 2 and 3, per job."],
+            "type": {
+              "array": [
+                {
+                  "array": ["u32", 3]
+                },
+                4
+              ]
+            }
+          },
+          {
+            "name": "max_reference_age_secs",
+            "docs": ["How old the executor's reference price may be (seconds)."],
+            "type": "u32"
+          },
+          {
+            "name": "max_reference_deviation_bps",
+            "docs": ["How far the pool price may be from the reference price (basis points of price)."],
+            "type": "u16"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Withdrawn",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "to",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "lamports",
+            "docs": ["Stray lamports swept from the vault's SOL account to the owner."],
+            "type": "u64"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -4,9 +4,17 @@ import { type ReactNode, useCallback, useRef, useState } from "react";
 import { AGENTS, type AgentKey, Avatar, type Mood } from "./characters.tsx";
 
 export type ChatItem =
-  | { kind: "agent"; agent: AgentKey; text?: ReactNode; mood?: Mood; replyTo?: AgentKey; card?: string }
+  | {
+      kind: "agent";
+      agent: AgentKey;
+      text?: ReactNode;
+      mood?: Mood;
+      replyTo?: AgentKey;
+      card?: string;
+      tag?: ReactNode;
+    }
   | { kind: "user"; text: ReactNode }
-  | { kind: "divider"; text: string };
+  | { kind: "divider"; text: string; extra?: ReactNode };
 
 type Shown = ChatItem & { id: number };
 
@@ -15,6 +23,7 @@ export function AgentMessage({
   mood,
   replyTo,
   answering,
+  tag,
   children,
   card,
 }: {
@@ -23,6 +32,8 @@ export function AgentMessage({
   replyTo?: AgentKey | undefined;
   /** The owner addressed this agent with "@" (DES-931): its line says it is answering them. */
   answering?: boolean | undefined;
+  /** After the name: "Objects" when Nyx stands against the plan. */
+  tag?: ReactNode;
   children?: ReactNode;
   card?: ReactNode;
 }) {
@@ -36,6 +47,7 @@ export function AgentMessage({
           {a.role}
           {replyTo && <span className="re">↩ {AGENTS[replyTo].name}</span>}
           {answering && <span className={`ans ${agent}`}>· answering you</span>}
+          {tag}
         </div>
         {children && <div className="bub">{children}</div>}
         {card}
@@ -65,7 +77,7 @@ export function Typing({ agent }: { agent: AgentKey }) {
   );
 }
 
-export function CouncilDivider({ text }: { text: string }) {
+export function CouncilDivider({ text, extra }: { text: string; extra?: ReactNode }) {
   return (
     <div className="council in">
       <span className="stack">
@@ -74,6 +86,7 @@ export function CouncilDivider({ text }: { text: string }) {
         <Avatar agent="kit" size={22} />
       </span>
       <b>{text}</b>
+      {extra && <span className="extra">{extra}</span>}
     </div>
   );
 }
@@ -94,23 +107,37 @@ export function useThread(speed = 1) {
   const [items, setItems] = useState<Shown[]>([]);
   const [typing, setTyping] = useState<AgentKey | null>(null);
   const nextId = useRef(0);
+  /** Bumped by `reset`: a run started before it stops at its next line. */
+  const run = useRef(0);
 
+  /** Plays the lines; resolves false when a `reset` cut it short. */
   const say = useCallback(
-    async (list: ChatItem[]) => {
+    async (list: ChatItem[]): Promise<boolean> => {
+      const mine = run.current;
       for (const item of list) {
+        if (run.current !== mine) return false;
         if (item.kind === "agent") {
           setTyping(item.agent);
           await sleep(Math.min(1500, 520 + textLength(item.text) * 9) / speed);
+          if (run.current !== mine) return false;
           setTyping(null);
         }
         setItems((xs) => [...xs, { ...item, id: nextId.current++ }]);
         await sleep((item.kind === "user" ? 450 : 260) / speed);
       }
+      return run.current === mine;
     },
     [speed],
   );
 
-  return { items, typing, say };
+  /** Clears the thread and stops whatever is playing (the "Replay" button). */
+  const reset = useCallback(() => {
+    run.current += 1;
+    setTyping(null);
+    setItems([]);
+  }, []);
+
+  return { items, typing, say, reset };
 }
 
 export function Thread({
@@ -126,7 +153,7 @@ export function Thread({
     <div className="thread">
       {items.map((it) =>
         it.kind === "divider" ? (
-          <CouncilDivider key={it.id} text={it.text} />
+          <CouncilDivider key={it.id} text={it.text} extra={it.extra} />
         ) : it.kind === "user" ? (
           <div key={it.id} className="msg-u in">
             {it.text}
@@ -137,6 +164,7 @@ export function Thread({
             agent={it.agent}
             mood={it.mood}
             replyTo={it.replyTo}
+            tag={it.tag}
             card={it.card ? renderCard(it.card) : undefined}
           >
             {it.text}

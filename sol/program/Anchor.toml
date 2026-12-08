@@ -1,0 +1,50 @@
+[toolchain]
+package_manager = "pnpm"
+
+[features]
+resolution = true
+skip-lint = false
+
+[programs.localnet]
+familiar_vault = "9bA449bDoGxDN1AV4H9bRXmvtoAAAStYtjwK3CdnQG8y"
+
+[provider]
+cluster = "localnet"
+# A throwaway key made by scripts/anchor-test.mjs for the local validator; `pnpm test` passes it again explicitly.
+wallet = ".anchor/test-wallet.json"
+
+[scripts]
+test = "node --test --test-concurrency=1 --test-timeout=600000 tests/*.test.ts"
+
+[test]
+startup_wait = 60000
+
+# solana-test-validator (`anchor test --validator legacy`), on ports that do not collide with other local work.
+[test.validator]
+url = "https://api.devnet.solana.com"
+bind_address = "127.0.0.1"
+rpc_port = 8911
+faucet_port = 9911
+gossip_port = 8011
+dynamic_port_range = "8100-8130"
+# One long epoch: the stake pool refuses deposits and withdrawals after an epoch passes without its update crank.
+slots_per_epoch = "432000"
+
+# Orca Whirlpool (programdata is cloned with it).
+[[test.validator.clone]]
+address = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"
+
+# Orca's devnet WhirlpoolsConfig and its 64-tick-spacing fee tier, so tests can create a pool without Orca's admin.
+[[test.validator.clone]]
+address = "FcrweFY1G9HJAHG5inkGB6pKg1HZ6x9UC2WioAfWrGkR"
+
+[[test.validator.clone]]
+address = "nhg1SS1hNFnJKZrJ9FBf3L6SxTjwEnkehN7dmAbg25t"
+
+# SPL Stake Pool.
+[[test.validator.clone]]
+address = "SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy"
+
+# SPL Memo (the executor attaches the decision log as a Memo instruction).
+[[test.validator.clone]]
+address = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"

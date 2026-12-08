@@ -13,7 +13,10 @@
  *                                    without its user, password, query and fragment, so an API key never lands in a link)
  *   SOL_AGENT_PRIVATE_KEY            the agent key, base58 64 bytes: fee payer only, the program never lets it withdraw
  *   SOL_AGENT_DATA                   demo (default: the SPEC's numbers in memory) or coingecko (sol/data with
- *                                    COINGECKO_API_KEY / COINGECKO_PLAN; keyless when no key)
+ *                                    COINGECKO_API_KEY / COINGECKO_PLAN; keyless when no key): CoinGecko reads, the
+ *                                    scoring tools, our devnet pool's price and stake pool ratio (SOLANA_DEVNET_RPC_URL,
+ *                                    default the public devnet RPC; reads only)
+ *   SOL_AGENT_SCORE_HOURS            hours after an action before it is scored against its baseline (default 24)
  */
 import type { Cluster } from "./memo.ts";
 import { wsUrlFor } from "./solana.ts";
@@ -24,6 +27,7 @@ export interface AgentConfig {
   adminToken: string | null;
   model: "claude" | "scripted";
   data: "demo" | "coingecko";
+  scoreHours: number;
   solana: { http: string; ws: string; cluster: Cluster; secret: string } | null;
   /** Why the Memo log is off-chain, when it is. */
   memoOff: string | null;
@@ -44,6 +48,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     throw new Error("SOL_AGENT_CLUSTER must be devnet or localnet");
   const data = env.SOL_AGENT_DATA?.trim().toLowerCase() || "demo";
   if (data !== "demo" && data !== "coingecko") throw new Error("SOL_AGENT_DATA must be demo or coingecko");
+  const scoreHours = Number(env.SOL_AGENT_SCORE_HOURS?.trim() || 24);
+  if (!(scoreHours > 0) || scoreHours > 24 * 30) throw new Error("SOL_AGENT_SCORE_HOURS must be hours, up to 720");
   let solana: AgentConfig["solana"] = null;
   let memoOff: string | null = null;
   if (rpc && secret) {
@@ -64,6 +70,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     adminToken: env.SOL_AGENT_ADMIN_TOKEN?.trim() || null,
     model: rawModel,
     data,
+    scoreHours,
     solana,
     memoOff,
   };

@@ -172,6 +172,7 @@ export class Executor {
     }
     try {
       const { signature } = await this.#program.send(tx);
+      if (action.kind === "move_range") this.#store.lastMoveAt.set(input.vault, this.#clock.now());
       return { outcome: executed("devnet", signature, this.#explorer(signature)), limit: check.limit };
     } catch (error) {
       // The answer was lost, not necessarily the transaction. The key stays claimed, so it is never sent again.
@@ -262,6 +263,7 @@ export class Executor {
     if (status !== "confirmed") throw new ResolveError(409, `transaction ${signature} is ${status}`);
     request.status = "signed";
     request.signature = signature;
+    if (request.choice.kind === "move_range") this.#store.lastMoveAt.set(request.vault, this.#clock.now());
     return request;
   }
 }
