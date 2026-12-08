@@ -1,0 +1,16 @@
+# Build context for sol/web/Dockerfile (built from the repository root). BuildKit reads this file instead of the root .dockerignore.
+# Only what the image needs is let in; secrets never are.
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.base.json
+!sol/web
+sol/web/AGENTS.md
+**/.env*
+**/node_modules
+**/.next
+**/*.log
+**/logs
+**/.DS_Store
+**/*.tsbuildinfo

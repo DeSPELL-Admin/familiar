@@ -14,3 +14,18 @@
 		reverse_proxy web:3401
 	}
 }
+
+# Familiar on Solana (sol/deploy/compose.yaml with compose.vm.yaml, which puts sol-web and sol-agent on this network).
+# SOL_SITE_ADDRESS is its own domain once DNS points here; unset, this block only answers http://sol.localhost, so it
+# changes nothing for the site above. Same shape as above: the page at /, the agent's /health next to it.
+{$SOL_SITE_ADDRESS:http://sol.localhost} {
+	encode zstd gzip
+
+	handle /health {
+		reverse_proxy sol-agent:3431
+	}
+
+	handle {
+		reverse_proxy sol-web:3411
+	}
+}

@@ -1,0 +1,76 @@
+# Familiar on Solana: the agent API, the web app and the devnet price-follow bot, as their own compose project
+# (familiar-sol) next to the Ethereum one (familiar) on the same e2-medium VM. Names and ports do not overlap with it
+# (Ethereum: server 3402, web 3401, caddy 80/443), and a deploy of either project never touches the other's containers.
+#
+#   docker compose -f sol/deploy/compose.yaml up -d --build                               # local, or the VM before DNS
+#   docker compose -f sol/deploy/compose.yaml -f sol/deploy/compose.vm.yaml up -d --build  # VM, behind the Ethereum Caddy
+#
+# Layout on the VM (see sol/README.md "Deploy"): the repository at ~/familiar/src, so ../../../ is ~/familiar.
+#   ~/familiar/sol-agent.env   the agent's secrets (chmod 600, never committed)
+#   ~/familiar/sol-web.env     the agent's admin token for the web's writes, after DES-972 (chmod 600, never committed)
+#   ~/familiar/sol-bot.env     the bot's key and SOL_BOT_DRY_RUN=false once it may swap (chmod 600, never committed)
+# Non-secret settings are in sol/deploy/sol-settings.env.
+#
+# Memory: limits keep the three under about 1 GB together, so they fit beside the Ethereum app in 4 GB.
+name: familiar-sol
+
+services:
+  sol-agent:
+    build:
+      context: ../..
+      dockerfile: sol/agent/Dockerfile
+    image: familiar-sol-agent
+    restart: unless-stopped
+    env_file:
+      - path: sol-settings.env
+      - path: ../../../sol-agent.env
+        required: false
+    environment:
+      SOL_AGENT_HOST: 0.0.0.0
+      SOL_AGENT_PORT: "3431"
+      NODE_OPTIONS: --max-old-space-size=256
+    mem_limit: 384m
+    # Local checks and an ssh tunnel only: loopback, never the public interface. SOL_AGENT_HOST_PORT and
+    # SOL_WEB_HOST_PORT move them when 3431 / 3411 are taken on this machine (a dev server).
+    ports:
+      - "127.0.0.1:${SOL_AGENT_HOST_PORT:-3431}:3431"
+
+  sol-web:
+    build:
+      context: ../..
+      dockerfile: sol/web/Dockerfile
+    image: familiar-sol-web
+    restart: unless-stopped
+    env_file:
+      # SOL_AGENT_ADMIN_TOKEN for the web's two writes, only once the owner check (DES-972) is in; absent = read-only.
+      - path: ../../../sol-web.env
+        required: false
+    environment:
+      SOL_AGENT_URL: http://sol-agent:3431
+      NODE_OPTIONS: --max-old-space-size=256
+    mem_limit: 384m
+    ports:
+      - "127.0.0.1:${SOL_WEB_HOST_PORT:-3411}:3411"
+    depends_on:
+      - sol-agent
+
+  sol-bot:
+    build:
+      context: ../..
+      dockerfile: sol/devnet/Dockerfile
+    image: familiar-sol-bot
+    restart: unless-stopped
+    env_file:
+      # Dry run (reads the devnet pool, sends nothing) unless sol-bot.env says SOL_BOT_DRY_RUN=false with a key.
+      - path: sol-settings.env
+      - path: ../../../sol-bot.env
+        required: false
+    environment:
+      NODE_OPTIONS: --max-old-space-size=160
+    mem_limit: 256m
+    volumes:
+      - sol_bot_logs:/app/sol/devnet/logs
+
+volumes:
+  # The bot's tick log, which GET /drift reads; kept across deploys.
+  sol_bot_logs:

@@ -1,0 +1,13 @@
+# On the VM, after DNS: also put the web app and the agent on the Ethereum project's network (familiar_default), so its
+# Caddy can serve them at SOL_SITE_ADDRESS (deploy/Caddyfile). The Ethereum app must be up first (it owns the network).
+#   docker compose -f sol/deploy/compose.yaml -f sol/deploy/compose.vm.yaml up -d --build
+services:
+  sol-agent:
+    networks: [default, familiar]
+  sol-web:
+    networks: [default, familiar]
+
+networks:
+  familiar:
+    name: familiar_default
+    external: true

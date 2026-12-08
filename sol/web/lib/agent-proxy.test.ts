@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { agentReadPath, agentUrl, agentWritePath, forwardRead, forwardWrite } from "./agent-proxy.ts";
+
+test("only the agent's read routes pass", () => {
+  const vault = "J4oNgtxVZCJHpwnbFGb1AGqPN9CikWovhw9HbTgAQv5Y";
+  assert.equal(agentReadPath(["health"]), "/health");
+  assert.equal(agentReadPath(["vaults"]), "/vaults");
+  assert.equal(agentReadPath(["vaults", vault]), `/vaults/${vault}`);
+  assert.equal(agentReadPath(["vaults", vault, "meetings", "m-12"]), `/vaults/${vault}/meetings/m-12`);
+  assert.equal(agentReadPath(["vaults", vault, "tiers"]), `/vaults/${vault}/tiers`);
+  assert.equal(agentReadPath(["signatures", "s-1"]), "/signatures/s-1");
+  assert.equal(agentReadPath(["vaults", vault, "tiers", "x"]), null);
+  assert.equal(agentReadPath(["health", "x"]), null);
+  assert.equal(agentReadPath(["admin"]), null);
+  assert.equal(agentReadPath(["vaults", ".."]), null);
+  assert.equal(agentReadPath(["vaults", "a?b"]), null);
+});
+
+test("the agent URL comes from SOL_AGENT_URL", () => {
+  assert.equal(agentUrl({ SOL_AGENT_URL: "http://sol-agent:3431/" }), "http://sol-agent:3431");
+  assert.equal(agentUrl({}), "http://127.0.0.1:3431");
+});
+
+test("passes the agent's answer through, and 502 when it is down", async () => {
+  const ok = await forwardRead("/health", (async () => Response.json({ ok: true }, { status: 200 })) as typeof fetch);
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { ok: true });
+  const down = await forwardRead("/health", (async () => {
+    throw new TypeError("fetch failed");
+  }) as typeof fetch);
+  assert.equal(down.status, 502);
+});
+
+test("writes: only the agent's two POSTs, with the admin token added on the server", async () => {
+  const vault = "J4oNgtxVZCJHpwnbFGb1AGqPN9CikWovhw9HbTgAQv5Y";
+  assert.equal(agentWritePath(["vaults", vault, "meetings"]), `/vaults/${vault}/meetings`);
+  assert.equal(agentWritePath(["signatures", "s-1"]), "/signatures/s-1");
+  assert.equal(agentWritePath(["vaults", vault]), null);
+  assert.equal(agentWritePath(["vaults", vault, "tiers"]), null);
+  assert.equal(agentWritePath(["health"]), null);
+
+  const page = (headers: Record<string, string>, body = "{}") =>
+    new Request("http://sol.localhost/api/agent/signatures/s-1", { method: "POST", headers, body });
+  const json = { origin: "http://sol.localhost", host: "sol.localhost", "content-type": "application/json" };
+  const seen: Array<{ url: string; auth: string | null }> = [];
+  const agent = (async (url: string, init: RequestInit) => {
+    seen.push({ url, auth: new Headers(init.headers).get("authorization") });
+    return Response.json({ id: "s-1", status: "signed" });
+  }) as unknown as typeof fetch;
+  const env = { SOL_AGENT_ADMIN_TOKEN: "t0k3n", SOL_AGENT_URL: "http://sol-agent:3431" };
+
+  const ok = await forwardWrite("/signatures/s-1", page(json, '{"status":"signed"}'), env, agent);
+  assert.equal(ok.status, 200);
+  assert.equal(seen[0]?.url, "http://sol-agent:3431/signatures/s-1");
+  assert.equal(seen[0]?.auth, "Bearer t0k3n");
+  // The token never comes back to the page.
+  assert.ok(!(await ok.text()).includes("t0k3n"));
+
+  assert.equal(
+    (await forwardWrite("/signatures/s-1", page({ ...json, origin: "https://evil.example" }), env, agent)).status,
+    403,
+  );
+  assert.equal(
+    (
+      await forwardWrite(
+        "/signatures/s-1",
+        page({ origin: json.origin, host: json.host, "content-type": "text/plain" }),
+        env,
+        agent,
+      )
+    ).status,
+    415,
+  );
+  assert.equal((await forwardWrite("/signatures/s-1", page(json, "x".repeat(5000)), env, agent)).status, 413);
+  assert.equal((await forwardWrite("/signatures/s-1", page(json), {}, agent)).status, 503);
+  assert.equal(seen.length, 1);
+});
