@@ -42,6 +42,13 @@ export function MemoLink({ memo }: { memo: MemoRef }) {
         {label}
       </span>
     );
+  if (memo.unconfirmed)
+    return (
+      <a className="link unconfirmed" href={memo.explorer} target="_blank" rel="noreferrer" title={UNCONFIRMED}>
+        {label} · unconfirmed
+        <Icon.ext />
+      </a>
+    );
   return (
     <a className="link" href={memo.explorer} target="_blank" rel="noreferrer">
       {label}
@@ -49,6 +56,9 @@ export function MemoLink({ memo }: { memo: MemoRef }) {
     </a>
   );
 }
+
+/** Tooltip for a Memo the agent sent but could not see confirmed: it may never have landed. */
+export const UNCONFIRMED = "Sent, but the agent couldn’t confirm it on chain yet, so it may not be there.";
 
 /** A Solana Explorer link; plain text while nothing was sent (signing is simulated until the program is deployed). */
 export function ExplorerLink({ url, label = "Solana Explorer · devnet tx" }: { url: string | null; label?: string }) {

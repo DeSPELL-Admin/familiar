@@ -351,5 +351,11 @@ describe("ledgerFromRecord", () => {
     );
     assert.equal(l.log[0]?.memo?.seq, 2);
     assert.equal(l.startedAt, "2026-12-08T14:25:51.860Z");
+    assert.equal(logCsv(l.log)[1]?.at(-1), "#2");
+
+    const sent = [{ ...meetings[0], memo: { ...memo, unconfirmed: true } }] as unknown as MeetingSummary[];
+    const u = ledgerFromRecord(record, view, sent);
+    assert.equal(u.log[0]?.memo?.unconfirmed, true);
+    assert.equal(logCsv(u.log)[1]?.at(-1), "#2 (unconfirmed)");
   });
 });
