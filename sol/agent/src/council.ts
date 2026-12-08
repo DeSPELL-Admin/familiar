@@ -49,6 +49,13 @@ import {
 
 /** A CoinGecko reference older than this is stale: price-dependent actions then need the owner. */
 export const REFERENCE_MAX_AGE_SEC = 120;
+/**
+ * The pool price this far off the CoinGecko reference: the program refuses agent instructions (ReferenceMismatch, its
+ * default 2%), and Nyx holds the on-chain jobs instead of asking the owner, who would trade at the off price. The
+ * next meeting tries again; a gap back under REFERENCE_RETRY_GAP is the moment worth waking for.
+ */
+export const REFERENCE_MAX_GAP = 0.02;
+export const REFERENCE_RETRY_GAP = 0.005;
 /** Open interest up this much in an hour, or funding this many times its 7-day average, is a risk signal. */
 export const RISK_OI_CHANGE = 0.2;
 export const RISK_FUNDING_MULTIPLE = 3;
@@ -187,13 +194,26 @@ export class Council {
         : `could not read it (${message(referenceEnvelope)})`,
     });
     facts.add("Pool price", vault.price, "price", "vault_state", "devnet");
+    let drift: string | null = null;
     if (reference && !(referenceEnvelope instanceof Error)) {
       facts.stamp("simple_price", referenceEnvelope as Sourced<ReferenceQuote>);
       facts.add("CoinGecko reference", reference.price, "price", "simple_price", "mainnet-data");
+      const gap = Math.abs(vault.price / reference.price - 1);
+      const near = gap <= REFERENCE_MAX_GAP;
+      facts.add("Pool vs reference gap", gap, "ratio", "simple_price", "mainnet-data");
+      checks.push({
+        name: "reference-near-pool",
+        subject: "Pool vs CoinGecko SOL/USD",
+        ok: near,
+        detail: `${(gap * 100).toFixed(2)}% apart (limit ${REFERENCE_MAX_GAP * 100}%)`,
+      });
+      if (!near) {
+        drift = `Pool price is ${(gap * 100).toFixed(2)}% off CoinGecko (over ${REFERENCE_MAX_GAP * 100}%): a trade now would be at an off price. Nyx holds it until the next meeting`;
+      }
     }
     facts.add("Vault value", vault.valueUsd, "usd", "vault_state", "devnet");
 
-    const unsafe = checks.filter((c) => !c.ok && c.name !== "reference-fresh");
+    const unsafe = checks.filter((c) => !c.ok && c.name !== "reference-fresh" && c.name !== "reference-near-pool");
     if (unsafe.length > 0) {
       const reason = unsafe.map((c) => `${c.subject}: ${c.detail}`).join("; ");
       say("nyx", null, `Token check failed (${reason}). Nothing moves until it passes.`);
@@ -341,6 +361,12 @@ export class Council {
       }
       const choice = plan.choices[option] ?? { kind: "hold" };
       const nyx = verdicts.get(plan.job) ?? "skip";
+      // The pool is off the reference: no on-chain trade, by the agent or the owner. The paper hedge is no trade.
+      if (drift && plan.job !== "hedge" && choice.kind !== "hold") {
+        say("nyx", plan.job, drift);
+        decisions.push({ ...blocked(plan.job, vault, drift), options: [...plan.options], choice, nyx: "oppose" });
+        continue;
+      }
       decisions.push(await this.#act(id, vault, plan, choice, nyx, { stale, quote: reference }, lp, hedge));
     }
     return this.#finish({ id, number, vault, wake, startedAt, checks, facts, turns, decisions, tierChanges });

@@ -45,7 +45,11 @@ function setup(edit?: (pathname: string, body: unknown) => unknown) {
     sleep: async () => {},
   });
   const demo = new FakeData(clock);
-  const vault = demoVault();
+  // The demo vault's pool sits at the recorded CoinGecko price, so the pool-vs-reference check passes.
+  const vault = {
+    ...demoVault(),
+    price: (recording("simple-price.json").body as { solana: { usd: number } }).solana.usd,
+  };
   const data = new CoinGeckoData({ client, mainnetOf: mainnetMints(vault), rest: demo });
   const program = new FakeProgram(clock, [vault]);
   const agent = new Agent({

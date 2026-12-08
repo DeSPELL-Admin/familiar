@@ -45,8 +45,6 @@ const OWNER_CAN_SIGN: readonly ProgramErrorName[] = [
   "OverTierLimit",
   "WidthNeedsOwner",
   "StaleReference",
-  // The pool is more than the vault's deviation off CoinGecko: the owner's own instruction skips the reference.
-  "ReferenceMismatch",
   "AgentPaused",
 ];
 
@@ -155,6 +153,11 @@ export class Executor {
     if (!simulation.ok) {
       const error = simulation.programError;
       if (error === "CooldownActive") return { outcome: waiting(null), limit: check.limit };
+      if (error === "ReferenceMismatch") {
+        // Never sent to the owner: signing would trade at the pool's off price. The next meeting tries again.
+        const reason = `The pool is off the CoinGecko reference (ReferenceMismatch): held until the next meeting`;
+        return { outcome: { status: "blocked", reason }, limit: check.limit };
+      }
       if (error && OWNER_CAN_SIGN.includes(error)) {
         const owner = await this.#ownerTx(input.vault, action);
         const detail = `The program refused the agent: ${simulation.message}`;

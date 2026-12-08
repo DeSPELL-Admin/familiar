@@ -70,7 +70,10 @@ export interface RangeCandidate {
   label: string;
   lower: number;
   upper: number;
-  /** Fee income, LVR and the move's cost (swap + fees + network), USD per 24 h. */
+  /**
+   * Fee income, LVR and the move's cost (swap + fees + network), USD per 24 h. `feeUsd` is the data layer's score at
+   * the mainnet pool's own fee rate (0.04%, sol/data's `feeUsd`); its 0.20% figure is a reference field and is not used.
+   */
   feeUsd: number;
   lvrUsd: number;
   costUsd: number;

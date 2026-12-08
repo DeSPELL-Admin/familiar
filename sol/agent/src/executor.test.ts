@@ -89,14 +89,15 @@ describe("executor", () => {
     assert.notEqual(other.outcome.status, "executed", "the second vault is not answered from the first one's record");
   });
 
-  it("passes the meeting's reference with every agent instruction; a pool off it goes to the owner", async () => {
+  it("passes the meeting's reference with every agent instruction; a pool off it is held, not sent to the owner", async () => {
     const t = setup();
     const input = { vault: DEMO_VAULT, meeting: "m-1", job: "lp" as const, choice: move, size: 96.4, base: 1021.8 };
     const none = await t.agent.executor.act(input);
     assert.ok(none.outcome.status === "needs-signature" && none.outcome.reason === "StaleReference");
     const off = await t.agent.executor.act({ ...input, meeting: "m-2", reference: { ...ref, price: 150 } });
-    assert.ok(off.outcome.status === "needs-signature" && off.outcome.reason === "ReferenceMismatch");
+    assert.ok(off.outcome.status === "blocked" && /ReferenceMismatch/.test(off.outcome.reason));
     assert.equal(t.program.sent.length, 0);
+    assert.equal(t.agent.store.signatures.filter((s) => s.meeting === "m-2").length, 0);
   });
 
   it("sends an in-tier action once per meeting and job, even when called twice at the same time", async () => {

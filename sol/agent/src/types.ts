@@ -211,7 +211,7 @@ export interface MeetingSummary {
 }
 
 export interface SafetyCheck {
-  name: "mint-authority" | "freeze-authority" | "reference-fresh" | "depeg";
+  name: "mint-authority" | "freeze-authority" | "reference-fresh" | "reference-near-pool" | "depeg";
   subject: string;
   ok: boolean;
   detail: string;

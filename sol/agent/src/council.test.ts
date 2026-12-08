@@ -274,6 +274,26 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.ok(!m.facts.some((f) => f.label === "CoinGecko reference"));
   });
 
+  it("holds on-chain jobs when the pool is more than 2% off CoinGecko, and asks no one to sign", async () => {
+    const t = setup();
+    t.data.referencePrice = 145.4; // pool 142.38: 2.08% apart
+    const m = await t.meet();
+    assert.equal(m.checks.find((c) => c.name === "reference-near-pool")?.ok, false);
+    for (const job of ["lp", "lst"] as const) {
+      const d = decision(m, job);
+      assert.ok(d.outcome.status === "blocked" && /off CoinGecko/.test(d.outcome.reason), job);
+      assert.equal(d.nyx, "oppose");
+    }
+    assert.equal(decision(m, "hedge").outcome.status, "executed", "the paper hedge is no trade");
+    assert.equal(t.agent.store.signatures.length, 0);
+    assert.equal(t.program.sent.length, 0);
+
+    t.clock.advance(60);
+    t.data.referencePrice = 142.6; // back within 0.2%
+    const next = await t.meet();
+    assert.equal(decision(next, "lp").outcome.status, "executed");
+  });
+
   it("blocks every job when a tool cannot be read, and still keeps the meeting and its tier changes", async () => {
     const t = setup();
     t.vault().tiers.rebalance = { tier: 1, cap: 2 };
