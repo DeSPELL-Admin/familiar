@@ -229,5 +229,96 @@ describe("track record ledger", () => {
     assert.equal(l.series.data.vaultUsd.length >= 2, true);
     assert.ok(Math.abs(total(l) - gapAtEnd(l)) < 1e-6);
     assert.equal(l.agents, null);
+    // The meeting moved the range: its expected LVR is the range it moved to, not the one it left.
+    const first = t.agent.store.meetingsOf(DEMO_VAULT)[0];
+    const lp = first?.decisions.find((d) => d.job === "lp");
+    assert.equal(lp?.outcome.status, "executed");
+    assert.equal(lp?.choice.kind === "move_range" ? lp.choice.candidate : null, "price");
+    assert.equal(first?.state.lvr24hUsd, 0.74);
+  });
+
+  it("carries the short, its funding and the expected LVR over a blocked meeting, with no range event", () => {
+    const resize = executed("hedge", { kind: "hedge_resize", fromSol: 0, toSol: 5, trigger: "drift" }, 0);
+    const blocked = (job: JobDecision["job"]): JobDecision => ({
+      ...executed(job, { kind: "hold" }, 0),
+      outcome: { status: "blocked", reason: "Could not read hedge_paper" },
+    });
+    const outage = meeting(1, { h: 12, price: 135, sol: 10, usdc: 1400, memo: 2 });
+    outage.decisions = [blocked("lp"), blocked("rebalance"), blocked("hedge"), blocked("lst")];
+    outage.state.lvr24hUsd = null;
+    const l = trackLedger(
+      [
+        meeting(0, {
+          h: 0,
+          price: 140,
+          sol: 10,
+          usdc: 1400,
+          decisions: [resize],
+          facts: [["Funding against the short, per day", 0.001]],
+        }),
+        outage,
+        meeting(2, { h: 24, price: 130, sol: 10, usdc: 1400, facts: [["Paper short now", 5]] }),
+      ],
+      [],
+      null,
+    );
+    const days = l.hedgePnl?.data ?? [];
+    // The 5 SOL short over the whole day, through the blocked meeting: 5 × (140 − 130).
+    assert.ok(Math.abs(days.reduce((a, d) => a + d.price, 0) - 50) < 1e-9);
+    assert.ok(
+      Math.abs(days.reduce((a, d) => a + d.funding, 0) + (5 * 140 * 0.001 * 0.5 + 5 * 135 * 0.001 * 0.5)) < 1e-9,
+    );
+    assert.ok(Math.abs((l.lvr?.data ?? []).reduce((a, d) => a + d.expected, 0) - 0.6) < 1e-9);
+    assert.deepEqual(
+      l.range?.data.shorts.map((x) => x.sol),
+      [5],
+    );
+    assert.deepEqual(l.range?.data.events, []);
+  });
+
+  it("spreads a scored swap's result over its window instead of the stretch right after it", () => {
+    const swap = executed("rebalance", { kind: "swap", side: "sell_sol", amountUsd: 100 }, 0);
+    // Flat price and holdings: no gap to holding, so each day's realized LVR is only the swap's offset.
+    const l = trackLedger(
+      [
+        meeting(0, { h: 23.8, price: 140, sol: 10, usdc: 1400, decisions: [swap] }),
+        meeting(1, { h: 23.9, price: 140, sol: 10, usdc: 1400 }),
+        meeting(2, { h: 47.8, price: 140, sol: 10, usdc: 1400 }),
+      ],
+      [{ vault: "V", meeting: "V-m1", job: "rebalance", vsBaseline: 0.01, source: "devnet", at: iso(47.8) }],
+      null,
+    );
+    // 1% of $2,800 over 24 h, of which 0.2 h falls before midnight.
+    assert.ok(Math.abs((l.breakdown?.data.rebalance ?? 0) - 28) < 1e-9);
+    const days = l.lvr?.data ?? [];
+    assert.deepEqual(
+      days.map((d) => d.day),
+      ["12-07", "12-08"],
+    );
+    assert.ok(Math.abs((days[0]?.realized ?? 0) - (28 * 0.2) / 24) < 1e-9);
+    assert.ok(Math.abs((days[1]?.realized ?? 0) - (28 * 23.8) / 24) < 1e-9);
+  });
+
+  it("keeps the series to 400 points and starts the range history at its window", () => {
+    const move = executed("lp", { kind: "move_range", candidate: "c1", lower: 128, upper: 146, widthChange: false }, 0);
+    const l = trackLedger(
+      [
+        meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400 }),
+        // A move just before the range window (the last 168 h), first seen inside it.
+        meeting(1, { h: 551.9, price: 141, sol: 10, usdc: 1400, decisions: [move] }),
+        meeting(2, { h: 720, price: 142, sol: 10, usdc: 1400, range: [128, 146] }),
+      ],
+      [],
+      null,
+    );
+    assert.equal(l.series?.data.vaultUsd.length, 400);
+    assert.equal(l.series?.data.price.length, 400);
+    const r = l.range?.data;
+    assert.ok(r);
+    assert.equal(r.hours, 168);
+    assert.deepEqual(
+      r.ranges.map((x) => [x.h, x.lower, x.upper]),
+      [[0, 128, 146]],
+    );
   });
 });

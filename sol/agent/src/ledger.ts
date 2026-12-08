@@ -63,6 +63,8 @@ interface Stretch {
   costs: number;
   rebalance: number;
   lvr: number;
+  /** The kept range's expected LVR over 24 h, USD. */
+  lvr24hUsd: number;
   /** The paper short over the stretch and its P&L. */
   shortSol: number;
   hedgePrice: number;
@@ -94,7 +96,7 @@ export function trackLedger(
     provider,
     fetchedAt: new Date(end.at).toISOString(),
   });
-  const ledger: TrackLedger = { ...empty, startUsd: stamp(first.valueUsd, "devnet") };
+  const ledger: TrackLedger = { ...empty, startUsd: stamp(first.valueUsd, "devnet", first.provider) };
   if (points.length < 2) return ledger;
 
   const s0 = first.solShare;
@@ -164,6 +166,8 @@ function solShareOf(h: MeetingRecord["state"]["holdings"], price: number, valueU
 // ---------------------------------------------------------------------------------------------------- stretches
 
 function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p: Point) => number): Stretch[] {
+  const carried = carriedOf(points);
+  const rebalance = rebalanceOf(points, results);
   const stretches: Stretch[] = [];
   let apy = 0;
   for (let i = 0; i + 1 < points.length; i++) {
@@ -177,19 +181,13 @@ function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p
     const fees = Math.max(0, to.feesUsd - from.feesUsd);
     const lstYield = from.jitoSolInSol * from.price * (apy > 0 ? Math.log1p(apy) / 365 : 0) * days;
     let costs = 0;
-    let rebalance = 0;
-    if (m) {
-      for (const d of m.decisions) {
-        if (d.outcome.status !== "executed" || d.outcome.source === "paper") continue;
-        // A rebalancing swap's cost is inside its scored result.
-        if (d.job === "lp" || d.job === "lst") costs -= d.costUsd ?? 0;
-      }
-      for (const r of results) {
-        if (r.meeting === m.id && r.job === "rebalance") rebalance += r.vsBaseline * from.valueUsd;
-      }
+    for (const d of m?.decisions ?? []) {
+      if (d.outcome.status !== "executed" || d.outcome.source === "paper") continue;
+      // A rebalancing swap's cost is inside its scored result.
+      if (d.job === "lp" || d.job === "lst") costs -= d.costUsd ?? 0;
     }
-    const shortSol = m ? shortAfter(m) : 0;
-    const fundingDaily = factOf(m, "Funding against the short, per day") ?? 0;
+    const swaps = rebalance[i] ?? 0;
+    const { shortSol, fundingDaily, lvr24hUsd } = carried[i] as Carried;
     stretches.push({
       from,
       to,
@@ -198,8 +196,9 @@ function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p
       fees,
       lstYield,
       costs,
-      rebalance,
-      lvr: gap - fees - lstYield - costs - rebalance,
+      rebalance: swaps,
+      lvr: gap - fees - lstYield - costs - swaps,
+      lvr24hUsd,
       shortSol,
       hedgePrice: -shortSol * (to.price - from.price),
       hedgeFunding: -shortSol * from.price * fundingDaily * days,
@@ -208,11 +207,67 @@ function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p
   return stretches;
 }
 
+interface Carried {
+  shortSol: number;
+  fundingDaily: number;
+  lvr24hUsd: number;
+}
+
+/**
+ * What holds from each snapshot on: the paper short, its funding and the kept range's expected LVR. A meeting that was
+ * blocked (a tool outage, a failed token check) read none of them and changed nothing, so the last known ones carry on.
+ */
+function carriedOf(points: Point[]): Carried[] {
+  let last: Carried = { shortSol: 0, fundingDaily: 0, lvr24hUsd: 0 };
+  return points.map((p) => {
+    const m = p.meeting;
+    if (m && !m.decisions.every((d) => d.outcome.status === "blocked")) {
+      last = {
+        shortSol: shortAfter(m),
+        fundingDaily: factOf(m, "Funding against the short, per day") ?? last.fundingDaily,
+        lvr24hUsd: m.state.lvr24hUsd ?? 0,
+      };
+    }
+    return last;
+  });
+}
+
+/**
+ * Each scored rebalancing swap (USD against not swapping), spread over the stretches of its window by time: from its
+ * meeting's snapshot to when it was scored, cut at the last read. Indexed by stretch.
+ */
+function rebalanceOf(points: Point[], results: readonly ScoredResult[]): number[] {
+  const out = points.map(() => 0);
+  const end = (points.at(-1) as Point).at;
+  for (const r of results) {
+    if (r.job !== "rebalance") continue;
+    const k = points.findIndex((p) => p.meeting?.id === r.meeting);
+    if (k < 0 || k + 1 >= points.length) continue;
+    const from = (points[k] as Point).at;
+    const usd = r.vsBaseline * (points[k] as Point).valueUsd;
+    const until = Math.min(Date.parse(r.at), end);
+    if (!(until > from)) {
+      out[k] = (out[k] ?? 0) + usd;
+      continue;
+    }
+    for (let i = k; i + 1 < points.length; i++) {
+      const a = (points[i] as Point).at;
+      const b = (points[i + 1] as Point).at;
+      if (a >= until) break;
+      out[i] = (out[i] ?? 0) + (usd * (Math.min(b, until) - a)) / (until - from);
+    }
+  }
+  return out;
+}
+
 function factOf(m: MeetingRecord | null, label: string): number | null {
   return m?.facts.find((f) => f.label === label)?.value ?? null;
 }
 
-/** The paper short after the meeting: what it re-sized to, else what it found. */
+/**
+ * The paper short after the meeting: what it re-sized to, else what it found. A re-size the owner signs between
+ * meetings shows from the next meeting on.
+ */
 function shortAfter(m: MeetingRecord): number {
   const d = m.decisions.find((x) => x.job === "hedge");
   if (d?.outcome.status === "executed" && d.choice.kind === "hedge_resize") return d.choice.toSol;
@@ -233,10 +288,9 @@ function seriesOf(points: Point[], startSolShare: number): ValueSeries {
   const first = points[0] as Point;
   const end = points.at(-1) as Point;
   const span = end.at - first.at;
-  const step = Math.max(HOUR, span / (SERIES_POINTS - 1));
-  const times: number[] = [];
-  for (let t = first.at; t < end.at; t += step) times.push(t);
-  times.push(end.at);
+  // At most one point an hour and SERIES_POINTS in all, evenly spaced by index so the count is exact.
+  const n = Math.max(2, Math.min(SERIES_POINTS, Math.floor(span / HOUR) + 1));
+  const times = Array.from({ length: n }, (_, i) => (i === n - 1 ? end.at : first.at + (span * i) / (n - 1)));
   return {
     start: new Date(first.at).toISOString(),
     days: span / DAY,
@@ -279,12 +333,15 @@ function rangeOf(points: Point[]): RangeHistory {
     // A move this agent sent: at its meeting's end, with its Memo. Otherwise (the owner signed one): when it was seen.
     const m = before.meeting;
     const moved = m?.decisions.some((d) => d.job === "lp" && d.outcome.status === "executed") ?? false;
-    ranges.push({
+    const entry = {
       h: moved && m ? h(Date.parse(m.endedAt)) : h(after.at),
       lower: after.range.lower,
       upper: after.range.upper,
       memo: moved ? (m?.memo?.seq ?? null) : null,
-    });
+    };
+    // A move that ended before the window shows as the range at its start, not a second entry at hour 0.
+    if (entry.h === 0) ranges.splice(0, ranges.length, entry);
+    else ranges.push(entry);
     current = after.range;
   }
 
@@ -292,7 +349,8 @@ function rangeOf(points: Point[]): RangeHistory {
   const shorts: RangeHistory["shorts"] = [];
   for (const p of points) {
     const m = p.meeting;
-    if (!m) continue;
+    // A blocked meeting changed nothing (and read no hedge): the short carries on.
+    if (!m || m.decisions.every((d) => d.outcome.status === "blocked")) continue;
     const ended = Date.parse(m.endedAt);
     const hedge = m.decisions.find((d) => d.job === "hedge");
     const short = { h: h(ended), sol: shortAfter(m), shadow: (hedge?.tier ?? 0) === 0 };
@@ -306,10 +364,9 @@ function rangeOf(points: Point[]): RangeHistory {
     const lp = m.decisions.find((d) => d.job === "lp");
     if (!lp) continue;
     const o = lp.outcome;
-    if (o.status === "failed")
+    // Only a move that was on the table: a failed send, or one Nyx held.
+    if (o.status === "failed" && lp.choice.kind === "move_range") {
       events.push({ h: h(ended), kind: "failed", memo: m.memo.seq, text: line(`Failed · ${o.reason}`) });
-    else if (o.status === "blocked") {
-      events.push({ h: h(ended), kind: "held", memo: m.memo.seq, text: line(`Blocked · ${o.reason}`) });
     } else if (o.status === "held" && lp.nyx === "oppose") {
       events.push({ h: h(ended), kind: "held", memo: m.memo.seq, text: line(`Held by Nyx · ${o.reason}`) });
     }
@@ -322,7 +379,7 @@ function lvrDays(stretches: Stretch[]): LvrDay[] {
   for (const s of stretches) {
     for (const { key, share } of daysOf(s)) {
       const day = days.get(key) ?? { day: key, expected: 0, realized: 0 };
-      day.expected += (s.from.meeting?.state.lvr24hUsd ?? 0) * s.days * share;
+      day.expected += s.lvr24hUsd * s.days * share;
       // The breakdown's lvr is a loss when negative; the chart shows a loss as a positive amount.
       day.realized -= s.lvr * share;
       days.set(key, day);

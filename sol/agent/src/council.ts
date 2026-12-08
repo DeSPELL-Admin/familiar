@@ -414,8 +414,14 @@ export class Council {
       const nyx = verdicts.get(plan.job) ?? "skip";
       decisions.push(await this.#act(id, vault, plan, choice, nyx, { stale, quote: reference }, lp, hedge));
     }
-    // The range the vault keeps: its expected LVR over the next day, for the Track record's expected-vs-realized.
-    const lvr24hUsd = lp.rows.find((r) => r.c.id === "hold")?.c.lvrUsd ?? null;
+    // The range the vault keeps after this meeting (the one it moved to, if it moved): its expected LVR over the next
+    // day, for the Track record's expected-vs-realized.
+    const lpDecision = decisions.find((d) => d.job === "lp");
+    const kept =
+      lpDecision?.outcome.status === "executed" && lpDecision.choice.kind === "move_range"
+        ? lpDecision.choice.candidate
+        : "hold";
+    const lvr24hUsd = lp.rows.find((r) => r.c.id === kept)?.c.lvrUsd ?? null;
     return this.#finish({
       id,
       number,
