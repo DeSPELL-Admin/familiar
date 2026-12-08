@@ -178,7 +178,9 @@ export function TrackRecordBody({ ledger }: { ledger: LedgerView }) {
   );
 }
 
-function Tag({ source, stamp }: { source: Source; stamp: Stamp }) {
+/** A source tag; `on={false}` drops it where the value is "—" (a tag on nothing would claim a source for it). */
+function Tag({ source, stamp, on = true }: { source: Source; stamp: Stamp; on?: boolean }) {
+  if (!on) return null;
   return <SourceTag source={source} stamp={stamp} />;
 }
 
@@ -230,7 +232,7 @@ function Tiles({ ledger }: { ledger: LedgerView }) {
       </div>
       <div className="card tile">
         <div className="l">
-          Vault vs. just holding <Tag source="devnet" stamp={ledger.stamp} />
+          Vault vs. just holding <Tag source="devnet" stamp={ledger.stamp} on={gap !== null} />
         </div>
         <div className="n" style={{ color: tone(gap) }} data-testid="tile-gap">
           {gap === null ? DASH : signedPct(gap)}
@@ -239,7 +241,7 @@ function Tiles({ ledger }: { ledger: LedgerView }) {
       </div>
       <div className="card tile">
         <div className="l">
-          Hedge swing cut <Tag source="paper" stamp={ledger.stamp} />
+          Hedge swing cut <Tag source="paper" stamp={ledger.stamp} on={h !== null} />
         </div>
         <div className="n" style={{ color: "var(--amber)" }}>
           {h ? signedPct(h.swingCut, 0) : DASH}
@@ -275,9 +277,10 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
   const [on, setOn] = useState<Record<BaseKey, boolean>>({ vault: true, hold: true, sol: true, usdc: false });
   const s = ledger.series;
   const b = ledger.breakdown;
+  const ready = Boolean(s && b && ledger.startUsd);
   const title = (
     <>
-      Vault vs. just holding · {s ? Math.round(s.days) : 7} days <Tag source="devnet" stamp={ledger.stamp} />
+      Vault vs. just holding · {s ? Math.round(s.days) : 7} days <Tag source="devnet" stamp={ledger.stamp} on={ready} />
     </>
   );
   if (!s || !b || !ledger.startUsd)
@@ -448,7 +451,7 @@ function BaselineChart({ s, unit, on }: { s: ValueSeries; unit: "USD" | "SOL"; o
 
 function TierChart({ ledger }: { ledger: LedgerView }) {
   const [tip, setTip] = useState<{ x: number; y: number; text: string } | null>(null);
-  const steps = tierSteps(ledger.tierChanges, ledger.startedAt);
+  const steps = tierSteps(ledger.tierChanges, ledger.startedAt, ledger.tiers);
   const W = 640;
   const H = 250;
   const P = { l: 34, r: 14, t: 14, b: 26 };
@@ -792,9 +795,9 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
 function RangeCard({ range, stamp }: { range: RangeHistory | null; stamp: Stamp }) {
   const title = (
     <>
-      LP range and hedge · last {range?.hours ?? 38} hours <Tag source="devnet" stamp={stamp} />
+      LP range and hedge · last {range?.hours ?? 38} hours <Tag source="devnet" stamp={stamp} on={range !== null} />
       {/* Demo numbers carry one Demo tag, not two. */}
-      {stamp.provider !== "demo" && <Tag source="paper" stamp={stamp} />}
+      <Tag source="paper" stamp={stamp} on={range !== null && stamp.provider !== "demo"} />
     </>
   );
   if (!range)
@@ -1034,7 +1037,7 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
   const title = (
     <>
       LVR · expected vs. realized
-      <Tag source="mainnet-data" stamp={ledger.stamp} />
+      <Tag source="mainnet-data" stamp={ledger.stamp} on={Boolean(ledger.lvr?.length)} />
     </>
   );
   const days = ledger.lvr;
@@ -1127,7 +1130,7 @@ function HedgeCard({ ledger }: { ledger: LedgerView }) {
   const title = (
     <>
       Hedge P&amp;L
-      <Tag source="paper" stamp={ledger.stamp} />
+      <Tag source="paper" stamp={ledger.stamp} on={Boolean(ledger.hedgePnl?.length)} />
     </>
   );
   const days = ledger.hedgePnl;
