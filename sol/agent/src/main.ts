@@ -1,28 +1,41 @@
 /**
- * The agent server. The vault program client (DES-961) and the CoinGecko data layer (DES-963/964) are not in the
- * repository yet, so it runs on the in-memory demo vault (`fake.ts`) with the SPEC's numbers; the Memo log goes to
- * Solana when an RPC and the agent key are configured.
+ * The agent server. The vault program client (DES-961) and the scoring tools (DES-964) are not in the repository yet,
+ * so the vault is the in-memory demo vault (`fake.ts`, the SPEC's numbers). SOL_AGENT_DATA=coingecko takes the token
+ * check, reference price, derivatives and JitoSOL yield from CoinGecko (sol/data). The Memo log goes to Solana when an
+ * RPC and the agent key are configured, after checking the RPC is not mainnet.
  */
+import { CoinGeckoClient, configFromEnv } from "@familiar/sol-data";
 import { Agent } from "./app.ts";
+import { CoinGeckoData, mainnetMints } from "./coingecko.ts";
 import { hostOf, loadConfig } from "./config.ts";
-import { DEMO_VAULT, demoModel, demoResults, FakeData, FakeProgram } from "./fake.ts";
+import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
 import { systemClock } from "./ports.ts";
-import { agentSigner, kitMemoWriter } from "./solana.ts";
+import { agentSigner, assertNotMainnet, kitMemoWriter } from "./solana.ts";
 
 const config = loadConfig();
 const clock = systemClock;
-const data = new FakeData(clock);
-data.scoredQueue = demoResults(DEMO_VAULT, clock.now().slice(0, 10));
-const program = new FakeProgram(clock);
+const demo = new FakeData(clock);
+demo.scoredQueue = demoResults(DEMO_VAULT, clock.now().slice(0, 10));
+const vault = demoVault();
+const program = new FakeProgram(clock, [vault]);
+const data =
+  config.data === "coingecko"
+    ? new CoinGeckoData({
+        client: new CoinGeckoClient({ config: configFromEnv(process.env) }),
+        mainnetOf: mainnetMints(vault),
+        rest: demo,
+      })
+    : demo;
+if (config.solana) await assertNotMainnet(config.solana.http);
 const memoWriter = config.solana
   ? kitMemoWriter({ rpc: config.solana, signer: await agentSigner(config.solana.secret) })
   : null;
 
 const agent = new Agent({
   data,
-  stakePool: data,
+  stakePool: demo,
   program,
   model: config.model === "claude" ? new ClaudeModel() : demoModel(),
   memoWriter,
@@ -35,7 +48,10 @@ const server = createHttpServer({ agent, adminToken: config.adminToken });
 server.listen(config.port, config.host, () => {
   console.log(`sol-agent on http://${config.host}:${config.port}`);
   console.log(`  council model: ${config.model}`);
-  console.log(`  vault program and data: demo (in memory) until DES-961 and DES-963 land`);
+  console.log(`  vault program: demo vault (in memory) until DES-961 lands`);
+  console.log(
+    `  market data: ${config.data === "coingecko" ? "CoinGecko (sol/data); scoring tools demo until DES-964" : "demo"}`,
+  );
   console.log(
     `  memo log: ${config.solana ? `on-chain (${hostOf(config.solana.http)})` : `off-chain, ${config.memoOff}`}`,
   );

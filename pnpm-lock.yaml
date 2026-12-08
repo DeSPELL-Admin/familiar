@@ -67,6 +67,9 @@ importers:
       '@anthropic-ai/sdk':
         specifier: 1.16.0
         version: 1.16.0
+      '@familiar/sol-data':
+        specifier: workspace:*
+        version: link:../data
       '@solana-program/memo':
         specifier: 0.16.0
         version: 0.16.0(@solana/kit@8.6.0(bufferutil@4.2.0)(typescript@7.0.2)(utf-8-validate@6.1.0))

@@ -37,6 +37,16 @@ export async function agentSigner(base58Secret: string): Promise<KeyPairSigner> 
   return createKeyPairSignerFromBytes(bytes);
 }
 
+/** Solana mainnet-beta's genesis hash: an RPC that answers with it is refused, whatever its URL says. */
+export const MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+
+/** Throws when the RPC is mainnet. The agent only writes to devnet or a local validator. */
+export async function assertNotMainnet(http: string): Promise<string> {
+  const genesis = await createSolanaRpc(http).getGenesisHash().send();
+  if (genesis === MAINNET_GENESIS_HASH) throw new Error("the RPC is Solana mainnet: the agent never writes there");
+  return genesis;
+}
+
 export interface RpcEndpoints {
   http: string;
   ws: string;

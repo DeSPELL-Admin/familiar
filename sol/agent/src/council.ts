@@ -72,7 +72,7 @@ export function riskSignal(d: Derivatives): {
   fundingVs7d: number | null;
 } {
   const fundingVs7d =
-    d.funding7dAvgHourly === null || d.funding7dAvgHourly === 0
+    d.fundingHourly === null || d.funding7dAvgHourly === null || d.funding7dAvgHourly === 0
       ? null
       : Math.abs(d.fundingHourly / d.funding7dAvgHourly);
   const oi = d.openInterestChange1h !== null && d.openInterestChange1h >= RISK_OI_CHANGE;
@@ -219,7 +219,9 @@ export class Council {
     if (derivatives.openInterestChange1h !== null) {
       facts.add("Open interest change, 1 h", derivatives.openInterestChange1h, "ratio", "derivatives", "mainnet-data");
     }
-    facts.add("Funding per hour", derivatives.fundingHourly, "ratio", "derivatives", "mainnet-data");
+    if (derivatives.fundingHourly !== null) {
+      facts.add("Funding per hour", derivatives.fundingHourly, "ratio", "derivatives", "mainnet-data");
+    }
     if (signal.fundingVs7d !== null) {
       facts.add("Funding vs its 7-day average", signal.fundingVs7d, "multiple", "derivatives", "mainnet-data");
     }
@@ -314,25 +316,45 @@ export class Council {
 
   async #safety(vault: VaultState): Promise<SafetyCheck[]> {
     const checks: SafetyCheck[] = [];
-    const mints = [vault.mints.usdc, vault.mints.jitoSol, vault.mints.sol];
-    const infos = await Promise.all(mints.map((m) => this.#o.data.tokenInfo(m)));
-    const say = (flag: Flag, what: string) =>
-      flag === "no" ? `no ${what}` : flag === "yes" ? `${what} is live` : `${what} could not be checked`;
-    for (const { data: info } of infos) {
-      // "unknown" fails like "yes": a token the agent cannot check does not pass.
+    const tokens = [
+      { mint: vault.mints.usdc, symbol: "USDC" },
+      { mint: vault.mints.jitoSol, symbol: "JitoSOL" },
+      { mint: vault.mints.sol, symbol: "SOL" },
+    ];
+    const answers = await Promise.allSettled(tokens.map((t) => this.#o.data.tokenInfo(t.mint)));
+    const describe = (flag: Flag, what: string, expected: Flag | undefined, why: string | undefined) =>
+      flag === "no"
+        ? `no ${what}`
+        : flag === "unknown"
+          ? `${what} could not be checked`
+          : expected === "yes"
+            ? `${what} is live, as expected: ${why ?? ""}`
+            : `${what} is live`;
+    // "unknown" fails like "yes"; a "yes" passes only when it is the token's known, expected issuer authority.
+    const passes = (flag: Flag, expected: Flag | undefined) => flag === "no" || (flag === "yes" && expected === "yes");
+    answers.forEach((answer, i) => {
+      const token = tokens[i] as (typeof tokens)[number];
+      if (answer.status === "rejected") {
+        const detail = `token info could not be read: ${answer.reason instanceof Error ? answer.reason.message : "error"}`;
+        checks.push({ name: "mint-authority", subject: token.symbol, ok: false, detail });
+        checks.push({ name: "freeze-authority", subject: token.symbol, ok: false, detail });
+        return;
+      }
+      const info = answer.value.data;
+      const e = info.expected;
       checks.push({
         name: "mint-authority",
-        subject: info.symbol,
-        ok: info.mintAuthority === "no",
-        detail: say(info.mintAuthority, "mint authority"),
+        subject: token.symbol,
+        ok: passes(info.mintAuthority, e?.mintAuthority),
+        detail: describe(info.mintAuthority, "mint authority", e?.mintAuthority, e?.why),
       });
       checks.push({
         name: "freeze-authority",
-        subject: info.symbol,
-        ok: info.freezeAuthority === "no",
-        detail: say(info.freezeAuthority, "freeze authority"),
+        subject: token.symbol,
+        ok: passes(info.freezeAuthority, e?.freezeAuthority),
+        detail: describe(info.freezeAuthority, "freeze authority", e?.freezeAuthority, e?.why),
       });
-    }
+    });
     return checks;
   }
 
@@ -480,8 +502,8 @@ export class Council {
     // No pool ratio means no depeg check can pass: treat it as a depeg (stake nothing, ask before unstaking).
     const depeg = poolRatio > 0 ? (poolRatio - lst.marketRatio) / poolRatio : Number.POSITIVE_INFINITY;
     const ids = [
-      facts.add("Idle SOL", lst.idleSol, "sol", "lst_economics", "devnet"),
-      facts.add("JitoSOL held", lst.jitoSolHeld, "sol", "lst_economics", "devnet"),
+      facts.add("Idle SOL", lst.idleSol, "sol", "vault_state", "devnet"),
+      facts.add("JitoSOL held", lst.jitoSolHeld, "sol", "vault_state", "devnet"),
       facts.add("Staking yield, per year", lst.apy, "ratio", "lst_economics", "mainnet-data"),
       facts.add("JitoSOL pool ratio", poolRatio, "multiple", "stake_pool", "devnet"),
       facts.add(
@@ -491,7 +513,7 @@ export class Council {
         "lst_economics",
         "mainnet-data",
       ),
-      facts.add("Expected idle days", lst.expectedIdleDays, "days", "lst_economics", "mainnet-data"),
+      facts.add("Expected idle days", lst.expectedIdleDays, "days", "move_economics", "mainnet-data"),
       ...(Number.isFinite(depeg)
         ? [facts.add("JitoSOL/SOL market vs pool", -depeg, "ratio", "lst_economics", "mainnet-data")]
         : []),

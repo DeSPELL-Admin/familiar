@@ -35,6 +35,11 @@ export interface TokenInfo {
   /** Live authorities block the vault: a mint authority can inflate, a freeze authority can lock the vault's tokens. */
   mintAuthority: Flag;
   freezeAuthority: Flag;
+  /**
+   * For a known token whose issuer keeps an authority on purpose (Circle on USDC, the stake pool on JitoSOL): the flags
+   * it is expected to have, and why that is accepted. A "yes" that matches passes; any other change still blocks.
+   */
+  expected?: { mintAuthority: Flag; freezeAuthority: Flag; why: string };
 }
 
 export interface ReferenceQuote {
@@ -52,10 +57,10 @@ export interface Derivatives {
   openInterestChange1h: number | null;
   /**
    * Funding per hour now and its 7-day average, as ratios (0.00004 = 0.004%/h; positive = longs pay shorts). CoinGecko
-   * gives percent per funding period: the adapter divides by 100 and by the period's hours. The average is null until
-   * seven days of samples exist.
+   * gives percent per funding period: sol/data divides by 100 and by the period's hours. Now is null when no venue with
+   * a known period answered; the average is null until seven days of samples exist.
    */
-  fundingHourly: number;
+  fundingHourly: number | null;
   funding7dAvgHourly: number | null;
 }
 

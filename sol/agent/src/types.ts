@@ -331,8 +331,8 @@ export interface SignalsView {
    * layer has an hour of samples (CoinGecko keeps no history); a null signal never wakes the council.
    */
   openInterestChange1h: number | null;
-  /** Funding per hour as a ratio (−0.00004 = −0.004%/h; negative = shorts pay longs). */
-  fundingHourly: number;
+  /** Funding per hour as a ratio (−0.00004 = −0.004%/h; negative = shorts pay longs); null when no venue reported. */
+  fundingHourly: number | null;
   /** Funding now over its 7-day average; null until there are seven days of samples. */
   fundingVs7d: number | null;
   /** A risk signal is on: it wakes the council and makes it more careful, never raises a limit. */
