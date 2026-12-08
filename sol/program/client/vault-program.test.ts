@@ -12,6 +12,7 @@ import {
   address,
   appendTransactionMessageInstructions,
   compileTransaction,
+  compressTransactionMessageUsingAddressLookupTables,
   createTransactionMessage,
   generateKeyPairSigner,
   getAddressEncoder,
@@ -42,7 +43,7 @@ import {
   setComputeUnitPrice,
   vaultInstruction,
 } from "./instructions.ts";
-import { checkAgentTransaction, rangeTicks } from "./vault-program.ts";
+import { type AgentTransactionScope, checkAgentTransaction, rangeTicks } from "./vault-program.ts";
 
 const { BN, BorshInstructionCoder } = anchor;
 const coder = new BorshInstructionCoder(idl as never);
@@ -368,36 +369,74 @@ test("lookup tables: authority and addresses", async () => {
   assert.deepEqual(decodeLookupTable(table.data), { authority, addresses: [a, b] });
 });
 
-test("the agent signs only its own vault transactions", async () => {
+test("the agent signs only its own actions on its vault", async () => {
   const agent = await generateKeyPairSigner();
   const other = await generateKeyPairSigner();
-  const vault = await key();
+  const [vault, otherVault, pool, otherPool, table, filler] = [
+    await key(),
+    await key(),
+    await key(),
+    await key(),
+    await key(),
+    await key(),
+  ];
   const blockhash = { blockhash: "11111111111111111111111111111111", lastValidBlockHeight: 0n } as never;
-  const tx = (payer: Address, instructions: Instruction[]) =>
-    compileTransaction(
-      pipe(
-        createTransactionMessage({ version: 0 }),
-        (m) => setTransactionMessageFeePayer(payer, m),
-        (m) => setTransactionMessageLifetimeUsingBlockhash(blockhash, m),
-        (m) => appendTransactionMessageInstructions(instructions, m),
-      ),
+  const tx = (payer: Address, instructions: Instruction[], tables?: Record<Address, Address[]>) => {
+    const message = pipe(
+      createTransactionMessage({ version: 0 }),
+      (m) => setTransactionMessageFeePayer(payer, m),
+      (m) => setTransactionMessageLifetimeUsingBlockhash(blockhash, m),
+      (m) => appendTransactionMessageInstructions(instructions, m),
     );
-  const setTier = vaultInstruction("set_tier", { authority: agent.address, vault }, new Args().job("lp").u8(1));
-  const tickArray = (start: number) => initializeTickArray(vault, agent.address, start);
+    return compileTransaction(tables ? compressTransactionMessageUsingAddressLookupTables(message, tables) : message);
+  };
+  const scope: AgentTransactionScope = { agent: agent.address, vault, maxMicroLamports: 0n };
+  const accounts = (named: Record<string, Address>) =>
+    new Proxy(named, { get: (target, name: string) => target[name] ?? filler }) as Record<string, Address>;
+  const setTier = (authority = agent.address, on = vault) =>
+    vaultInstruction("set_tier", { authority, vault: on }, new Args().job("lp").u8(1));
+  const open = (whirlpool: Address) =>
+    vaultInstruction(
+      "open_position",
+      accounts({ authority: agent.address, vault, whirlpool }),
+      new Args().i32(0).i32(64).u128(1n).u64(1n).u64(1n).reference(null),
+    );
+  const tickArray = (start: number, on = pool, funder: Address = agent.address) =>
+    initializeTickArray(on, funder, start);
+  const refused = (transaction: ReturnType<typeof tx>, pattern: RegExp, at = scope) =>
+    assert.throws(() => checkAgentTransaction(transaction, at), pattern);
 
-  checkAgentTransaction(tx(agent.address, [setComputeUnitLimit(400_000), setTier]), agent.address, 0n);
+  // Accepted: a tier change under the largest compute limit any action asks for; a move's open with its tick arrays.
+  checkAgentTransaction(tx(agent.address, [setComputeUnitLimit(350_000), setTier()]), scope);
   checkAgentTransaction(
-    tx(agent.address, [setComputeUnitPrice(1_000n), await tickArray(0), await tickArray(5_632), setTier]),
-    agent.address,
-    1_000n,
+    tx(agent.address, [setComputeUnitPrice(1_000n), await tickArray(0), await tickArray(5_632), open(pool)]),
+    { ...scope, maxMicroLamports: 1_000n },
   );
-  assert.throws(() => checkAgentTransaction(tx(other.address, [setTier]), agent.address, 0n), /pays for/);
-  assert.throws(
-    () => checkAgentTransaction(tx(agent.address, [setComputeUnitPrice(1_001n), setTier]), agent.address, 1_000n),
-    /priority fee/,
+
+  refused(tx(other.address, [setTier()]), /pays for/);
+  refused(tx(agent.address, [setComputeUnitPrice(1_001n), setTier()]), /priority fee/, {
+    ...scope,
+    maxMicroLamports: 1_000n,
+  });
+  refused(tx(agent.address, [setComputeUnitLimit(1_400_000), setTier()]), /compute unit limit/);
+  // Vault instructions: only the agent's kinds, with the agent as authority, on this vault.
+  const setCap = vaultInstruction("set_cap", accounts({ authority: agent.address, vault }), new Args().job("lp").u8(0));
+  refused(tx(agent.address, [setCap]), /does not sign the vault's set_cap/);
+  const setPaused = vaultInstruction(
+    "set_paused",
+    accounts({ authority: agent.address, vault }),
+    new Args().bool(true),
   );
-  const threeArrays = tx(agent.address, [await tickArray(0), await tickArray(5_632), await tickArray(11_264)]);
-  assert.throws(() => checkAgentTransaction(threeArrays, agent.address, 0n), /too many tick arrays/);
+  refused(tx(agent.address, [setPaused]), /does not sign the vault's set_paused/);
+  refused(tx(agent.address, [setTier(other.address)]), /only as its authority/);
+  refused(tx(agent.address, [setTier(agent.address, otherVault)]), /not for vault/);
+  // Tick arrays: two at most, funded by the agent, for the pool the transaction opens in, never on their own.
+  const three = [await tickArray(0), await tickArray(5_632), await tickArray(11_264), open(pool)];
+  refused(tx(agent.address, three), /too many tick arrays/);
+  refused(tx(agent.address, [await tickArray(0), await tickArray(5_632)]), /act on its vault/);
+  refused(tx(agent.address, [await tickArray(0), setTier()]), /pool its new range opens in/);
+  refused(tx(agent.address, [await tickArray(0, otherPool), open(pool)]), /pool its new range opens in/);
+  refused(tx(agent.address, [await tickArray(0, pool, other.address), open(pool)]), /funder/);
   // A SOL transfer out of the agent key (system program) or any other Orca instruction is refused.
   const transfer: Instruction = {
     programAddress: SYSTEM_PROGRAM_ID,
@@ -407,7 +446,12 @@ test("the agent signs only its own vault transactions", async () => {
     ],
     data: new Args().u32(2).u64(1_000_000_000n).done(),
   };
-  assert.throws(() => checkAgentTransaction(tx(agent.address, [transfer]), agent.address, 0n), /does not sign/);
+  refused(tx(agent.address, [transfer, setTier()]), /does not sign an instruction/);
   const orcaSwap: Instruction = { programAddress: WHIRLPOOL_PROGRAM_ID, data: new Uint8Array(8) };
-  assert.throws(() => checkAgentTransaction(tx(agent.address, [orcaSwap]), agent.address, 0n), /does not sign/);
+  refused(tx(agent.address, [orcaSwap, setTier()]), /does not sign an instruction/);
+  // Accounts behind a lookup table are checked as read from the chain, not as the transaction claims.
+  const compressed = tx(agent.address, [setTier()], { [table]: [vault] });
+  checkAgentTransaction(compressed, { ...scope, lookups: { [table]: [vault] } });
+  refused(compressed, /was not read/);
+  refused(compressed, /not for vault/, { ...scope, lookups: { [table]: [otherVault] } });
 });

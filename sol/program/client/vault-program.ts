@@ -4,8 +4,12 @@
  * holdings, tiers, cooldown clocks), builds the program's instructions for the council's actions, simulates them,
  * signs and sends the agent's own transactions, and checks an owner's transaction against a signature request.
  *
- * The port's types are repeated here in the same shape, so this package does not depend on sol/agent; the agent
- * checks the two agree by assigning a `SolanaVaultProgram` to its `VaultProgram`.
+ * The port's types are repeated here in the shape agreed with DES-965, so this package does not depend on sol/agent.
+ * That shape is a step ahead of sol/agent's ports.ts at this commit: `readyAt`, `mints.jitoSol: string | null`,
+ * `PreparedTx.expiresAt` and every program error name. The agent's PR that plugs this adapter in widens its port to
+ * match and checks the two agree by assigning a `SolanaVaultProgram` to its `VaultProgram`.
+ *
+ * It serves the vaults its agent key runs: `prepare` refuses any other vault, for the owner's transactions too.
  *
  * Actions map onto the program like this:
  *   move_range  close_position -> swap (job lp) -> open_position, one transaction (a lookup table keeps it in size)
@@ -104,6 +108,7 @@ import {
 } from "./index.ts";
 import {
   Args,
+  accountIndex,
   createLookupTable,
   extendLookupTable,
   initializeTickArray,
@@ -222,9 +227,9 @@ export interface SolanaVaultProgramOptions {
 const COMMITMENT = "confirmed" as const;
 const RENT_SYSVAR = address("SysvarRent111111111111111111111111111111111");
 const TRANSACTION_SIZE_LIMIT = 1232;
-/** Measured on a local validator: a move is about 300k units (DES-961 README). */
+/** Measured on a local validator: a move is about 303k units (tests/adapter.test.ts), so 350k leaves room. */
 const UNITS: Record<ProgramAction["kind"], number | null> = {
-  move_range: 400_000,
+  move_range: 350_000,
   swap: 200_000,
   stake: 200_000,
   unstake: 200_000,
@@ -238,6 +243,19 @@ const AGENT_OFFSET = 40n;
 const LOOKUP_TABLE_AUTHORITY_OFFSET = 22n;
 /** Orca tick arrays an agent transaction may create (a move needs at most its two range ends). */
 const MAX_TICK_ARRAY_INITS = 2;
+/** The highest compute unit limit the agent signs: the largest any action asks for. */
+const MAX_UNITS = Math.max(...Object.values(UNITS).map((u) => u ?? 0));
+/** The vault instructions the agent's own actions use; it signs no other (no deposit, withdraw, settings). */
+const AGENT_INSTRUCTIONS: readonly VaultInstructionName[] = [
+  "open_position",
+  "close_position",
+  "swap",
+  "stake",
+  "unstake",
+  "set_tier",
+];
+/** How far before a signature request an owner's transaction may land (the chain's block time is an estimate). */
+const CLOCK_SLACK_MS = 60_000;
 /** Liquidity kept back from the estimate, so the post-swap price and rounding never ask for more than is there. */
 const LIQUIDITY_HAIRCUT = 0.97;
 
@@ -280,6 +298,7 @@ export class SolanaVaultProgram {
   readonly #lastRead = new Map<string, VaultState>();
   /** The lookup table found or made per vault. */
   readonly #tables = new Map<string, { table: Address; addresses: Address[] }>();
+  readonly #tableWork = new Map<string, Promise<{ table: Address; addresses: Address[] }>>();
 
   constructor(options: SolanaVaultProgramOptions) {
     this.#rpc = typeof options.rpc === "string" ? createSolanaRpc(options.rpc) : options.rpc;
@@ -488,7 +507,8 @@ export class SolanaVaultProgram {
   ): Promise<PreparedTx> {
     const s = await this.#snapshot(address(vault));
     const agent = await this.agent();
-    if (signer === "agent" && s.vault.agent !== agent.address) {
+    // Owner transactions too: a move's lookup table is made and paid for by the agent key, for its own vaults only.
+    if (s.vault.agent !== agent.address) {
       throw new Error(`vault ${vault} runs another agent key (${s.vault.agent})`);
     }
     const authority = signer === "agent" ? agent.address : s.vault.owner;
@@ -514,11 +534,11 @@ export class SolanaVaultProgram {
     let msg = message();
     if (action.kind === "move_range") {
       // A move's close, swap and open often do not fit 1232 bytes; a lookup table of the vault's own accounts does.
-      const known = await this.#table(s);
-      if (known) msg = message({ [known.table]: known.addresses });
-      if (!known && getTransactionSize(compileTransaction(msg)) > TRANSACTION_SIZE_LIMIT) {
-        const made = await this.#makeTable(s);
-        msg = message({ [made.table]: made.addresses });
+      const found = await this.#findTable(s);
+      if (found) msg = message({ [found.table]: found.addresses });
+      if (getTransactionSize(compileTransaction(msg)) > TRANSACTION_SIZE_LIMIT) {
+        const table = await this.#ensureTable(s);
+        msg = message({ [table.table]: table.addresses });
       }
     }
     const transaction = await partiallySignTransactionMessageWithSigners(msg);
@@ -738,17 +758,20 @@ export class SolanaVaultProgram {
     const swapValue = Math.abs(sellA) * priceRaw;
     if (poolLiquidity > 0 && swapValue > value * 0.005 && swapValue >= 1) {
       const aToB = sellA > 0;
+      // Never more than the move has of the token sold (a range wholly above or below the price takes all of it),
+      // less a hair for the close's rounding.
+      const held = (amount: number) => Math.floor(amount * 0.9999);
       let amountIn: number;
       let out: number;
       if (aToB) {
-        amountIn = Math.floor(sellA);
+        amountIn = Math.min(Math.floor(sellA), held(sourceA));
         const x = amountIn * (1 - fee);
         afterSqrt = (poolLiquidity * sp) / (poolLiquidity + x * sp);
         out = poolLiquidity * (sp - afterSqrt);
         afterA -= amountIn;
         afterB += out;
       } else {
-        amountIn = Math.floor(-sellA * priceRaw * (1 + fee));
+        amountIn = Math.min(Math.floor(-sellA * priceRaw * (1 + fee)), held(sourceB));
         const x = amountIn * (1 - fee);
         afterSqrt = sp + x / poolLiquidity;
         out = poolLiquidity * (1 / sp - 1 / afterSqrt);
@@ -884,29 +907,24 @@ export class SolanaVaultProgram {
   }
 
   /**
-   * A lookup table the agent made for this vault before, holding all its move accounts: the one this process made or
-   * found, else one found on chain (null when the RPC does not serve that search: a new one is made then).
+   * The lookup table the agent made for this vault: the one this process made or found, else the agent's table on
+   * chain that lists the vault. It may lack accounts the vault gained since (a stake pool set later). A failed search
+   * throws: "no table" is never guessed, so an RPC error does not make a second one.
    */
-  async #table(s: Snapshot): Promise<{ table: Address; addresses: Address[] } | null> {
-    const wanted = await this.#tableAddresses(s);
+  async #findTable(s: Snapshot): Promise<{ table: Address; addresses: Address[] } | null> {
     const cached = this.#tables.get(s.address);
-    if (cached && wanted.every((a) => cached.addresses.includes(a))) return cached;
+    if (cached) return cached;
     const agent = await this.agent();
-    let tables: readonly { pubkey: Address; account: { data: readonly [string, string] } }[];
-    try {
-      tables = (await this.#rpc
-        .getProgramAccounts(ADDRESS_LOOKUP_TABLE_PROGRAM_ID, {
-          commitment: COMMITMENT,
-          encoding: "base64",
-          filters: [memcmp(LOOKUP_TABLE_AUTHORITY_OFFSET, agent.address)],
-        })
-        .send()) as unknown as typeof tables;
-    } catch {
-      return null;
-    }
+    const tables = (await this.#rpc
+      .getProgramAccounts(ADDRESS_LOOKUP_TABLE_PROGRAM_ID, {
+        commitment: COMMITMENT,
+        encoding: "base64",
+        filters: [memcmp(LOOKUP_TABLE_AUTHORITY_OFFSET, agent.address)],
+      })
+      .send()) as unknown as readonly { pubkey: Address; account: { data: readonly [string, string] } }[];
     for (const t of tables) {
       const decoded = decodeLookupTable(new Uint8Array(getBase64Encoder().encode(t.account.data[0])));
-      if (wanted.every((a) => decoded.addresses.includes(a))) {
+      if (decoded.addresses.includes(s.address)) {
         const found = { table: t.pubkey as Address, addresses: decoded.addresses };
         this.#tables.set(s.address, found);
         return found;
@@ -916,28 +934,52 @@ export class SolanaVaultProgram {
   }
 
   /**
-   * Makes the vault's lookup table (the agent pays about 0.003 SOL of rent once) and waits until it can be used: a
-   * move's close, swap and open do not fit one transaction without it.
+   * The vault's lookup table holding every account its moves use: the agent's table extended with what it lacks, or a
+   * new one (the agent pays 0.0016 SOL of rent on devnet, returned when closed). One at a time per vault, so two
+   * moves prepared together do not make two tables.
    */
-  async #makeTable(s: Snapshot): Promise<{ table: Address; addresses: Address[] }> {
-    const agent = await this.agent();
-    const addresses = await this.#tableAddresses(s);
-    const slot = await this.#rpc.getSlot({ commitment: "finalized" }).send();
-    const [table, bump] = await findLookupTable(agent.address, slot);
-    await this.#signAndSend(agent, [
-      createLookupTable(table, agent, slot, bump),
-      extendLookupTable(table, agent, addresses),
-    ]);
-    // A table is usable from the slot after its last extension.
-    const extendedAt = await this.#rpc.getSlot({ commitment: COMMITMENT }).send();
-    const deadline = Date.now() + 20_000;
-    while ((await this.#rpc.getSlot({ commitment: COMMITMENT }).send()) <= extendedAt) {
-      if (Date.now() > deadline) throw new Error("the lookup table did not become usable");
-      await sleep(400);
+  async #ensureTable(s: Snapshot): Promise<{ table: Address; addresses: Address[] }> {
+    const running = this.#tableWork.get(s.address);
+    if (running) {
+      await running.catch(() => undefined);
+      return this.#ensureTable(s);
     }
-    const made = { table, addresses };
-    this.#tables.set(s.address, made);
-    return made;
+    const work = (async () => {
+      const wanted = await this.#tableAddresses(s);
+      const found = await this.#findTable(s);
+      const missing = wanted.filter((a) => !found?.addresses.includes(a));
+      if (found && missing.length === 0) return found;
+      const agent = await this.agent();
+      let table: Address;
+      if (found) {
+        table = found.table;
+        await this.#signAndSend(agent, [extendLookupTable(table, agent, missing)]);
+      } else {
+        const slot = await this.#rpc.getSlot({ commitment: "finalized" }).send();
+        const [made, bump] = await findLookupTable(agent.address, slot);
+        table = made;
+        await this.#signAndSend(agent, [
+          createLookupTable(table, agent, slot, bump),
+          extendLookupTable(table, agent, missing),
+        ]);
+      }
+      // A table is usable from the slot after its last extension.
+      const extendedAt = await this.#rpc.getSlot({ commitment: COMMITMENT }).send();
+      const deadline = Date.now() + 20_000;
+      while ((await this.#rpc.getSlot({ commitment: COMMITMENT }).send()) <= extendedAt) {
+        if (Date.now() > deadline) throw new Error("the lookup table did not become usable");
+        await sleep(400);
+      }
+      const ready = { table, addresses: [...(found?.addresses ?? []), ...missing] };
+      this.#tables.set(s.address, ready);
+      return ready;
+    })();
+    this.#tableWork.set(s.address, work);
+    try {
+      return await work;
+    } finally {
+      this.#tableWork.delete(s.address);
+    }
   }
 
   async #signAndSend(payer: KeyPairSigner, instructions: Instruction[]): Promise<Signature> {
@@ -977,14 +1019,26 @@ export class SolanaVaultProgram {
 
   /**
    * Signs the agent's own transaction with the agent key and sends it, waiting for `confirmed`. Refuses anything
-   * else: another fee payer, or an instruction outside the vault program, the compute budget and Orca's tick array
-   * initializer.
+   * else (`checkAgentTransaction`), and a vault this agent key does not run.
    */
   async send(tx: PreparedTx): Promise<{ signature: string }> {
     if (tx.signer !== "agent") throw new Error("the agent only sends its own transactions");
     const agent = await this.agent();
+    const vault = address(tx.vault);
     const transaction = getTransactionDecoder().decode(getBase64Encoder().encode(tx.base64));
-    checkAgentTransaction(transaction, agent.address, this.#priority);
+    const message = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes);
+    const tables = "addressTableLookups" in message ? (message.addressTableLookups ?? []) : [];
+    const tableData = await this.#accounts(tables.map((t) => t.lookupTableAddress));
+    const lookups: Record<string, readonly Address[]> = {};
+    tables.forEach((t, i) => {
+      const data = tableData[i];
+      if (data) lookups[t.lookupTableAddress] = decodeLookupTable(data).addresses;
+    });
+    checkAgentTransaction(transaction, { agent: agent.address, vault, maxMicroLamports: this.#priority, lookups });
+    const [vaultData] = await this.#accounts([vault]);
+    if (!vaultData || decodeVault(vaultData).agent !== agent.address) {
+      throw new Error(`the agent signs only for the vaults it runs, not ${vault}`);
+    }
     const signed = await partiallySignTransaction([agent.keyPair], transaction);
     assertIsFullySignedTransaction(signed);
     return { signature: await this.#submit(signed) };
@@ -1016,7 +1070,14 @@ export class SolanaVaultProgram {
         .send();
       if (!valid) {
         const { value: last } = await this.#rpc.getSignatureStatuses([signature]).send();
-        if (last[0] && !last[0].err && last[0].confirmationStatus !== "processed") return signature;
+        const final = last[0];
+        if (
+          final &&
+          !final.err &&
+          (final.confirmationStatus === "confirmed" || final.confirmationStatus === "finalized")
+        ) {
+          return signature;
+        }
         throw new Error(`transaction ${signature} expired before it landed`);
       }
       await sleep(500);
@@ -1026,14 +1087,23 @@ export class SolanaVaultProgram {
   // ---------------------------------------------------------------------------------------------------- owner tx
 
   /**
-   * Checks an owner's transaction for a signature request: confirmed, with a vault-program instruction of the asked
-   * kind on this vault, signed by `owner` as its authority (set_tier: the same job and tier; swap: the same side;
-   * move_range: the same ticks). Amounts are not compared: a rebuilt transaction prices them again.
+   * Checks an owner's transaction for a signature request. It must be confirmed and carry a vault instruction of the
+   * asked kind on this vault, signed by `owner` as its authority, and match what was asked:
+   *   set_tier    the same job and tier
+   *   swap        a rebalance swap (not a move's LP swap) on the same side; USDC in exactly as asked, or SOL in
+   *               within half to double the asked USD at today's pool price (a rebuilt transaction prices it again)
+   *   stake       exactly the asked lamports
+   *   unstake     pool tokens worth half to double the asked SOL at the stake pool's ratio
+   *   move_range  a new position at the asked ticks with liquidity, not closed again in the same transaction
+   * With `after` (the request's time) a transaction from more than a minute before it is a mismatch, so an old
+   * transaction cannot answer a new request.
    */
   async confirmOwnerTx(
     signature: string,
-    expected: { vault: string; owner: string; action: ProgramAction },
+    expected: { vault: string; owner: string; action: ProgramAction; after?: string },
   ): Promise<OwnerTxStatus> {
+    const after = expected.after === undefined ? null : Date.parse(expected.after);
+    if (after !== null && !Number.isFinite(after)) throw new RangeError(`after is not a time: ${expected.after}`);
     const tx = await this.#rpc
       .getTransaction(signature as Signature, {
         commitment: COMMITMENT,
@@ -1042,40 +1112,73 @@ export class SolanaVaultProgram {
       })
       .send();
     if (!tx) return "not-found";
-    if (tx.meta?.err) return "failed";
+    if (!tx.meta || tx.meta.err) return "failed";
+    if (after !== null && (tx.blockTime === null || Number(tx.blockTime) * 1000 < after - CLOCK_SLACK_MS)) {
+      return "mismatch";
+    }
     const message = tx.transaction.message;
     const keys: string[] = [
       ...message.accountKeys,
-      ...(tx.meta?.loadedAddresses?.writable ?? []),
-      ...(tx.meta?.loadedAddresses?.readonly ?? []),
+      ...(tx.meta.loadedAddresses?.writable ?? []),
+      ...(tx.meta.loadedAddresses?.readonly ?? []),
     ];
     const signers = message.header.numRequiredSignatures;
-    const wantedName = OWNER_INSTRUCTION[expected.action.kind];
-    let ticks: { tickLower: number; tickUpper: number } | null = null;
-    let solIsA: boolean | null = null;
-    if (expected.action.kind === "move_range" || expected.action.kind === "swap") {
-      const s = await this.#snapshot(address(expected.vault));
-      solIsA = s.solIsA;
-      if (expected.action.kind === "move_range") {
-        ticks = rangeTicks(s, expected.action.lower, expected.action.upper, "owner");
-      }
-    }
-    for (const ix of message.instructions) {
-      if (keys[ix.programIdIndex] !== PROGRAM_ID) continue;
-      const data = new Uint8Array(base58.encode(ix.data));
+    const action = expected.action;
+    const wantedName = OWNER_INSTRUCTION[action.kind];
+    const s =
+      action.kind === "set_tier" || action.kind === "stake" ? null : await this.#snapshot(address(expected.vault));
+    const ticks = s && action.kind === "move_range" ? rangeTicks(s, action.lower, action.upper, "owner") : null;
+    const within = (actual: bigint, asked: number) =>
+      asked > 0 && Number(actual) >= asked / 2 && Number(actual) <= asked * 2;
+
+    const instructions = message.instructions.map((ix) => ({
+      program: keys[ix.programIdIndex],
+      accounts: ix.accounts,
+      data: new Uint8Array(base58.encode(ix.data)),
+    }));
+    for (const [at, ix] of instructions.entries()) {
+      if (ix.program !== PROGRAM_ID) continue;
+      const data = ix.data;
       if (instructionNameOf(data) !== wantedName) continue;
-      const authorityIndex = ix.accounts[0];
+      const authorityIndex = ix.accounts[accountIndex(wantedName, "authority")];
       if (authorityIndex === undefined || authorityIndex >= signers) continue;
-      if (keys[authorityIndex] !== expected.owner || keys[ix.accounts[1] ?? -1] !== expected.vault) continue;
+      if (keys[authorityIndex] !== expected.owner) continue;
+      if (keys[ix.accounts[accountIndex(wantedName, "vault")] ?? -1] !== expected.vault) continue;
       const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-      const action = expected.action;
-      if (action.kind === "set_tier" && (data[8] !== JOBS.indexOf(action.job) || data[9] !== action.tier)) continue;
-      if (action.kind === "swap" && data[40] !== ((action.side === "sell_sol") === solIsA ? 1 : 0)) continue;
-      if (
-        action.kind === "move_range" &&
-        ticks &&
-        (view.getInt32(8, true) !== ticks.tickLower || view.getInt32(12, true) !== ticks.tickUpper)
-      ) {
+      if (action.kind === "set_tier") {
+        if (data[8] !== JOBS.indexOf(action.job) || data[9] !== action.tier) continue;
+      } else if (action.kind === "stake") {
+        if (view.getBigUint64(8, true) !== BigInt(Math.floor(action.sol * 1e9))) continue;
+      } else if (s && action.kind === "unstake") {
+        const ratio = s.stakePool ? stakePoolRatio(s.stakePool) : 1;
+        if (!within(view.getBigUint64(8, true), (action.sol * 1e9) / ratio)) continue;
+      } else if (s && action.kind === "swap") {
+        const sellSol = action.side === "sell_sol";
+        if (data[40] !== (sellSol === s.solIsA ? 1 : 0) || data[41] !== JOBS.indexOf("rebalance")) continue;
+        const amount = view.getBigUint64(8, true);
+        const decSol = s.solIsA ? s.vault.decimalsA : s.vault.decimalsB;
+        const decUsdc = s.solIsA ? s.vault.decimalsB : s.vault.decimalsA;
+        if (
+          sellSol
+            ? !within(amount, (action.amountUsd / usdPerSol(s)) * 10 ** decSol)
+            : amount !== BigInt(Math.floor(action.amountUsd * 10 ** decUsdc))
+        ) {
+          continue;
+        }
+      } else if (ticks && action.kind === "move_range") {
+        if (view.getInt32(8, true) !== ticks.tickLower || view.getInt32(12, true) !== ticks.tickUpper) continue;
+        const liquidity = view.getBigUint64(16, true) | (view.getBigUint64(24, true) << 64n);
+        if (liquidity === 0n) continue;
+        const closedAgain = instructions
+          .slice(at + 1)
+          .some(
+            (later) =>
+              later.program === PROGRAM_ID &&
+              instructionNameOf(later.data) === "close_position" &&
+              keys[later.accounts[accountIndex("close_position", "vault")] ?? -1] === expected.vault,
+          );
+        if (closedAgain) continue;
+      } else {
         continue;
       }
       return "confirmed";
@@ -1095,34 +1198,96 @@ const OWNER_INSTRUCTION: Record<ProgramAction["kind"], VaultInstructionName> = {
 /** sha256("global:initialize_tick_array")[0..8]: the one Orca instruction an agent transaction may carry. */
 const INITIALIZE_TICK_ARRAY = [11, 188, 193, 214, 141, 91, 149, 184];
 
+export interface AgentTransactionScope {
+  agent: Address;
+  /** The vault the transaction was prepared for. */
+  vault: Address;
+  /** The highest priority fee the agent pays, micro-lamports per compute unit. */
+  maxMicroLamports: bigint;
+  /** The lookup tables the transaction names, as read from the chain: table address -> its addresses. */
+  lookups?: Record<string, readonly Address[]>;
+}
+
 /**
- * Throws unless the agent pays for the transaction and it carries only what the agent's own actions need: the vault
- * program's instructions, a compute unit limit, a priority fee up to `maxMicroLamports`, and at most two of Orca's
- * tick array initializers (rent the agent pays, so a tampered transaction cannot spend its SOL another way).
+ * Throws unless the transaction is one of the agent's own actions on `vault`: paid by the agent; vault instructions
+ * only of the agent's kinds (a move's close, swap and open; a swap; stake; unstake; set_tier), each with the agent as
+ * its authority and on that vault; a compute unit limit no higher than any action asks for and a priority fee up to
+ * the allowed one; and at most two Orca tick array creations, paid by the agent, for the pool the transaction opens
+ * a position in. Accounts behind lookup tables are resolved through `lookups`. So a tampered transaction cannot spend
+ * the agent's SOL, or its authority, on anything else.
  */
-export function checkAgentTransaction(transaction: Transaction, agent: Address, maxMicroLamports: bigint): void {
+export function checkAgentTransaction(transaction: Transaction, scope: AgentTransactionScope): void {
+  const { agent, vault, maxMicroLamports, lookups = {} } = scope;
   const message = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes);
   if (!("instructions" in message)) throw new Error("the agent signs only legacy and v0 transactions");
   if (message.staticAccounts[0] !== agent) throw new Error("the agent signs only transactions it pays for");
-  let tickArrays = 0;
+  // A v0 message's accounts: the static ones, then every table's writable picks, then every table's read-only picks.
+  const keys: Address[] = [...message.staticAccounts];
+  const tables = "addressTableLookups" in message ? (message.addressTableLookups ?? []) : [];
+  for (const kind of ["writableIndexes", "readonlyIndexes"] as const) {
+    for (const t of tables) {
+      const listed = lookups[t.lookupTableAddress];
+      if (!listed) throw new Error(`lookup table ${t.lookupTableAddress} was not read`);
+      for (const index of t[kind]) {
+        const picked = listed[index];
+        if (picked === undefined) throw new Error(`lookup table ${t.lookupTableAddress} has no entry ${index}`);
+        keys.push(picked);
+      }
+    }
+  }
+  const account = (ix: (typeof message.instructions)[number], position: number) => {
+    const index = ix.accountIndices?.[position];
+    return index === undefined ? undefined : keys[index];
+  };
+
+  let vaultInstructions = 0;
+  let openedIn: Address | undefined;
+  const tickArrayPools: (Address | undefined)[] = [];
   for (const ix of message.instructions) {
-    const program = message.staticAccounts[ix.programAddressIndex];
-    const data = ix.data ?? new Uint8Array();
-    if (program === PROGRAM_ID) continue;
+    const program = keys[ix.programAddressIndex];
+    const data = new Uint8Array(ix.data ?? []);
+    if (program === PROGRAM_ID) {
+      const name = instructionNameOf(data) as VaultInstructionName | null;
+      if (!name || !AGENT_INSTRUCTIONS.includes(name)) {
+        throw new Error(`the agent does not sign the vault's ${name ?? "unknown"} instruction`);
+      }
+      if (account(ix, accountIndex(name, "authority")) !== agent) {
+        throw new Error(`the agent signs ${name} only as its authority`);
+      }
+      if (account(ix, accountIndex(name, "vault")) !== vault) throw new Error(`${name} is not for vault ${vault}`);
+      if (name === "open_position") openedIn = account(ix, accountIndex(name, "whirlpool"));
+      vaultInstructions++;
+      continue;
+    }
     if (program === COMPUTE_BUDGET_PROGRAM_ID) {
-      if (data[0] === 2 && data.length === 5) continue;
+      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      if (data[0] === 2 && data.length === 5) {
+        const units = view.getUint32(1, true);
+        if (units <= MAX_UNITS) continue;
+        throw new Error(`compute unit limit ${units} is over the ${MAX_UNITS} the agent's actions ask for`);
+      }
       if (data[0] === 3 && data.length === 9) {
-        const price = new DataView(data.buffer, data.byteOffset, data.byteLength).getBigUint64(1, true);
+        const price = view.getBigUint64(1, true);
         if (price <= maxMicroLamports) continue;
         throw new Error(`priority fee ${price} µlamports/CU is over the ${maxMicroLamports} allowed`);
       }
       throw new Error("the agent signs only a compute unit limit and price from the compute budget program");
     }
-    if (program === WHIRLPOOL_PROGRAM_ID && INITIALIZE_TICK_ARRAY.every((b, i) => data[i] === b)) {
-      if (++tickArrays > MAX_TICK_ARRAY_INITS) throw new Error("too many tick arrays to create");
+    if (
+      program === WHIRLPOOL_PROGRAM_ID &&
+      data.length === 12 &&
+      INITIALIZE_TICK_ARRAY.every((b, i) => data[i] === b)
+    ) {
+      if (account(ix, 1) !== agent) throw new Error("the agent creates tick arrays only as their funder");
+      tickArrayPools.push(account(ix, 0));
+      if (tickArrayPools.length > MAX_TICK_ARRAY_INITS) throw new Error("too many tick arrays to create");
       continue;
     }
     throw new Error(`the agent does not sign an instruction for ${program}`);
+  }
+  if (vaultInstructions === 0) throw new Error("the agent signs only transactions that act on its vault");
+  if (tickArrayPools.some((pool) => pool === undefined || pool !== openedIn)) {
+    throw new Error("the agent creates tick arrays only for the pool its new range opens in");
   }
 }
 

@@ -26,6 +26,7 @@ import {
 } from "@solana/spl-token";
 import { type Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
 import { decodeVault, type FamiliarVault, idl, type Job, PROGRAM_ID, type Tier } from "../client/index.ts";
+import { instructionNameOf } from "../client/instructions.ts";
 import {
   type PreparedTx,
   type ProgramAction,
@@ -92,7 +93,8 @@ async function quote(ageSecs = 5): Promise<ReferenceQuote> {
 async function waitForSignature(signature: string): Promise<void> {
   for (let i = 0; i < 120; i++) {
     const { value } = await connection.getSignatureStatus(signature);
-    if (value?.err || value?.confirmationStatus === "confirmed" || value?.confirmationStatus === "finalized") return;
+    // A failed transaction too: confirmOwnerTx reads at "confirmed", where a merely processed one is not found yet.
+    if (value?.confirmationStatus === "confirmed" || value?.confirmationStatus === "finalized") return;
     await sleep(250);
   }
   throw new Error(`${signature} did not land`);
@@ -129,6 +131,31 @@ async function agentRefused(action: ProgramAction, name: string, reference?: Ref
   if (simulated.ok) return;
   assert.equal(simulated.programError, name, simulated.logs.join("\n"));
   assert.equal(simulated.message, `familiar_vault · ${name}`);
+}
+
+/** The vault swap in a landed transaction: its job, and the request it would answer by side and amount. */
+async function ownerSwapIn(signature: string): Promise<{ job: Job; asked: ProgramAction }> {
+  const landed = await connection.getTransaction(signature, {
+    commitment: "confirmed",
+    maxSupportedTransactionVersion: 0,
+  });
+  assert.ok(landed);
+  const message = landed.transaction.message;
+  const keys = message.staticAccountKeys.map((k) => k.toBase58());
+  for (const ix of message.compiledInstructions) {
+    if (keys[ix.programIdIndex] !== PROGRAM_ID) continue;
+    const data = Buffer.from(ix.data);
+    if (instructionNameOf(data) !== "swap") continue;
+    const amount = Number(data.readBigUInt64LE(8));
+    // SOL is token A here: A to B sells SOL.
+    const sellSol = data[40] === 1;
+    const price = (await adapter.read(vaultAddress)).price;
+    const asked: ProgramAction = sellSol
+      ? { kind: "swap", side: "sell_sol", amountUsd: (amount / 1e9) * price }
+      : { kind: "swap", side: "buy_sol", amountUsd: amount / 1e6 };
+    return { job: (["lp", "rebalance", "hedge", "lst"] as Job[])[data[41] ?? 0] as Job, asked };
+  }
+  throw new Error(`no vault swap in ${signature}`);
 }
 
 async function vaultAccount() {
@@ -249,6 +276,9 @@ test("list() finds the vaults whose agent is this key", async () => {
     agent: await createKeyPairSignerFromBytes(Keypair.generate().secretKey),
   });
   assert.deepEqual(await stranger.list(), []);
+  // It serves only its own vaults, the owner's transactions included (a move's lookup table is the agent's to pay).
+  const setLp: ProgramAction = { kind: "set_tier", job: "lp", tier: 1 };
+  await assert.rejects(stranger.prepare(vaultAddress, setLp, "owner", null), /another agent key/);
 });
 
 test("read(): a new vault holds idle tokens, no range, every tier 0, and names its stake pool's token", async () => {
@@ -299,6 +329,11 @@ test("owner signature requests: built for the owner's wallet, checked against wh
   assert.equal(await adapter.confirmOwnerTx(signature, { ...expected, action: { kind: "stake", sol: 1 } }), "mismatch");
   const unknown = getBase58Decoder().decode(new Uint8Array(64).fill(7));
   assert.equal(await adapter.confirmOwnerTx(unknown, expected), "not-found");
+  // Bound to the request's time: a transaction from before the request cannot answer it.
+  const now = await chainTime(connection);
+  const at = (secs: number) => new Date((now + secs) * 1000).toISOString();
+  assert.equal(await adapter.confirmOwnerTx(signature, { ...expected, after: at(-30) }), "confirmed");
+  assert.equal(await adapter.confirmOwnerTx(signature, { ...expected, after: at(600) }), "mismatch");
 
   // A transaction that landed and failed (tier 4 does not exist).
   const bad: ProgramAction = { kind: "set_tier", job: "hedge", tier: 4 as Tier };
@@ -320,6 +355,10 @@ test("owner's first range: one transaction from prepare(owner), with the tick ar
   assert.equal(await adapter.confirmOwnerTx(signature, expected), "confirmed");
   assert.equal(await adapter.confirmOwnerTx(signature, { ...expected, action: { ...action, upper: 400 } }), "mismatch");
   assert.ok(await connection.getAccountInfo(upperArray, "confirmed"), "the upper tick array exists now");
+  // The range's own swap (job lp), read back with its side and amount, does not answer a rebalance swap request.
+  const lpSwap = await ownerSwapIn(signature);
+  assert.equal(lpSwap.job, "lp");
+  assert.equal(await adapter.confirmOwnerTx(signature, { ...expected, action: lpSwap.asked }), "mismatch");
 
   const state = await adapter.read(vaultAddress);
   assert.ok(state.range.lower <= 120 && state.range.lower > 118, `lower ${state.range.lower}`);
@@ -351,7 +390,10 @@ test("agent move: close, swap and open in one transaction, the width kept", asyn
   const tx = await adapter.prepare(vaultAddress, action, "agent", await quote());
   const simulated = await adapter.simulate(tx);
   assert.ok(simulated.ok, JSON.stringify(simulated));
-  assert.ok(simulated.units && simulated.units < 400_000, `units ${simulated.units}`);
+  assert.ok(simulated.units && simulated.units < 350_000, `units ${simulated.units}`);
+  // Signed only for the vault it was prepared for.
+  const elsewhere = Keypair.generate().publicKey.toBase58();
+  await assert.rejects(adapter.send({ ...tx, vault: elsewhere }), /not for vault/);
   const { signature } = await adapter.send(tx);
 
   const after = await vaultAccount();
@@ -425,6 +467,18 @@ test("rebalance swap: over the tier is OverTierLimit, an old reference StaleRefe
   assert.ok(after.lastActionAt.rebalance);
   // The vault's own position earned part of the fee on that swap.
   assert.ok(after.feesUsd > 0, `feesUsd ${after.feesUsd}`);
+
+  // The owner's rebalance swap answers its request: the same side and, buying SOL, exactly the USDC asked.
+  const buy: ProgramAction = { kind: "swap", side: "buy_sol", amountUsd: 20 };
+  const signature = await ownerDoes(buy);
+  const expected = { vault: vaultAddress, owner: owner.publicKey.toBase58(), action: buy };
+  assert.equal(await adapter.confirmOwnerTx(signature, expected), "confirmed");
+  assert.equal((await ownerSwapIn(signature)).job, "rebalance");
+  assert.equal(await adapter.confirmOwnerTx(signature, { ...expected, action: { ...buy, amountUsd: 21 } }), "mismatch");
+  assert.equal(
+    await adapter.confirmOwnerTx(signature, { ...expected, action: { ...buy, side: "sell_sol" } }),
+    "mismatch",
+  );
 });
 
 test("stake and unstake idle SOL within the LST tier", async () => {
@@ -442,6 +496,16 @@ test("stake and unstake idle SOL within the LST tier", async () => {
   const unstaked = await adapter.read(vaultAddress);
   close(unstaked.holdings.jitoSolInSol, 0.3, 1e-6, "left staked");
   close(unstaked.holdings.idleSol - staked.holdings.idleSol, 0.1, 1e-6, "idle SOL back");
+
+  // The owner's stake answers its request only for the lamports asked.
+  const stake: ProgramAction = { kind: "stake", sol: 0.05 };
+  const signature = await ownerDoes(stake);
+  const expected = { vault: vaultAddress, owner: owner.publicKey.toBase58(), action: stake };
+  assert.equal(await adapter.confirmOwnerTx(signature, expected), "confirmed");
+  assert.equal(
+    await adapter.confirmOwnerTx(signature, { ...expected, action: { kind: "stake", sol: 0.06 } }),
+    "mismatch",
+  );
 });
 
 test("agent tiers: one step up after the cooldown, never a jump, down any time", async () => {
@@ -466,6 +530,61 @@ test("AgentPaused: the owner paused the agent", async () => {
   } finally {
     await setPaused(false);
   }
+});
+
+test("owner moves the range wholly above the price: every USDC the close takes out is swapped, no more", async () => {
+  // Withdraw the idle USDC first, so the swap can only spend what the close takes out of the position.
+  const idleUsdc = BigInt((await connection.getTokenAccountBalance(vaultTokenB, "confirmed")).value.amount);
+  await send(connection, owner, [
+    await program.methods
+      .withdraw(new BN(idleUsdc.toString()))
+      .accountsPartial({
+        owner: owner.publicKey,
+        vault,
+        solVault: PublicKey.findProgramAddressSync(
+          [Buffer.from("sol"), vault.toBuffer()],
+          new PublicKey(PROGRAM_ID),
+        )[0],
+        from: vaultTokenB,
+        to: getAssociatedTokenAddressSync(market.usdc, owner.publicKey),
+        tokenProgram: TOKEN_PROGRAM_ID,
+        systemProgram: SystemProgram.programId,
+      })
+      .instruction(),
+  ]);
+  const state = await adapter.read(vaultAddress);
+  assert.ok(state.holdings.usdc > 10, `the position holds USDC: ${state.holdings.usdc}`);
+
+  const action: ProgramAction = { kind: "move_range", lower: state.price * 1.2, upper: state.price * 1.6 };
+  const signature = await ownerDoes(action);
+  const expected = { vault: vaultAddress, owner: owner.publicKey.toBase58(), action };
+  assert.equal(await adapter.confirmOwnerTx(signature, expected), "confirmed");
+  const after = await adapter.read(vaultAddress);
+  // Above the price a position holds SOL only; what is left in USDC is the close's rounding.
+  assert.ok(after.range.lower >= state.price * 1.19, `lower ${after.range.lower}`);
+  assert.ok(after.holdings.usdc < 0.01 * state.holdings.usdc + 0.01, `USDC left ${after.holdings.usdc}`);
+  close(after.valueUsd, state.valueUsd, 0.02 * state.valueUsd, "valueUsd after the move");
+});
+
+test("a failed lookup table search stops the move: no second table on an RPC error", async () => {
+  const real = createDefaultRpcTransport({ url });
+  const transport = ((config: Parameters<typeof real>[0]) =>
+    (config.payload as { method?: string }).method === "getProgramAccounts"
+      ? Promise.reject(new Error("search refused"))
+      : real(config)) as typeof real;
+  const noSearch = new SolanaVaultProgram({
+    rpc: createSolanaRpcFromTransport(transport),
+    agent: await createKeyPairSignerFromBytes(agent.secretKey),
+  });
+  const state = await adapter.read(vaultAddress);
+  const tables = await lookupTablesOf(agent.publicKey);
+  const action: ProgramAction = {
+    kind: "move_range",
+    lower: state.range.lower * 0.98,
+    upper: state.range.upper * 0.98,
+  };
+  await assert.rejects(noSearch.prepare(vaultAddress, action, "agent", await quote()), /search refused/);
+  assert.equal(await lookupTablesOf(agent.publicKey), tables);
 });
 
 test("read({ view: true }) keeps the last good state while the RPC is down; read() throws", async () => {
