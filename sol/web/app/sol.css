@@ -1,0 +1,505 @@
+/* Solana version additions on top of globals.css (shared look with the Ethereum web app). */
+
+/* Where a number comes from: Devnet · Mainnet data · Paper */
+.pill.srctag {
+  height: 20px;
+  font-size: 10.5px;
+  padding: 0 7px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  vertical-align: 1px;
+  flex: none;
+}
+.cgnote {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--dim);
+  font-weight: 600;
+}
+.cgnote::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #8dc63f;
+  box-shadow: inset 0 0 0 2px #4b7a1f;
+  flex: none;
+}
+.cgnote.plain::before {
+  display: none;
+}
+.lsti {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  vertical-align: middle;
+}
+.wallet .wch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+}
+
+/* Card rows shared by the setup cards */
+.cardhd {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.acts {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.acts.end {
+  justify-content: flex-end;
+}
+.card.pad {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.hd2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+}
+.hd2 .r {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--dim);
+  font-weight: 600;
+}
+.card .note,
+.card.pad .note {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.card .note svg {
+  flex: none;
+  margin-top: 2px;
+}
+.q {
+  font-size: 13px;
+  font-weight: 650;
+}
+.q span {
+  color: var(--dim);
+  font-weight: 500;
+  margin-left: 6px;
+}
+.rules {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Pool card: mainnet line and devnet line */
+.pools {
+  max-width: 720px;
+}
+.choice.pool {
+  gap: 10px;
+  text-align: left;
+}
+.choice.pool .sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.choice.pool .srcline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--dim);
+}
+.choice.pool .stat {
+  padding: 8px 10px;
+}
+.choice.pool .stat .n {
+  font-size: 15px;
+}
+.choice.pool .runs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  margin-top: 2px;
+}
+.choice.pool .stat .l {
+  white-space: nowrap;
+}
+.choice.pool .runs .chip.fee {
+  height: 22px;
+  font-size: 11px;
+  padding: 0 8px;
+  margin-left: auto;
+}
+.choice.pool .runs .mono {
+  color: var(--text);
+  font-size: 12px;
+}
+
+/* Segmented choices (goal, tiers) */
+.seg3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.seg3.two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.seg3.four {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.seg3 button {
+  min-height: 56px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--sunk);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px;
+  text-align: center;
+}
+.seg3 button b {
+  color: var(--text);
+  font-size: 14px;
+}
+.seg3 button.on {
+  border-color: var(--ember);
+  background: var(--ember-soft);
+}
+.seg3 button:disabled {
+  cursor: default;
+}
+
+/* Token check */
+.safe .tablew {
+  overflow-x: auto;
+}
+.safe table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.safe th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--dim);
+  padding: 6px 8px 6px 0;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.safe td {
+  padding: 9px 8px 9px 0;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+.safe td .s {
+  font-size: 11px;
+  color: var(--dim);
+  margin-top: 2px;
+}
+.safe .tokcell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.safe .ok {
+  color: var(--mint);
+  font-weight: 650;
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+.safe .warn {
+  color: var(--amber);
+  font-weight: 650;
+}
+.safe .bad {
+  color: var(--coral);
+  font-weight: 650;
+}
+
+/* Autonomy per job */
+.job {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.job:last-of-type {
+  border-bottom: 0;
+}
+.job .jn {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.job .jn b {
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.job .jn > span {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.job .seg3 button {
+  min-height: 50px;
+}
+.locked .seg3 button:not(.on) {
+  opacity: 0.45;
+}
+.job.off .seg3 {
+  opacity: 0.35;
+}
+.job.sub {
+  padding-left: 18px;
+  margin-top: -6px;
+  border-left: 2px solid var(--line2);
+  margin-left: 6px;
+}
+.job.sub .jn b {
+  font-size: 13px;
+}
+.job .jn .tags {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.tog {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 4px 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--sunk);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  cursor: pointer;
+  width: max-content;
+}
+.tog i {
+  width: 26px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--line2);
+  position: relative;
+}
+.tog i::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: left 0.15s;
+}
+.tog.on {
+  color: var(--amber);
+  border-color: #5a4a1c;
+}
+.tog.on i {
+  background: #5a4a1c;
+}
+.tog.on i::after {
+  left: 12px;
+  background: var(--amber);
+}
+
+/* Vault is live */
+.live {
+  flex-wrap: wrap;
+}
+.live .links {
+  display: flex;
+  gap: 14px;
+  margin-left: 8px;
+  flex-wrap: wrap;
+}
+
+/* Start screen: the new-vault card */
+.emptyc {
+  padding: 18px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: 560px;
+}
+.emptyc-t {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Right column */
+.council-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.council-card .who-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.card.srcs {
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.card.srcs > span:not(.cgnote) {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.feebasis {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: -2px;
+}
+
+/* Phantom window */
+.mm-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(5, 6, 10, 0.6);
+  display: grid;
+  /* One column no wider than the screen, so the window's max-width holds on a phone. */
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  padding: 16px;
+}
+.mmw {
+  box-sizing: border-box;
+  width: 380px;
+  max-width: 100%;
+  border-radius: 20px;
+  border: 1px solid var(--line2);
+  background: var(--panel);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  padding: 16px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mm-hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mm-ic {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: #ab9ff2;
+  color: #1c1340;
+  display: grid;
+  place-items: center;
+}
+.mm-site {
+  font-size: 12px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.mm-title {
+  font-family: var(--serif);
+  font-size: 22px;
+  font-weight: 650;
+}
+.mm-sim {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.mm-rows {
+  border-top: 1px solid var(--line);
+}
+.mm-rows .kv .v {
+  text-align: right;
+}
+.mm-acts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+/* Phones: one column, cards stack */
+@media (max-width: 900px) {
+  .choice.pool .stat .l {
+    white-space: normal;
+  }
+  .job {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .seg3.four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .live .links {
+    margin-left: 0;
+    width: 100%;
+  }
+  .emptyc {
+    flex-wrap: wrap;
+  }
+  /* Icons and Start on the first row, the steps under them at full width. */
+  .emptyc .emptyc-t {
+    order: 3;
+    flex-basis: 100%;
+  }
+  .emptyc .btn {
+    margin-left: auto;
+  }
+  .hero .foot {
+    flex-wrap: wrap;
+    justify-content: center;
+    row-gap: 4px;
+  }
+}

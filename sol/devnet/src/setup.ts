@@ -46,7 +46,7 @@ function log(step: string, detail = ""): void {
   console.log(`[setup] ${step}${detail ? `  ${detail}` : ""}`);
 }
 
-async function ensureLocalBalance(chain: Chain, signer: KeyPairSigner, minLamports: bigint): Promise<void> {
+export async function ensureLocalBalance(chain: Chain, signer: KeyPairSigner, minLamports: bigint): Promise<void> {
   const { value } = await chain.rpc.getBalance(signer.address).send();
   if (value >= minLamports) return;
   const want = minLamports - value + LAMPORTS_PER_SOL;

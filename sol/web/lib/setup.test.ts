@@ -1,0 +1,218 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import { compactCount, compactUsd } from "./format.ts";
+import { DEFAULT_GOAL, goalLine } from "./goal.ts";
+import {
+  allowedPrograms,
+  ceilingLine,
+  ceilingShort,
+  DEFAULT_CEILINGS,
+  DEFAULT_SWITCHES,
+  jobsFor,
+  tierAmount,
+} from "./jobs.ts";
+import { LST_DEMO, lstLine } from "./lst.ts";
+import { devnetPoolsLine, feeBasis, POOLS, poolById } from "./pools.ts";
+import { tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
+import { createSimulatedVaultClient, runSteps, signSteps, type VaultDraft } from "./vault-client.ts";
+import { parseVaults } from "./vault-store.ts";
+
+const sol = poolById("sol-usdc");
+const jup = poolById("jup-usdc");
+
+describe("pool numbers", () => {
+  it("shows mainnet stats the way the cards do", () => {
+    assert.equal(compactUsd(sol.mainnet.volume24hUsd ?? 0), "$79.0M");
+    assert.equal(compactUsd(sol.mainnet.tvlUsd ?? 0), "$21.4M");
+    assert.equal(compactCount(sol.mainnet.tradesPerDay ?? 0), "85k");
+    assert.equal(compactCount(jup.mainnet.tradesPerDay ?? 0), "9.4k");
+  });
+
+  it("estimates fees at the mainnet pool's own fee, not our devnet pool's", () => {
+    assert.equal(feeBasis(sol), "Fees as if this position sat in Orca's main SOL/USDC pool (0.04%)");
+    assert.equal(feeBasis(jup), "Fees as if this position sat in Orca's main JUP/USDC pool");
+  });
+});
+
+describe("devnet pools", () => {
+  it("uses the pool DES-962 recorded for devnet", () => {
+    const url = new URL("../../devnet/deployments/devnet.json", import.meta.url);
+    const deployment = JSON.parse(readFileSync(url, "utf8")) as { pool: string; feeRate: number };
+    assert.equal(sol.devnetPool, deployment.pool);
+    // Whirlpool fee rates are in hundredths of a basis point: 2000 = 0.20%.
+    assert.equal(sol.fee, deployment.feeRate / 1_000_000);
+  });
+
+  it("says which pairs are open on devnet", () => {
+    assert.equal(devnetPoolsLine(), "SOL / USDC is open on devnet; JUP / USDC comes next.");
+    assert.equal(
+      devnetPoolsLine(POOLS.map((p) => ({ ...p, devnetPool: "x" }))),
+      "Pools open on devnet: SOL / USDC and JUP / USDC.",
+    );
+  });
+});
+
+describe("jobs", () => {
+  it("has LST only where there is SOL to stake", () => {
+    assert.deepEqual(
+      jobsFor(sol).map((j) => j.key),
+      ["lp", "hedge", "rebalance", "lst"],
+    );
+    assert.deepEqual(
+      jobsFor(jup).map((j) => j.key),
+      ["lp", "hedge", "rebalance"],
+    );
+  });
+
+  it("writes the ceilings line the sign card and Phantom show", () => {
+    assert.equal(
+      ceilingLine(sol, DEFAULT_CEILINGS, DEFAULT_SWITCHES),
+      "LP ≤ T2 · LP hedge (paper) ≤ T1 · Rebalance ≤ T1 · LST ≤ T2",
+    );
+    assert.equal(
+      ceilingLine(sol, DEFAULT_CEILINGS, { hedge: false, lst: true }),
+      "LP ≤ T2 · LP hedge off · Rebalance ≤ T1 · LST ≤ T2",
+    );
+    assert.equal(ceilingShort(sol, DEFAULT_CEILINGS, DEFAULT_SWITCHES), "LP T2 · Hedge T1 · Rebalance T1 · LST T2");
+  });
+
+  it("prices each tier from the deposit, the hedge as a share of LP delta", () => {
+    const [lp, hedge, , lst] = jobsFor(sol);
+    assert.ok(lp && hedge && lst);
+    assert.equal(tierAmount(lp, 0, 1000), "$0");
+    assert.equal(tierAmount(lp, 2, 1000), "$250");
+    assert.equal(tierAmount(hedge, 3, 1000), "75%");
+    assert.equal(tierAmount(lst, 3, 1000), "$200");
+  });
+
+  it("allows the stake pool program only when idle SOL is staked", () => {
+    assert.equal(allowedPrograms(sol, DEFAULT_SWITCHES), "Orca Whirlpool · SPL Stake Pool");
+    assert.equal(allowedPrograms(sol, { hedge: true, lst: false }), "Orca Whirlpool");
+    assert.equal(allowedPrograms(jup, DEFAULT_SWITCHES), "Orca Whirlpool");
+  });
+});
+
+describe("goal", () => {
+  it("defaults to the plan's pick", () => {
+    assert.equal(goalLine(DEFAULT_GOAL, sol), "−3% · Normal · Stack SOL");
+    assert.equal(goalLine(DEFAULT_GOAL, jup), "−3% · Normal · Stack JUP");
+  });
+});
+
+describe("LST line", () => {
+  it("is written from the figures, not fixed text", () => {
+    assert.equal(
+      lstLine(LST_DEMO),
+      "JitoSOL 7.2% a year · CoinGecko 30-day ratio · exit 0.1% · pays off after 5 days idle",
+    );
+    assert.equal(
+      lstLine({ ...LST_DEMO, apy: 0.037, breakEvenDays: 10.2 }),
+      "JitoSOL 3.7% a year · CoinGecko 30-day ratio · exit 0.1% · pays off after 10 days idle",
+    );
+  });
+});
+
+describe("demo numbers", () => {
+  it("stamps every fixed number as demo, never as mainnet data", () => {
+    assert.equal(sol.mainnet.stamp.provider, "demo");
+    assert.equal(jup.mainnet.stamp.provider, "demo");
+    for (const r of tokenCheckRows(sol, true)) assert.equal(r.stamp.provider, "demo");
+  });
+});
+
+describe("token check", () => {
+  it("checks JitoSOL too when idle SOL is staked", () => {
+    assert.deepEqual(
+      tokenCheckRows(sol, true).map((r) => r.symbol),
+      ["SOL", "USDC", "JitoSOL"],
+    );
+    assert.deepEqual(
+      tokenCheckRows(sol, false).map((r) => r.symbol),
+      ["SOL", "USDC"],
+    );
+    assert.deepEqual(
+      tokenCheckRows(jup, true).map((r) => r.symbol),
+      ["JUP", "USDC"],
+    );
+  });
+
+  it("passes known authorities and blocks any other", () => {
+    const rows = tokenCheckRows(sol, true);
+    assert.equal(tokenCheckPassed(rows), true);
+    const [first, ...rest] = rows;
+    assert.ok(first);
+    const blocked = { ...first, freeze: { state: "blocked" as const, label: "Unknown key" } };
+    assert.equal(tokenCheckPassed([blocked, ...rest]), false);
+  });
+});
+
+describe("signing", () => {
+  const draft: VaultDraft = {
+    pool: sol,
+    range: { lo: 135.26, hi: 149.5 },
+    amounts: [3.5, 500],
+    ceilings: DEFAULT_CEILINGS,
+    switches: DEFAULT_SWITCHES,
+    slippagePct: 0.5,
+  };
+  const steps = signSteps(draft);
+
+  it("asks for two signatures: create the vault, then deposit", () => {
+    assert.deepEqual(
+      steps.map((s) => s.title),
+      ["Create vault", "Deposit and open position"],
+    );
+    assert.deepEqual(steps[0]?.rows[0], ["Allowed programs", "Orca Whirlpool · SPL Stake Pool"]);
+    assert.deepEqual(steps[1]?.rows.at(-1), ["Max slippage", "0.5%"]);
+  });
+
+  it("stops at a rejection and resumes from the first unsigned step", async () => {
+    const answers = [true, false, true];
+    const asked: string[] = [];
+    const client = createSimulatedVaultClient(async (s) => {
+      asked.push(s.kind);
+      return answers.shift() ?? false;
+    });
+    const signed: number[] = [];
+    const first = await runSteps(client, steps, draft, 0, (n) => signed.push(n));
+    assert.equal(first, 1);
+    const second = await runSteps(client, steps, draft, first, (n) => signed.push(n));
+    assert.equal(second, 2);
+    assert.deepEqual(asked, ["create", "deposit", "deposit"]);
+    assert.deepEqual(signed, [1, 2]);
+  });
+
+  it("sends nothing while simulated", async () => {
+    const client = createSimulatedVaultClient(async () => true);
+    assert.equal(client.simulated, true);
+    const step = steps[0];
+    assert.ok(step);
+    assert.deepEqual(await client.signStep(step, draft), { signature: null });
+    assert.equal(client.created(draft).explorerUrl, null);
+  });
+});
+
+describe("stored vaults", () => {
+  it("keeps only entries the screens can read", () => {
+    const good = {
+      id: "sol-usdc-1",
+      name: "SOL / USDC",
+      valueUsd: 1000,
+      tiers: { lp: 0, rebalance: 0, hedge: 0, lst: 0 },
+      pendingSignatures: 0,
+      lastMeetingAt: null,
+      owner: "7xKp",
+      poolId: "sol-usdc",
+      caps: { lp: 2, rebalance: 1, hedge: 1, lst: 2 },
+      simulated: true,
+      createdAt: "2026-12-08T00:00:00.000Z",
+    };
+    assert.deepEqual(
+      parseVaults(JSON.stringify([good, { ...good, poolId: "eth-usdc" }, { ...good, caps: { ...good.caps, lp: 9 } }])),
+      [good],
+    );
+    assert.deepEqual(parseVaults("not json"), []);
+    assert.deepEqual(parseVaults(null), []);
+  });
+});
