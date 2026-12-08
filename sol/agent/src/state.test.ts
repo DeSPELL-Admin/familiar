@@ -109,6 +109,10 @@ describe("state file (SOL_AGENT_STATE_DIR)", () => {
     assert.equal(loaded.loaded, false);
     assert.match(loaded.rejected ?? "", /Memo hashes/);
     assert.equal(after.agent.store.meetings.length, 0);
+    assert.equal(after.agent.memo.entries.length, 0);
+    // The numbers the rejected file used stay used: the next Memo does not repeat #1.
+    const next = await after.meet();
+    assert.equal(next.memo?.seq, saved.parts.memo.nextSeq as number);
     assert.ok(!existsSync(path));
     assert.ok(readdirSync(at).some((f) => f.startsWith(`${STATE_FILE}.rejected-`)));
   });

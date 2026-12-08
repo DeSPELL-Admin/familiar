@@ -68,7 +68,8 @@ meeting, each signature answer and fresh owner transaction, before each Memo is 
 reuses its number), within a minute of anything else and on shutdown; through a temporary file and a rename.
 
 At start it is read back only if every meeting and tier change still hashes to the hash in its Memo and it is for the
-same cluster. Otherwise it is moved aside (`state.json.rejected-<time>`) and the agent starts empty. Unset, the agent
+same cluster. Otherwise it is moved aside (`state.json.rejected-<time>`) and the agent starts empty, keeping only
+the Memo log's next number so no memo repeats a number already on chain. Unset, the agent
 keeps everything in memory and a restart starts empty. The compose file sets `/data/state` on the `sol_agent_state`
 volume. The rehearsal's forced choice is not kept: a restart arms it again.
 

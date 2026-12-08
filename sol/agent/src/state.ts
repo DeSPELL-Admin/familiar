@@ -8,7 +8,8 @@
  * On start it is read back and checked against the Memo log: each meeting and tier change carries the hash its Memo
  * transaction holds, and the hash is worked out again from the record read. A file that does not match (edited, from
  * an older format) or is from another cluster is not loaded: it is moved aside (`state.json.rejected-<time>`) and the
- * agent starts empty, so it never serves a history its Memos do not back.
+ * agent starts empty, so it never serves a history its Memos do not back. Only the Memo log's next number is kept
+ * from it, so a new memo never repeats a number already on chain.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -71,6 +72,8 @@ export class StateFile {
     } catch (error) {
       return this.#reject(`unreadable: ${error instanceof Error ? error.message : String(error)}`);
     }
+    // Rejected records are not served, but the Memo numbers they used stay used: the chain already has them.
+    this.#keepMemoNumbers(file);
     if (file.version !== STATE_VERSION)
       return this.#reject(`format ${file.version}, this agent reads ${STATE_VERSION}`);
     if (file.cluster !== this.#o.cluster)
@@ -107,6 +110,13 @@ export class StateFile {
       this.save();
     } catch (error) {
       this.#o.log?.(`could not write ${this.#path}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  #keepMemoNumbers(file: SavedFile): void {
+    const next = (file.parts?.memo as { nextSeq?: unknown } | undefined)?.nextSeq;
+    if (typeof next === "number" && Number.isSafeInteger(next) && next > 0) {
+      this.#o.parts.memo?.restore({ entries: [], nextSeq: next } as never);
     }
   }
 
