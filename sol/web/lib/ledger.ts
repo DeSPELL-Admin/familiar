@@ -190,12 +190,14 @@ export function lstTotalSol(log: readonly LogRow[]): number {
 export function tierSteps(
   changes: readonly TierChange[],
   start: string,
+  /** The tiers now: a job with no change on record stays at its current tier. */
+  now?: Record<Job, { tier: Tier }>,
 ): Record<Job, { d: number; tier: Tier; by: "start" | "results" | "owner"; text: string }[]> {
   const t0 = Date.parse(start);
   const out = {} as Record<Job, { d: number; tier: Tier; by: "start" | "results" | "owner"; text: string }[]>;
   for (const job of JOB_ORDER) {
     const mine = changes.filter((c) => c.job === job).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
-    const first = mine[0]?.from ?? 0;
+    const first = mine[0]?.from ?? now?.[job].tier ?? 0;
     out[job] = [
       { d: 0, tier: first, by: "start", text: `${JOB_INFO[job].name} started at Tier ${first}` },
       ...mine.map((c) => ({

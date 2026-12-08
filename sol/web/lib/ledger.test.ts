@@ -90,6 +90,16 @@ describe("demo track record", () => {
       [0, 1],
     );
   });
+
+  it("a job with no tier change on record stays at its current tier", () => {
+    const now = { lp: { tier: 2 }, rebalance: { tier: 1 }, hedge: { tier: 1 }, lst: { tier: 2 } } as const;
+    const steps = tierSteps([], demo.startedAt, now);
+    assert.deepEqual(
+      [steps.lp, steps.rebalance, steps.hedge, steps.lst].map((s) => s.map((x) => x.tier)),
+      [[2], [1], [1], [2]],
+    );
+    assert.equal(tierSteps(demo.tierChanges, demo.startedAt, now).lp[0]?.tier, 0, "a change's `from` wins");
+  });
 });
 
 describe("log", () => {

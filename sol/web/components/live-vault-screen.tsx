@@ -139,7 +139,13 @@ function MeetingRow({ meeting }: { meeting: MeetingSummary }) {
       <div style={{ display: "flex", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
         <b>Council #{meeting.number}</b>
         <span className="note">
-          {meeting.wake.detail} · {new Date(meeting.endedAt).toLocaleString()}
+          {meeting.wake.detail} ·{" "}
+          {new Date(meeting.endedAt).toLocaleString("en-US", {
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+          })}
         </span>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
