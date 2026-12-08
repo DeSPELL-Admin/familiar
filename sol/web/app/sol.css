@@ -153,6 +153,19 @@
   padding: 0 8px;
   margin-left: auto;
 }
+.choice.pool.soon {
+  cursor: not-allowed;
+}
+.choice.pool.soon > :not(.runs) {
+  opacity: 0.55;
+}
+.choice.pool .runs .chip.soon {
+  height: 22px;
+  font-size: 11px;
+  padding: 0 8px;
+  color: var(--amber);
+  background: var(--amber-soft);
+}
 .choice.pool .runs .mono {
   color: var(--text);
   font-size: 12px;

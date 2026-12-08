@@ -5,7 +5,8 @@ import { type AccountInfo, type Connection, PublicKey, SystemProgram, Transactio
  * The owner's two transactions for a new vault, built from the familiar_vault IDL (@familiar/sol-program, DES-961)
  * with web3.js, the library the wallet adapter signs with:
  * 1. create_vault (its settings carry the caps, cooldowns and reference limits, so no update_limits is needed),
- *    plus Orca tick arrays the range needs that do not exist yet.
+ *    set_stake_pool when the LST job is on (the vault's JitoSOL account and pool, else LST always holds), plus Orca
+ *    tick arrays the range needs that do not exist yet.
  * 2. wrap SOL, deposit token A and token B, then open_position as the owner (no tier limits, no reference).
  * Account order, writable and signer flags come from the IDL; arguments are Borsh-encoded from its types.
  */
@@ -16,6 +17,19 @@ export const TOKEN_PROGRAM = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss6
 export const ASSOCIATED_TOKEN_PROGRAM = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 export const NATIVE_MINT = new PublicKey("So11111111111111111111111111111111111111112");
 export const RENT_SYSVAR = new PublicKey("SysvarRent111111111111111111111111111111111");
+export const STAKE_POOL_PROGRAM = new PublicKey("SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy");
+
+/** An SPL stake pool the vault's idle SOL may stake into, and its pool token (the LST). */
+export interface StakePoolChoice {
+  stakePool: PublicKey;
+  poolMint: PublicKey;
+}
+
+/** Our devnet stake pool with test JitoSOL (sol/devnet/deployments/stake-devnet.json, ratio set to Jito's mainnet). */
+export const DEVNET_STAKE_POOL: StakePoolChoice = {
+  stakePool: new PublicKey("32eBnkov7JATom3nLbJHnSrnKguDEobUk41AN8V2hiW7"),
+  poolMint: new PublicKey("8yFYe3uBqTUYQzaVQ9zEkqguYGgr9Th9rXVCPg27ND6c"),
+};
 
 // ------------------------------------------------------------------------------------------------------ Borsh from the IDL
 
@@ -319,6 +333,8 @@ export interface VaultPlan {
   range: { lo: number; hi: number };
   /** Whole tokens of token A and token B. */
   amounts: [number, number];
+  /** The stake pool the LST job uses; null when the job is off or the cluster has none (LST then always holds). */
+  stake?: StakePoolChoice | null;
 }
 
 export function vaultAccounts(plan: Pick<VaultPlan, "owner" | "pool">) {
@@ -363,7 +379,26 @@ export function rangeTickArrays(plan: Pick<VaultPlan, "range" | "decimals" | "po
   return [...new Set([tickArrayStart(lower, s), tickArrayStart(upper, s)])];
 }
 
-/** Signature 1: create_vault with the owner's caps and the app's default cooldowns, and any missing tick arrays. */
+/** set_stake_pool: the owner picks the vault's stake pool; the program checks it and creates the vault's LST account. */
+export function setStakePoolInstruction(owner: PublicKey, vault: PublicKey, stake: StakePoolChoice) {
+  return vaultInstruction(
+    "set_stake_pool",
+    {},
+    {
+      owner,
+      vault,
+      stakePool: stake.stakePool,
+      poolMint: stake.poolMint,
+      vaultLst: associatedTokenAddress(stake.poolMint, vault),
+      associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM,
+    },
+  );
+}
+
+/**
+ * Signature 1: create_vault with the owner's caps and the app's default cooldowns, set_stake_pool when the plan has
+ * one (SOL pools with the LST job on), and any missing tick arrays.
+ */
 export function createVaultInstructions(plan: VaultPlan, missingTickArrays: number[]): TransactionInstruction[] {
   const a = vaultAccounts(plan);
   const cooldowns = [...DEFAULT_COOLDOWNS];
@@ -389,7 +424,14 @@ export function createVaultInstructions(plan: VaultPlan, missingTickArrays: numb
       vaultTokenB: a.vaultTokenB,
     },
   );
-  return [create, ...missingTickArrays.map((start) => initializeTickArray(plan.owner, plan.pool.address, start))];
+  // set_stake_pool refuses a pool without SOL (NotSolPool), which would fail create_vault with it.
+  const sol = plan.pool.mintA.equals(NATIVE_MINT) || plan.pool.mintB.equals(NATIVE_MINT);
+  const stake = plan.stake && sol && plan.caps[3] > 0 ? [setStakePoolInstruction(plan.owner, a.vault, plan.stake)] : [];
+  return [
+    create,
+    ...stake,
+    ...missingTickArrays.map((start) => initializeTickArray(plan.owner, plan.pool.address, start)),
+  ];
 }
 
 /** Creates the owner's associated token account when missing (the ATA program's idempotent create). */

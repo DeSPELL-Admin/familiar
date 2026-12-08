@@ -1,4 +1,4 @@
-import { errorFromLogs } from "@familiar/sol-program";
+import { decodeVault, errorFromLogs } from "@familiar/sol-program";
 import {
   type Connection,
   Keypair,
@@ -11,10 +11,14 @@ import { hasSol } from "./pools.ts";
 import type { CreatedVault, SignStep, StepResult, VaultClient, VaultDraft } from "./vault-client.ts";
 import {
   createVaultInstructions,
+  DEVNET_STAKE_POOL,
   depositAndOpenInstructions,
   missingTickArrays,
   readDecimals,
   readWhirlpool,
+  STAKE_POOL_PROGRAM,
+  type StakePoolChoice,
+  setStakePoolInstruction,
   type VaultPlan,
   vaultAccounts,
   type WhirlpoolState,
@@ -94,18 +98,46 @@ export function capsOf(draft: VaultDraft): [number, number, number, number] {
   ];
 }
 
+/**
+ * True when a vault's LST job may act (cap above 0) but it has no stake pool yet (the default all-zero key). An account
+ * this build can't read (an older layout) counts as not needing one, so the flow goes on as before.
+ */
+export function needsStakePool(data: Uint8Array): boolean {
+  try {
+    const vault = decodeVault(data);
+    return vault.jobs.lst.cap > 0 && vault.stakePool === PublicKey.default.toBase58();
+  } catch {
+    return false;
+  }
+}
+
 export function createDevnetVaultClient(o: {
   connection: Connection;
   endpoint: string;
   owner: PublicKey;
   agent: PublicKey;
   sendTransaction: SendTransaction;
+  /** The LST job's stake pool; our devnet pool by default. */
+  stakePool?: StakePoolChoice;
 }): VaultClient {
   let pool: WhirlpoolState | null = null;
   let decimals: [number, number] | null = null;
   let vault: PublicKey | null = null;
   let positionMint: PublicKey | null = null;
   let depositSignature: string | null = null;
+  let stake: StakePoolChoice | null = null;
+
+  /**
+   * Our devnet stake pool when this cluster has it (a local validator usually doesn't): else the LST job holds. Only a
+   * found pool is remembered, so a miss is asked again on the next try.
+   */
+  const stakePool = async (): Promise<StakePoolChoice | null> => {
+    if (stake) return stake;
+    const choice = o.stakePool ?? DEVNET_STAKE_POOL;
+    const info = await o.connection.getAccountInfo(choice.stakePool, "confirmed");
+    if (info?.owner.equals(STAKE_POOL_PROGRAM)) stake = choice;
+    return stake ?? null;
+  };
 
   const planFor = async (draft: VaultDraft): Promise<VaultPlan> => {
     if (!draft.pool.devnetPool)
@@ -115,14 +147,16 @@ export function createDevnetVaultClient(o: {
       pool = await readWhirlpool(o.connection, address);
       decimals = (await readDecimals(o.connection, [pool.mintA, pool.mintB])) as [number, number];
     }
+    const caps = capsOf(draft);
     return {
       owner: o.owner,
       agent: o.agent,
       pool,
       decimals: decimals ?? [9, 6],
-      caps: capsOf(draft),
+      caps,
       range: draft.range,
       amounts: draft.amounts,
+      stake: caps[3] > 0 ? await stakePool() : null,
     };
   };
 
@@ -158,8 +192,19 @@ export function createDevnetVaultClient(o: {
       const plan = await planFor(draft);
       vault = vaultAccounts(plan).vault;
       if (step.kind === "create") {
-        // The vault is one per owner and pool: an earlier "Create vault" that went through is not sent again.
-        if (await o.connection.getAccountInfo(vault, "confirmed")) return { signature: null };
+        // The vault is one per owner and pool: an earlier "Create vault" that went through is not sent again. A vault
+        // made before the stake pool step, with an LST cap, is offered set_stake_pool so its LST job can act; turning
+        // that down or a failure leaves the vault as it was (LST holds) and the flow goes on to the deposit.
+        const existing = await o.connection.getAccountInfo(vault, "confirmed");
+        if (existing) {
+          if (!plan.stake || !needsStakePool(existing.data)) return { signature: null };
+          try {
+            const r = await send([setStakePoolInstruction(plan.owner, vault, plan.stake)]);
+            return { signature: r === "rejected" ? null : r };
+          } catch {
+            return { signature: null };
+          }
+        }
         const missing = await missingTickArrays(o.connection, plan);
         const r = await send(createVaultInstructions(plan, missing));
         return r === "rejected" ? r : { signature: r };

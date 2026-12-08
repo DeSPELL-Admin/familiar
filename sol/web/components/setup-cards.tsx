@@ -68,9 +68,10 @@ export function PoolCard({
         <button
           key={p.id}
           type="button"
-          className={`choice pool${selected === p.id ? " on" : ""}`}
+          className={`choice pool${selected === p.id ? " on" : ""}${p.devnetPool ? "" : " soon"}`}
           aria-pressed={selected === p.id}
-          disabled={locked}
+          // A pair without a devnet pool can't hold a vault yet: shown, not pickable.
+          disabled={locked || !p.devnetPool}
           onClick={() => onPick(p.id)}
         >
           <div className="hd">
@@ -119,13 +120,20 @@ export function PoolCard({
             </div>
           </div>
           <div className="feebasis">{feeBasis(p)} · estimate</div>
-          <div className="runs">
-            <SourceTag source="devnet" />
-            <span>
-              Runs on our devnet pool <span className="mono">{p.devnetPool ? shortKey(p.devnetPool) : "—"}</span>
-            </span>
-            <span className="chip fee">{pct(p.fee, 2)}</span>
-          </div>
+          {p.devnetPool ? (
+            <div className="runs">
+              <SourceTag source="devnet" />
+              <span>
+                Runs on our devnet pool <span className="mono">{shortKey(p.devnetPool)}</span>
+              </span>
+              <span className="chip fee">{pct(p.fee, 2)}</span>
+            </div>
+          ) : (
+            <div className="runs" data-soon>
+              <span className="chip soon">Not on devnet yet</span>
+              <span>Our devnet pool for this pair isn’t open, so a vault can’t start here yet.</span>
+            </div>
+          )}
         </button>
       ))}
     </div>
