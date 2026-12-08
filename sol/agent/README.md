@@ -87,10 +87,12 @@ history, and carries its own source and provider (the screen's Devnet, Mainnet d
 - `series`: the vault's value and our pool's price, on straight lines between snapshots, against just holding the
   first snapshot's SOL/USDC mix.
 - `breakdown`: the gap to just holding, split into fees earned, JitoSOL yield, scored rebalancing swaps (cost
-  included, spread over the window they were scored on), the LP moves' and unstakes' cost estimates, and what is left (`lvr`: the LP's loss to arbitrage and what
-  the snapshots cannot tell apart). The parts add up to the series' end.
+  included, spread over the window they were scored on), the LP moves' and unstakes' cost estimates, and what is left: `lvr` when it is a loss (the LP's loss to
+  arbitrage and what the snapshots cannot tell apart, never above 0), `other` when it came out as a gain (price noise
+  over a short stretch, the devnet pool against the mainnet path, a deposit; never below 0). The six parts add up to
+  the series' end.
 - `lvr`: per UTC day, the kept range's expected 24 h LVR (move_economics; the range moved to, when the meeting moved
-  it) against the day's share of the breakdown's `lvr`.
+  it) against the day's left-over loss (0 on a day that came out as a gain).
 - `range`: the last week of our pool's price, each range with the Memo of the meeting that moved it (an owner-signed
   move shows when it was seen, without one), the LP moves that failed or Nyx held, and the paper short.
 - `hedgePnl` and `hedge`: the paper short's price and funding P&L per day (no trading cost is modelled), and the
@@ -98,7 +100,7 @@ history, and carries its own source and provider (the screen's Devnet, Mainnet d
 - `agents`: null. Lumen's and Nyx's calls have no scored result to check against yet.
 
 A meeting blocked by a tool outage or the token check changes nothing, so the short and expected LVR before it carry
-on. An owner's deposit or withdrawal shows as a jump that lands in `lvr`, the fee total restarts with the agent, and a
+on. An owner's deposit or withdrawal shows as a jump that lands in `lvr` or `other`, the fee total restarts with the agent, and a
 hedge re-size the owner signs between meetings shows from the next meeting on.
 
 ## Ports

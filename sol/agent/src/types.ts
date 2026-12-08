@@ -424,7 +424,7 @@ export interface ValueSeries {
 export interface Breakdown {
   /** Fees the LP earned. */
   fees: number;
-  /** What is left once the other parts are counted: the LP's loss to arbitrage against holding (negative = a loss). */
+  /** The left-over once the other parts are counted, when it is a loss: the LP's loss to arbitrage. Never above 0. */
   lvr: number;
   /** Scored rebalancing swaps against not swapping, their cost included. */
   rebalance: number;
@@ -432,6 +432,11 @@ export interface Breakdown {
   lstYield: number;
   /** The tools' cost estimates of the LP moves and unstakes the agent sent (negative). */
   costs: number;
+  /**
+   * The left-over when it came out as a gain (never below 0): price noise over a short stretch, the devnet pool against
+   * the mainnet path, an owner's deposit. All six parts add up to the gap to just holding.
+   */
+  other: number;
 }
 
 export interface RangeHistory {

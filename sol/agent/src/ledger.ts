@@ -4,11 +4,13 @@
  * saw, so it never disagrees with them.
  *
  * Between two snapshots the vault's gap to just holding (the start mix at the later price) changes; that change is
- * split into fees earned, JitoSOL yield, the scored rebalancing swaps, the cost of the moves sent, and what is left,
- * which is the LP's loss to arbitrage (LVR) and anything the snapshots cannot tell apart. Summed over the snapshots
- * that is the breakdown, and per day it is the realized side of the LVR chart, so the two always agree.
+ * split into fees earned, JitoSOL yield, the scored rebalancing swaps, the cost of the moves sent, and what is left:
+ * the LP's loss to arbitrage (LVR) and anything the snapshots cannot tell apart. LVR is always a loss, so a left-over
+ * that comes out as a gain (price noise over a short stretch, the devnet pool against the mainnet path, a deposit) is
+ * shown as `other` and LVR as 0. Per day the left-over loss is the realized side of the LVR chart (a day that came out
+ * as a gain shows 0), so the two agree whenever every day is a loss.
  *
- * Limits: an owner's deposit or withdrawal shows as a jump in the gap (it lands in `lvr`); fees counted before an
+ * Limits: an owner's deposit or withdrawal shows as a jump in the gap (in `lvr` or `other`); fees counted before an
  * agent restart are lost (the fee total restarts, and a drop is counted as no fees); values between snapshots are
  * drawn as straight lines.
  */
@@ -311,12 +313,16 @@ function seriesOf(points: Point[], startSolShare: number): ValueSeries {
 
 function breakdownOf(stretches: Stretch[]): Breakdown {
   const sum = (key: "fees" | "lvr" | "rebalance" | "lstYield" | "costs") => stretches.reduce((a, s) => a + s[key], 0);
+  // LVR is a loss; a left-over that came out as a gain is not LVR but `other`. The parts still add up to the gap.
+  const left = sum("lvr");
+  const lvr = Math.min(0, left);
   return {
     fees: sum("fees"),
-    lvr: sum("lvr"),
+    lvr,
     rebalance: sum("rebalance"),
     lstYield: sum("lstYield"),
     costs: sum("costs"),
+    other: left - lvr,
   };
 }
 
@@ -402,6 +408,8 @@ function lvrDays(stretches: Stretch[]): LvrDay[] {
       days.set(key, day);
     }
   }
+  // A day whose left-over came out as a gain lost nothing to arbitrage that the snapshots can show: 0, not a negative.
+  for (const day of days.values()) day.realized = Math.max(0, day.realized);
   return [...days.values()].slice(-DAYS);
 }
 

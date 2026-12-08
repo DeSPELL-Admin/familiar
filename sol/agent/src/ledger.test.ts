@@ -101,7 +101,7 @@ function gapAtEnd(l: TrackLedger): number {
 const total = (l: TrackLedger) => {
   const b = l.breakdown?.data;
   assert.ok(b);
-  return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs;
+  return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs + b.other;
 };
 
 describe("track record ledger", () => {
@@ -387,5 +387,30 @@ describe("track record ledger", () => {
     assert.equal(l.series?.data.price[2], 140.5);
     assert.equal(l.breakdown?.data.fees, 2);
     assert.equal(l.startUsd?.data, 2800);
+  });
+
+  it("keeps LVR a loss: a left-over that came out as a gain is other, and the parts still add up", () => {
+    const meetings = [
+      meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400 }),
+      // Price unchanged, no fees, yet $30 more: a deposit or noise, not a gain from arbitrage.
+      meeting(1, { h: 6, price: 140, sol: 10, usdc: 1430 }),
+    ];
+    const l = trackLedger(meetings, [], null);
+    const b = l.breakdown?.data;
+    assert.ok(b);
+    assert.equal(b.lvr, 0);
+    assert.ok(Math.abs(b.other - 30) < 1e-9);
+    assert.ok(Math.abs(total(l) - gapAtEnd(l)) < 1e-9);
+    for (const d of l.lvr?.data ?? []) assert.equal(d.realized, 0);
+
+    // A loss stays LVR, with nothing in other.
+    const lost = trackLedger(
+      [meetings[0] as MeetingRecord, meeting(1, { h: 6, price: 140, sol: 10, usdc: 1370 })],
+      [],
+      null,
+    );
+    assert.ok(Math.abs((lost.breakdown?.data.lvr ?? 0) + 30) < 1e-9);
+    assert.equal(lost.breakdown?.data.other, 0);
+    assert.ok(Math.abs((lost.lvr?.data ?? []).reduce((a, d) => a + d.realized, 0) - 30) < 1e-9);
   });
 });
