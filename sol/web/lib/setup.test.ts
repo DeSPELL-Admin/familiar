@@ -13,7 +13,7 @@ import {
   tierAmount,
 } from "./jobs.ts";
 import { LST_DEMO, lstLine } from "./lst.ts";
-import { devnetPoolsLine, feeBasis, POOLS, poolById } from "./pools.ts";
+import { devnetPoolsLine, feeBasis, POOLS, poolById, withStats } from "./pools.ts";
 import { tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
 import { createSimulatedVaultClient, runSteps, signSteps, type VaultDraft } from "./vault-client.ts";
 import { parseVaults } from "./vault-store.ts";
@@ -22,6 +22,36 @@ const sol = poolById("sol-usdc");
 const jup = poolById("jup-usdc");
 
 describe("pool numbers", () => {
+  it("takes the agent's mainnet numbers for a pool it has read, and keeps the demo ones otherwise", () => {
+    const read = {
+      id: "sol-usdc",
+      name: "SOL/USDC",
+      dex: "orca",
+      network: "solana",
+      pool: "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE",
+      poolFee: 0.0004,
+      volume24hUsd: 81_200_000,
+      tvlUsd: null,
+      tradesPerDay: 90_100,
+      feeAprEstimate: 0.55,
+      provider: "coingecko" as const,
+      fetchedAt: "2026-12-09T01:00:00.000Z",
+    };
+    const [sol, jup] = withStats(POOLS, [read]);
+    assert.deepEqual(sol?.mainnet, {
+      pool: "Czfq…44zE",
+      poolFee: 0.0004,
+      feeAprEstimate: 0.55,
+      volume24hUsd: 81_200_000,
+      tvlUsd: null,
+      tradesPerDay: 90_100,
+      stamp: { provider: "coingecko", fetchedAt: "2026-12-09T01:00:00.000Z" },
+    });
+    assert.equal(jup, POOLS[1]);
+    assert.equal(withStats(POOLS, [{ ...read, fetchedAt: null }])[0], POOLS[0]);
+    assert.deepEqual(withStats(POOLS, null), POOLS);
+  });
+
   it("shows mainnet stats the way the cards do", () => {
     assert.equal(compactUsd(sol.mainnet.volume24hUsd ?? 0), "$79.0M");
     assert.equal(compactUsd(sol.mainnet.tvlUsd ?? 0), "$21.4M");

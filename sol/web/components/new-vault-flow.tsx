@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useAgent } from "../lib/agent-api.ts";
+import type { PoolStats } from "../lib/api-types.ts";
 import { type Amounts, depositValue, splitValue } from "../lib/deposit.ts";
 import { agentAddress, createDevnetVaultClient, VaultTxError } from "../lib/devnet-vault-client.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
@@ -16,7 +18,7 @@ import {
   jobsFor,
 } from "../lib/jobs.ts";
 import { LST_DEMO } from "../lib/lst.ts";
-import { hasSol, POOLS, type PoolId, poolById, START_VALUE_USD, withPrice } from "../lib/pools.ts";
+import { hasSol, POOLS, type PoolId, poolById, START_VALUE_USD, withPrice, withStats } from "../lib/pools.ts";
 import { sampleHistorySource } from "../lib/price-history.ts";
 import {
   DEFAULT_RANGE_MODE,
@@ -76,6 +78,10 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   /** With the program on devnet, the pool's own price from chain; the design's demo price otherwise. */
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const pool = poolId ? withPrice(poolById(poolId), livePrice) : null;
+  /** The pool cards' mainnet numbers from the agent (CoinGecko); the demo numbers while it can't be reached. */
+  const poolStats = useAgent<PoolStats[]>("/pools");
+  const statsData = poolStats.state === "ok" ? poolStats.data : null;
+  const cards = useMemo(() => withStats(POOLS, statsData), [statsData]);
   const [prices, setPrices] = useState<number[] | null>(null);
   const [range, setRange] = useState<PriceRange | null>(null);
   const [mode, setMode] = useState<RangeMode>(DEFAULT_RANGE_MODE);
@@ -152,8 +158,8 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
           agent: "lumen",
           text: (
             <>
-              I read the mainnet pools through CoinGecko. Fees here are estimated from every real trade, not from our
-              devnet pool
+              I read the mainnet pools through CoinGecko. Fees here are estimated from the main pool’s last day of
+              trading, not from our devnet pool
               <Tool name="coingecko.pool_trades" />
               <Tool name="coingecko.pool_ohlcv" />. Which one?
             </>
@@ -407,7 +413,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     switch (key) {
       case "pool":
         return (
-          <PoolCard pools={POOLS} selected={poolId} locked={step !== STEP.pool} onPick={(id) => void pickPool(id)} />
+          <PoolCard pools={cards} selected={poolId} locked={step !== STEP.pool} onPick={(id) => void pickPool(id)} />
         );
       case "range":
         return pool && range ? (

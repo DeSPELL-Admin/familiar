@@ -22,7 +22,7 @@ const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
  * The agent path for `/api/agent/<segments>`, or null when it is not one of the agent's reads: /health,
- * /vaults[/<vault>[/meetings[/<id>]|/tiers|/record|/signals|/signatures]] and /signatures/<id>.
+ * /pools, /vaults[/<vault>[/meetings[/<id>]|/tiers|/record|/signals|/signatures]] and /signatures/<id>.
  */
 export function agentReadPath(segments: readonly string[]): string | null {
   if (!segments.every((s) => SEGMENT.test(s))) return null;
@@ -30,6 +30,7 @@ export function agentReadPath(segments: readonly string[]): string | null {
   if (rest.length > 0) return null;
   const ok =
     (head === "health" && id === undefined) ||
+    (head === "pools" && id === undefined) ||
     (head === "signatures" && id !== undefined && sub === undefined) ||
     (head === "vaults" &&
       (id === undefined ||

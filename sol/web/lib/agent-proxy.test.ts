@@ -22,6 +22,8 @@ test("only the agent's read routes pass", () => {
   assert.equal(agentReadPath(["signatures", "s-1"]), "/signatures/s-1");
   assert.equal(agentReadPath(["vaults", vault, "tiers", "x"]), null);
   assert.equal(agentReadPath(["health", "x"]), null);
+  assert.equal(agentReadPath(["pools"]), "/pools");
+  assert.equal(agentReadPath(["pools", "sol-usdc"]), null);
   assert.equal(agentReadPath(["admin"]), null);
   assert.equal(agentReadPath(["vaults", ".."]), null);
   assert.equal(agentReadPath(["vaults", "a?b"]), null);
