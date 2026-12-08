@@ -26,20 +26,24 @@ moves execute at a real-looking price.
 
 ## Status (2026-12-08)
 
-The parts are built and tested on their own; joining them is in progress. What runs today:
+The parts are joined. The agent's defaults are still the demo (an in-memory vault and demo numbers); the live setup is
+`SOL_AGENT_PROGRAM=chain`, `SOL_AGENT_DATA=coingecko` and the agent key in `SOL_AGENT_PRIVATE_KEY`. A devnet rehearsal
+ran on that setup on 2026-12-08 (see [the rehearsal](#devnet-rehearsal-2026-12-08)).
 
-| Part | Today | Next |
+| Part | Today | Not yet |
 |---|---|---|
-| Vault program | Deployed on devnet; 13 integration tests on a local validator with Orca and the stake pool | The agent and the web app call it (today the agent uses an in-memory vault with the same limits) |
-| Our pool, bot, stake pool | On devnet; the bot keeps the pool on the CoinGecko price | The agent reads the stake pool's ratio (today it does not stake) |
-| Scoring on CoinGecko data | `pnpm -C sol/data score` scores 30 days of mainnet data live | The agent's meetings use it (today its move, rebalance and hedge tables and track record are demo numbers) |
-| Live CoinGecko in meetings | Reference price, token safety, funding, JitoSOL yield | Funding and open-interest change signals, once our own samples cover their window |
-| Memo log | Each meeting and tier change written and read back on a local validator | On devnet once the agent has its fee-payer key (`SOL_AGENT_PRIVATE_KEY`) |
+| Vault program | Deployed on devnet. The agent lists the vaults whose agent is its key, reads them, and builds, simulates and sends the program's instructions; the web app's New vault sends its two Phantom transactions to it | |
+| Our pool, bot, stake pool | On devnet; the bot keeps the pool on the CoinGecko price (running from a team machine until the VM deploy) | New vault does not call `set_stake_pool`, so a vault made there has no stake pool and its LST job holds |
+| Scoring on CoinGecko data | With `SOL_AGENT_DATA=coingecko` each meeting's move, rebalance, hedge and LST tables come from sol/data on mainnet data, and each action is scored against its baseline 24 h later | |
+| Outside signals | Checked every 5 minutes; a funding, open-interest or volatility signal wakes the council | The open-interest and funding-average signals need our own derivatives samples to cover their window |
+| Memo log | Every meeting and tier change written on devnet by the agent key | |
+| Owner signature | An action over its tier becomes a request; the vault screen fetches a fresh transaction, the owner signs it in Phantom and the agent confirms it against the chain. Run end to end on a local validator (`pnpm -C sol/agent test:validator`) | On devnet no request has come up yet: in the rehearsal every move scored below holding, so the council held |
 | Council | Scripted answers by default (no model calls); `SOL_AGENT_MODEL=claude` with `ANTHROPIC_API_KEY` uses Claude | |
-| Web app | Start and New vault screens; vault creation and its Phantom signatures are simulated | Real signing against the program; the council, sign and track record screens |
-<!-- Sources: sol/agent/src/main.ts (FakeProgram, demoResults, NO_STAKE_POOL with SOL_AGENT_DATA=coingecko,
-     "scoring tools demo until DES-964"), sol/agent/src/coingecko.ts (OI change and 7-day funding null),
-     sol/web/lib/vault-client.ts (createSimulatedVaultClient), qa-evidence DES-961 (anchor test 13/13). -->
+| Web app | Start, New vault, the vault screen (meetings, Memo links, signature requests) and Track record, read from the agent through the site's proxy | Track record's value path over time and the paper hedge's results |
+<!-- Sources: sol/agent/src/main.ts and config.ts (demo defaults, chain and coingecko modes), sol/web/components/
+     live-vault-screen.tsx and new-vault-flow (Phantom transactions; no set_stake_pool in lib/vault-tx.ts),
+     record-screen.tsx ("come once the agent records the vault's value over time"), the 2026-12-08 devnet rehearsal
+     (qa-evidence DES-974/rehearsal) and its local validator run (04-owner-signature-local-validator.txt, 2 of 2 pass). -->
 
 ## How it fits together
 
@@ -119,6 +123,26 @@ Data provided by CoinGecko.
 The full records, with the pool's background position and the stake pool's other accounts, are in
 [`devnet/deployments/`](devnet/deployments) and [`devnet/README.md`](devnet/README.md).
 
+### Devnet rehearsal (2026-12-08)
+
+One vault made and run end to end on devnet, with a test owner key and the agent on the live setup above.
+
+| Step | Result |
+|---|---|
+| Vault | [`FJMUJt1gBkhyqz53MrP57TGAu7xzFKXtkjzHts39vLuQ`](https://explorer.solana.com/address/FJMUJt1gBkhyqz53MrP57TGAu7xzFKXtkjzHts39vLuQ?cluster=devnet) on our pool, caps LP 2 · rebalance 2 · hedge 3 · LST 0, every tier 0 |
+| Owner: create_vault | [`35pQ5bJH…8GdF6ee3`](https://explorer.solana.com/tx/35pQ5bJHTrSwuZpNSeqWjqP51FaL77heZZizEaJBgVgiXmkBxc2fZ3toaSoyLJn6mLH5nQivSXFC711Y8GdF6ee3?cluster=devnet) |
+| Owner: deposit + open_position (0.1 SOL + 6.1 test USDC, range 56.78–62.76) | [`V7NSPy3M…P9VWvb2cs`](https://explorer.solana.com/tx/V7NSPy3M5EEbH2Wq175EnezXEPDFsXdk9PShXpMez8QHr7k8ViWtfifH25AJamNCiFeh3wjSZBmcWMP9VWvb2cs?cluster=devnet) |
+| Meeting #1: every job held | Memo [`4CCVMMsa…Pqn48npC8X`](https://explorer.solana.com/tx/4CCVMMsarmQWHW2TkakBhnNy9FpvpSnYwfLmgkoi7DBapySbZDNbe4NPc81W15ChPrhjEqhRUQWPMeqKn48npC8X?cluster=devnet) |
+| Owner: range moved to 64–68, out of the price (59.7) | [`56pvuokN…YNQFUnSGZU`](https://explorer.solana.com/tx/56pvuokNchEt74PuTDfT6ES5gN5TERn91PNgpsNdMWtTHLymwH6YmbkA84cEYbYFQLJbM1mkF1xNSNYNQFUnSGZU?cluster=devnet) |
+| Meeting #2: every job held again | Memo [`61JNXci5…bXJn1y2TA69`](https://explorer.solana.com/tx/61JNXci5Ed4WC4mnHtn3gG4YMkCn55H7jbRhciioxAqLP3nmCR9VRJnWzM2Lb2VPB8f8NyAqMGYFZbXJn1y2TA69?cluster=devnet) |
+
+Why the council held in meeting #2, from its facts table: moving back around the price would earn $0.136 of fees in
+24 h but lose $0.154 to LVR (mainnet flow at the 0.04% pool), $0.030 worse than keeping the out-of-range position,
+under a bar of $0.023. The rebalancing swap gained less than twice its cost, and the vault names no stake pool. With no
+action chosen there was nothing over a tier, so no signature request came up on devnet; the owner's signing path is
+shown on a local validator instead (Status above).
+<!-- Source: qa-evidence DES-974/rehearsal (meeting1.json, meeting2.json facts F11–F31, step logs), 2026-12-08T14:23–14:26Z. -->
+
 ## Run it locally
 
 Needs Node 24 and pnpm 10. Nothing below sends a devnet transaction; CoinGecko works without a key.
@@ -166,7 +190,8 @@ Solana CLI and Anchor installed, sol/program's tests also start a local validato
 - **Our devnet pool charges 0.20%.** Orca's devnet config has no 0.30% tier, so the pool uses the 0.20% tier at tick
   spacing 64. Its volume is never scored; its depth is whatever we seeded.
 - **The hedge is paper.** No perp order is placed anywhere; its value is calculated from the price path and funding.
-- **The agent's state is in memory** until the agent reads the deployed program: a restart starts the council's history empty.
+- **The council's history is in memory.** Vaults, holdings and tiers are read from the chain, but meetings, signature
+  requests and scored results live in the agent: a restart starts them empty (the Memo log on devnet keeps the trail).
 - **The reference price is off-chain** (CoinGecko, passed by the executor). The program checks its age and its distance
   from the pool price, but trusts it the way it trusts the agent key; an on-chain oracle would remove that trust.
 
