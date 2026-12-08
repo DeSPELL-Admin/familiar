@@ -1,0 +1,66 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { DEVNET_TEST_JITOSOL_MINT, ORCA_SOL_USDC, type RpcFetch } from "@familiar/sol-data";
+import { devnetMints, poolPriceReader, valueAt, vaultAtPrice } from "./devnet.ts";
+import { DEMO_VAULT, demoVault, FakeProgram, fixedClock } from "./fake.ts";
+
+const fixtures = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../data/src/fixtures");
+
+describe("devnet pieces (read only)", () => {
+  it("moves the demo vault to a price: SOL stays, the range keeps its distance, USDC and USD figures scale", () => {
+    const vault = demoVault();
+    const moved = vaultAtPrice(vault, vault.price / 2);
+    assert.equal(moved.price, vault.price / 2);
+    assert.deepEqual(moved.range, { lower: vault.range.lower / 2, upper: vault.range.upper / 2 });
+    assert.equal(moved.holdings.lpSol, vault.holdings.lpSol);
+    assert.equal(moved.holdings.idleSol, vault.holdings.idleSol);
+    assert.equal(moved.holdings.usdc, vault.holdings.usdc / 2);
+    assert.equal(moved.depositUsd, vault.depositUsd / 2);
+    assert.equal(moved.valueUsd, valueAt(moved, moved.price));
+    // The original is not touched.
+    assert.equal(demoVault().price, vault.price);
+  });
+
+  it("reads the pool's price from its Whirlpool account", async () => {
+    const recorded = JSON.parse(readFileSync(path.join(fixtures, "whirlpool-czfq3.json"), "utf8")) as { body: unknown };
+    const urls: string[] = [];
+    const fetch: RpcFetch = async (url) => {
+      urls.push(url);
+      return { status: 200, text: async () => JSON.stringify(recorded.body) };
+    };
+    const read = poolPriceReader({
+      pool: ORCA_SOL_USDC,
+      rpcUrl: "https://rpc.example",
+      fetch,
+      now: () => Date.parse("2026-12-08T11:00:00.000Z"),
+    });
+    const { price, readAt } = await read();
+    assert.ok(price > 20 && price < 500, `price ${price}`);
+    assert.equal(readAt, "2026-12-08T11:00:00.000Z");
+    assert.deepEqual(urls, ["https://rpc.example"]);
+  });
+
+  it("the token check reads the pool's mints and our test JitoSOL", () => {
+    assert.deepEqual(devnetMints(ORCA_SOL_USDC), {
+      sol: ORCA_SOL_USDC.base.mint,
+      usdc: ORCA_SOL_USDC.quote.mint,
+      jitoSol: DEVNET_TEST_JITOSOL_MINT,
+    });
+  });
+
+  it("the demo program takes the pool's price on every read, and refuses a price that is not positive", async () => {
+    const clock = fixedClock("2026-12-08T11:00:00.000Z");
+    let price = 60;
+    const program = new FakeProgram(clock, [demoVault()], async () => ({ price, readAt: clock.now() }));
+    const first = await program.read(DEMO_VAULT);
+    assert.equal(first.price, 60);
+    assert.equal(first.valueUsd, valueAt(first, 60));
+    price = 61;
+    assert.equal((await program.read(DEMO_VAULT)).price, 61);
+    price = 0;
+    await assert.rejects(program.read(DEMO_VAULT));
+  });
+});

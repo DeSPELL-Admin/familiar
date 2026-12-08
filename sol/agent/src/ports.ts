@@ -1,7 +1,7 @@
 /**
  * What the council needs from the other Solana parts. Each port is implemented by the folder that owns it:
  *
- *   MarketData   sol/data   (DES-963/964): CoinGecko reads and the scoring tools (move/rebalance/hedge/LST economics)
+ *   MarketData   sol/data   (DES-963/964/967/969): token safety, CoinGecko reads and the scoring tools
  *   StakePool    sol/devnet (DES-962/968): the JitoSOL stake pool account's SOL per JitoSOL, read from the chain
  *   VaultProgram sol/program (DES-961): the Anchor vault program's client (read the vault, build, simulate, send)
  *   MemoLog      here (memo.ts): the public decision log as Memo transactions
@@ -24,22 +24,32 @@ export interface Sourced<T> {
   data: T;
 }
 
-/** sol/data's token flags. The agent treats "unknown" like "yes": a token it cannot check does not pass. */
-export type Flag = "yes" | "no" | "unknown";
-
 // ------------------------------------------------------------------------------------------------------ data
 
-export interface TokenInfo {
+/**
+ * sol/data's token safety verdict (DES-969) for one token: its mint account read from the chain (who can still mint or
+ * freeze it, risky Token-2022 extensions) and CoinGecko's second opinion. A devnet test token is checked on devnet and
+ * so is the mainnet token it stands for; each is its own entry. `blocks` are plain sentences for the screen.
+ */
+export interface TokenCheck {
   mint: string;
-  symbol: string;
-  /** Live authorities block the vault: a mint authority can inflate, a freeze authority can lock the vault's tokens. */
-  mintAuthority: Flag;
-  freezeAuthority: Flag;
-  /**
-   * For a known token whose issuer keeps an authority on purpose (Circle on USDC, the stake pool on JitoSOL): the flags
-   * it is expected to have, and why that is accepted. A "yes" that matches passes; any other change still blocks.
-   */
-  expected?: { mintAuthority: Flag; freezeAuthority: Flag; why: string };
+  /** Our table's symbol for a known token; null for any other (a token's own symbol is third-party text). */
+  symbol: string | null;
+  /** "devnet test token" for our own devnet stand-ins. */
+  tag: string | null;
+  cluster: "mainnet" | "devnet";
+  ok: boolean;
+  blocks: string[];
+  /** Sentences that do not block: an issuer's expected authority, the GT score. */
+  notes: string[];
+}
+
+export interface VaultTokenSafety {
+  /** Nothing blocks. A check that could not read a mint blocks. */
+  ok: boolean;
+  tokens: TokenCheck[];
+  /** Every block, prefixed with the token it is about. */
+  blocks: string[];
 }
 
 export interface ReferenceQuote {
@@ -86,10 +96,26 @@ export interface RangeCandidate {
 /** rebalance_economics: the swap that brings the vault back to its target ratio. */
 export interface RebalanceEconomics {
   side: "sell_sol" | "buy_sol";
+  /** 0 when the vault is on its target or has no idle token to sell. */
   swapUsd: number;
-  /** Expected gain over not swapping, and the swap's cost, USD per 24 h. */
+  /** Expected gain over not swapping, and the swap's cost (fee, slippage, network), USD per 24 h. */
   gainUsd: number;
   costUsd: number;
+  /** SOL's share of the vault's value now (JitoSOL counts as SOL) and the owner's target (0.5). */
+  solShare: number;
+  targetSolShare: number;
+  /** The swap stops short of the target because the vault's idle tokens ran out (the LP's are not swapped). */
+  limitedByIdle: boolean;
+}
+
+/** What the council tells hedge_paper about the paper short (the agent's store and the vault's Hedge Tier). */
+export interface HedgeInput {
+  shortSol: number;
+  targetRatio: number;
+  on: boolean;
+  tier: Tier;
+  /** The LP range moved since the short was last sized (trigger ①). */
+  justMoved: boolean;
 }
 
 /** hedge_paper: what the LP's paper short should be. */
@@ -130,12 +156,13 @@ export interface LstEconomics {
 }
 
 export interface MarketData {
-  tokenInfo(mint: string): Promise<Sourced<TokenInfo>>;
+  /** Every token the vault holds, checked before each meeting (sol/data checkVaultTokens). */
+  tokenSafety(vault: VaultState): Promise<Sourced<VaultTokenSafety>>;
   reference(): Promise<Sourced<ReferenceQuote>>;
   derivatives(): Promise<Sourced<Derivatives>>;
   moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>>;
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>>;
-  hedgePaper(vault: VaultState): Promise<Sourced<HedgePaper>>;
+  hedgePaper(vault: VaultState, hedge: HedgeInput): Promise<Sourced<HedgePaper>>;
   lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>>;
   /**
    * Results scored at or after `since` (ISO), oldest first: the data layer marks actions out once their window has

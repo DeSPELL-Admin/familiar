@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEMO_VAULT, demoModel } from "./fake.ts";
+import { DEMO_VAULT, demoModel, FakeData } from "./fake.ts";
 import { recordHash } from "./memo.ts";
 import { ScriptedModel } from "./model.ts";
 import { setup } from "./test-helpers.ts";
@@ -134,21 +134,24 @@ describe("council meeting #14 (SPEC numbers)", () => {
     const usdc = t.vault().mints.usdc;
     const info = t.data.tokens[usdc];
     assert.ok(info);
-    info.freezeAuthority = "yes";
+    Object.assign(info, { ok: false, blocks: ["Someone can freeze it: freeze authority 9xQe…VFin."] });
     const m = await t.meet();
     assert.ok(m.decisions.every((d) => d.outcome.status === "blocked"));
     assert.equal(t.program.sent.length, 0);
     assert.ok(m.memo, "the blocked meeting is still logged");
   });
 
-  it("blocks when a token's authority could not be checked (unknown counts as live)", async () => {
+  it("blocks every job when the token check itself cannot run", async () => {
     const t = setup();
-    const info = t.data.tokens[t.vault().mints.jitoSol];
-    assert.ok(info);
-    info.mintAuthority = "unknown";
+    t.data.tokenSafety = async () => {
+      throw new Error("RPC down");
+    };
     const m = await t.meet();
-    assert.equal(m.checks.find((c) => c.subject === "JitoSOL" && c.name === "mint-authority")?.ok, false);
+    const check = m.checks.find((c) => c.name === "token-safety");
+    assert.equal(check?.ok, false);
+    assert.match(check?.detail ?? "", /could not be checked: RPC down/);
     assert.ok(m.decisions.every((d) => d.outcome.status === "blocked"));
+    assert.equal(t.program.sent.length, 0);
   });
 
   it("a missing derivatives sample is no risk signal and no fact", async () => {
@@ -189,6 +192,25 @@ describe("council meeting #14 (SPEC numbers)", () => {
     const lst = decision(await t.meet(), "lst");
     assert.ok(lst.outcome.status === "held" && /No stake pool ratio/.test(lst.outcome.reason));
     assert.equal(t.agent.store.signatures.filter((s) => s.job === "lst").length, 0);
+  });
+
+  it("with no pool ratio, still gives the LP the SOL it needs back from JitoSOL", async () => {
+    const t = setup();
+    t.data.poolRatioNow = null;
+    t.data.lst = { ...t.data.lst, jitoSolHeld: 0.5333, needSol: 0.30004 };
+    const lst = decision(await t.meet(), "lst");
+    assert.deepEqual(lst.choice, { kind: "unstake", sol: 0.3 });
+  });
+
+  it("a need under 0.0001 SOL unstakes nothing (no 0 SOL instruction)", async () => {
+    for (const poolRatioNow of [null, 1.07]) {
+      const t = setup();
+      t.data.poolRatioNow = poolRatioNow;
+      t.data.lst = { ...t.data.lst, jitoSolHeld: 0.5333, needSol: 0.00004 };
+      const lst = decision(await t.meet(), "lst");
+      assert.notEqual(lst.choice.kind, "unstake", `pool ratio ${poolRatioNow}`);
+      assert.ok(!t.program.sent.some((s) => s.tx.action.kind === "unstake"));
+    }
   });
 
   it("on a JitoSOL depeg, stakes nothing new and asks the owner about unstaking", async () => {
@@ -363,6 +385,59 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.ok(rb.outcome.status === "held" && /re-centered/.test(rb.outcome.reason));
   });
 
+  it("swaps back to the target share only when the gain clears twice the cost, and says why it holds", async () => {
+    const base = { side: "sell_sol" as const, swapUsd: 71.5, gainUsd: 0.2, costUsd: 0.09, limitedByIdle: false };
+    const cases: [Partial<typeof base> & { solShare?: number }, RegExp | null][] = [];
+    cases.push([{ gainUsd: 0.19 }, null]); // 0.19 > 2 x 0.09: swap
+    cases.push([{ gainUsd: 0.18 }, /does not gain more than twice its cost/]);
+    cases.push([{ swapUsd: 0, gainUsd: 0, limitedByIdle: true }, /no idle token to swap/]);
+    cases.push([{ swapUsd: 0, gainUsd: 0, solShare: 0.5 }, /at its target SOL share/]);
+    for (const [change, held] of cases) {
+      const t = setup();
+      // Keep the range, so the LP move does not re-center the ratio first.
+      for (const c of t.data.candidates) if (c.id !== "hold") c.lvrUsd = 99;
+      t.data.rebalance = { ...t.data.rebalance, ...base, ...change };
+      const m = await t.meet();
+      const rb = decision(m, "rebalance");
+      if (held === null) {
+        assert.deepEqual(rb.choice, { kind: "swap", side: "sell_sol", amountUsd: 71.5 });
+      } else {
+        assert.ok(rb.outcome.status === "held" && held.test(rb.outcome.reason), JSON.stringify(rb.outcome));
+      }
+      const bar = m.facts.find((f) => f.label === "Rebalance: bar to clear");
+      assert.equal(bar?.value, 0.18);
+    }
+  });
+
+  it("keeps the vault as the meeting saw it, for scoring the result later", async () => {
+    const t = setup();
+    const before = structuredClone(t.vault());
+    const m = await t.meet();
+    assert.equal(m.state.price, before.price);
+    assert.deepEqual(m.state.range, before.range);
+    assert.deepEqual(m.state.holdings, before.holdings);
+    assert.equal(m.state.valueUsd, before.valueUsd);
+  });
+
+  it("tells the hedge tool the LP moved when its last action is newer than the short's sizing", async () => {
+    const t = setup();
+    const seen: boolean[] = [];
+    const real = t.data.hedgePaper.bind(t.data);
+    t.data.hedgePaper = (vault, hedge) => {
+      seen.push(hedge.justMoved);
+      return real(vault, hedge);
+    };
+    const store = t.agent.store.hedge(DEMO_VAULT);
+    store.updatedAt = "2026-12-08T12:00:00.000Z";
+    t.vault().lastActionAt.lp = "2026-12-08T11:00:00.000Z";
+    await t.meet();
+    t.agent.store.hedge(DEMO_VAULT).updatedAt = "2026-12-08T12:00:00.000Z";
+    t.vault().lastActionAt.lp = "2026-12-08T12:30:00.000Z";
+    t.clock.advance(60);
+    await t.agent.council.meet(DEMO_VAULT, { reason: "scheduled", detail: "hourly" });
+    assert.deepEqual(seen, [false, true]);
+  });
+
   it("rejects an answer that writes digits itself", async () => {
     const t = setup({
       model: new ScriptedModel((r) => {
@@ -395,7 +470,7 @@ describe("per-job tiers in a meeting", () => {
       at: `2026-12-08T0${(start + i) % 10}:30:00.000Z`,
     }));
 
-  it("raises a job's tier when 4 of its last 5 results beat the baseline, before the meeting decides", async () => {
+  it("raises a job's tier when 4 of its last 5 results beat the baseline, after the meeting acts", async () => {
     const t = setup();
     t.vault().tiers.rebalance = { tier: 1, cap: 2 };
     t.data.scoredQueue = results("rebalance", [0.001, 0.002, -0.0005, 0.0007, 0.0004]);
@@ -408,7 +483,10 @@ describe("per-job tiers in a meeting", () => {
     assert.equal(change?.by, "results");
     assert.ok(change?.memo?.hash);
     assert.equal(t.vault().tiers.rebalance.tier, 2);
-    assert.equal(decision(m, "rebalance").tier, 2);
+    // The program starts the new tier's wait with a raise, so the meeting acts first, at the tier it began with.
+    assert.equal(decision(m, "rebalance").tier, 1);
+    const kinds = t.program.sent.map((s) => s.tx.action.kind);
+    assert.equal(kinds.at(-1), "set_tier");
     // Only that job moved.
     assert.equal(t.vault().tiers.lp.tier, 2);
     assert.equal(t.vault().tiers.hedge.tier, 1);
@@ -445,6 +523,56 @@ describe("per-job tiers in a meeting", () => {
     const second = await t.meet();
     assert.equal(second.tierChanges.length, 0, "the same five results do not raise it again");
     assert.equal(t.vault().tiers.rebalance.tier, 1);
+  });
+
+  it("raises a job only once its wait has passed, and the raise starts the new tier's wait (DES-961)", async () => {
+    const t = setup();
+    t.vault().tiers.lp = { tier: 2, cap: 3 };
+    t.data.scoredQueue = results("lp", [0.001, 0.002, 0.001, 0.0007, 0.0004]);
+    // The meeting moves the range: LP Tier 2 then waits 15 minutes, so the raise is not sent at its end.
+    const first = await t.meet();
+    assert.equal(decision(first, "lp").outcome.status, "executed");
+    assert.deepEqual(first.tierChanges, []);
+    assert.ok(!t.program.sent.some((s) => s.tx.action.kind === "set_tier"));
+    assert.equal(t.vault().tiers.lp.tier, 2);
+
+    // 20 minutes later the wait is over: the raise goes out at the end of the next meeting, from the same results.
+    t.clock.advance(20);
+    for (const c of t.data.candidates) if (c.id !== "hold") c.lvrUsd = 99; // nothing to move this time
+    const second = await t.meet();
+    assert.deepEqual(
+      second.tierChanges.map((c) => [c.job, c.from, c.to]),
+      [["lp", 2, 3]],
+    );
+    assert.equal(t.vault().tiers.lp.tier, 3);
+    assert.equal(t.vault().lastActionAt.lp, t.clock.now());
+
+    // Right after the raise a move waits out the new tier's 5 minutes: a waiting card, not a signature request.
+    t.data.candidates = new FakeData(t.clock).candidates;
+    const third = await t.meet();
+    assert.equal(decision(third, "lp").outcome.status, "waiting");
+  });
+
+  it("the demo program refuses an agent raise that skips a step, goes over the cap or cuts a wait short", async () => {
+    const t = setup();
+    const v = t.vault();
+    v.tiers.lp = { tier: 1, cap: 3 };
+    const sim = async (tier: 0 | 1 | 2 | 3) =>
+      t.program.simulate(await t.program.prepare(DEMO_VAULT, { kind: "set_tier", job: "lp", tier }, "agent", null));
+    assert.deepEqual(await sim(3), {
+      ok: false,
+      programError: "TierRaiseNotAllowed",
+      message: "one step at a time, up to the cap",
+      logs: [],
+    });
+    v.lastActionAt.lp = t.clock.now();
+    const waiting = await sim(2);
+    assert.ok(!waiting.ok && waiting.programError === "CooldownActive");
+    assert.ok((await sim(0)).ok, "lowering is always allowed");
+    v.tiers.lp = { tier: 1, cap: 1 };
+    t.clock.advance(31);
+    const capped = await sim(2);
+    assert.ok(!capped.ok && capped.programError === "TierRaiseNotAllowed");
   });
 
   it("retries a tier change whose transaction failed: a loss over 1% is never dropped", async () => {

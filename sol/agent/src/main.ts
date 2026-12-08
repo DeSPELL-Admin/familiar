@@ -1,33 +1,64 @@
 /**
- * The agent server. The vault program client (DES-961) and the scoring tools (DES-964) are not in the repository yet,
- * so the vault is the in-memory demo vault (`fake.ts`, the SPEC's numbers). SOL_AGENT_DATA=coingecko takes the token
- * check, reference price, derivatives and JitoSOL yield from CoinGecko (sol/data). The Memo log goes to Solana when an
- * RPC and the agent key are configured, after checking the RPC is not mainnet.
+ * The agent server. The vault program client (DES-961) is not in the repository yet, so the vault is the in-memory
+ * demo vault (`fake.ts`). SOL_AGENT_DATA=coingecko runs it on real data: the token safety check on the devnet mints
+ * (sol/data, DES-969), CoinGecko's reference price and derivatives, the scoring tools, paper hedge and scored results
+ * (sol/data, DES-964/967), our devnet pool's price and mints for the vault and the test JitoSOL stake pool's ratio
+ * (sol/devnet, DES-962/968). The Memo
+ * log goes to Solana when an RPC and the agent key are configured, after checking the RPC is not mainnet.
  */
-import { CoinGeckoClient, configFromEnv } from "@familiar/sol-data";
+import { CoinGeckoClient, configFromEnv, loadScoringContext } from "@familiar/sol-data";
 import { Agent } from "./app.ts";
-import { CoinGeckoData, mainnetMints } from "./coingecko.ts";
+import { CoinGeckoData } from "./coingecko.ts";
 import { hostOf, loadConfig } from "./config.ts";
-import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram, NO_STAKE_POOL } from "./fake.ts";
+import { devnetMints, devnetPoolRef, devnetStakePool, poolPriceReader, vaultAtPrice } from "./devnet.ts";
+import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
+import type { MarketData, StakePool, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
+import { ResultBook } from "./results.ts";
+import { ScoringContexts } from "./scoring.ts";
 import { agentSigner, assertNotMainnet, kitMemoWriter } from "./solana.ts";
 
 const config = loadConfig();
 const clock = systemClock;
 const demo = new FakeData(clock);
-demo.scoredQueue = demoResults(DEMO_VAULT, clock.now().slice(0, 10));
-const vault = demoVault();
-const program = new FakeProgram(clock, [vault]);
-const data =
-  config.data === "coingecko"
-    ? new CoinGeckoData({
-        client: new CoinGeckoClient({ config: configFromEnv(process.env) }),
-        mainnetOf: mainnetMints(vault),
-        rest: demo,
-      })
-    : demo;
+const live = config.data === "coingecko";
+
+let data: MarketData = demo;
+let stakePool: StakePool = demo;
+let program: VaultProgram;
+let vaultLine = "demo vault (in memory) until DES-961 lands";
+// The meetings, for scoring past actions; filled once the agent exists.
+let meetingsOf: (vault: string) => ReturnType<Agent["store"]["meetingsOf"]> = () => [];
+
+if (live) {
+  const client = new CoinGeckoClient({ config: configFromEnv(process.env) });
+  const pool = devnetPoolRef();
+  let vault = demoVault();
+  let price: (() => Promise<{ price: number; readAt: string }>) | null = null;
+  if (pool) {
+    price = poolPriceReader({ pool });
+    vault = { ...vaultAtPrice(vault, (await price()).price), mints: devnetMints(pool) };
+    vaultLine = `demo vault on the devnet pool's price (${pool.address.slice(0, 4)}…${pool.address.slice(-4)})`;
+  } else {
+    vaultLine = "demo vault at the demo price (no devnet pool record)";
+  }
+  program = new FakeProgram(clock, [vault], price);
+  const contexts = new ScoringContexts(() => loadScoringContext(client));
+  data = new CoinGeckoData({
+    client,
+    scoring: contexts,
+    results: new ResultBook({ contexts, meetings: (v) => meetingsOf(v), clock, windowHours: config.scoreHours }),
+    rest: demo,
+  });
+  stakePool = devnetStakePool();
+} else {
+  // The SPEC's track record, so the demo screens have one; real data starts with none.
+  demo.scoredQueue = demoResults(DEMO_VAULT, clock.now().slice(0, 10));
+  program = new FakeProgram(clock, [demoVault()]);
+}
+
 if (config.solana) await assertNotMainnet(config.solana.http);
 const memoWriter = config.solana
   ? kitMemoWriter({ rpc: config.solana, signer: await agentSigner(config.solana.secret) })
@@ -35,8 +66,7 @@ const memoWriter = config.solana
 
 const agent = new Agent({
   data,
-  // Demo data keeps the SPEC's pool ratio; real CoinGecko ratios are never compared with a made-up pool ratio.
-  stakePool: config.data === "coingecko" ? NO_STAKE_POOL : demo,
+  stakePool,
   program,
   model: config.model === "claude" ? new ClaudeModel() : demoModel(),
   memoWriter,
@@ -44,14 +74,19 @@ const agent = new Agent({
   clock,
   vaults: [DEMO_VAULT],
 });
+meetingsOf = (vault) => agent.store.meetingsOf(vault);
 
 const server = createHttpServer({ agent, adminToken: config.adminToken });
 server.listen(config.port, config.host, () => {
   console.log(`sol-agent on http://${config.host}:${config.port}`);
   console.log(`  council model: ${config.model}`);
-  console.log(`  vault program: demo vault (in memory) until DES-961 lands`);
+  console.log(`  vault program: ${vaultLine}`);
   console.log(
-    `  market data: ${config.data === "coingecko" ? "CoinGecko (sol/data); scoring tools demo until DES-964" : "demo"}`,
+    `  market data: ${
+      live
+        ? `CoinGecko and scoring (sol/data), stake pool on devnet; token safety on the devnet mints; results scored after ${config.scoreHours} h`
+        : "demo"
+    }`,
   );
   console.log(
     `  memo log: ${config.solana ? `on-chain (${hostOf(config.solana.http)})` : `off-chain, ${config.memoOff}`}`,

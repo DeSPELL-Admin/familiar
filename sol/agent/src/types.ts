@@ -99,7 +99,7 @@ export type FactUnit = "usd" | "price" | "ratio" | "sol" | "count" | "minutes" |
 
 /** Tools that produce numbers. CoinGecko tools read mainnet data; the rest compute from them or read the vault. */
 export const TOOL_NAMES = [
-  "token_info",
+  "token_safety",
   "simple_price",
   "derivatives",
   "pool_ohlcv",
@@ -197,7 +197,18 @@ export interface MeetingRecord {
   decisions: JobDecision[];
   /** Tier changes the scorer made at the start of this meeting from newly scored results. */
   tierChanges: TierChange[];
+  /** The vault as the meeting found it, before acting: what each action is scored from once its window has passed. */
+  state: VaultSnapshot;
   memo: MemoRef | null;
+}
+
+export interface VaultSnapshot {
+  price: number;
+  valueUsd: number;
+  range: { lower: number; upper: number };
+  holdings: Holdings;
+  targetSolShare: number;
+  readAt: string;
 }
 
 export interface MeetingSummary {
@@ -211,7 +222,8 @@ export interface MeetingSummary {
 }
 
 export interface SafetyCheck {
-  name: "mint-authority" | "freeze-authority" | "reference-fresh" | "reference-near-pool" | "depeg";
+  /** token-safety: one per token (sol/data's verdict, DES-969); the rest are the meeting's own checks. */
+  name: "token-safety" | "reference-fresh" | "reference-near-pool" | "depeg";
   subject: string;
   ok: boolean;
   detail: string;

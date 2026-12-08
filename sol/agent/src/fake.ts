@@ -3,12 +3,13 @@
  * CoinGecko data layer (DES-963/964). They start from the SPEC's demo vault (SOL/USDC, meeting #14) so the API serves
  * the same numbers as the screens. The fake program checks the same tier limits the real one will.
  */
-import { checkLimits } from "./jobs.ts";
+import { checkLimits, POLICIES } from "./jobs.ts";
 import type { ModelRequest } from "./model.ts";
 import { ScriptedModel } from "./model.ts";
 import type {
   Clock,
   Derivatives,
+  HedgeInput,
   HedgePaper,
   LstEconomics,
   MarketData,
@@ -20,9 +21,10 @@ import type {
   SimulationResult,
   Sourced,
   StakePool,
-  TokenInfo,
+  TokenCheck,
   VaultProgram,
   VaultState,
+  VaultTokenSafety,
 } from "./ports.ts";
 import type { Job, ScoredResult, Source } from "./types.ts";
 
@@ -92,15 +94,32 @@ export class FakeProgram implements VaultProgram {
   readonly #references = new WeakMap<PreparedTx, ReferenceQuote | null>();
   #seq = 0;
   readonly #clock: Clock;
+  readonly #price: (() => Promise<{ price: number; readAt: string }>) | null;
 
-  constructor(clock: Clock, vaults: VaultState[] = [demoVault()]) {
+  /**
+   * `price`, when given, is read on every `read`: the vault takes that pool price and is valued at it (the demo vault
+   * on our devnet pool's real price). A failed read fails the vault read: the council never acts on an old price.
+   */
+  constructor(
+    clock: Clock,
+    vaults: VaultState[] = [demoVault()],
+    price: (() => Promise<{ price: number; readAt: string }>) | null = null,
+  ) {
     this.#clock = clock;
+    this.#price = price;
     for (const v of vaults) this.vaults.set(v.address, v);
   }
 
   async read(address: string): Promise<VaultState> {
     const vault = this.vaults.get(address);
     if (!vault) throw new Error(`no vault ${address}`);
+    if (this.#price) {
+      const { price } = await this.#price();
+      if (!(price > 0)) throw new Error(`the pool price ${price} is not a price`);
+      vault.price = price;
+      const h = vault.holdings;
+      vault.valueUsd = (h.lpSol + h.idleSol + h.jitoSolInSol) * price + h.usdc;
+    }
     return { ...structuredClone(vault), readAt: this.#clock.now() };
   }
 
@@ -126,9 +145,22 @@ export class FakeProgram implements VaultProgram {
     const a = tx.action;
     if (tx.signer === "owner") return { ok: true, units: 50_000 };
     if (a.kind === "set_tier") {
+      // Like the program (DES-961): lowering is always allowed; a raise is one step, up to the owner's cap, and only
+      // once the job's wait at its current tier has passed.
       const current = vault.tiers[a.job];
-      if (a.tier > current.tier && a.tier > current.cap) {
-        return { ok: false, programError: "OverTierLimit", message: "above the owner's cap", logs: [] };
+      if (a.tier <= current.tier) return { ok: true, units: 5_000 };
+      if (a.tier !== current.tier + 1 || a.tier > current.cap) {
+        return {
+          ok: false,
+          programError: "TierRaiseNotAllowed",
+          message: "one step at a time, up to the cap",
+          logs: [],
+        };
+      }
+      const wait = POLICIES[a.job].cooldownMin[current.tier];
+      const last = vault.lastActionAt[a.job];
+      if (wait != null && last !== null && Date.parse(this.#clock.now()) < Date.parse(last) + wait * 60_000) {
+        return { ok: false, programError: "CooldownActive", message: "the job's wait has not passed", logs: [] };
       }
       return { ok: true, units: 5_000 };
     }
@@ -188,6 +220,8 @@ export class FakeProgram implements VaultProgram {
         vault.lastActionAt.lst = now;
         break;
       case "set_tier":
+        // A raise starts the new tier's wait; a lowering leaves the clock alone.
+        if (a.tier > vault.tiers[a.job].tier) vault.lastActionAt[a.job] = now;
         vault.tiers[a.job].tier = a.tier;
         break;
     }
@@ -210,12 +244,17 @@ export class FakeProgram implements VaultProgram {
 
 // ------------------------------------------------------------------------------------------------------ data
 
+function passing(mint: string, symbol: string): TokenCheck {
+  return { mint, symbol, tag: null, cluster: "devnet", ok: true, blocks: [], notes: [] };
+}
+
 /** CoinGecko data and scoring tools with the SPEC's meeting #14 numbers. Tests change fields directly. */
 export class FakeData implements MarketData, StakePool {
-  tokens: Record<string, TokenInfo> = {
-    [DEMO_MINTS.sol]: { mint: DEMO_MINTS.sol, symbol: "SOL", mintAuthority: "no", freezeAuthority: "no" },
-    [DEMO_MINTS.usdc]: { mint: DEMO_MINTS.usdc, symbol: "USDC", mintAuthority: "no", freezeAuthority: "no" },
-    [DEMO_MINTS.jitoSol]: { mint: DEMO_MINTS.jitoSol, symbol: "JitoSOL", mintAuthority: "no", freezeAuthority: "no" },
+  /** sol/data's verdict per mint; a test blocks a token by setting `ok: false` and a sentence in `blocks`. */
+  tokens: Record<string, TokenCheck> = {
+    [DEMO_MINTS.sol]: passing(DEMO_MINTS.sol, "SOL"),
+    [DEMO_MINTS.usdc]: passing(DEMO_MINTS.usdc, "USDC"),
+    [DEMO_MINTS.jitoSol]: passing(DEMO_MINTS.jitoSol, "JitoSOL"),
   };
   referenceAgeSec = 12;
   referencePrice = 142.95;
@@ -266,7 +305,15 @@ export class FakeData implements MarketData, StakePool {
       narrower: false,
     },
   ];
-  rebalance: RebalanceEconomics = { side: "sell_sol", swapUsd: 71.5, gainUsd: 0.12, costUsd: 0.09 };
+  rebalance: RebalanceEconomics = {
+    side: "sell_sol",
+    swapUsd: 71.5,
+    gainUsd: 0.12,
+    costUsd: 0.09,
+    solShare: 0.57,
+    targetSolShare: 0.5,
+    limitedByIdle: false,
+  };
   hedge: HedgePaper = {
     deltaSol: 3.52,
     shortSol: 0.78,
@@ -295,10 +342,14 @@ export class FakeData implements MarketData, StakePool {
     this.#clock = clock;
   }
 
-  async tokenInfo(mint: string): Promise<Sourced<TokenInfo>> {
-    const info = this.tokens[mint];
-    if (!info) throw new Error(`unknown mint ${mint}`);
-    return demo(info, "mainnet-data", "coingecko.token_info", this.#clock.now());
+  async tokenSafety(vault: VaultState): Promise<Sourced<VaultTokenSafety>> {
+    const tokens = [vault.mints.sol, vault.mints.usdc, vault.mints.jitoSol].map((mint) => {
+      const t = this.tokens[mint];
+      if (!t) throw new Error(`unknown mint ${mint}`);
+      return t;
+    });
+    const blocks = tokens.flatMap((t) => t.blocks.map((b) => `${t.symbol ?? t.mint}: ${b}`));
+    return demo({ ok: blocks.length === 0, blocks, tokens }, "mainnet-data", "token_safety", this.#clock.now());
   }
   async reference(): Promise<Sourced<ReferenceQuote>> {
     const at = new Date(Date.parse(this.#clock.now()) - this.referenceAgeSec * 1000).toISOString();
@@ -313,7 +364,7 @@ export class FakeData implements MarketData, StakePool {
   async rebalanceEconomics(): Promise<Sourced<RebalanceEconomics>> {
     return demo(this.rebalance, "mainnet-data", "rebalance_economics", this.#clock.now());
   }
-  async hedgePaper(): Promise<Sourced<HedgePaper>> {
+  async hedgePaper(_vault: VaultState, _hedge: HedgeInput): Promise<Sourced<HedgePaper>> {
     return demo(this.hedge, "paper", "hedge_paper", this.#clock.now());
   }
   async lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>> {
@@ -414,10 +465,3 @@ export function demoResults(vault: string, day = "2026-12-08"): ScoredResult[] {
     { vault, meeting: `${vault}-m12`, job: "hedge", vsBaseline: 0.0023, source: "paper", at: at("12") },
   ] satisfies ScoredResult[];
 }
-
-/** No stake pool to read yet (DES-962/968): the council stakes nothing rather than compare against a made-up ratio. */
-export const NO_STAKE_POOL: StakePool = {
-  async poolRatio() {
-    return demo(null, "devnet", "stake_pool", new Date().toISOString());
-  },
-};

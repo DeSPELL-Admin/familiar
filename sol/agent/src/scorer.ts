@@ -5,6 +5,7 @@
  * the owner's cap, which the program checks again) and logged as a Memo. A tier the owner changed in their wallet is
  * noticed on the next read and restarts that job's count, like any other change.
  */
+import { POLICIES } from "./jobs.ts";
 import { ladderStep } from "./ladder.ts";
 import type { MemoLog } from "./memo.ts";
 import type { Clock, PreparedTx, VaultProgram, VaultState } from "./ports.ts";
@@ -17,6 +18,8 @@ export class Scorer {
   readonly #memo: MemoLog;
   readonly #clock: Clock;
   #seq = 0;
+  /** `<vault>:<job>` whose set_tier failed or lost its answer in this meeting: retried by the next one, not at its end. */
+  readonly #retryNext = new Set<string>();
 
   constructor(options: { program: VaultProgram; store: AgentStore; memo: MemoLog; clock: Clock }) {
     this.#program = options.program;
@@ -83,22 +86,48 @@ export class Scorer {
 
   /**
    * Takes in results, oldest first, and applies the ladder after each. Returns the tier changes it made; `vault` is
-   * updated in place so the meeting that follows uses the new tiers.
+   * updated in place so what follows uses the new tiers.
+   *
+   * The program (DES-961) lets the agent lower a tier at any time, but raise it only once the job's wait at its
+   * current tier has passed, and a raise starts the new tier's wait. So the meeting calls this twice: at its start
+   * with `raise: false` (lowering at once, so this meeting's actions already use the lower limit), and at its end,
+   * after the actions, with `raise: true`. A raise that would hit a running wait is not sent: that job's results stay
+   * out (from that one on) and the next meeting takes them in again, in order.
    */
-  async apply(vault: VaultState, results: readonly ScoredResult[]): Promise<TierChange[]> {
+  async apply(vault: VaultState, results: readonly ScoredResult[], options: { raise: boolean }): Promise<TierChange[]> {
     const changes: TierChange[] = [];
+    /** Jobs whose next result waits for a later call; their later results wait too, so the order holds. */
+    const deferred = new Set<Job>();
+    let firstDeferred: string | null = null;
+    let lastTaken: string | null = null;
+    if (!options.raise) for (const job of JOBS) this.#retryNext.delete(`${vault.address}:${job}`);
+    for (const job of JOBS) if (this.#retryNext.has(`${vault.address}:${job}`)) deferred.add(job);
+    const defer = (result: ScoredResult) => {
+      deferred.add(result.job);
+      if (firstDeferred === null || result.at < firstDeferred) firstDeferred = result.at;
+    };
     for (const result of results) {
       if (result.vault !== vault.address || this.#store.taken.has(resultKey(result))) continue;
+      if (deferred.has(result.job)) {
+        defer(result);
+        continue;
+      }
       this.#store.results.push(result);
       const job = result.job;
       const current: JobTier = this.tiers(vault)[job];
       const step = ladderStep(current, result, this.#window(vault.address, job));
+      if (step.kind === "up" && (!options.raise || !this.#ready(vault, job))) {
+        this.#store.results.pop();
+        defer(result);
+        continue;
+      }
       if (step.kind !== "stay") {
         const sent = await this.#sendTier(vault, job, step.to);
         if (!sent.ok) {
-          // The tier did not change on chain (as far as we know): give the result back and stop, so the next meeting
-          // takes it in again (in order) and retries. A single loss over 1% must not be lost to a failed send.
+          // The tier did not change on chain (as far as we know): give the result back, so the next meeting takes it
+          // in again (in order) and retries. A single loss over 1% must not be lost to a failed send.
           this.#store.results.pop();
+          this.#retryNext.add(`${vault.address}:${job}`);
           if (sent.maybeSent) {
             // The send threw: it may land later. The next read tells, and then it is this result's change.
             const resultIds = step.results.map((r) => `${r.meeting}:${r.job}`);
@@ -110,19 +139,33 @@ export class Scorer {
               result,
             });
           }
-          break;
+          defer(result);
+          continue;
         }
         vault.tiers[job].tier = step.to;
+        // Like the program: a raise starts the new tier's wait (a lowering leaves the clock alone).
+        if (step.to > step.from) vault.lastActionAt[job] = this.#clock.now();
         const resultIds = step.results.map((r) => `${r.meeting}:${r.job}`);
         const change = this.#record(vault.address, job, step.from, step.to, "results", step.reason, resultIds, null);
         await this.#log(vault, change, sent.signature);
         changes.push(change);
       }
       this.#store.taken.add(resultKey(result));
-      this.#store.scoredUntil.set(vault.address, result.at);
+      if (lastTaken === null || result.at > lastTaken) lastTaken = result.at;
     }
+    // Results are fetched again from here: never past one that waits.
+    const until = firstDeferred ?? lastTaken;
+    if (until !== null) this.#store.scoredUntil.set(vault.address, until);
     this.#remember(vault);
     return changes;
+  }
+
+  /** The job's wait at its current tier has passed (the program's check before an agent raise). */
+  #ready(vault: VaultState, job: Job): boolean {
+    const wait = POLICIES[job].cooldownMin[vault.tiers[job].tier];
+    const last = vault.lastActionAt[job];
+    if (wait === null || wait === undefined || last === null) return true;
+    return Date.parse(this.#clock.now()) >= Date.parse(last) + wait * 60_000;
   }
 
   /** One Memo per tier change. The hash covers the record without its own memo field, like a meeting's. */
@@ -193,8 +236,13 @@ export class Scorer {
   }
 
   #remember(vault: VaultState): void {
+    const known = this.#store.knownTiers.get(vault.address);
     const tiers = {} as Record<Job, VaultState["tiers"][Job]["tier"]>;
-    for (const job of JOBS) tiers[job] = vault.tiers[job].tier;
+    for (const job of JOBS) {
+      // A set_tier whose answer was lost keeps the tier we knew, so the next read can tell whether it landed.
+      const pending = this.#store.pendingTier.has(`${vault.address}:${job}`);
+      tiers[job] = pending && known ? known[job] : vault.tiers[job].tier;
+    }
     this.#store.knownTiers.set(vault.address, tiers);
   }
 }
