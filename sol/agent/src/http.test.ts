@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { after, before, describe, it } from "node:test";
+import { DEMO_VAULT } from "./fake.ts";
+import { createHttpServer } from "./http.ts";
+import { setup } from "./test-helpers.ts";
+import type { MeetingRecord, MeetingSummary, SignatureRequest, VaultView } from "./types.ts";
+
+const TOKEN = "test-admin-token";
+
+describe("http api", () => {
+  const t = setup();
+  const server = createHttpServer({ agent: t.agent, adminToken: TOKEN });
+  let base = "";
+  before(async () => {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  const get = async (path: string) => {
+    const res = await fetch(base + path);
+    return { status: res.status, body: (await res.json()) as unknown };
+  };
+  const post = async (path: string, body: unknown, token: string | null = TOKEN) => {
+    const res = await fetch(base + path, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: (await res.json()) as unknown };
+  };
+
+  it("serves the vault list and the vault with per-job tiers", async () => {
+    const list = await get("/vaults");
+    assert.equal(list.status, 200);
+    assert.deepEqual(
+      (list.body as { id: string }[]).map((v) => v.id),
+      [DEMO_VAULT],
+    );
+    const vault = (await get(`/vaults/${DEMO_VAULT}`)).body as VaultView;
+    assert.equal(vault.tiers.lp.tier, 2);
+    assert.equal(vault.tiers.lp.cap, 2);
+    assert.equal(vault.reference.stale, false);
+    assert.equal(vault.reference.label, "CoinGecko ref · 12s ago");
+    assert.equal(vault.reference.provider, "demo");
+  });
+
+  it("still serves the vault when CoinGecko is down, with a chip that says so", async () => {
+    const reference = t.data.reference;
+    t.data.reference = async () => {
+      throw new Error("CoinGecko 429");
+    };
+    try {
+      const res = await get(`/vaults/${DEMO_VAULT}`);
+      assert.equal(res.status, 200);
+      const view = res.body as VaultView;
+      assert.equal(view.reference.price, null);
+      assert.equal(view.reference.stale, true);
+      assert.equal(view.reference.label, "CoinGecko ref · could not read");
+    } finally {
+      t.data.reference = reference;
+    }
+  });
+
+  it("refuses writes without the token", async () => {
+    assert.equal((await post(`/vaults/${DEMO_VAULT}/meetings`, {}, null)).status, 401);
+    assert.equal((await post(`/vaults/${DEMO_VAULT}/meetings`, {}, "wrong-token-xxxx")).status, 401);
+  });
+
+  it("runs a meeting and lists it", async () => {
+    const run = await post(`/vaults/${DEMO_VAULT}/meetings`, { reason: "owner", detail: "test" });
+    assert.equal(run.status, 200);
+    const meeting = run.body as MeetingRecord;
+    const list = (await get(`/vaults/${DEMO_VAULT}/meetings`)).body as MeetingSummary[];
+    assert.equal(list[0]?.id, meeting.id);
+    assert.equal((await get(`/vaults/${DEMO_VAULT}/meetings/${meeting.id}`)).status, 200);
+    assert.equal((await get(`/vaults/${DEMO_VAULT}/meetings/nope`)).status, 404);
+    const record = (await get(`/vaults/${DEMO_VAULT}/record`)).body as { memos: unknown[] };
+    assert.equal(record.memos.length, 1);
+  });
+
+  it("serves tiers, signals and signature requests, and takes the owner's answer", async () => {
+    const tiers = (await get(`/vaults/${DEMO_VAULT}/tiers`)).body as { limits: Record<string, number[]> };
+    assert.deepEqual(tiers.limits.lp, [0, 0.1, 0.25, 0.5]);
+    const signals = (await get(`/vaults/${DEMO_VAULT}/signals`)).body as { risk: boolean; wakeOn: string };
+    assert.equal(signals.risk, true);
+    assert.equal(signals.wakeOn, "open interest +24% in 1h");
+    t.data.derivativesNow = { openInterestChange1h: null, fundingHourly: -0.00004, funding7dAvgHourly: null };
+    const quiet = (await get(`/vaults/${DEMO_VAULT}/signals`)).body as {
+      risk: boolean;
+      wakeOn: null;
+      fundingVs7d: null;
+    };
+    assert.deepEqual([quiet.risk, quiet.wakeOn, quiet.fundingVs7d], [false, null, null]);
+
+    // LP Tier 1 allows 10% of the vault; this move needs a bigger swap, so the owner is asked.
+    t.vault().tiers.lp.tier = 1;
+    for (const c of t.data.candidates) if (c.id !== "hold") c.swapUsd = 200;
+    t.clock.advance(30);
+    await post(`/vaults/${DEMO_VAULT}/meetings`, {});
+    const pending = (await get(`/vaults/${DEMO_VAULT}/signatures`)).body as SignatureRequest[];
+    const request = pending.find((s) => s.status === "pending");
+    assert.ok(request);
+    assert.equal((await get(`/signatures/${request.id}`)).status, 200);
+    const rejected = await post(`/signatures/${request.id}`, { status: "rejected" });
+    assert.equal((rejected.body as SignatureRequest).status, "rejected");
+    assert.equal((await post(`/signatures/${request.id}`, { status: "rejected" })).status, 409);
+  });
+
+  it("answers unknown paths and vaults with 404", async () => {
+    assert.equal((await get("/vaults/unknown")).status, 404);
+    assert.equal((await get("/nothing")).status, 404);
+  });
+});

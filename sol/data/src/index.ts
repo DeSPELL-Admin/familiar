@@ -7,6 +7,7 @@
 export * from "./client.ts";
 export * from "./config.ts";
 export * from "./derivatives.ts";
+export * from "./hedge/index.ts";
 export * from "./lst.ts";
 export * from "./mint.ts";
 export * from "./ohlcv.ts";
