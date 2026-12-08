@@ -102,11 +102,11 @@ export function walletOwnerCheck(
     const message = new TextEncoder().encode(ownerMessage(path, bodyHash(body), signedAt));
     if (!verifyEd25519(message, signature, key)) return false;
 
+    // Spent before the first await, so two copies sent at once can't both pass. A refused one stays spent: the page
+    // signs a new message for every try. (One web server holds this in memory; several would need a shared store.)
+    seen.set(signatureText, at + MAX_AGE_MS);
     const vault = await lookups.vaultOf(path);
     if (!vault) return false;
-    const vaultOwner = await lookups.ownerOf(vault);
-    if (vaultOwner !== owner) return false;
-    seen.set(signatureText, at + MAX_AGE_MS);
-    return true;
+    return (await lookups.ownerOf(vault)) === owner;
   };
 }

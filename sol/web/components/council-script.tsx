@@ -126,7 +126,7 @@ export function council(s: ScriptInput): ChatItem[] {
       "nyx",
       <>
         Before we score anything: both tokens check out
-        <Tool name="coingecko.token_info" />.
+        <Tool name="token_safety" />.
       </>,
       { to: "lumen", card: "token-ok" },
     ),
@@ -265,7 +265,7 @@ export function safety(): ChatItem[] {
       "nyx",
       <>
         That “USDC” is not our USDC
-        <Tool name="coingecko.token_info" />.
+        <Tool name="token_safety" />.
       </>,
       { to: "lumen", mood: "alert", card: "token-bad" },
     ),

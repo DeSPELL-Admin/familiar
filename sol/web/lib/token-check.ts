@@ -6,7 +6,7 @@ import { hasSol, type PoolOption, shortKey, type TokenSymbol } from "./pools.ts"
 export const DEVNET_JITOSOL_MINT = "8yFYe3uBqTUYQzaVQ9zEkqguYGgr9Th9rXVCPg27ND6c";
 
 /**
- * The token safety check (coingecko.token_info): a token anyone can still mint or freeze could be printed away or locked
+ * The token safety check (token_safety): a token anyone can still mint or freeze could be printed away or locked
  * inside the vault, so the vault won't hold it. Run when the vault is made and again before every council.
  */
 
@@ -26,7 +26,7 @@ export interface TokenCheckRow {
   freeze: Authority;
   /** GeckoTerminal score on mainnet, out of 100; null for native SOL (no token account to score). */
   gtScore: number | null;
-  /** Who supplied the authorities and the score; "demo" until coingecko.token_info is served. */
+  /** Who supplied the authorities and the score; "demo" until token_safety is served. */
   stamp: Stamp;
 }
 

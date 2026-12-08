@@ -416,8 +416,8 @@ export function SafetyCard({
   return (
     <div className={`card cardpad safe${locked ? " locked" : ""}`} data-card="safety">
       <div className="cardhd">
-        <code className="tool" title="CoinGecko · mint and freeze authority, GT score">
-          coingecko.token_info
+        <code className="tool" title="Mint and freeze authority read from chain, checked against CoinGecko (GT score)">
+          token_safety
         </code>
         <b style={{ fontSize: 14 }}>Token check</b>
         {rows[0] && <SourceTag source="mainnet-data" stamp={rows[0].stamp} />}

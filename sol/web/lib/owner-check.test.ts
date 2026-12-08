@@ -86,6 +86,13 @@ describe("walletOwnerCheck", () => {
     assert.equal(await once(req.clone(), meetings, BODY), false);
   });
 
+  it("lets only one of two copies sent at the same time through", async () => {
+    const once = check();
+    const req = request(meetings, BODY);
+    const results = await Promise.all([once(req, meetings, BODY), once(req.clone(), meetings, BODY)]);
+    assert.deepEqual(results.sort(), [false, true]);
+  });
+
   it("refuses when the agent does not know the vault or the headers are missing", async () => {
     const path = "/vaults/Unknown1111111111111111111111111111111111111/meetings";
     assert.equal(await check()(request(path, BODY), path, BODY), false);
