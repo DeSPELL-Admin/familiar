@@ -292,7 +292,7 @@ then the VM's secret files, which win. Names only below; values never go in the 
 | `NEXT_PUBLIC_SOLANA_RPC` | web | Browser RPC. Read at build time (Next inlines it), so set it when building | public devnet |
 | `SOL_BOT_DRY_RUN` | bot | `true` reads only; `false` swaps | `true` (settings file) |
 | `SOLANA_PRIVATE_KEY` | bot | Bot key (base58, 64 bytes); the pool authority in `devnet/deployments/devnet.json` | unset (dry run needs none) |
-| `SOLANA_DEVNET_RPC_URL`, `SOLANA_DEVNET_WS_URL` | bot, agent | Devnet RPC | `https://api.devnet.solana.com` (settings file) |
+| `SOLANA_DEVNET_RPC_URL`, `SOLANA_DEVNET_WS_URL` | bot, agent | Devnet RPC and websocket. Keep the websocket on the public devnet: a provider's websocket that sends binary frames crashes the client's confirmations | `https://api.devnet.solana.com`, `wss://api.devnet.solana.com` (settings file) |
 | `SOL_SIGNALS_SAMPLES` | agent, sampler | The derivatives samples file | `/data/signals/derivatives-samples.jsonl` on the `sol_signals` volume (settings file) |
 | `SOL_SITE_ADDRESS` | Ethereum Caddy | The Solana site's domain, in `~/familiar/site.env` | unset = `http://sol.localhost` only |
 
