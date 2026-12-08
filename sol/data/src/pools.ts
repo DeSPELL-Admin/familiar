@@ -27,12 +27,18 @@ export interface PoolRef {
   quote: { symbol: string; mint: string };
   /** The pool's own swap fee as a fraction (0.0004 = 0.04%), read from the Whirlpool account. */
   feeRate: number;
+  /** Whirlpool tick spacing, read from the Whirlpool account. */
+  tickSpacing: number;
 }
 
 /**
- * Orca Whirlpool SOL/USDC on mainnet: the Orca SOL/USDC pool with the most volume on CoinGecko (about $79M a day,
- * 2026-12-08), tick spacing 4, fee 0.04% (fee_rate 400 in the Whirlpool account). Its trades stand in for flow on our
- * devnet SOL/USDC pool, which charges 0.30%; the scorer scales fees by the fee rate (DES-964).
+ * Orca Whirlpool SOL/USDC on mainnet, the pool whose data drives the scores: the Orca SOL/USDC pool with the most
+ * volume on CoinGecko (about $79M a day and 80k trades, 2026-12-08), tick spacing 4, fee 0.04% (fee_rate 400).
+ *
+ * It does not share a fee tier with our devnet pool (0.20%, tick spacing 64, DES-962), and none can: on 2026-12-08
+ * mainnet had 33 Orca SOL/USDC Whirlpools and none at 0.20%. The tick-spacing-64 ones charge 0.30% and are thin
+ * (ORCA_SOL_USDC_TS64 below: $55k a day). Scores need the real flow and price path, so they read this pool and the
+ * scorer applies our own fee rate to the volume (DES-964).
  */
 export const ORCA_SOL_USDC: PoolRef = {
   network: SOLANA_NETWORK,
@@ -42,6 +48,22 @@ export const ORCA_SOL_USDC: PoolRef = {
   base: { symbol: "SOL", mint: WSOL_MINT },
   quote: { symbol: "USDC", mint: USDC_MINT },
   feeRate: 0.0004,
+  tickSpacing: 4,
+};
+
+/**
+ * The busiest mainnet Orca SOL/USDC pool with our devnet pool's tick spacing (64), fee 0.30%: about $55k a day and
+ * $176k of liquidity on 2026-12-08. Too thin to score with; kept for comparing range widths in the same ticks.
+ */
+export const ORCA_SOL_USDC_TS64: PoolRef = {
+  network: SOLANA_NETWORK,
+  address: "HJPjoWUrhoZzkNfRpHuieeFk9WcZWjwy6PBjZ81ngndJ",
+  dex: "orca",
+  name: "USDC / SOL",
+  base: { symbol: "SOL", mint: WSOL_MINT },
+  quote: { symbol: "USDC", mint: USDC_MINT },
+  feeRate: 0.003,
+  tickSpacing: 64,
 };
 
 /** Solana perp venues CoinGecko lists, read for SOL open interest and funding (DES-970 signals). */
