@@ -25,3 +25,8 @@ coverage/
 
 # TypeScript incremental build info
 *.tsbuildinfo
+
+# Solana (sol/): Anchor build output and local validator ledgers
+sol/program/target/
+sol/program/.anchor/
+**/test-ledger/
