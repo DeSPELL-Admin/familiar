@@ -15,7 +15,9 @@
     "bot": "node src/bot.ts",
     "drift": "node src/drift.ts",
     "nudge": "node src/nudge.ts",
-    "report": "node src/report.ts"
+    "report": "node src/report.ts",
+    "stake-setup": "node src/stake-setup.ts",
+    "stake": "node src/stake.ts"
   },
   "dependencies": {
     "@orca-so/whirlpools": "8.0.1",
