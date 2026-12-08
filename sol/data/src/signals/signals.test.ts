@@ -221,7 +221,7 @@ describe("outside signals: wake or not (recorded data)", () => {
     assert.equal(out.wake.detail, null);
     assert.equal(out.risk, false);
     const [oi, funding, vol] = out.signals;
-    assert.equal(oi?.text, "open interest +3% in 1h");
+    assert.equal(oi?.text, "open interest +3.0% in 1h");
     assert.equal(funding?.waiting, "Funding average needs 24 h of unbroken samples: 1.0 h so far.");
     assert.equal(funding?.value, null);
     assert.equal(vol?.on, false);
@@ -271,6 +271,15 @@ describe("outside signals: wake or not (recorded data)", () => {
     });
     assert.equal(s[0]?.on, false);
     assert.equal(s[0]?.text, "open interest +19% in 1h");
+    const small = judgeSignals({
+      oi: { change: -0.0099, fromAt: "", toAt: "", fromUsd: 1, toUsd: 0.9901, markets: 6 },
+      fundingHourly: null,
+      fundingAvg: null,
+      historyHours: 2,
+      volatility: null,
+    });
+    // A small move keeps a decimal rather than reading as "−0%".
+    assert.equal(small[0]?.text, "open interest −0.9% in 1h");
     assert.equal(s[2]?.on, false);
     assert.equal(s[2]?.text, "volatility 1.9× the day's");
   });

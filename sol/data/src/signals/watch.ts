@@ -169,8 +169,11 @@ function windowName(hours: number): string {
 }
 
 // Shown values round toward zero, so a signal just under its threshold never reads as the threshold.
+// Under 10% one decimal, so a small move does not read as "−0%".
 function signedPct(r: number): string {
-  return `${r >= 0 ? "+" : "−"}${Math.trunc(Math.abs(r) * 100 + 1e-9)}%`;
+  const pct = Math.abs(r) * 100;
+  const shown = pct < 10 ? (Math.trunc(pct * 10 + 1e-9) / 10).toFixed(1) : String(Math.trunc(pct + 1e-9));
+  return `${r >= 0 ? "+" : "−"}${shown}%`;
 }
 
 function times(m: number): string {
