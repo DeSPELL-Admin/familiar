@@ -18,6 +18,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "1.16.0",
     "@familiar/sol-data": "workspace:*",
+    "@familiar/sol-devnet": "workspace:*",
     "@solana-program/memo": "0.16.0",
     "@solana/kit": "8.6.0"
   },

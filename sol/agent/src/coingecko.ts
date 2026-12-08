@@ -1,10 +1,12 @@
 /**
- * The MarketData port over @familiar/sol-data (DES-963): CoinGecko reads for the token check, the reference price,
- * the derivatives signals and the JitoSOL yield. The scoring tools (move, rebalance, hedge economics and scored
- * results) come from DES-964 and are taken from `rest` (the in-memory demo) until it lands.
+ * The MarketData port over @familiar/sol-data: the token safety check (DES-969), CoinGecko reads for the reference
+ * price and the derivatives signals (DES-963), and with `scoring` the scoring tools (DES-964: move, rebalance and LST
+ * economics, scoring.ts), the paper hedge (DES-967) and the scored results (results.ts). Without `scoring` those come from `rest`
+ * (the in-memory demo).
  *
  * Shape differences this adapter absorbs (DES-965 adapts to sol/data, not the other way round):
- *   - token info is per mainnet mint; the vault's devnet mints are mapped to the mainnet token they stand for.
+ *   - token safety reads each mint account from the chain (the authority) and asks CoinGecko for a second opinion; a
+ *     devnet test token is checked on devnet and as the mainnet token it stands for (sol/data's DEVNET_TOKENS).
  *   - CoinGecko keeps no open-interest history, so the 1 h change and the 7-day funding average are null until the
  *     data layer collects samples (DES-970). A null signal never wakes the council.
  *   - funding is already a ratio per hour in sol/data (percent per the venue's period / 100 / period hours).
@@ -13,17 +15,15 @@
  */
 import {
   type CoinGeckoClient,
-  type Sourced as DataSourced,
+  checkVaultTokens,
   getDerivatives,
   getLstRatio,
   getSimplePrice,
-  getTokenInfo,
-  JITOSOL_MINT,
-  USDC_MINT,
-  WSOL_MINT,
+  type VaultSafetyOptions,
 } from "@familiar/sol-data";
 import type {
   Derivatives,
+  HedgeInput,
   HedgePaper,
   LstEconomics,
   MarketData,
@@ -31,57 +31,25 @@ import type {
   RebalanceEconomics,
   ReferenceQuote,
   Sourced,
-  TokenInfo,
   VaultState,
+  VaultTokenSafety,
 } from "./ports.ts";
+import * as scoring from "./scoring.ts";
+import { envelope, type ScoringContexts } from "./scoring.ts";
 import type { ScoredResult } from "./types.ts";
 
 /** Instant unstake through the pool costs about 0.1% (lst_economics in the SPEC). */
 export const UNSTAKE_COST = 0.001;
 
-interface KnownToken {
-  symbol: string;
-  expected?: TokenInfo["expected"];
-}
-
-/**
- * Mainnet tokens whose issuer keeps an authority on purpose. Their check passes while the flags stay as listed here;
- * anything else (a new freeze authority on JitoSOL, say) blocks the vault.
- */
-export const KNOWN_TOKENS: Readonly<Record<string, KnownToken>> = {
-  [WSOL_MINT]: { symbol: "SOL" },
-  [USDC_MINT]: {
-    symbol: "USDC",
-    expected: {
-      mintAuthority: "yes",
-      freezeAuthority: "yes",
-      why: "Circle issues USDC and can freeze accounts; the vault accepts that issuer",
-    },
-  },
-  [JITOSOL_MINT]: {
-    symbol: "JitoSOL",
-    expected: {
-      mintAuthority: "yes",
-      freezeAuthority: "no",
-      why: "the stake pool program mints JitoSOL against deposits",
-    },
-  },
-};
-
-/** The vault's devnet mints mapped to the mainnet tokens they stand for. */
-export function mainnetMints(vault: Pick<VaultState, "mints">): Record<string, string> {
-  return {
-    [vault.mints.sol]: WSOL_MINT,
-    [vault.mints.usdc]: USDC_MINT,
-    [vault.mints.jitoSol]: JITOSOL_MINT,
-  };
-}
-
 export interface CoinGeckoDataOptions {
   client: CoinGeckoClient;
-  /** Devnet mint -> mainnet mint. A mint not in it is looked up as is. */
-  mainnetOf: Record<string, string>;
-  /** Scoring tools not wired in yet (DES-964). */
+  /** Where the vault's mints live and which RPCs read them. Default: devnet, public RPCs. */
+  tokenSafety?: VaultSafetyOptions;
+  /** The scoring context (DES-964). Without it the scoring tools come from `rest`. */
+  scoring?: ScoringContexts;
+  /** Scored results (results.ts). Without it they come from `rest`. */
+  results?: Pick<MarketData, "scored">;
+  /** The scoring tools and the paper hedge when `scoring` is not given. */
   rest: MarketData;
 }
 
@@ -92,17 +60,25 @@ export class CoinGeckoData implements MarketData {
     this.#o = options;
   }
 
-  async tokenInfo(mint: string): Promise<Sourced<TokenInfo>> {
-    const mainnet = this.#o.mainnetOf[mint] ?? mint;
-    const answer = await getTokenInfo(this.#o.client, mainnet);
-    const known = KNOWN_TOKENS[mainnet];
+  async tokenSafety(vault: VaultState): Promise<Sourced<VaultTokenSafety>> {
+    const mints = [vault.mints.sol, vault.mints.usdc, vault.mints.jitoSol];
+    const answer = await checkVaultTokens(
+      this.#o.client,
+      mints.map((mint) => ({ mint })),
+      this.#o.tokenSafety ?? {},
+    );
     return envelope(answer, {
-      mint,
-      // The token's own name and symbol are third-party text: only our table's symbol is used.
-      symbol: known?.symbol ?? `${mainnet.slice(0, 4)}…`,
-      mintAuthority: answer.data.mintAuthority,
-      freezeAuthority: answer.data.freezeAuthority,
-      ...(known?.expected ? { expected: known.expected } : {}),
+      ok: answer.data.ok,
+      blocks: answer.data.blocks,
+      tokens: answer.data.tokens.map((t) => ({
+        mint: t.mint,
+        symbol: t.symbol,
+        tag: t.tag,
+        cluster: t.cluster,
+        ok: t.ok,
+        blocks: t.blocks,
+        notes: t.notes,
+      })),
     });
   }
 
@@ -121,6 +97,7 @@ export class CoinGeckoData implements MarketData {
   }
 
   async lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>> {
+    if (this.#o.scoring) return scoring.lstEconomics(this.#o.scoring, vault);
     const [answer, rest] = await Promise.all([getLstRatio(this.#o.client), this.#o.rest.lstEconomics(vault)]);
     return envelope(answer, {
       idleSol: vault.holdings.idleSol,
@@ -134,26 +111,19 @@ export class CoinGeckoData implements MarketData {
   }
 
   moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
+    if (this.#o.scoring) return scoring.moveEconomics(this.#o.scoring, vault);
     return this.#o.rest.moveEconomics(vault);
   }
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>> {
+    if (this.#o.scoring) return scoring.rebalanceEconomics(this.#o.scoring, vault);
     return this.#o.rest.rebalanceEconomics(vault);
   }
-  hedgePaper(vault: VaultState): Promise<Sourced<HedgePaper>> {
-    return this.#o.rest.hedgePaper(vault);
+  async hedgePaper(vault: VaultState, hedge: HedgeInput): Promise<Sourced<HedgePaper>> {
+    if (!this.#o.scoring) return this.#o.rest.hedgePaper(vault, hedge);
+    const [ctx, derivatives] = await Promise.all([this.#o.scoring.get(), getDerivatives(this.#o.client)]);
+    return scoring.hedgePaper(ctx, derivatives, vault, hedge);
   }
   scored(vault: string, since: string | null): Promise<ScoredResult[]> {
-    return this.#o.rest.scored(vault, since);
+    return (this.#o.results ?? this.#o.rest).scored(vault, since);
   }
-}
-
-function envelope<T>(from: DataSourced<unknown>, data: T): Sourced<T> {
-  return {
-    source: from.source,
-    provider: from.provider,
-    tool: from.tool,
-    fetchedAt: from.fetchedAt,
-    cached: from.cached,
-    data,
-  };
 }
