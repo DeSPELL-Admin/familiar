@@ -1,0 +1,426 @@
+/**
+ * The Track record's history fields (TrackLedger), worked out from the vault snapshots each meeting keeps (the vault
+ * as the meeting found it) and the vault's last read. Nothing here calls a tool: it only adds up what the meetings
+ * saw, so it never disagrees with them.
+ *
+ * Between two snapshots the vault's gap to just holding (the start mix at the later price) changes; that change is
+ * split into fees earned, JitoSOL yield, the scored rebalancing swaps, the cost of the moves sent, and what is left,
+ * which is the LP's loss to arbitrage (LVR) and anything the snapshots cannot tell apart. Summed over the snapshots
+ * that is the breakdown, and per day it is the realized side of the LVR chart, so the two always agree.
+ *
+ * Limits: an owner's deposit or withdrawal shows as a jump in the gap (it lands in `lvr`); fees counted before an
+ * agent restart are lost (the fee total restarts, and a drop is counted as no fees); values between snapshots are
+ * drawn as straight lines.
+ */
+
+import type { VaultState } from "./ports.ts";
+import type {
+  Breakdown,
+  HedgeDay,
+  HedgeSummary,
+  LvrDay,
+  MeetingRecord,
+  Provider,
+  RangeHistory,
+  ScoredResult,
+  Source,
+  Stamped,
+  TrackLedger,
+  ValueSeries,
+} from "./types.ts";
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+/** The value series' points at most (one an hour until then). */
+const SERIES_POINTS = 400;
+/** The range chart covers the last week at most, four price points an hour. */
+const RANGE_HOURS = 7 * 24;
+const RANGE_POINTS_PER_HOUR = 4;
+/** Days shown in the LVR and hedge charts. */
+const DAYS = 7;
+
+interface Point {
+  at: number;
+  price: number;
+  valueUsd: number;
+  feesUsd: number;
+  jitoSolInSol: number;
+  solShare: number;
+  range: { lower: number; upper: number };
+  provider: Provider;
+  /** The meeting this snapshot is from; null for the vault's last read. */
+  meeting: MeetingRecord | null;
+}
+
+/** One stretch between two snapshots, and what its gap change is made of (USD). */
+interface Stretch {
+  from: Point;
+  to: Point;
+  days: number;
+  gap: number;
+  fees: number;
+  lstYield: number;
+  costs: number;
+  rebalance: number;
+  lvr: number;
+  /** The paper short over the stretch and its P&L. */
+  shortSol: number;
+  hedgePrice: number;
+  hedgeFunding: number;
+}
+
+export function trackLedger(
+  meetings: readonly MeetingRecord[],
+  results: readonly ScoredResult[],
+  last: VaultState | null,
+): TrackLedger {
+  const points = pointsOf(meetings, last);
+  const empty: TrackLedger = {
+    startUsd: null,
+    series: null,
+    breakdown: null,
+    hedge: null,
+    range: null,
+    lvr: null,
+    hedgePnl: null,
+    agents: null,
+  };
+  const first = points[0];
+  const end = points.at(-1);
+  if (!first || !end) return empty;
+  const stamp = <T>(data: T, source: Source, provider: Provider = end.provider): Stamped<T> => ({
+    data,
+    source,
+    provider,
+    fetchedAt: new Date(end.at).toISOString(),
+  });
+  const ledger: TrackLedger = { ...empty, startUsd: stamp(first.valueUsd, "devnet") };
+  if (points.length < 2) return ledger;
+
+  const s0 = first.solShare;
+  const hold = (p: Point) => first.valueUsd * (s0 * (p.price / first.price) + (1 - s0));
+  const stretches = stretchesOf(points, results, hold);
+
+  ledger.series = stamp(seriesOf(points, s0), "devnet");
+  ledger.breakdown = stamp(breakdownOf(stretches), "devnet");
+  ledger.range = stamp(rangeOf(points), "devnet");
+  const lvr = lvrDays(stretches);
+  ledger.lvr = lvr.length > 0 ? stamp(lvr, "devnet") : null;
+
+  const hedged = stretches.some((s) => s.shortSol > 0);
+  if (hedged) {
+    const hedgeProvider = hedgeProviderOf(meetings) ?? end.provider;
+    ledger.hedgePnl = stamp(hedgeDays(stretches), "paper", hedgeProvider);
+    const summary = hedgeSummary(stretches);
+    ledger.hedge = summary ? stamp(summary, "paper", hedgeProvider) : null;
+  }
+  return ledger;
+}
+
+// ------------------------------------------------------------------------------------------------------ points
+
+function pointsOf(meetings: readonly MeetingRecord[], last: VaultState | null): Point[] {
+  const points: Point[] = [];
+  for (const m of meetings) {
+    const s = m.state;
+    points.push({
+      at: Date.parse(s.readAt),
+      price: s.price,
+      valueUsd: s.valueUsd,
+      feesUsd: s.feesUsd ?? 0,
+      jitoSolInSol: s.holdings.jitoSolInSol,
+      solShare: solShareOf(s.holdings, s.price, s.valueUsd),
+      range: { ...s.range },
+      provider: s.provider ?? last?.provider ?? "solana",
+      meeting: m,
+    });
+  }
+  if (last) {
+    points.push({
+      at: Date.parse(last.readAt),
+      price: last.price,
+      valueUsd: last.valueUsd,
+      feesUsd: last.feesUsd,
+      jitoSolInSol: last.holdings.jitoSolInSol,
+      solShare: solShareOf(last.holdings, last.price, last.valueUsd),
+      range: { ...last.range },
+      provider: last.provider,
+      meeting: null,
+    });
+  }
+  const usable = points
+    .filter((p) => Number.isFinite(p.at) && p.price > 0 && p.valueUsd > 0)
+    .sort((a, b) => a.at - b.at);
+  // Two reads at the same moment: keep the meeting's (it carries the actions taken from it).
+  return usable.filter((p, i) => i === 0 || p.at > (usable[i - 1] as Point).at);
+}
+
+function solShareOf(h: MeetingRecord["state"]["holdings"], price: number, valueUsd: number): number {
+  if (valueUsd <= 0) return 0;
+  const share = ((h.lpSol + h.idleSol + h.jitoSolInSol) * price) / valueUsd;
+  return Math.min(1, Math.max(0, share));
+}
+
+// ---------------------------------------------------------------------------------------------------- stretches
+
+function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p: Point) => number): Stretch[] {
+  const stretches: Stretch[] = [];
+  let apy = 0;
+  for (let i = 0; i + 1 < points.length; i++) {
+    const from = points[i] as Point;
+    const to = points[i + 1] as Point;
+    const m = from.meeting;
+    const days = (to.at - from.at) / DAY;
+    apy = factOf(m, "Staking yield, per year") ?? apy;
+    const gap = to.valueUsd - hold(to) - (from.valueUsd - hold(from));
+    // A fee total that drops restarted (an agent restart): those fees are not known, so none are counted.
+    const fees = Math.max(0, to.feesUsd - from.feesUsd);
+    const lstYield = from.jitoSolInSol * from.price * (apy > 0 ? Math.log1p(apy) / 365 : 0) * days;
+    let costs = 0;
+    let rebalance = 0;
+    if (m) {
+      for (const d of m.decisions) {
+        if (d.outcome.status !== "executed" || d.outcome.source === "paper") continue;
+        // A rebalancing swap's cost is inside its scored result.
+        if (d.job === "lp" || d.job === "lst") costs -= d.costUsd ?? 0;
+      }
+      for (const r of results) {
+        if (r.meeting === m.id && r.job === "rebalance") rebalance += r.vsBaseline * from.valueUsd;
+      }
+    }
+    const shortSol = m ? shortAfter(m) : 0;
+    const fundingDaily = factOf(m, "Funding against the short, per day") ?? 0;
+    stretches.push({
+      from,
+      to,
+      days,
+      gap,
+      fees,
+      lstYield,
+      costs,
+      rebalance,
+      lvr: gap - fees - lstYield - costs - rebalance,
+      shortSol,
+      hedgePrice: -shortSol * (to.price - from.price),
+      hedgeFunding: -shortSol * from.price * fundingDaily * days,
+    });
+  }
+  return stretches;
+}
+
+function factOf(m: MeetingRecord | null, label: string): number | null {
+  return m?.facts.find((f) => f.label === label)?.value ?? null;
+}
+
+/** The paper short after the meeting: what it re-sized to, else what it found. */
+function shortAfter(m: MeetingRecord): number {
+  const d = m.decisions.find((x) => x.job === "hedge");
+  if (d?.outcome.status === "executed" && d.choice.kind === "hedge_resize") return d.choice.toSol;
+  return factOf(m, "Paper short now") ?? 0;
+}
+
+function hedgeProviderOf(meetings: readonly MeetingRecord[]): Provider | null {
+  for (let i = meetings.length - 1; i >= 0; i--) {
+    const fact = meetings[i]?.facts.find((f) => f.label === "Paper short now");
+    if (fact) return fact.provider;
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------------------------------------------ fields
+
+function seriesOf(points: Point[], startSolShare: number): ValueSeries {
+  const first = points[0] as Point;
+  const end = points.at(-1) as Point;
+  const span = end.at - first.at;
+  const step = Math.max(HOUR, span / (SERIES_POINTS - 1));
+  const times: number[] = [];
+  for (let t = first.at; t < end.at; t += step) times.push(t);
+  times.push(end.at);
+  return {
+    start: new Date(first.at).toISOString(),
+    days: span / DAY,
+    price: times.map((t) => at(points, t, (p) => p.price)),
+    vaultUsd: times.map((t) => at(points, t, (p) => p.valueUsd)),
+    startSolShare,
+  };
+}
+
+function breakdownOf(stretches: Stretch[]): Breakdown {
+  const sum = (key: "fees" | "lvr" | "rebalance" | "lstYield" | "costs") => stretches.reduce((a, s) => a + s[key], 0);
+  return {
+    fees: sum("fees"),
+    lvr: sum("lvr"),
+    rebalance: sum("rebalance"),
+    lstYield: sum("lstYield"),
+    costs: sum("costs"),
+  };
+}
+
+function rangeOf(points: Point[]): RangeHistory {
+  const end = points.at(-1) as Point;
+  const start = Math.max((points[0] as Point).at, end.at - RANGE_HOURS * HOUR);
+  const hours = (end.at - start) / HOUR;
+  const h = (t: number) => Math.min(hours, Math.max(0, (t - start) / HOUR));
+  const count = Math.max(2, Math.ceil(hours * RANGE_POINTS_PER_HOUR) + 1);
+  const price = Array.from({ length: count }, (_, i) =>
+    at(points, start + ((end.at - start) * i) / (count - 1), (p) => p.price),
+  );
+
+  // The range in force at the start: the last snapshot at or before it.
+  let startIndex = 0;
+  for (let i = 0; i < points.length; i++) if ((points[i] as Point).at <= start) startIndex = i;
+  let current = (points[startIndex] as Point).range;
+  const ranges: RangeHistory["ranges"] = [{ h: 0, lower: current.lower, upper: current.upper, memo: null }];
+  for (let i = startIndex; i + 1 < points.length; i++) {
+    const before = points[i] as Point;
+    const after = points[i + 1] as Point;
+    if (sameRange(after.range, current)) continue;
+    // A move this agent sent: at its meeting's end, with its Memo. Otherwise (the owner signed one): when it was seen.
+    const m = before.meeting;
+    const moved = m?.decisions.some((d) => d.job === "lp" && d.outcome.status === "executed") ?? false;
+    ranges.push({
+      h: moved && m ? h(Date.parse(m.endedAt)) : h(after.at),
+      lower: after.range.lower,
+      upper: after.range.upper,
+      memo: moved ? (m?.memo?.seq ?? null) : null,
+    });
+    current = after.range;
+  }
+
+  const events: RangeHistory["events"] = [];
+  const shorts: RangeHistory["shorts"] = [];
+  for (const p of points) {
+    const m = p.meeting;
+    if (!m) continue;
+    const ended = Date.parse(m.endedAt);
+    const hedge = m.decisions.find((d) => d.job === "hedge");
+    const short = { h: h(ended), sol: shortAfter(m), shadow: (hedge?.tier ?? 0) === 0 };
+    // The short in force at the start comes from the last meeting before it.
+    if (ended <= start) shorts.splice(0, shorts.length, { ...short, h: 0 });
+    else {
+      const prev = shorts.at(-1);
+      if (!prev || prev.sol !== short.sol || prev.shadow !== short.shadow) shorts.push(short);
+    }
+    if (ended < start || m.memo === null) continue;
+    const lp = m.decisions.find((d) => d.job === "lp");
+    if (!lp) continue;
+    const o = lp.outcome;
+    if (o.status === "failed")
+      events.push({ h: h(ended), kind: "failed", memo: m.memo.seq, text: line(`Failed · ${o.reason}`) });
+    else if (o.status === "blocked") {
+      events.push({ h: h(ended), kind: "held", memo: m.memo.seq, text: line(`Blocked · ${o.reason}`) });
+    } else if (o.status === "held" && lp.nyx === "oppose") {
+      events.push({ h: h(ended), kind: "held", memo: m.memo.seq, text: line(`Held by Nyx · ${o.reason}`) });
+    }
+  }
+  return { start: new Date(start).toISOString(), hours, price, ranges, events, shorts };
+}
+
+function lvrDays(stretches: Stretch[]): LvrDay[] {
+  const days = new Map<string, LvrDay>();
+  for (const s of stretches) {
+    for (const { key, share } of daysOf(s)) {
+      const day = days.get(key) ?? { day: key, expected: 0, realized: 0 };
+      day.expected += (s.from.meeting?.state.lvr24hUsd ?? 0) * s.days * share;
+      // The breakdown's lvr is a loss when negative; the chart shows a loss as a positive amount.
+      day.realized -= s.lvr * share;
+      days.set(key, day);
+    }
+  }
+  return [...days.values()].slice(-DAYS);
+}
+
+function hedgeDays(stretches: Stretch[]): HedgeDay[] {
+  const days = new Map<string, HedgeDay>();
+  for (const s of stretches) {
+    for (const { key, share } of daysOf(s)) {
+      const day = days.get(key) ?? { day: key, shortSol: 0, price: 0, funding: 0, cost: 0, swing: 0 };
+      day.shortSol = s.shortSol;
+      day.price += s.hedgePrice * share;
+      day.funding += s.hedgeFunding * share;
+      day.swing = factOf(s.from.meeting, "Swing change with the hedge, 24 h") ?? day.swing;
+      days.set(key, day);
+    }
+  }
+  // Newest first, as the hedge card lists them.
+  return [...days.values()].slice(-DAYS).reverse();
+}
+
+/** The UTC days a stretch covers and the share of it in each (a stretch over midnight is split by time). */
+function daysOf(s: Stretch): { key: string; share: number }[] {
+  const span = s.to.at - s.from.at;
+  const out: { key: string; share: number }[] = [];
+  let t = s.from.at;
+  while (t < s.to.at) {
+    const midnight = (Math.floor(t / DAY) + 1) * DAY;
+    const until = Math.min(midnight, s.to.at);
+    out.push({ key: dayOf(t), share: (until - t) / span });
+    t = until;
+  }
+  return out;
+}
+
+function hedgeSummary(stretches: Stretch[]): HedgeSummary | null {
+  if (stretches.length < 2) return null;
+  const first = (stretches[0] as Stretch).from;
+  const bare = [first.valueUsd];
+  const hedged = [first.valueUsd];
+  let pnl = 0;
+  for (const s of stretches) {
+    pnl += s.hedgePrice + s.hedgeFunding;
+    bare.push(s.to.valueUsd);
+    hedged.push(s.to.valueUsd + pnl);
+  }
+  // Swing: the spread of each stretch's return, per square root of hour so uneven gaps count alike.
+  const swing = (path: number[]) => {
+    const r = stretches.map(
+      (s, i) => ((path[i + 1] as number) / (path[i] as number) - 1) / Math.sqrt(s.days * 24 || 1),
+    );
+    const mean = r.reduce((a, x) => a + x, 0) / r.length;
+    return Math.sqrt(r.reduce((a, x) => a + (x - mean) ** 2, 0) / r.length);
+  };
+  const base = swing(bare);
+  return {
+    swingCut: base > 0 ? swing(hedged) / base - 1 : 0,
+    ddFrom: drawdown(bare),
+    ddTo: drawdown(hedged),
+  };
+}
+
+// ------------------------------------------------------------------------------------------------------ helpers
+
+/** A snapshot value at time `t`, on a straight line between the snapshots around it. */
+function at(points: Point[], t: number, value: (p: Point) => number): number {
+  let i = 0;
+  while (i + 1 < points.length && (points[i + 1] as Point).at <= t) i++;
+  const a = points[i] as Point;
+  const b = points[i + 1];
+  if (!b || b.at === a.at) return value(a);
+  const w = Math.min(1, Math.max(0, (t - a.at) / (b.at - a.at)));
+  return value(a) + (value(b) - value(a)) * w;
+}
+
+function drawdown(path: number[]): number {
+  let high = path[0] ?? 0;
+  let worst = 0;
+  for (const v of path) {
+    high = Math.max(high, v);
+    if (high > 0) worst = Math.max(worst, 1 - v / high);
+  }
+  return worst;
+}
+
+function sameRange(a: { lower: number; upper: number }, b: { lower: number; upper: number }): boolean {
+  const close = (x: number, y: number) => Math.abs(x - y) <= 1e-9 * Math.max(1, Math.abs(x), Math.abs(y));
+  return close(a.lower, b.lower) && close(a.upper, b.upper);
+}
+
+/** "12-08", the UTC day. */
+function dayOf(t: number): string {
+  return new Date(t).toISOString().slice(5, 10);
+}
+
+function line(text: string): string {
+  return text.length > 90 ? `${text.slice(0, 89)}…` : text;
+}

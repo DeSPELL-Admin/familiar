@@ -2,9 +2,11 @@
  * Wires the agent's parts together: store, Memo log, executor, scorer and council over the given ports, plus the views
  * the HTTP API serves.
  */
+
 import { Council, REFERENCE_MAX_AGE_SEC } from "./council.ts";
 import { Executor } from "./executor.ts";
 import { shareAt } from "./jobs.ts";
+import { trackLedger } from "./ledger.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type { Clock, MarketData, MemoWriter, StakePool, VaultProgram, VaultState } from "./ports.ts";
@@ -183,8 +185,10 @@ export class Agent {
     return m?.vault === vault ? m : undefined;
   }
 
-  record(vault: string): TrackRecord {
+  async record(vault: string): Promise<TrackRecord> {
     const results = this.store.resultsOf(vault);
+    // The vault's last read ends the history; without it (an RPC outage) the history ends at the last meeting.
+    const last = await this.#o.program.read(vault, { view: true }).catch(() => null);
     const byJob = Object.fromEntries(
       JOBS.map((job) => {
         const mine = results.filter((r) => r.job === job);
@@ -197,6 +201,7 @@ export class Agent {
       byJob,
       tierChanges: this.store.tierChangesOf(vault),
       memos: this.memo.forVault(vault),
+      ledger: trackLedger(this.store.meetingsOf(vault), results, last),
     };
   }
 

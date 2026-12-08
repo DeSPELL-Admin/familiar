@@ -63,6 +63,27 @@ ratio. Scores are kept, so a result never changes. Actions are scored in order: 
 reach the end of its window yet, the later ones wait too, so none is skipped. The paper hedge and unstaking are not
 scored.
 
+## Track record
+
+`GET /vaults/:v/record` carries `ledger` (`src/ledger.ts`): the Track record's history, worked out from the vault
+snapshot each meeting keeps and the vault's last read, with no tool call. Each field is null until there is enough
+history, and carries its own source and provider (the screen's Devnet, Mainnet data, Paper or Demo tag):
+
+- `series`: the vault's value and our pool's price, on straight lines between snapshots, against just holding the
+  first snapshot's SOL/USDC mix.
+- `breakdown`: the gap to just holding, split into fees earned, JitoSOL yield, scored rebalancing swaps (cost
+  included), the LP moves' and unstakes' cost estimates, and what is left (`lvr`: the LP's loss to arbitrage and what
+  the snapshots cannot tell apart). The parts add up to the series' end.
+- `lvr`: per UTC day, the kept range's expected 24 h LVR (move_economics) against the day's share of the breakdown's
+  `lvr`.
+- `range`: the last week of our pool's price, each range with the Memo of the meeting that moved it (an owner-signed
+  move shows when it was seen, without one), the LP moves that failed or Nyx held, and the paper short.
+- `hedgePnl` and `hedge`: the paper short's price and funding P&L per day (no trading cost is modelled), and the
+  swing and largest drop it took off the vault's value.
+- `agents`: null. Lumen's and Nyx's calls have no scored result to check against yet.
+
+An owner's deposit or withdrawal shows as a jump that lands in `lvr`, and the fee total restarts with the agent.
+
 ## Ports
 
 `src/ports.ts` is what this package needs from the others. `src/fake.ts` stands in for the demo:
