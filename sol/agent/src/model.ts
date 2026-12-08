@@ -20,7 +20,15 @@ export interface ModelRequest {
 export interface AgentModel {
   /** Returns the parsed JSON answer. Throws when the model fails or refuses. */
   complete(request: ModelRequest): Promise<unknown>;
+  /**
+   * What a turn records as its model when `requested` is asked for: the model that actually answered. A model that
+   * calls no API says so ("scripted"), so a record never names a Claude model that was not used.
+   */
+  answeredBy(requested: string): string;
 }
+
+/** The model name a scripted turn records: no API call was made. */
+export const SCRIPTED_MODEL = "scripted";
 
 /** A small, fast model reads and checks; the decision goes to the larger one. */
 export const DEFAULT_MODELS: Record<AgentName, string> = {
@@ -41,6 +49,10 @@ export class ScriptedModel implements AgentModel {
   async complete(request: ModelRequest): Promise<unknown> {
     this.calls.push(request);
     return this.#script(request);
+  }
+
+  answeredBy(): string {
+    return SCRIPTED_MODEL;
   }
 }
 
@@ -65,6 +77,10 @@ export class ClaudeModel implements AgentModel {
   constructor(options: ClaudeModelOptions = {}) {
     this.#client = options.client ?? new Anthropic();
     this.#maxTokens = options.maxTokens ?? 16000;
+  }
+
+  answeredBy(requested: string): string {
+    return requested;
   }
 
   async complete(request: ModelRequest): Promise<unknown> {

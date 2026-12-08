@@ -11,6 +11,7 @@ import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type { Clock, MarketData, MemoWriter, StakePool, VaultProgram, VaultState } from "./ports.ts";
 import { Scorer } from "./scorer.ts";
+import type { StatePart } from "./state.ts";
 import { AgentStore } from "./store.ts";
 import {
   type AgentName,
@@ -46,6 +47,8 @@ export interface AgentOptions {
   forceAction?: ForceAction | null;
   /** The vault it is for (`SOL_AGENT_FORCE_VAULT`); unset = any vault (the demo agent runs one). */
   forceVault?: string | null;
+  /** Called after a meeting and after a signature answer or a fresh transaction: the state file writes then. */
+  onChange?: () => void;
 }
 
 /** The shortest gap between two reads of the vault list. */
@@ -68,7 +71,12 @@ export class Agent {
     this.#o = options;
     this.#vaults = [...options.vaults];
     this.force = new ForceOnce(options.forceAction ?? null, options.forceVault ?? null);
-    this.memo = new MemoLog({ writer: options.memoWriter, cluster: options.cluster, now: () => options.clock.now() });
+    this.memo = new MemoLog({
+      writer: options.memoWriter,
+      cluster: options.cluster,
+      now: () => options.clock.now(),
+      onReserve: () => this.changed(),
+    });
     this.executor = new Executor({
       program: options.program,
       store: this.store,
@@ -88,7 +96,18 @@ export class Agent {
       scorer: this.scorer,
       clock: options.clock,
       force: this.force,
+      afterMeeting: () => this.changed(),
     });
+  }
+
+  /** The records changed outside a meeting (a signature answer, a fresh owner transaction). */
+  changed(): void {
+    this.#o.onChange?.();
+  }
+
+  /** The parts the state file keeps (`state.ts`); main adds the scored results and fee totals it owns. */
+  stateParts(): Record<string, StatePart> {
+    return { store: this.store, memo: this.memo, executor: this.executor, scorer: this.scorer, force: this.force };
   }
 
   get vaults(): readonly string[] {

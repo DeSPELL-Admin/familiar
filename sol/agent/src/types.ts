@@ -159,7 +159,10 @@ export interface AgentTurn {
   job: Job | null;
   text: string;
   template: string;
-  /** The model that wrote it, or "rules" when the turn came from code (a model failed, or a fixed check). */
+  /**
+   * The model that wrote it: the Claude model id that answered, "scripted" when SOL_AGENT_MODEL=scripted (no API
+   * call), or "rules" when the turn came from code (a model failed, or a fixed check).
+   */
   model: string;
 }
 
@@ -281,6 +284,11 @@ export interface MemoRef {
   /** SHA-256 (hex, first 16 bytes) of the full record the memo stands for; the API serves the record. */
   hash: string;
   at: string;
+  /**
+   * The transaction was sent but its confirmation could not be read (an RPC error, no answer in time): the signature
+   * is kept to look up on Explorer, and the memo is never sent again. Absent when confirmed or off-chain.
+   */
+  unconfirmed?: true;
 }
 
 export interface MemoEntry extends MemoRef {

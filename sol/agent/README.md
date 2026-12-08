@@ -53,6 +53,36 @@ loop's reading while it is under 10 minutes old and checks itself otherwise; a w
 loop, which meets every vault on it at its next tick. The loop does not check while there is no vault to wake. The
 vault page's `GET /vaults/:v/signals` never checks: it shows the latest reading with its time, or 503 before the first.
 
+## Regular meetings
+
+Besides signals and requests, every vault meets at least every `SOL_AGENT_MEETING_EVERY_MINUTES` (default 60; 0 =
+off), woken by "scheduled" (or "new-vault" for its first). The time counts from the vault's last meeting of any kind,
+so a signal meeting puts the next regular one off. A vault whose meeting throws is tried again one interval later,
+not at every check. In chain mode the schedule starts after the first vault list.
+
+## State across restarts
+
+With `SOL_AGENT_STATE_DIR` set, `state.json` in that folder keeps the meetings, signature requests, tier changes,
+scored results, the Memo log and its next number, the fee totals, the executor's keys, whether the rehearsal's forced
+choice is spent, and with the demo program its in-memory vault. It is written after each
+meeting, each signature answer and fresh owner transaction, before each Memo is sent (so a crash mid-send never
+reuses its number), within a minute of anything else and on shutdown; through a temporary file and a rename.
+
+At start it is read back only if every meeting and tier change still hashes to the hash in its Memo and it is for the
+same cluster and vault program (demo or chain). Otherwise it is moved aside (`state.json.rejected-<time>`) and the
+agent starts empty, keeping only the Memo log's next number so no memo repeats a number already on chain. A file that
+checks out but cannot be read into the agent (a hand edit) is moved aside and the start fails once; the next start is
+empty. Unset, the agent keeps everything in memory and a restart starts empty. The compose file sets `/data/state` on
+the `sol_agent_state` volume. The file keeps every record; at hourly meetings it grows by about 2 MB a week per vault.
+
+## Memo confirmation
+
+A Memo is sent over HTTP and its confirmation is polled (getSignatureStatuses), with no websocket: a bad frame on
+devnet's websocket once threw inside the subscription and took the agent down. A memo that was sent but whose
+confirmation could not be read keeps its signature with `unconfirmed: true` on the meeting's `memo` and is never sent
+again; one the RPC refused (the preflight failed, say the fee payer is empty), that failed on chain or expired unseen
+has no signature. Either way the meeting stays recorded.
+
 ## Scored results
 
 `results.ts` scores each executed LP move, rebalancing swap and stake once its window (`SOL_AGENT_SCORE_HOURS`,
@@ -79,8 +109,9 @@ apply as usual, so a move over the tier still becomes a signature request.
   too). The web shows the tag (DES-971).
 - It is never scored, so it moves no tier.
 - A meeting that cannot make it (no range yet, no other candidate, the pool off CoinGecko, the LP cooldown, an error)
-  leaves it for the next one. Once it was tried (sent, sent to the owner or failed) it is spent; restart the agent to
-  force again.
+  leaves it for the next one. Once it was tried (sent, sent to the owner or failed) it is spent. With the state file
+  it stays spent across restarts for the same action and vault; to force the same vault again, stop the agent and
+  remove `parts.force` from `state.json`.
 
 ## Track record
 
@@ -104,7 +135,8 @@ history, and carries its own source and provider (the screen's Devnet, Mainnet d
 - `agents`: null. Lumen's and Nyx's calls have no scored result to check against yet.
 
 A meeting blocked by a tool outage or the token check changes nothing, so the short and expected LVR before it carry
-on. An owner's deposit or withdrawal shows as a jump that lands in `lvr` or `other`, the fee total restarts with the agent, and a
+on. An owner's deposit or withdrawal shows as a jump that lands in `lvr` or `other`, the fee total restarts with the agent
+unless `SOL_AGENT_STATE_DIR` keeps it, and a
 hedge re-size the owner signs between meetings shows from the next meeting on.
 
 ## Ports

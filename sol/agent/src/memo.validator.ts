@@ -27,7 +27,6 @@ import type { ScoredResult } from "./types.ts";
 
 const RPC_PORT = 8931;
 const HTTP = `http://127.0.0.1:${RPC_PORT}`;
-const WS = `ws://127.0.0.1:${RPC_PORT + 1}`;
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ledger = path.resolve(here, "../test-ledger");
 const bin = path.join(homedir(), ".local/share/solana/install/active_release/bin");
@@ -93,7 +92,7 @@ describe("Memo log on a local validator", { timeout: 180_000 }, () => {
       stakePool: data,
       program,
       model: demoModel(),
-      memoWriter: kitMemoWriter({ rpc: { http: HTTP, ws: WS }, signer }),
+      memoWriter: kitMemoWriter({ rpc: HTTP, signer }),
       cluster: { custom: HTTP },
       clock,
       vaults: [DEMO_VAULT],

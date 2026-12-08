@@ -86,6 +86,8 @@ export interface CouncilOptions {
   clock: Clock;
   /** A rehearsal's one forced choice (`SOL_AGENT_FORCE_ACTION`), for the next meeting that can make it. */
   force?: ForceOnce;
+  /** After each meeting, held or failed: the state file writes the records. */
+  afterMeeting?: () => void;
 }
 
 /**
@@ -99,8 +101,12 @@ export class ForceOnce {
   /** The vault it is for; null = any (the demo agent runs one vault). */
   readonly vault: string | null;
 
+  /** The action set at start (SOL_AGENT_FORCE_ACTION), spent or not. */
+  readonly #armed: ForceAction | null;
+
   constructor(action: ForceAction | null, vault: string | null = null) {
     this.#action = action;
+    this.#armed = action;
     this.vault = vault;
   }
 
@@ -121,6 +127,16 @@ export class ForceOnce {
 
   giveBack(action: ForceAction): void {
     this.#action ??= action;
+  }
+
+  /** For the state file: a forced choice once spent stays spent across a restart (a deploy must not force again). */
+  dump(): { armed: ForceAction; vault: string | null; spent: boolean } | null {
+    return this.#armed === null ? null : { armed: this.#armed, vault: this.vault, spent: this.#action === null };
+  }
+
+  restore(saved: { armed: ForceAction; vault: string | null; spent: boolean } | null): void {
+    // Spent under the same setting: stays spent. A new setting (another action or vault) arms again.
+    if (saved?.spent && saved.armed === this.#armed && saved.vault === this.vault) this.#action = null;
   }
 }
 
@@ -194,6 +210,7 @@ export class Council {
     } finally {
       this.#running.delete(vaultAddress);
       if (ticket.claimed && !ticket.used) this.#o.force?.giveBack(ticket.claimed);
+      this.#o.afterMeeting?.();
     }
   }
 
@@ -926,13 +943,14 @@ export class Council {
     facts: FactTable,
     perJob?: (answer: unknown) => Map<Job, string> | null,
   ): Promise<{ answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } | null> {
-    const model = this.#models[agent];
+    const requested = this.#models[agent];
     let answer: unknown;
     try {
-      answer = await this.#o.model.complete({ agent, model, system, prompt, schema });
+      answer = await this.#o.model.complete({ agent, model: requested, system, prompt, schema });
     } catch {
       return null;
     }
+    const model = this.#o.model.answeredBy(requested);
     if (perJob) {
       const statements = perJob(answer);
       if (!statements) return null;
@@ -1054,7 +1072,14 @@ export class Council {
       })
       .join(", ")}`;
     const memo = await this.#o.memo.write("meeting", m.vault.address, { ...record, memo: undefined }, line);
-    record.memo = { seq: memo.seq, signature: memo.signature, explorer: memo.explorer, hash: memo.hash, at: memo.at };
+    record.memo = {
+      seq: memo.seq,
+      signature: memo.signature,
+      explorer: memo.explorer,
+      hash: memo.hash,
+      at: memo.at,
+      ...(memo.unconfirmed ? { unconfirmed: true as const } : {}),
+    };
     this.#o.store.meetings.push(record);
     return record;
   }

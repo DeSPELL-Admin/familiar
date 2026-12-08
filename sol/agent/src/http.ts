@@ -119,7 +119,9 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
     if (a === "signatures" && b && c === "tx" && parts.length === 3) {
       // The owner's transaction runs out about a minute after it is built: the sign screen asks for a fresh one.
       try {
-        return send(res, 200, await agent.executor.refreshTransaction(b));
+        const request = await agent.executor.refreshTransaction(b);
+        agent.changed();
+        return send(res, 200, request);
       } catch (error) {
         if (error instanceof ResolveError) return send(res, error.status, { error: error.message });
         throw error;
@@ -133,7 +135,9 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       if (status !== "signed" && status !== "rejected") return send(res, 400, { error: "status: signed or rejected" });
       try {
         const answer = status === "signed" ? { status: "signed" as const, signature } : { status: "rejected" as const };
-        return send(res, 200, await agent.executor.resolve(b, answer));
+        const request = await agent.executor.resolve(b, answer);
+        agent.changed();
+        return send(res, 200, request);
       } catch (error) {
         if (error instanceof ResolveError) return send(res, error.status, { error: error.message });
         throw error;

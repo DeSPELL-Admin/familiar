@@ -49,6 +49,15 @@ export class ResultBook {
     this.#o = options;
   }
 
+  /** For the state file: scores are kept, so a result never changes, also across a restart. */
+  dump(): ScoredResult[] {
+    return [...this.#done.values()];
+  }
+
+  restore(saved: ScoredResult[]): void {
+    for (const r of saved) this.#done.set(`${r.meeting}:${r.job}`, r);
+  }
+
   async scored(vault: string, since: string | null): Promise<ScoredResult[]> {
     const now = Date.parse(this.#o.clock.now());
     const windowMs = (this.#o.windowHours ?? SCORE_WINDOW_HOURS) * 3_600_000;

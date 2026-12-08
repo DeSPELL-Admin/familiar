@@ -128,6 +128,20 @@ export class FakeProgram implements VaultProgram {
     for (const v of vaults) this.vaults.set(v.address, v);
   }
 
+  /**
+   * For the state file: the demo vault lives only here, so a restart without it would read back meetings and tiers
+   * for a vault that had reset (a false "set by the owner" tier change on the next meeting).
+   */
+  dump(): { vaults: VaultState[]; pricedAt: [string, string][]; seq: number } {
+    return { vaults: [...this.vaults.values()], pricedAt: [...this.#pricedAt], seq: this.#seq };
+  }
+
+  restore(saved: { vaults: VaultState[]; pricedAt: [string, string][]; seq: number }): void {
+    for (const v of saved.vaults) if (this.vaults.has(v.address)) this.vaults.set(v.address, v);
+    for (const [k, v] of saved.pricedAt) if (this.vaults.has(k)) this.#pricedAt.set(k, v);
+    this.#seq = Math.max(this.#seq, saved.seq);
+  }
+
   async read(address: string, options: { view?: boolean } = {}): Promise<VaultState> {
     const vault = this.vaults.get(address);
     if (!vault) throw new Error(`no vault ${address}`);
