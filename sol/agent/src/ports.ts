@@ -265,7 +265,21 @@ export interface VaultState {
   valueUsd: number;
   depositUsd: number;
   feesUsd: number;
+  /**
+   * The position's range; after the agent closed it (`positionOpen: false`), the last range, which the program measures
+   * a reopening's shift from.
+   */
   range: { lower: number; upper: number };
+  /**
+   * false: the vault had a range and its position is closed, every token idle (DES-991's exit). Absent: read as open
+   * when the range is set.
+   */
+  positionOpen?: boolean;
+  /**
+   * What the agent's last close took out of the position, USD: with the LP tier's share of idle it bounds what the
+   * agent may put back alone (the program's move budget). 0 or absent: the share only. An owner's action clears it.
+   */
+  moveBudgetUsd?: number;
   holdings: Holdings;
   targetSolShare: number;
   /** The owner's goal (−0.03 = at most 3% behind holding) and where the vault is against holding now. */
@@ -287,6 +301,8 @@ export interface VaultState {
 export type ProgramAction =
   /** swap: false = close and reopen with the position's own tokens, no swap (what is left over stays idle). */
   | { kind: "move_range"; lower: number; upper: number; swap?: false }
+  /** Close the position, every token to idle, the range kept as the last one (DES-991). Nothing reopens. */
+  | { kind: "close_range" }
   | { kind: "swap"; side: "sell_sol" | "buy_sol"; amountUsd: number }
   | { kind: "stake"; sol: number }
   | { kind: "unstake"; sol: number }
