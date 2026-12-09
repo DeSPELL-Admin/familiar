@@ -17,6 +17,7 @@ import { usd } from "../lib/format.ts";
 import { requestLimitNote, requestReasonText, wakeLabel } from "../lib/goal.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
 import { type PoolOption, poolForVault, withPrice } from "../lib/pools.ts";
+import { choiceWords } from "../lib/position.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
@@ -198,7 +199,7 @@ function MeetingRow({
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         {meeting.lines.map((l) => (
           <span key={l.job}>
-            {JOB_LABEL[l.job]} · {l.choice.replace(/_/g, " ")} · <b>{l.status.replace(/-/g, " ")}</b>
+            {JOB_LABEL[l.job]} · {choiceWords(l.choice)} · <b>{l.status.replace(/-/g, " ")}</b>
             {l.status === "needs-signature" &&
               (() => {
                 const r = requests.find((q) => q.meeting === meeting.id && q.job === l.job);

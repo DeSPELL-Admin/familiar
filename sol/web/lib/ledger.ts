@@ -20,6 +20,7 @@ import type {
 } from "./api-types.ts";
 import { DEMO_STAMP } from "./demo.ts";
 import { LST_DEMO, type LstFigures } from "./lst.ts";
+import { choiceWords } from "./position.ts";
 
 /**
  * The Track record screen's data: what the agent API's TrackRecord carries (scored results, tier changes, the Memo
@@ -336,7 +337,7 @@ export function ledgerFromRecord(
           (l): LogRow => ({
             at: m.endedAt,
             kind: l.job,
-            what: `${JOB_INFO[l.job].name} · ${l.choice === "hold" ? "" : `${l.choice.replace(/_/g, " ")} `}${l.status.replace(/-/g, " ")} · council #${m.number}`,
+            what: `${JOB_INFO[l.job].name} · ${l.choice === "hold" ? "" : `${choiceWords(l.choice)} `}${l.status.replace(/-/g, " ")} · council #${m.number}`,
             score: null,
             unscored: l.forced ? "forced" : l.status === "held" ? "held" : "failed",
             source: null,

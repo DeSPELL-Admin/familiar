@@ -18,6 +18,15 @@ export function tokenRows(view: VaultView, pool: PoolOption): TokenRow[] {
   const h = view.holdings;
   const sym = pool.token0;
   const dp = pool.amountDecimals;
+  if (h.lpSol + h.idleSol + h.jitoSol + h.usdc > 0 && outOfPool(view)) {
+    // Out of the pool every token is idle: no "in LP" row, whatever a stale lpSol still says.
+    const base = h.lpSol + h.idleSol;
+    const rows: TokenRow[] = [{ sym, amount: fmt(base, dp), usd: base * view.price, note: "idle" }];
+    if (sym === "SOL" && h.jitoSol > 0)
+      rows.push({ sym: "JitoSOL", amount: fmt(h.jitoSol, 4), usd: h.jitoSolInSol * view.price, note: "idle, staked" });
+    rows.push({ sym: "USDC", amount: fmt(h.usdc, 2), usd: h.usdc, note: "idle" });
+    return rows;
+  }
   if (h.lpSol + h.idleSol + h.jitoSol + h.usdc > 0) {
     const rows: TokenRow[] = [{ sym, amount: fmt(h.lpSol, dp), usd: h.lpSol * view.price, note: "in LP" }];
     if (sym === "SOL" && h.jitoSol > 0)
@@ -32,4 +41,23 @@ export function tokenRows(view: VaultView, pool: PoolOption): TokenRow[] {
     { sym: pool.token0, amount: fmt(x * l, pool.amountDecimals), usd: x * l * view.price },
     { sym: pool.token1, amount: fmt(y * l, 2), usd: y * l },
   ];
+}
+
+/**
+ * The vault closed its LP position (DES-991): every token sits idle and `range` is the last one. Demo views and agents
+ * from before the exit send no `positionOpen`, which reads as in the pool. (`range` is in the parameter only so a VaultView
+ * type without `positionOpen` still passes TypeScript's all-optional "weak type" check.)
+ */
+export function outOfPool(view: { range: { lower: number; upper: number }; positionOpen?: boolean }): boolean {
+  return view.positionOpen === false;
+}
+
+/** A range-history segment spent out of the pool (its bounds are the last range's). `h` is there for the weak-type check. */
+export function segmentOut(segment: { h: number; out?: true }): boolean {
+  return segment.out === true;
+}
+
+/** A meeting line's choice in words: the exit (`close_range`) reads "left the pool", the rest as named. */
+export function choiceWords(kind: string): string {
+  return kind === "close_range" ? "left the pool" : kind.replace(/_/g, " ");
 }

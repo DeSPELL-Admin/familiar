@@ -6,7 +6,7 @@ import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import { VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, pairOf, shortKey, type TokenSymbol } from "../lib/pools.ts";
-import { tokenRows } from "../lib/position.ts";
+import { outOfPool, tokenRows } from "../lib/position.ts";
 import type { VaultExtras } from "../lib/vault-demo.ts";
 import { Avatar } from "./characters.tsx";
 import { Icon, Pips } from "./icons.tsx";
@@ -57,16 +57,21 @@ export function vaultJobs(pool: PoolOption): JobKey[] {
   return JOB_ORDER.filter((j) => j !== "lst" || hasSol(pool));
 }
 
-function RangeDot({ lo, px, hi }: { lo: number; px: number; hi: number }) {
+function RangeDot({ lo, px, hi, closed }: { lo: number; px: number; hi: number; closed?: boolean }) {
   const pad = (hi - lo) * 0.18;
   const a = lo - pad;
   const b = hi + pad;
   const f = (v: number) => ((v - a) / (b - a)) * 100;
   const out = px < lo || px > hi;
   const near = !out && Math.min(px - lo, hi - px) < (hi - lo) * 0.1;
-  const c = out ? "var(--coral)" : near ? "var(--amber)" : "var(--mint)";
+  const c = closed ? "var(--dim)" : out ? "var(--coral)" : near ? "var(--amber)" : "var(--mint)";
   return (
-    <div className="rdot" data-testid="range-dot" data-state={out ? "out" : near ? "near" : "in"}>
+    <div
+      className="rdot"
+      data-testid="range-dot"
+      data-state={closed ? "closed" : out ? "out" : near ? "near" : "in"}
+      style={closed ? { opacity: 0.55 } : undefined}
+    >
       <div className="tr">
         <i className="band" style={{ left: `${f(lo)}%`, width: `${f(hi) - f(lo)}%` }} />
         <i
@@ -79,8 +84,14 @@ function RangeDot({ lo, px, hi }: { lo: number; px: number; hi: number }) {
         />
       </div>
       <div className="lb">
-        <span>{out ? "Out of range" : `${(((px - lo) / px) * 100).toFixed(1)}% to min`}</span>
-        <span>{out ? "" : `${(((hi - px) / px) * 100).toFixed(1)}% to max`}</span>
+        <span>
+          {closed
+            ? "Last range · tokens idle"
+            : out
+              ? "Out of range"
+              : `${(((px - lo) / px) * 100).toFixed(1)}% to min`}
+        </span>
+        <span>{closed || out ? "" : `${(((hi - px) / px) * 100).toFixed(1)}% to max`}</span>
       </div>
     </div>
   );
@@ -113,6 +124,8 @@ export function VaultPanel(p: PanelProps) {
   const lo = view.range.lower;
   const hi = view.range.upper;
   const px = view.price;
+  // Out of the pool (DES-991): the range shown is the last one, kept only for reference.
+  const closed = outOfPool(view);
   const inRange = px >= lo && px <= hi;
   const nearEdge = inRange && Math.min(px - lo, hi - px) < (hi - lo) * 0.1;
   const gain = view.valueUsd - view.depositUsd;
@@ -136,7 +149,15 @@ export function VaultPanel(p: PanelProps) {
       </div>
       <div className="rtitle" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         POSITION
-        {inRange ? (
+        {closed ? (
+          <span
+            className="pill"
+            data-testid="pool-state"
+            title="The council closed the LP position; every token is idle"
+          >
+            Out of the pool
+          </span>
+        ) : inRange ? (
           <span className={`pill ${nearEdge ? "amber" : "mint"}`}>
             <i className="dot" style={{ background: nearEdge ? "var(--amber)" : "var(--mint)" }} />
             {nearEdge ? "Near edge" : "In range"}
@@ -227,7 +248,7 @@ export function VaultPanel(p: PanelProps) {
         </div>
         <div className="prange">
           <div>
-            <small>Min</small>
+            <small>{closed ? "Last min" : "Min"}</small>
             <b>{fmt(lo, dp)}</b>
           </div>
           <div style={{ borderColor: "var(--line2)" }}>
@@ -235,11 +256,11 @@ export function VaultPanel(p: PanelProps) {
             <b>{fmt(px, dp)}</b>
           </div>
           <div>
-            <small>Max</small>
+            <small>{closed ? "Last max" : "Max"}</small>
             <b>{fmt(hi, dp)}</b>
           </div>
         </div>
-        <RangeDot lo={lo} px={px} hi={hi} />
+        <RangeDot lo={lo} px={px} hi={hi} closed={closed} />
         <div className="kv">
           <span className="k">vs. just holding</span>
           <span className="v num">
