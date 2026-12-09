@@ -139,14 +139,21 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
 | `stake`, `unstake` | `stake` (lamports of idle wSOL), `unstake` (pool tokens worth that SOL at the stake pool's ratio) |
 | `set_tier` | `set_tier` |
 
+- Pairs: a vault is a base token and a USD token, SOL/USDC or a pair without SOL such as JUP/USDC (DES-991; the
+  program takes any two plain SPL Token mints, not Token-2022). The base is SOL when the pool has it, otherwise the
+  token not in the `usdMints` option (default `DEFAULT_USD_MINTS`: mainnet USDC and our devnet test USDC). The port
+  keeps its SOL names and they mean the base token: `mints.sol`, `holdings.lpSol`/`idleSol`, `sell_sol`/`buy_sol`,
+  `price` and ranges in USDC per base token, the reference quote in USD per base token. `decimals` gives
+  `{ base, quote }` from the vault's mints. A pool with neither SOL nor one USD token fails to read; `stake` and
+  `unstake` need SOL as the base.
 - `read`: the vault, its pool, token accounts, position (with uncollected fees from Orca's fee growth), stake pool and
   LST. `price` is USDC per SOL at the pool price; `valueUsd` counts what the program counts (no fees). `range` is
   `{ 0, 0 }` before the owner's first range. `lastActionAt[job]` is the program's cooldown clock (an agent raise
   restarts it) and `readyAt[job]` that plus the cooldown the vault stores for the current tier. `mints.jitoSol` is
   null while no stake pool is set. `holdings.usdc` is the position's USDC plus idle USDC, and `holdings.lpUsdc` the
   position's own (no fees), so the idle part is the difference. Name, deposit, target share and goal come from the
-  `extras` option (the agent's store); without it they default to "SOL/USDC", the current value, 0.5 and
-  `{ -0.03, 0 }`.
+  `extras` option (the agent's store); without it they default to "SOL/USDC" (for a pair without SOL, the base
+  mint's first and last four characters, as in "JUPy…DvCN/USDC"), the current value, 0.5 and `{ -0.03, 0 }`.
 - Ranges: the owner's is the asked price range widened to tick spacings. The agent's keeps the vault's width around
   the asked centre; a width more than one spacing off is passed as asked, so the program answers `WidthNeedsOwner`.
   A bound within a millionth of a tick of a whole tick counts as that tick, so the price of an aligned tick comes back
