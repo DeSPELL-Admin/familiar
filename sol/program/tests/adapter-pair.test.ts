@@ -266,3 +266,19 @@ test("agent's move without a swap on a pair without SOL: close and open only, th
   close(moved.valueUsd, state.valueUsd, 0.005 * state.valueUsd, "valueUsd after the move");
   assert.ok(Date.parse(moved.lastActionAt.lp ?? "") > Date.parse(state.lastActionAt.lp ?? ""));
 });
+
+test("agent's close_range on a pair without SOL: the budget, kept in token B (the base token), read in USD", async () => {
+  const state = await adapter.read(vaultAddress);
+  await waitForChain(state.readyAt.lp);
+  const lpUsd = state.holdings.lpSol * state.price + (state.holdings.lpUsdc ?? 0);
+  const tx = await adapter.prepare(vaultAddress, { kind: "close_range" }, "agent", await quote());
+  const simulated = await adapter.simulate(tx);
+  assert.ok(simulated.ok, JSON.stringify(simulated));
+  await adapter.send(tx);
+
+  const out = await adapter.read(vaultAddress);
+  assert.equal(out.positionOpen, false);
+  assert.equal(out.holdings.lpSol, 0);
+  close(out.moveBudgetUsd ?? 0, lpUsd, 0.002 * lpUsd, "moveBudgetUsd = what the close took out");
+  close(out.valueUsd, state.valueUsd, 0.002 * state.valueUsd, "valueUsd out of the pool");
+});

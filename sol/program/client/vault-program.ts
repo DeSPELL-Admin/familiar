@@ -310,10 +310,20 @@ const LIQUIDITY_HAIRCUT = 0.97;
  * The same for the agent's move without a swap. When it closes a position in its own transaction a price move before
  * it lands changes what the close gives back the same way it changes what the new range takes. Opening from idle
  * tokens (after a close_range) has no such offset: a price move against the scarcer token fails the transaction, and
- * the agent tries again at its next meeting. The owner's opening from idle keeps LIQUIDITY_HAIRCUT (a person signs
- * later).
+ * the agent tries again at its next meeting. That one is sized by REOPEN_MOVE instead. The owner's opening from idle
+ * keeps LIQUIDITY_HAIRCUT (a person signs later).
  */
 const REOPEN_HAIRCUT = 0.995;
+/**
+ * The agent's opening from idle without a swap rides out a price move of this much before it lands, whatever the
+ * range's width: it opens what the tokens fill at the worse end of the band (a fixed share kept back would ride out
+ * 0.06% for a range 13% either side of the price and 0.01% for 2%). Once one for a vault has not landed, that vault's
+ * next rides out OPEN_PRICE_BAND, until one lands: paid only after a miss, as keeping more back every time would cost
+ * that share's fees for the position's whole life.
+ */
+const REOPEN_MOVE = 0.001;
+/** Room for rounding in what Orca takes for the liquidity (it rounds the token amounts up). */
+const ROUNDING_HAIRCUT = 0.999;
 /**
  * How far the price may move before a new range opens: Orca's token maxima cover what the range takes anywhere in
  * this band, so a range placed right beside the price still opens if the price steps into it (the other token then
@@ -364,6 +374,10 @@ export class SolanaVaultProgram {
   readonly #lastRead = new Map<string, VaultState>();
   /** The lookup table found or made per vault. */
   readonly #tables = new Map<string, { table: Address; addresses: Address[] }>();
+  /** Each vault's latest agent opening from idle without a swap (its wire transaction), until it lands or fails. */
+  readonly #reopening = new Map<string, string>();
+  /** Vaults whose last such opening did not land: the next rides out OPEN_PRICE_BAND. In memory only. */
+  readonly #missedReopen = new Set<string>();
   readonly #tableWork = new Map<string, Promise<{ table: Address; addresses: Address[] }>>();
 
   constructor(options: SolanaVaultProgramOptions) {
@@ -618,13 +632,25 @@ export class SolanaVaultProgram {
     if (size > TRANSACTION_SIZE_LIMIT) {
       throw new Error(`the ${action.kind} transaction is ${size} bytes, over the ${TRANSACTION_SIZE_LIMIT} limit`);
     }
+    const base64 = getBase64EncodedWireTransaction(transaction);
+    if (action.kind === "move_range" && action.swap === false && signer === "agent" && !s.position) {
+      this.#reopening.set(vault, base64);
+    }
     return {
       vault,
       action,
       signer,
-      base64: getBase64EncodedWireTransaction(transaction),
+      base64,
       expiresAt: new Date(this.#now().getTime() + BLOCKHASH_LIFETIME_MS).toISOString(),
     };
+  }
+
+  /** An agent opening from idle that did not land (`landed` false) or did: the vault's next one keeps more back or not. */
+  #reopened(tx: PreparedTx, landed: boolean): void {
+    if (this.#reopening.get(tx.vault) !== tx.base64) return;
+    this.#reopening.delete(tx.vault);
+    if (landed) this.#missedReopen.delete(tx.vault);
+    else this.#missedReopen.add(tx.vault);
   }
 
   /** The CoinGecko quote (USD per base token) as the program's reference: sqrt of token B per token A, raw units. */
@@ -871,10 +897,17 @@ export class SolanaVaultProgram {
       }
     }
 
-    const haircut = swaps || (!s.position && signer === "owner") ? LIQUIDITY_HAIRCUT : REOPEN_HAIRCUT;
-    const liquidity = Math.floor(
-      liquidityForAmounts(Math.max(0, afterA), Math.max(0, afterB), afterSqrt, sl, su) * haircut,
-    );
+    const fits = (sqrt: number) => liquidityForAmounts(Math.max(0, afterA), Math.max(0, afterB), sqrt, sl, su);
+    let fitted: number;
+    if (swaps || (!s.position && signer === "owner")) fitted = fits(afterSqrt) * LIQUIDITY_HAIRCUT;
+    else if (s.position) fitted = fits(afterSqrt) * REOPEN_HAIRCUT;
+    else {
+      // From idle alone: what the tokens fill at either end of the band (one token runs short going up, the other down).
+      const move = this.#missedReopen.has(s.address) ? OPEN_PRICE_BAND : REOPEN_MOVE;
+      fitted =
+        Math.min(fits(afterSqrt * Math.sqrt(1 - move)), fits(afterSqrt * Math.sqrt(1 + move))) * ROUNDING_HAIRCUT;
+    }
+    const liquidity = Math.floor(fitted);
     // An empty position would close the old one for nothing (Orca opens it with zero liquidity).
     if (!(liquidity > 0)) {
       throw new Error(
@@ -1089,6 +1122,8 @@ export class SolanaVaultProgram {
     const logs = [...(value.logs ?? [])];
     if (!value.err) return { ok: true, units: value.unitsConsumed === undefined ? null : Number(value.unitsConsumed) };
     const programError = errorFromLogs(logs);
+    // The vault's own checks refusing it say nothing about the price; anything else (the tokens) is a miss.
+    if (!programError) this.#reopened(tx, false);
     return {
       ok: false,
       programError,
@@ -1121,7 +1156,14 @@ export class SolanaVaultProgram {
     }
     const signed = await partiallySignTransaction([agent.keyPair], transaction);
     assertIsFullySignedTransaction(signed);
-    return { signature: await this.#submit(signed) };
+    try {
+      const signature = await this.#submit(signed);
+      this.#reopened(tx, true);
+      return { signature };
+    } catch (error) {
+      this.#reopened(tx, false);
+      throw error;
+    }
   }
 
   async #submit(transaction: Transaction): Promise<Signature> {

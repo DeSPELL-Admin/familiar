@@ -135,7 +135,7 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
 | Port action | Program instructions |
 |---|---|
 | `move_range` | `close_position` → `swap` (job `lp`) → `open_position`, one transaction, compute limit 350k (303k measured); with `swap: false`, `close_position` → `open_position` |
-| `close_range` | `close_position` only, compute limit 150k (81k measured): out of the pool, the position's tokens and fees left idle |
+| `close_range` | `close_position` only, compute limit 150k (81–88k measured): out of the pool, the position's tokens and fees left idle |
 | `swap` | `swap` (job `rebalance`); `amountUsd` in token units at the reference price (the pool price for the owner) |
 | `stake`, `unstake` | `stake` (lamports of idle wSOL), `unstake` (pool tokens worth that SOL at the stake pool's ratio) |
 | `set_tier` | `set_tier` |
@@ -164,10 +164,15 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
   for the price after its own swap. With `swap: false` it opens what the tokens on hand fit at the pool price and the
   rest stays idle. Closing and reopening in one transaction, it keeps back only 0.5%: a price move before it lands
   changes what the close gives back the same way it changes what the new range takes. The agent's opening from idle
-  tokens without a swap (after a `close_range`) keeps back 0.5% too; it has no such offset, so a price move against
-  the scarcer token before it lands fails it and the agent tries again at its next meeting. Other openings from idle
-  tokens (with a swap, or the owner's) keep 3% back. A move the tokens on hand fill nothing of (SOL only and a range below or across
-  the price, without a swap) is refused in `prepare` rather than closing the position into an empty one.
+  tokens without a swap (after a `close_range`) has no such offset: a price move against the scarcer token before it
+  lands fails it, and the agent tries again at its next meeting. So it opens what the tokens fill at the worse end
+  of a 0.1% price band, riding out that move whatever the range's width (what it keeps back grows as the range
+  narrows: about 0.8% of the scarcer token for a range 13% either side of the price). Once one has not landed
+  (refused in simulation other than by the vault's checks, or failed when sent) that vault's next rides out 0.5%,
+  until one lands; the adapter keeps this in memory, so a restart starts at 0.1% again. Other openings from idle
+  tokens (with a swap, or the owner's) keep 3% back. A move the tokens on hand fill nothing of (SOL only and a range
+  below or across the price, without a swap) is refused in `prepare` rather than closing the position into an empty
+  one.
 - Out of the pool and back (DES-991): `close_range` closes the position alone and leaves its tokens and fees idle.
   The agent's needs LP tier 1 or more, the LP cooldown passed and a fresh reference; it does not restart the cooldown
   clock. `read` then gives `positionOpen: false`, the last `range` (the agent's next range is measured from it: same
@@ -197,8 +202,9 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
   swap) on the same side, buying SOL with exactly the USDC asked, selling SOL within half to double the asked USD at
   the pool price; `stake` exactly the lamports asked; `unstake` pool tokens worth half to double the SOL asked;
   `move_range` a new position at the asked ticks with liquidity, not closed again in the same transaction, and with
-  `swap: false` no vault swap in that transaction, counting vault instructions other programs call (the inner
-  instructions) as well as the top-level ones. Prices are not pinned because a rebuilt transaction prices them again.
+  `swap: false` no vault swap in that transaction; `close_range` a close with no position opened after it in the
+  same transaction. Vault instructions other programs call (the inner instructions) count as well as the top-level
+  ones. Prices are not pinned because a rebuilt transaction prices them again.
   With `after` (the request's time), a transaction from more than a minute before it is a mismatch, so an old
   transaction cannot answer a new request.
 

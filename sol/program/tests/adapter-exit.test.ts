@@ -318,13 +318,53 @@ test("the agent puts it back alone from idle without a swap: a centred range of 
     "the open restarts the clock",
   );
   close(back.valueUsd, out.valueUsd, 0.001 * out.valueUsd, "valueUsd back in the pool");
-  // What did not fit stays idle: the scarcer token's leftover is the margin kept back (0.5%).
+  // What did not fit stays idle: the scarcer token's leftover is what riding out a 0.1% price move keeps back.
   const idleSol = back.holdings.idleSol / (back.holdings.idleSol + back.holdings.lpSol);
   const idleUsdc = (back.holdings.usdc - (back.holdings.lpUsdc ?? 0)) / back.holdings.usdc;
   t.diagnostic(
     `idle after the reopen: ${(idleSol * 100).toFixed(2)}% of the SOL, ${(idleUsdc * 100).toFixed(2)}% of the USDC`,
   );
-  assert.ok(Math.min(idleSol, idleUsdc) < 0.006, `scarcer token idle ${Math.min(idleSol, idleUsdc)}`);
+  assert.ok(Math.min(idleSol, idleUsdc) < 0.015, `scarcer token idle ${Math.min(idleSol, idleUsdc)}`);
+});
+
+/** Which way the price going hurts a range opened from idle alone: up when USDC is the scarcer token, down for SOL. */
+function against(state: VaultState, tickLower: number, tickUpper: number): 1 | -1 {
+  const sp = Math.sqrt(state.price);
+  const perLiquiditySol = 1 / sp - 1 / Math.sqrt(usdAtTick(tickUpper));
+  const perLiquidityUsdc = sp - Math.sqrt(usdAtTick(tickLower));
+  const usdc = state.holdings.usdc - (state.holdings.lpUsdc ?? 0);
+  return state.holdings.idleSol / perLiquiditySol < usdc / perLiquidityUsdc ? -1 : 1;
+}
+
+test("a reopen the price moves against before it lands fails, and the vault's next rides out more and lands", async (t) => {
+  await waitForChain((await adapter.read(vaultAddress)).readyAt.lp);
+  await agentDoes({ kind: "close_range" });
+  const out = await adapter.read(vaultAddress);
+  const { tickLower, tickUpper, action } = await centredRange();
+  // 0.25% against the scarcer token: more than the first rides out (0.1%), half what the next does (0.5%).
+  const move = 0.0025 * against(out, tickLower, tickUpper);
+
+  // Built and simulated as the executor does, then someone trades before it is sent.
+  const first = await adapter.prepare(vaultAddress, action, "agent", await quote());
+  assert.ok((await adapter.simulate(first)).ok);
+  await someoneTrades(move);
+  await assert.rejects(adapter.send(first));
+  assert.equal((await adapter.read(vaultAddress)).positionOpen, false);
+
+  const second = await adapter.prepare(vaultAddress, action, "agent", await quote());
+  assert.ok((await adapter.simulate(second)).ok);
+  await someoneTrades(move);
+  const { signature } = await adapter.send(second);
+  await waitForSignature(signature);
+  const back = await adapter.read(vaultAddress);
+  assert.equal(back.positionOpen, true);
+  const idleSol = back.holdings.idleSol / (back.holdings.idleSol + back.holdings.lpSol);
+  const idleUsdc = (back.holdings.usdc - (back.holdings.lpUsdc ?? 0)) / back.holdings.usdc;
+  const scarce = move < 0 ? idleSol : idleUsdc;
+  t.diagnostic(
+    `price ${move > 0 ? "up" : "down"} 0.25% twice; scarcer token idle after the second: ${(scarce * 100).toFixed(2)}%`,
+  );
+  assert.ok(scarce > 0.005 && scarce < 0.05, `scarcer token idle ${scarce}`);
 });
 
 test("the owner stepping in between the close and the reopen leaves the agent only its LP share", async () => {
@@ -383,4 +423,16 @@ test("past the tier's distance the agent is refused, and the owner opens from id
   // A range above the price takes only SOL: all of it but the margin kept back for the owner (3%).
   const sol = back.holdings.lpSol / (back.holdings.lpSol + back.holdings.idleSol);
   assert.ok(sol > 0.96 && sol < 0.98, `SOL in the owner's range: ${sol}`);
+
+  // The owner moving the range closes and opens in one transaction: not out of the pool.
+  const centred = await centredRange();
+  const moveBack: ProgramAction = {
+    kind: "move_range",
+    lower: usdAtTick(centred.tickLower),
+    upper: usdAtTick(centred.tickUpper),
+  };
+  const moved = await ownerDoes(moveBack);
+  assert.ok((await steps(moved)).includes("ClosePosition"));
+  assert.equal(await adapter.confirmOwnerTx(moved, { ...expected, action: moveBack }), "confirmed");
+  assert.equal(await adapter.confirmOwnerTx(moved, { ...expected, action: { kind: "close_range" } }), "mismatch");
 });
