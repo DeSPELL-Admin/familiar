@@ -8,7 +8,8 @@
  *   - The pool's active liquidity, read once from the chain now: there is no history of it, so the replay holds it
  *     fixed (our share of fees is L / (active L + L)).
  *
- * Another pool's data (JUP/USDC, DES-991) is fetched the same way with `pool`; the replay itself runs SOL/USDC only.
+ * Another pool's data (JUP/USDC, DES-991) is fetched the same way with `pool`, with SOL's USD price at the fetch: the
+ * network fees are SOL whatever the pool holds.
  */
 import { readFile, writeFile } from "node:fs/promises";
 import {
@@ -17,10 +18,12 @@ import {
   type CoinGeckoClient,
   getLstRatio,
   getPoolOhlcv,
+  getSimplePrices,
   getWhirlpoolState,
   ORCA_SOL_USDC,
   type PoolRef,
   type RatioPoint,
+  SCORING_POOLS,
 } from "@familiar/sol-data";
 
 export const SNAPSHOT_VERSION = 2;
@@ -47,6 +50,18 @@ export interface ReplaySnapshot {
   sources: { candles: string; lstRatio: string; activeLiquidity: string };
   /** The CoinGecko plan the data was read with. */
   plan: string;
+  /**
+   * SOL in USD when the data was fetched, for the network fees (paid in SOL) of a pool whose base is not SOL (DES-991).
+   * Held fixed over the replay: a move's fee is 0.00002 SOL, a fraction of a cent at any SOL price.
+   */
+  solPriceUsd?: number;
+}
+
+/** The scoring pool a snapshot's candles are from (sol/data SCORING_POOLS), by its address. */
+export function poolOfSnapshot(snapshot: Pick<ReplaySnapshot, "pool">): PoolRef {
+  const pool = Object.values(SCORING_POOLS).find((p) => p.address === snapshot.pool.address);
+  if (!pool) throw new Error(`${snapshot.pool.address}: not a pool the replay knows (sol/data SCORING_POOLS)`);
+  return pool;
 }
 
 export interface FetchOptions {
@@ -55,11 +70,12 @@ export interface FetchOptions {
   /** Candle length, 900 or 3600. Default 900. */
   barSec?: number;
   rpcUrl?: string;
-  /** The mainnet pool. Default ORCA_SOL_USDC, the only one the replay runs. */
+  /** The mainnet pool, one of sol/data SCORING_POOLS (the replay runs any of them). Default ORCA_SOL_USDC. */
   pool?: PoolRef;
   /**
    * How many candles late the first one may start (no trade in the window's first slots: GeckoTerminal leaves an empty
-   * slot out). Default 0, as the replay needs; a thin pool's data fetch passes a few and reports them (`candleGaps`).
+   * slot out). Default 0; the replay and replay-data pass 8 (a late start only moves the first meeting later), and
+   * replay-data reports the empty slots (`candleGaps`).
    */
   lateStartBars?: number;
 }
@@ -92,6 +108,12 @@ export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptio
     now: client.now,
     ...(options.rpcUrl === undefined ? {} : { rpcUrl: options.rpcUrl }),
   });
+  let solPriceUsd: number | undefined;
+  if (pool.base.coinId !== COIN_IDS.sol) {
+    const prices = await getSimplePrices(client, { ids: [COIN_IDS.sol] });
+    solPriceUsd = prices.data[COIN_IDS.sol]?.price;
+    if (!(solPriceUsd !== undefined && solPriceUsd > 0)) throw new Error("CoinGecko gave no SOL price");
+  }
   return {
     version: SNAPSHOT_VERSION,
     fetchedAt: new Date(client.now()).toISOString(),
@@ -107,6 +129,7 @@ export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptio
       activeLiquidity: `Whirlpool account ${pool.address} at slot ${whirlpool.slot} (${whirlpool.readAt})`,
     },
     plan: ohlcv.plan,
+    ...(solPriceUsd === undefined ? {} : { solPriceUsd }),
   };
 }
 
@@ -128,6 +151,15 @@ export async function readSnapshot(path: string): Promise<ReplaySnapshot> {
   if (!Array.isArray(parsed.candles) || parsed.candles.length === 0) throw new Error(`${path}: no candles`);
   if (!Array.isArray(parsed.lstRatio) || parsed.lstRatio.length < 2) throw new Error(`${path}: no JitoSOL ratio`);
   if (!(parsed.activeLiquidity > 0)) throw new Error(`${path}: no active liquidity`);
+  // Another pool's network fees are priced at SOL's price, saved with the snapshot since DES-991's replay: name the
+  // problem here, before any replay runs, for a file saved without it.
+  const known = Object.values(SCORING_POOLS).find((p) => p.address === parsed.pool.address);
+  if (
+    known &&
+    known.base.coinId !== COIN_IDS.sol &&
+    !(typeof parsed.solPriceUsd === "number" && parsed.solPriceUsd > 0)
+  )
+    throw new Error(`${path}: a ${known.name} snapshot without SOL's price for the network fees; fetch it again`);
   parsed.candles = completeCandles(parsed.candles, parsed.barSec, Date.parse(parsed.fetchedAt));
   return parsed;
 }

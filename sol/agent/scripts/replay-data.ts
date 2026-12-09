@@ -5,7 +5,8 @@
  *
  *   pnpm -C sol/agent replay-data -- --pool jup-usdc [--out <dir>]   # default ~/.familiar/sol-replay/<pool id>
  *
- * The replay itself runs SOL/USDC only (its world prices SOL and JitoSOL); these files are the JUP/USDC data for it.
+ * The replay runs on these files: `pnpm -C sol/agent replay -- --data <dir>/snapshot.json --hourly
+ * <dir>/snapshot-hourly.json` (it fetches them itself, with the finer candles and funding, given --pool).
  */
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
