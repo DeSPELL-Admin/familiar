@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
 import type { PoolStats } from "../lib/api-types.ts";
-import { type Amounts, depositValue, fitToBalance, splitValue } from "../lib/deposit.ts";
+import { type Amounts, depositValue, splitValue, startAmounts } from "../lib/deposit.ts";
 import { agentAddress, createDevnetVaultClient, VaultTxError } from "../lib/devnet-vault-client.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { DEFAULT_GOAL, type Goal, goalLine } from "../lib/goal.ts";
@@ -42,6 +42,7 @@ import {
 } from "../lib/vault-client.ts";
 import { saveVault } from "../lib/vault-store.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
+import { depositBalances, walletBalances } from "../lib/wallet-balances.ts";
 import { BrandMark } from "./brand-mark.tsx";
 import { type ChatItem, Thread, useThread } from "./chat.tsx";
 import { Composer } from "./composer.tsx";
@@ -86,6 +87,10 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   const [range, setRange] = useState<PriceRange | null>(null);
   const [mode, setMode] = useState<RangeMode>(DEFAULT_RANGE_MODE);
   const [amounts, setAmounts] = useState<Amounts>([0, 0]);
+  /** The connected wallet's devnet balances for the chosen pool, keyed by account and pool; null until read. */
+  const [walletRead, setWalletRead] = useState<{ key: string; amounts: Amounts } | null>(null);
+  /** Set once the owner types an amount, so balances read late don't overwrite it. */
+  const amountsEdited = useRef(false);
   const [goal, setGoal] = useState<Goal>(DEFAULT_GOAL);
   /** What the owner went on with: null when they skipped the goal. */
   const [goalSet, setGoalSet] = useState<Goal | null>(null);
@@ -127,6 +132,33 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   };
 
   useFollowBottom(items.length * 2 + (typing ? 1 : 0));
+
+  // The deposit card's balances: the connected wallet's own on devnet, read when a pool is chosen; the sample otherwise.
+  const owner = wallet.publicKey;
+  const connection = wallet.connection;
+  useEffect(() => {
+    if (!owner || !poolId) return;
+    let live = true;
+    const key = `${owner.toBase58()}:${poolId}`;
+    walletBalances(connection, owner, poolById(poolId)).then(
+      (a) => live && setWalletRead({ key, amounts: a }),
+      () => live && setWalletRead(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [owner, poolId, connection]);
+  const balances = depositBalances(pool, owner?.toBase58() ?? null, walletRead);
+  // Wallet balances that arrive while the deposit card is open set its start again, unless the owner typed one. Runs
+  // once per read: the pool object is new on every render once its price is live, so it is read from a ref.
+  const latest = useRef({ step, pool, range, owner });
+  latest.current = { step, pool, range, owner };
+  useEffect(() => {
+    const { step: s, pool: p, range: r, owner: o } = latest.current;
+    const b = depositBalances(p, o?.toBase58() ?? null, walletRead);
+    if (b.source !== "wallet" || s !== STEP.deposit || amountsEdited.current || !p || !r) return;
+    setAmounts(startAmounts(splitValue(START_VALUE_USD, p.price, r), b.amounts));
+  }, [walletRead]);
 
   const run = async (list: ChatItem[]) => {
     talking.current = true;
@@ -219,7 +251,8 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
 
   const acceptRange = async () => {
     if (!pool || !range || step !== STEP.range || talking.current) return;
-    setAmounts(fitToBalance(splitValue(START_VALUE_USD, pool.price, range), pool.sampleBalances));
+    amountsEdited.current = false;
+    setAmounts(startAmounts(splitValue(START_VALUE_USD, pool.price, range), balances.amounts));
     setStep(STEP.deposit);
     await run([
       { kind: "user", text: rangeLabel(range, pool) },
@@ -438,9 +471,13 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
             pool={pool}
             range={range}
             amounts={amounts}
-            balances={pool.sampleBalances}
+            balances={balances.amounts}
+            balanceSource={balances.source}
             locked={step !== STEP.deposit}
-            onChange={setAmounts}
+            onChange={(a) => {
+              amountsEdited.current = true;
+              setAmounts(a);
+            }}
             onContinue={() => void continueDeposit()}
           />
         ) : null;
