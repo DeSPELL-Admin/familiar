@@ -20,6 +20,7 @@ import {
   type ScoringContext,
   tickToPrice,
 } from "@familiar/sol-data";
+import { pairOf, tickDecimals } from "./pairs.ts";
 import {
   type HedgeInput,
   type HedgePaper,
@@ -76,34 +77,43 @@ export function candidatesFrom(table: RangeTable): RangeCandidate[] {
   }));
 }
 
-/** Loads the scoring context at most once per `ttlMs`; calls that arrive while it loads share the same load. */
+/**
+ * Loads a pool's scoring context at most once per `ttlMs`; calls that arrive while it loads share the same load. Keyed
+ * by our devnet pool's address (each vault's pool has its own mainnet pool to score with, DES-991); the key "" is the
+ * one context of a caller with a single pool (the replay).
+ */
 export class ScoringContexts {
-  readonly #load: () => Promise<ScoringContext>;
+  readonly #load: (pool: string) => Promise<ScoringContext>;
   readonly #now: () => number;
   readonly #ttlMs: number;
-  #ctx: { value: ScoringContext; at: number } | null = null;
-  #pending: Promise<ScoringContext> | null = null;
+  readonly #ctx = new Map<string, { value: ScoringContext; at: number }>();
+  readonly #pending = new Map<string, Promise<ScoringContext>>();
 
-  constructor(load: () => Promise<ScoringContext>, options: { now?: () => number; ttlMs?: number } = {}) {
+  constructor(load: (pool: string) => Promise<ScoringContext>, options: { now?: () => number; ttlMs?: number } = {}) {
     this.#load = load;
     this.#now = options.now ?? Date.now;
     this.#ttlMs = options.ttlMs ?? 60_000;
   }
 
-  get(): Promise<ScoringContext> {
-    if (this.#ctx && this.#now() - this.#ctx.at < this.#ttlMs) return Promise.resolve(this.#ctx.value);
-    this.#pending ??= this.#load().then(
-      (value) => {
-        this.#ctx = { value, at: this.#now() };
-        this.#pending = null;
-        return value;
-      },
-      (error: unknown) => {
-        this.#pending = null;
-        throw error;
-      },
-    );
-    return this.#pending;
+  get(pool = ""): Promise<ScoringContext> {
+    const ctx = this.#ctx.get(pool);
+    if (ctx && this.#now() - ctx.at < this.#ttlMs) return Promise.resolve(ctx.value);
+    let pending = this.#pending.get(pool);
+    if (!pending) {
+      pending = this.#load(pool).then(
+        (value) => {
+          this.#ctx.set(pool, { value, at: this.#now() });
+          this.#pending.delete(pool);
+          return value;
+        },
+        (error: unknown) => {
+          this.#pending.delete(pool);
+          throw error;
+        },
+      );
+      this.#pending.set(pool, pending);
+    }
+    return pending;
   }
 }
 
@@ -130,7 +140,7 @@ export const NO_SWAP_LABEL = "Next to the price, with the LP's own tokens (no sw
  * share never blocks it (the program's limit for it is how far it shifts: `shiftWidths`).
  */
 export async function moveEconomics(contexts: ScoringContexts, vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
-  const ctx = await contexts.get();
+  const ctx = await contexts.get(vault.pool);
   const position = positionOf(vault);
   const table = moveEconomicsOf(ctx, position);
   const rows = candidatesFrom(table.data);
@@ -167,8 +177,9 @@ export async function moveEconomics(contexts: ScoringContexts, vault: VaultState
 
 /**
  * The range of the vault's width that the LP's tokens fill whole without a swap, once the price has left the range;
- * null while it is inside (the tokens fill the range the vault has) or with no range yet. Ticks are our pool's (SOL is
- * token A, sol/data priceToTick): all SOL opens above the price's tick, all USDC closes below it, as Orca counts a
+ * null while it is inside (the tokens fill the range the vault has) or with no range yet. Ticks are our pool's (the base
+ * token read as token A with the pair's decimals, `tickDecimals`): all base opens above the price's tick, all USDC
+ * closes below it, as Orca counts a
  * position wholly in one token. The near edge sits right next to the price, with no gap: the adapter asks for none of
  * the other token, so a price that crosses into the range before the transaction lands fails it (DES-961), with
  * nothing lost and the next meeting trying again. A gap would avoid that, but a range opened away from the price earns
@@ -177,17 +188,19 @@ export async function moveEconomics(contexts: ScoringContexts, vault: VaultState
  * about $230.
  */
 export function nextToPrice(
-  vault: Pick<VaultState, "price" | "range">,
+  vault: Pick<VaultState, "price" | "range" | "pair">,
   spacing: number,
 ): { lower: number; upper: number } | null {
   if (!hasRange(vault.range) || !(vault.price > 0)) return null;
-  const tickLower = Math.round(priceToTick(vault.range.lower));
-  const tickUpper = Math.round(priceToTick(vault.range.upper));
+  // The pool's own decimals: SOL/USDC is 9/6, JUP/USDC 6/6 (sol/data's default 9/6 would put a JUP price 10³ off).
+  const d = tickDecimals(pairOf(vault));
+  const tickLower = Math.round(priceToTick(vault.range.lower, d));
+  const tickUpper = Math.round(priceToTick(vault.range.upper, d));
   const width = Math.max(spacing, Math.round((tickUpper - tickLower) / spacing) * spacing);
   // The price's tick from a float price: on a tick boundary it can land a hair either side of the pool's own tick.
   // Each side rounds the way that keeps the new range off the price (Orca counts tickLower <= tickCurrent < tickUpper
   // as in range, which would need the token the position no longer has).
-  const exact = priceToTick(vault.price);
+  const exact = priceToTick(vault.price, d);
   let lower: number;
   if (exact < tickLower) {
     const current = Math.floor(exact + TICK_EPSILON);
@@ -202,7 +215,7 @@ export function nextToPrice(
   // range the next aligned range is the range itself, and on the boundary the rounding above could point the other
   // way: nothing to move to.
   if (exact < tickLower ? lower >= tickLower : lower + width <= tickUpper) return null;
-  return { lower: tickToPrice(lower), upper: tickToPrice(lower + width) };
+  return { lower: tickToPrice(lower, d), upper: tickToPrice(lower + width, d) };
 }
 
 /** Float error allowed on a price's tick (a log of a float price), in ticks. */
@@ -218,7 +231,7 @@ export async function rebalanceEconomics(
   contexts: ScoringContexts,
   vault: VaultState,
 ): Promise<Sourced<RebalanceEconomics>> {
-  const rb = rebalanceEconomicsOf(await contexts.get(), positionOf(vault));
+  const rb = rebalanceEconomicsOf(await contexts.get(vault.pool), positionOf(vault));
   const d = rb.data;
   return envelope(rb, {
     side: d.side,
@@ -238,7 +251,7 @@ export async function rebalanceEconomics(
 export async function lstEconomics(contexts: ScoringContexts, vault: VaultState): Promise<Sourced<LstEconomics>> {
   const position = positionOf(vault);
   const lst = lstEconomicsOf(
-    await contexts.get(),
+    await contexts.get(vault.pool),
     { ...position, jitoSolHeld: vault.holdings.jitoSol, needSol: 0 },
     null,
   );

@@ -7,6 +7,12 @@ import type { Fact, FactUnit, Source, Stamp, ToolName } from "./types.ts";
 export class FactTable {
   readonly facts: Fact[] = [];
   readonly #stamps = new Map<ToolName, Stamp>();
+  /** The vault's base token (DES-991): what a "sol" amount is counted in ("JUP" in a JUP/USDC vault). */
+  readonly #base: string;
+
+  constructor(base = "SOL") {
+    this.#base = base;
+  }
 
   /** Records who answered a tool and when; every fact from that tool carries it. */
   stamp(tool: ToolName, stamp: Stamp): void {
@@ -25,7 +31,17 @@ export class FactTable {
     const stamp = this.#stamps.get(tool);
     if (!stamp) throw new Error(`fact "${label}": no stamp for ${tool}`);
     const id = `F${this.facts.length + 1}`;
-    this.facts.push({ id, label, value, unit, tool, source, ...stamp, ...(options.forced ? { forced: true } : {}) });
+    this.facts.push({
+      id,
+      label,
+      value,
+      unit,
+      tool,
+      source,
+      ...stamp,
+      ...(unit === "sol" && this.#base !== "SOL" ? { token: this.#base } : {}),
+      ...(options.forced ? { forced: true } : {}),
+    });
     return id;
   }
 
@@ -44,21 +60,22 @@ export class FactTable {
     const rows = ids ? this.facts.filter((f) => ids.includes(f.id)) : this.facts;
     return [
       "Facts (cite as {ID}):",
-      ...rows.map((f) => `${f.id}\t${f.label} = ${format(f.value, f.unit)}\t[${f.tool}]`),
+      ...rows.map((f) => `${f.id}\t${f.label} = ${format(f.value, f.unit, f.token)}\t[${f.tool}]`),
     ].join("\n");
   }
 }
 
-export function format(value: number, unit: FactUnit): string {
+export function format(value: number, unit: FactUnit, token = "SOL"): string {
   switch (unit) {
     case "usd":
       return `${value < 0 ? "−" : ""}$${Math.abs(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     case "price":
-      return value.toFixed(2);
+      // Under $1 (JUP) two places would hide a 2% gap: 0.2008 and 0.2045 both read 0.20.
+      return value.toFixed(Math.abs(value) < 1 ? 4 : 2);
     case "ratio":
       return `${trim((value * 100).toFixed(Math.abs(value) < 0.001 ? 4 : 2))}%`;
     case "sol":
-      return `${trim(value.toFixed(4))} SOL`;
+      return `${trim(value.toFixed(4))} ${token}`;
     case "count":
       return String(Math.round(value));
     case "minutes":
@@ -91,7 +108,7 @@ export function fillStatement(template: string, table: FactTable): StatementChec
       missing = id;
       return id;
     }
-    return format(fact.value, fact.unit);
+    return format(fact.value, fact.unit, fact.token);
   });
   if (missing) return { ok: false, error: `statement cites ${missing}, which is not in the facts table` };
   return { ok: true, text };

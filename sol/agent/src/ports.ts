@@ -12,7 +12,7 @@
  * Data comes in a `Sourced<T>` envelope, the shape sol/data returns: every number in a meeting record keeps where it
  * came from and when, so the web can tag it ("Mainnet data", "CoinGecko ref · 12s ago").
  */
-import type { Holdings, Job, ProgramErrorName, Provider, ScoredResult, Source, Tier } from "./types.ts";
+import type { Holdings, Job, Pair, ProgramErrorName, Provider, ScoredResult, Source, Tier } from "./types.ts";
 
 export interface Sourced<T> {
   source: Source;
@@ -53,7 +53,7 @@ export interface VaultTokenSafety {
 }
 
 export interface ReferenceQuote {
-  /** CoinGecko SOL/USD. */
+  /** CoinGecko USD per the vault's base token (SOL, JUP). */
   price: number;
   /** ISO time CoinGecko last updated it. */
   at: string;
@@ -196,13 +196,14 @@ export interface LstEconomics {
 export interface MarketData {
   /** Every token the vault holds, checked before each meeting (sol/data checkVaultTokens). */
   tokenSafety(vault: VaultState): Promise<Sourced<VaultTokenSafety>>;
-  reference(): Promise<Sourced<ReferenceQuote>>;
+  /** CoinGecko's USD price of the vault's base token (`pairOf(vault).coinId`). */
+  reference(vault: VaultPair): Promise<Sourced<ReferenceQuote>>;
   /**
    * The outside signals for a meeting: the watch loop's latest reading while it is fresh, otherwise a new check.
    * Reading it in a meeting counts as having woken on it (the council is meeting anyway). With `view` (the API) it
    * returns the latest reading without checking, so a page load never uses up a wake.
    */
-  outsideSignals(options?: { view?: boolean }): Promise<Sourced<OutsideSignals>>;
+  outsideSignals(vault: VaultPair, options?: { view?: boolean }): Promise<Sourced<OutsideSignals>>;
   moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>>;
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>>;
   hedgePaper(vault: VaultState, hedge: HedgeInput): Promise<Sourced<HedgePaper>>;
@@ -237,6 +238,9 @@ export function hasRange(range: { lower: number; upper: number }): boolean {
   return range.lower > 0 && range.upper > range.lower;
 }
 
+/** What the market data needs to know of a vault to pick its pair's data. */
+export type VaultPair = Pick<VaultState, "pool" | "pair">;
+
 export interface VaultState {
   address: string;
   name: string;
@@ -244,8 +248,18 @@ export interface VaultState {
   agent: string;
   program: string;
   pool: string;
-  /** sol = the native mint, usdc = the pool's other token, jitoSol = the stake pool's token (null: none chosen yet). */
+  /**
+   * sol = the pool's base token (the native mint, or JUP's in a JUP/USDC vault), usdc = the pool's USD token, jitoSol =
+   * the stake pool's token (null: none chosen yet, and always in a vault whose base is not SOL).
+   */
   mints: { sol: string; usdc: string; jitoSol: string | null };
+  /**
+   * The pool's pair (DES-991). The program's reader leaves it out; the agent fills it from the pool's profile
+   * (`pairs.ts`) on every read. Absent = SOL/USDC (`pairOf`).
+   */
+  pair?: Pair;
+  /** The base and quote tokens' decimals, from the vault's mints (the chain reader). */
+  decimals?: { base: number; quote: number };
   feeBps: number;
   price: number;
   valueUsd: number;

@@ -21,6 +21,7 @@ import {
   getSimplePrice,
   type VaultSafetyOptions,
 } from "@familiar/sol-data";
+import { pairOf } from "./pairs.ts";
 import type {
   HedgeInput,
   HedgePaper,
@@ -31,6 +32,7 @@ import type {
   RebalanceEconomics,
   ReferenceQuote,
   Sourced,
+  VaultPair,
   VaultState,
   VaultTokenSafety,
 } from "./ports.ts";
@@ -48,8 +50,8 @@ export interface CoinGeckoDataOptions {
   tokenSafety?: VaultSafetyOptions;
   /** The scoring context (DES-964). Without it the scoring tools come from `rest`. */
   scoring?: ScoringContexts;
-  /** The outside signals (DES-970). Without it they come from `rest`. */
-  signals?: Pick<WatcherSignals, "latest">;
+  /** The outside signals (DES-970) of a base token's CoinGecko id; none for that coin = from `rest`. */
+  signals?: (coinId: string) => Pick<WatcherSignals, "latest"> | null;
   /** Scored results (results.ts). Without it they come from `rest`. */
   results?: Pick<MarketData, "scored">;
   /** The scoring tools and the paper hedge when `scoring` is not given. */
@@ -86,13 +88,14 @@ export class CoinGeckoData implements MarketData {
     });
   }
 
-  async reference(): Promise<Sourced<ReferenceQuote>> {
-    const answer = await getSimplePrice(this.#o.client);
+  async reference(vault: VaultPair): Promise<Sourced<ReferenceQuote>> {
+    const answer = await getSimplePrice(this.#o.client, pairOf(vault).coinId);
     return envelope(answer, { price: answer.data.price, at: answer.data.priceAt });
   }
 
-  outsideSignals(options: { view?: boolean } = {}): Promise<Sourced<OutsideSignals>> {
-    return this.#o.signals ? this.#o.signals.latest(options) : this.#o.rest.outsideSignals(options);
+  outsideSignals(vault: VaultPair, options: { view?: boolean } = {}): Promise<Sourced<OutsideSignals>> {
+    const signals = this.#o.signals?.(pairOf(vault).coinId);
+    return signals ? signals.latest(options) : this.#o.rest.outsideSignals(vault, options);
   }
 
   async lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>> {
@@ -119,7 +122,11 @@ export class CoinGeckoData implements MarketData {
   }
   async hedgePaper(vault: VaultState, hedge: HedgeInput): Promise<Sourced<HedgePaper>> {
     if (!this.#o.scoring) return this.#o.rest.hedgePaper(vault, hedge);
-    const [ctx, derivatives] = await Promise.all([this.#o.scoring.get(), getDerivatives(this.#o.client)]);
+    // The base token's perps (SOL, or JUP's on the venues that list it), against the vault's pool's context.
+    const [ctx, derivatives] = await Promise.all([
+      this.#o.scoring.get(vault.pool),
+      getDerivatives(this.#o.client, { coinIds: [pairOf(vault).coinId] }),
+    ]);
     return scoring.hedgePaper(ctx, derivatives, vault, hedge);
   }
   scored(vault: string, since: string | null): Promise<ScoredResult[]> {

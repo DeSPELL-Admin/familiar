@@ -12,10 +12,12 @@ const CITING = [
 ].join(" ");
 
 const VAULT = [
-  "The vault is a Solana program holding one Orca Whirlpool SOL/USDC concentrated-liquidity position on devnet.",
+  "The vault is a Solana program holding one Orca Whirlpool concentrated-liquidity position on devnet, in a base token",
+  "against USDC (SOL/USDC or JUP/USDC; the message names the vault's pair, and amounts are in its base token).",
   "The council has four jobs, each with its own tier: LP range (move the range, keeping its width), Rebalance (a swap",
-  "back to the target ratio), Hedge (a paper short against the LP's SOL, never a real order) and LST (idle SOL into",
-  "JitoSOL). Fees and LVR are estimated from CoinGecko mainnet data; actions run on devnet.",
+  "back to the target ratio), Hedge (a paper short against the LP's base token, never a real order) and LST (idle SOL",
+  "into JitoSOL, in a SOL vault only: no other base token has a liquid staking token). Fees and LVR are estimated from",
+  "CoinGecko mainnet data; actions run on devnet.",
 ].join(" ");
 
 export const SYSTEM = {

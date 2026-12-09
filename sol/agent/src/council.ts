@@ -16,6 +16,7 @@ import { POLICIES, shareAt } from "./jobs.ts";
 import { NOT_TWO_POINTS } from "./ledger.ts";
 import type { MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
+import { canStake, pairOf } from "./pairs.ts";
 import type {
   Clock,
   HedgeInput,
@@ -238,7 +239,8 @@ export class Council {
 
     const number = store.meetingsOf(address).length + 1;
     const id = `${address}-m${number}`;
-    const facts = new FactTable();
+    const pair = pairOf(vault);
+    const facts = new FactTable(pair.base);
     const turns: AgentTurn[] = [];
     const say = (agent: AgentName, job: Job | null, text: string, model = "rules") =>
       turns.push({ agent, job, text, template: text, model });
@@ -247,14 +249,14 @@ export class Council {
     facts.stamp("vault_state", { provider: vault.provider, fetchedAt: vault.readAt });
     const checks = await this.#safety(vault);
     // An unreadable reference is stale: price-dependent actions then need the owner, the rest goes on.
-    const referenceEnvelope = await data.reference().catch((error: unknown) => error);
+    const referenceEnvelope = await data.reference(vault).catch((error: unknown) => error);
     const reference = referenceEnvelope instanceof Error ? null : (referenceEnvelope as { data: ReferenceQuote }).data;
     const ageSec = reference ? Math.max(0, (Date.parse(clock.now()) - Date.parse(reference.at)) / 1000) : Number.NaN;
     // NaN (an unreadable price or time) is stale too.
     const stale = !(ageSec <= REFERENCE_MAX_AGE_SEC);
     checks.push({
       name: "reference-fresh",
-      subject: "CoinGecko SOL/USD",
+      subject: `CoinGecko ${pair.base}/USD`,
       ok: !stale,
       detail: reference
         ? `${Math.round(ageSec)} s old (limit ${REFERENCE_MAX_AGE_SEC} s)`
@@ -272,7 +274,7 @@ export class Council {
         facts.add("Pool vs reference gap", gap, "ratio", "simple_price", "mainnet-data");
         checks.push({
           name: "reference-near-pool",
-          subject: "Pool vs CoinGecko SOL/USD",
+          subject: `Pool vs CoinGecko ${pair.base}/USD`,
           ok: near,
           detail: `${(gap * 100).toFixed(2)}% apart (limit ${REFERENCE_MAX_GAP * 100}%)`,
         });
@@ -323,13 +325,15 @@ export class Council {
     tierChanges.push(...(await this.#o.scorer.apply(vault, raiseFrom, { phase: "safe" })));
 
     // ---- tools
+    // Only SOL has a liquid staking token: another base's LST job holds, and its tools are not read.
+    const stakeable = canStake(pair);
     const settled = await Promise.allSettled([
-      data.outsideSignals(),
+      data.outsideSignals(vault),
       data.moveEconomics(vault),
       data.rebalanceEconomics(vault),
       data.hedgePaper(vault, this.#hedgeInput(vault)),
-      data.lstEconomics(vault),
-      this.#o.stakePool.poolRatio(),
+      stakeable ? data.lstEconomics(vault) : Promise.resolve(noLst(vault)),
+      stakeable ? this.#o.stakePool.poolRatio() : Promise.resolve(vaultStamped(vault, null)),
     ] as const);
     const names = [
       "outside_signals",
@@ -428,9 +432,11 @@ export class Council {
     const lpPlan = ticket.claimed === "range_move" ? this.#forcedLpPlan(facts, lp) : this.#lpPlan(lp, proposed, vault);
     const plans: JobPlan[] = [
       lpPlan,
-      this.#rebalancePlan(facts, rebalance),
+      this.#rebalancePlan(facts, rebalance, pair.base),
       this.#hedgePlan(facts, vault, hedge, risk),
-      this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null),
+      stakeable
+        ? this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null)
+        : noLstPlan(`${pair.base} has no liquid staking token (only SOL stakes, into JitoSOL): nothing to stake`),
     ];
 
     // ---- Nyx
@@ -710,14 +716,14 @@ export class Council {
    * gain is more than twice its cost (rebalance_economics' bar); otherwise hold and say why. The tier limit (0/10/25/
    * 50% of the vault) is the executor's: a bigger swap goes to the owner.
    */
-  #rebalancePlan(facts: FactTable, rb: RebalanceEconomics): JobPlan {
+  #rebalancePlan(facts: FactTable, rb: RebalanceEconomics, base: string): JobPlan {
     // DES-966: gain over not swapping above twice the cost, as sol/data's rebalance_economics judges it. No floor of
     // a share of the vault (unlike the LP move): the cost already holds the pool fee, so a swap must gain over 0.4%
     // of its own size, and a tiny swap is held by its tiny gain.
     const bar = 2 * rb.costUsd;
     const ids = [
-      facts.add("SOL share of the vault", rb.solShare, "ratio", "rebalance_economics", "mainnet-data"),
-      facts.add("Target SOL share", rb.targetSolShare, "ratio", "rebalance_economics", "mainnet-data"),
+      facts.add(`${base} share of the vault`, rb.solShare, "ratio", "rebalance_economics", "mainnet-data"),
+      facts.add(`Target ${base} share`, rb.targetSolShare, "ratio", "rebalance_economics", "mainnet-data"),
       facts.add("Rebalancing swap", rb.swapUsd, "usd", "rebalance_economics", "mainnet-data"),
       facts.add("Rebalance: gain over not swapping", rb.gainUsd, "usd", "rebalance_economics", "mainnet-data"),
       facts.add("Rebalance: cost", rb.costUsd, "usd", "rebalance_economics", "mainnet-data"),
@@ -729,8 +735,8 @@ export class Council {
       : rb.swapUsd > 0
         ? "The swap does not gain more than twice its cost over leaving the ratio"
         : rb.limitedByIdle
-          ? "The vault is off its target SOL share, but has no idle token to swap (the LP's are not swapped)"
-          : "The vault is at its target SOL share";
+          ? `The vault is off its target ${base} share, but has no idle token to swap (the LP's are not swapped)`
+          : `The vault is at its target ${base} share`;
     return {
       job: "rebalance",
       options: go ? ["swap"] : ["hold"],
@@ -1037,7 +1043,7 @@ export class Council {
 
   #lumenPrompt(vault: VaultState, wake: Wake, facts: FactTable): string {
     return [
-      `Vault ${vault.name}. Woke on: ${(wake.details?.length ? wake.details : [wake.detail]).join("; ")}.`,
+      `Vault ${vault.name}, ${pairOf(vault).base}/${pairOf(vault).quote}. Woke on: ${(wake.details?.length ? wake.details : [wake.detail]).join("; ")}.`,
       `Range now ${vault.range.lower} to ${vault.range.upper}.`,
       facts.render(),
       "What do you read, and is the range move on the table (if any) worth making now?",
@@ -1051,7 +1057,7 @@ export class Council {
     });
     const failed = checks.filter((c) => !c.ok).map((c) => `FAILED ${c.name} ${c.subject}: ${c.detail}`);
     return [
-      `Vault ${vault.name}. Jobs with an action on the table:`,
+      `Vault ${vault.name}, ${pairOf(vault).base}/${pairOf(vault).quote}. Jobs with an action on the table:`,
       ...lines,
       risk.length > 0 ? `An outside risk signal is on: ${risk.join("; ")}.` : "No outside risk signal.",
       ...failed,
@@ -1150,6 +1156,44 @@ export class Council {
 }
 
 // -------------------------------------------------------------------------------------------------- helpers
+
+/** Data stamped as the vault read: what stands in for a tool a vault's pair does not use. */
+function vaultStamped<T>(vault: VaultState, data: T): Sourced<T> {
+  return {
+    source: "devnet",
+    provider: vault.provider,
+    tool: "vault_state",
+    fetchedAt: vault.readAt,
+    cached: false,
+    data,
+  };
+}
+
+/** The LST numbers of a vault whose base token has no liquid staking token (DES-991): nothing to stake or unstake. */
+function noLst(vault: VaultState): Sourced<LstEconomics> {
+  return vaultStamped(vault, {
+    idleSol: vault.holdings.idleSol,
+    needSol: 0,
+    jitoSolHeld: 0,
+    apy: 0,
+    unstakeCost: 0,
+    expectedIdleDays: 0,
+    marketRatio: 0,
+  });
+}
+
+/** The LST job of such a vault: it holds, and says why. */
+function noLstPlan(holdReason: string): JobPlan {
+  return {
+    job: "lst",
+    options: ["hold"],
+    choices: { hold: { kind: "hold" } },
+    close: false,
+    forced: false,
+    facts: [],
+    holdReason,
+  };
+}
 
 function blocked(job: Job, vault: VaultState, reason: string): JobDecision {
   return {

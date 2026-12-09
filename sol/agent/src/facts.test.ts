@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { FactTable, fillStatement } from "./facts.ts";
+import { FactTable, fillStatement, format } from "./facts.ts";
 
 describe("facts", () => {
   const table = new FactTable();
@@ -22,6 +22,11 @@ describe("facts", () => {
     assert.equal(table.get("F2").provider, "coingecko");
     assert.equal(table.get("F2").fetchedAt, "2026-12-08T12:59:50.000Z");
     assert.throws(() => table.add("No stamp", 1, "usd", "lst_economics", "mainnet-data"), /no stamp/);
+  });
+  it("shows a price under $1 to four places, so a 2% gap on JUP stays visible (DES-991)", () => {
+    assert.equal(format(0.2008, "price"), "0.2008");
+    assert.equal(format(0.2045, "price"), "0.2045");
+    assert.equal(format(142.385, "price"), "142.38");
   });
   it("refuses a non-finite number from a tool", () => {
     assert.throws(() => table.add("Bad", Number.NaN, "usd", "move_economics", "mainnet-data"), /not a finite number/);
