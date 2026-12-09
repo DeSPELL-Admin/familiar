@@ -14,6 +14,7 @@ import type {
 import { DEMO_STAMP } from "../lib/demo.ts";
 import { explorerTx } from "../lib/devnet-vault-client.ts";
 import { usd } from "../lib/format.ts";
+import { requestLimitNote, requestReasonText, wakeLabel } from "../lib/goal.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
 import { POOLS, type PoolOption, poolById, withPrice } from "../lib/pools.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
@@ -186,6 +187,11 @@ function MeetingRow({
     <div className="card cardpad" data-card="meeting">
       <div style={{ display: "flex", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
         <b>Council #{meeting.number}</b>
+        {wakeLabel(meeting.wake) && (
+          <span className="pill amber" data-wake={meeting.wake.reason}>
+            {wakeLabel(meeting.wake)}
+          </span>
+        )}
         <span className="note">
           {meeting.wake.detail} · {when(meeting.endedAt)}
         </span>
@@ -329,12 +335,10 @@ function RequestCard({ request, onDone }: { request: SignatureRequest; onDone(te
         </span>
       )}
       <span style={{ color: "var(--coral)" }}>
-        {request.reason}
+        {requestReasonText(request.reason)}
         {request.detail ? ` · ${request.detail}` : ""}
       </span>
-      <span className="note">
-        Size {usd(request.sizeUsd, 0)} · the tier allows {usd(request.limitUsd, 0)} alone
-      </span>
+      <span className="note">{requestLimitNote(request, (n) => usd(n, 0))}</span>
       <span className="note" data-testid="tx-note">
         {paper
           ? "A paper hedge: approving records it, nothing is sent on chain."

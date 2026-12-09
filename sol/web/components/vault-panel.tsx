@@ -3,6 +3,7 @@
 import type { Job as JobKey, SignalsView, Tier, VaultView } from "../lib/api-types.ts";
 import { gainBasis } from "../lib/deposit.ts";
 import { fmt, pct, usd } from "../lib/format.ts";
+import { vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, shortKey, type TokenSymbol } from "../lib/pools.ts";
 import { amountsPerLiquidity } from "../lib/range.ts";
@@ -128,6 +129,9 @@ export interface PanelProps {
   onFunds(what: "add" | "remove" | "collect"): void;
 }
 
+const TONE = { neutral: "var(--text)", pos: "var(--mint)", neg: "var(--coral)" } as const;
+const VS_HOLD_UNKNOWN = "Measured from the vault's first meeting: it shows once the agent has two meetings to compare";
+
 export function VaultPanel(p: PanelProps) {
   const { view, pool, extras } = p;
   const rows = tokenRows(view, pool);
@@ -141,6 +145,7 @@ export function VaultPanel(p: PanelProps) {
   const gain = view.valueUsd - view.depositUsd;
   const gainPct = view.depositUsd ? gain / view.depositUsd : 0;
   const basis = gainBasis(view);
+  const vsHold = vsHoldView(view.goal.vsHold);
   // Under a cent shows as $0.00: no sign and no colour, like every zero on these screens.
   const gainZero = Math.abs(gain) < 0.005;
   const hedgeOn = view.hedge.on && p.tiers.hedge > 0;
@@ -266,16 +271,11 @@ export function VaultPanel(p: PanelProps) {
           <span className="k">vs. just holding</span>
           <span className="v num">
             <b
-              style={{
-                color:
-                  Math.abs(view.goal.vsHold) < 0.0005
-                    ? "var(--text)"
-                    : view.goal.vsHold < 0
-                      ? "var(--coral)"
-                      : "var(--mint)",
-              }}
+              style={{ color: TONE[vsHold.tone] }}
+              data-testid="vs-hold"
+              title={vsHold.text === "—" ? VS_HOLD_UNKNOWN : undefined}
             >
-              {signedPct(view.goal.vsHold, 1)}
+              {vsHold.text}
             </b>
             <span style={{ color: "var(--dim)", fontWeight: 500 }}>· limit {signedPct(view.goal.maxBehindHold)}</span>
           </span>

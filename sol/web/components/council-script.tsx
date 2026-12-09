@@ -574,8 +574,8 @@ export function replyLines(r: Exclude<Reply, "adjust" | "lower">, s: ScriptInput
           "kit",
           <>
             6 calls today across four jobs, 5 beat their baseline
-            <Tool name="track_record" />. The vault is {pct(Math.abs(view.goal.vsHold), 1)}{" "}
-            {view.goal.vsHold >= 0 ? "ahead of" : "behind"} just holding, and fees so far are $6.10.
+            <Tool name="track_record" />. The vault is {pct(Math.abs(view.goal.vsHold ?? 0), 1)}{" "}
+            {(view.goal.vsHold ?? 0) >= 0 ? "ahead of" : "behind"} just holding, and fees so far are $6.10.
           </>,
           { card: "today" },
         ),

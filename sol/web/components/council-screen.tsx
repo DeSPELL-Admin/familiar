@@ -624,7 +624,7 @@ export function CouncilScreen({ scene, speed }: { scene: Scene | null; speed: nu
         return (
           <Mini>
             <b style={{ color: "var(--text)" }} className="num">
-              +{fmt(view.goal.vsHold * 100, 1)}%
+              +{fmt((view.goal.vsHold ?? 0) * 100, 1)}%
             </b>
             vs. holding
             <span className="num">LP 2 of 3 · Hedge 1 of 1 · Rebalance 1 of 1 · LST 1 of 1</span>
