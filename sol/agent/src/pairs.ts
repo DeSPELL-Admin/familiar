@@ -92,6 +92,17 @@ export class PoolProfiles {
 }
 
 /**
+ * The adapter's `extras` naming each vault by its pool's pair ("JUP/USDC"): without it a vault without SOL is named
+ * by its mint ("4Vko…uLCb/USDC") in the vault list, the meeting record and the Memo.
+ */
+export function pairName(profiles: PoolProfiles): (state: { pool: string }) => { name?: string } {
+  return (state) => {
+    const pair = profiles.byPool(state.pool)?.pair;
+    return pair ? { name: `${pair.base}/${pair.quote}` } : {};
+  };
+}
+
+/**
  * The vault program with each read's `pair` filled in from its pool's profile. A vault on a pool with no profile keeps
  * what the reader said (the list never admits one: `enrolledVaults`).
  */

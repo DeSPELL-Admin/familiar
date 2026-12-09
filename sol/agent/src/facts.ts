@@ -70,7 +70,8 @@ export function format(value: number, unit: FactUnit, token = "SOL"): string {
     case "usd":
       return `${value < 0 ? "−" : ""}$${Math.abs(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     case "price":
-      return value.toFixed(2);
+      // Under $1 (JUP) two places would hide a 2% gap: 0.2008 and 0.2045 both read 0.20.
+      return value.toFixed(Math.abs(value) < 1 ? 4 : 2);
     case "ratio":
       return `${trim((value * 100).toFixed(Math.abs(value) < 0.001 ? 4 : 2))}%`;
     case "sol":

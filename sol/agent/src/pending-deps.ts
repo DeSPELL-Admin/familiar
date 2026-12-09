@@ -27,5 +27,8 @@ export const ORCA_JUP_USDC: data.PoolRef = ((data as Loose).ORCA_JUP_USDC as dat
 export function samplesFileFor(coinId: string, solFile: string): string {
   const fromData = (data as Loose).samplesFileFor as ((c: string, f: string) => string) | undefined;
   if (fromData) return fromData(coinId, solFile);
-  return coinId === "solana" ? solFile : solFile.replace(/\.jsonl$/, `-${coinId}.jsonl`);
+  if (coinId === "solana") return solFile;
+  // Another coin never gets SOL's file, whatever its name ends with.
+  const stem = solFile.endsWith(".jsonl") ? solFile.slice(0, -".jsonl".length) : solFile;
+  return `${stem}-${coinId}.jsonl`;
 }

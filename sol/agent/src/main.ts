@@ -38,7 +38,7 @@ import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } 
 import { GoalWatch } from "./goal-watch.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
-import { PairedProgram, PoolProfiles } from "./pairs.ts";
+import { PairedProgram, PoolProfiles, pairName } from "./pairs.ts";
 import { samplesFileFor } from "./pending-deps.ts";
 import { CoinGeckoPools, DemoPools, type PoolSource } from "./pools.ts";
 import type { MarketData, StakePool, VaultProgram } from "./ports.ts";
@@ -84,7 +84,9 @@ if (live) {
     // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
     // Each pool's USD token is its quote (our devnet test USDC): the adapter reads the other token as the base.
     const usdMints = [...new Set(profiles.list.map((p) => p.pool.quote.mint))];
-    const fees = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret, usdMints }));
+    const fees = new FeeTotals(
+      chainProgram({ rpc: config.solana.http, agent: config.solana.secret, usdMints, extras: pairName(profiles) }),
+    );
     extraParts.fees = fees;
     const chain = new PairedProgram(fees, profiles);
     paired = chain;
@@ -225,19 +227,21 @@ if (config.stateDir) {
 
 // One watch loop per base token: a vault wakes on its own coin's signals. A vault not read yet (its pair unknown)
 // waits for its first regular meeting; with one coin every vault is that coin's.
-const watches = [...signalsByCoin].map(
-  ([coinId, feed]) =>
-    new SignalWatch({
-      feed,
-      vaults: () =>
-        agent.vaults.filter(
-          (v) => (paired?.pairOfVault(v)?.coinId ?? (signalsByCoin.size === 1 ? coinId : null)) === coinId,
-        ),
-      meet: (vault, wake) => agent.council.meet(vault, wake),
-      everyMinutes: config.watchMinutes,
-      log: (line) => console.log(`[watch ${coinId}] ${line}`),
-    }),
-);
+const watchLoops = [...signalsByCoin].map(([coinId, feed]) => {
+  const vaults = () =>
+    agent.vaults.filter(
+      (v) => (paired?.pairOfVault(v)?.coinId ?? (signalsByCoin.size === 1 ? coinId : null)) === coinId,
+    );
+  const watch = new SignalWatch({
+    feed,
+    vaults,
+    meet: (vault, wake) => agent.council.meet(vault, wake),
+    everyMinutes: config.watchMinutes,
+    log: (line) => console.log(`[watch ${coinId}] ${line}`),
+  });
+  return { vaults, watch };
+});
+const watches = watchLoops.map((l) => l.watch);
 
 const schedule = new MeetingSchedule({
   everyMinutes: config.meetingEveryMinutes,
@@ -297,14 +301,18 @@ server.listen(config.port, config.host, () => {
 
 // The chain's vault list: read at start and every minute (a vault the web creates is also found on its first request).
 // The watch loop does not check while it has no vault (a wake would be used up on no meeting), so it starts after the
-// first list, and checks at once whenever the list goes from empty to some vaults.
+// first list, and each coin's loop checks at once when its own vaults go from none to some (the first JUP vault next
+// to SOL ones, too).
 let watching = false;
 const refreshVaults = async () => {
-  const before = agent.vaults.length;
+  const before = watchLoops.map((l) => l.vaults().length);
   await agent.refreshVaults({ force: true }).catch((error: unknown) => {
     console.log(`[vaults] could not list the vaults: ${error instanceof Error ? error.message : error}`);
   });
-  if (watching && before === 0 && agent.vaults.length > 0) for (const w of watches) void w.tick();
+  if (!watching) return;
+  watchLoops.forEach((l, i) => {
+    if (before[i] === 0 && l.vaults().length > 0) void l.watch.tick();
+  });
 };
 let listTimer: ReturnType<typeof setInterval> | null = null;
 if (listVaults) {

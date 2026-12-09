@@ -59,7 +59,7 @@ import {
 import { Agent } from "./app.ts";
 import { chainProgram, enrolledVaults, FeeTotals } from "./chain.ts";
 import { demoModel, demoSignals, FakeData } from "./fake.ts";
-import { JUP_USDC, PairedProgram, type PoolProfile, PoolProfiles, SOL_USDC } from "./pairs.ts";
+import { JUP_USDC, PairedProgram, type PoolProfile, PoolProfiles, pairName, SOL_USDC } from "./pairs.ts";
 import type { ProgramAction, RangeCandidate, TokenCheck, VaultPair, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
 import { nextToPrice, shiftWidths } from "./scoring.ts";
@@ -540,6 +540,7 @@ describe("the vault program on a local validator", { timeout: 600_000, skip: !ex
           rpc: HTTP,
           agent: getBase58Decoder().decode(agentKey.secretKey),
           usdMints: [pair.usdc.toBase58()],
+          extras: pairName(profiles),
         }),
       ),
       profiles,
@@ -552,6 +553,7 @@ describe("the vault program on a local validator", { timeout: 600_000, skip: !ex
     await ownerJup({ kind: "set_tier", job: "lp", tier: 2 });
     let state = await chain.read(jupAddress);
     assert.deepEqual(state.pair, JUP_USDC);
+    assert.equal(state.name, "JUP/USDC", "named by its pair, not its mint");
     assert.deepEqual(state.decimals, { base: 6, quote: 6 });
     close(state.price, 0.5, 0.001, "price, USDC per base token");
     await ownerJup({ kind: "move_range", lower: state.price * 1.08, upper: state.price * 1.24, swap: false });
