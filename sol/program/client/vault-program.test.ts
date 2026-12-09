@@ -336,6 +336,37 @@ test("ranges in USDC per SOL become ticks in either token order", () => {
   assert.throws(() => rangeTicks(solA, 160, 140, "owner"), RangeError);
 });
 
+test("prices of aligned ticks come back as those ticks, in either token order", () => {
+  const width = 5 * 64;
+  const solA = {
+    vault: { decimalsA: 9, decimalsB: 6, hasRange: false, tickLower: 0, tickUpper: 0 },
+    pool: { tickSpacing: 64 },
+    solIsA: true,
+  };
+  const solB = { ...solA, vault: { ...solA.vault, decimalsA: 6, decimalsB: 9 }, solIsA: false };
+  // USDC per SOL at a tick, the way the agent's data package turns ticks into prices (sol/data tickToPrice).
+  const usdA = (tick: number) => 1.0001 ** tick * 10 ** (9 - 6);
+  const usdB = (tick: number) => 1 / (1.0001 ** tick * 10 ** (6 - 9));
+  const missed: string[] = [];
+  // About 225 aligned ticks either side of 150 USDC per SOL, and of its inverse with SOL as token B.
+  for (const [s, start, prices] of [
+    [solA, -19008, (t: number) => [usdA(t), usdA(t + width)]],
+    [solB, 18944, (t: number) => [usdB(t + width), usdB(t)]],
+  ] as const) {
+    for (let t = start - 112 * 64; t <= start + 112 * 64; t += 64) {
+      const [lower, upper] = prices(t) as [number, number];
+      for (const signer of ["owner", "agent"] as const) {
+        const placed = { ...s, vault: { ...s.vault, hasRange: signer === "agent", tickLower: 0, tickUpper: width } };
+        const got = rangeTicks(placed, lower, upper, signer);
+        if (got.tickLower !== t || got.tickUpper !== t + width) {
+          missed.push(`${s.solIsA ? "solA" : "solB"} ${signer} ${t}: ${got.tickLower}..${got.tickUpper}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(missed, []);
+});
+
 test("stake pool: layout offsets and SOL per pool token", async () => {
   const [reserve, poolMint, managerFee] = [await key(), await key(), await key()];
   const pool = writer(611);
