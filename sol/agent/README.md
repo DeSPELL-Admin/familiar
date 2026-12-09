@@ -13,6 +13,22 @@ pnpm -C sol/agent test:validator   # local solana-test-validators (Memo: ports 8
 pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_AGENT_* in the root env example)
 ```
 
+## Pools: SOL/USDC and JUP/USDC
+
+One agent runs vaults on each of our devnet pools (DES-991): SOL/USDC and, once sol/devnet has its record, JUP/USDC.
+A vault's pool picks its profile (`src/pairs.ts`): the base token's CoinGecko id (reference price, perps, outside
+signals), both tokens' decimals (the tick grid: JUP/USDC is 6/6, SOL/USDC 9/6) and the mainnet pool of the same
+Whirlpool model the scoring tools read (Orca `Czfq…44zE` for SOL, Orca `4Ui9…3szP` for JUP).
+
+- Field names that say "sol" (`lpSol`, `idleSol`, `targetSolShare`, `deltaSol`, `mints.sol`) mean the base token.
+  `VaultView.pair` (and a fact's `token`) name it for the screens.
+- Only SOL has a liquid staking token, so a JUP vault's LST job holds and says why; its stake pool is not read.
+- The mainnet JUP/USDC pool is thin (about $34k of liquidity). When its candles fall short, the scoring tools fail and
+  the meeting holds every job, saying which tool could not be read.
+- A vault wakes on its own coin's outside signals: one watch loop per base token, each reading its coin's samples file.
+- Deposits are valued in the vault's base token at our pool's price. In a JUP vault, stray lamports swept out with a
+  withdrawal take nothing off the deposit: the vault's value never counted them.
+
 ## How a meeting runs
 
 1. Read the vault. Take in newly scored results: a job's Tier drops one step at once after a loss over 1%, and goes
@@ -103,14 +119,15 @@ flow is not stored yet. As on the ETH version, the goal only makes the council m
 
 ## Outside signals
 
-sol/data (DES-970) judges SOL perp open interest (±20% within an hour), funding (3× its average, with floors so
+sol/data (DES-970) judges the base token's perp open interest (±20% within an hour), funding (3× its average, with floors so
 near-zero funding is no multiple) and the pool's volatility (2× the day's). CoinGecko keeps no history, so sol/data's
 collector (`pnpm -C sol/data sample`) writes samples to a file (`SOL_SIGNALS_SAMPLES`, default
-`~/.familiar/sol-data/derivatives-samples.jsonl`); the agent reads that file and never writes it. A value without
+`~/.familiar/sol-data/derivatives-samples.jsonl`; another coin's samples sit beside it as
+`derivatives-samples-<coinId>.jsonl`); the agent reads those files and never writes them. A value without
 enough history is null and counts as no signal.
 
 With live data a watch loop checks every `SOL_AGENT_WATCH_MINUTES` (default 5; 0 = off). When a signal goes off it
-holds a meeting for every vault, woken by "outside" with the first signal's words and the meeting record listing all
+holds a meeting for every vault on that coin, woken by "outside" with the first signal's words and the meeting record listing all
 of them. The same signal wakes again only after an hour, or at once if it went off and came back. A meeting uses the
 loop's reading while it is under 10 minutes old and checks itself otherwise; a wake that check decides goes to the
 loop, which meets every vault on it at its next tick. The loop does not check while there is no vault to wake. The
@@ -305,10 +322,10 @@ With the chain program:
 
 - The vault list is the chain's vaults whose agent is this key, read at start, every minute, and when a request names
   a vault not on the list (at most every 15 s), so a vault the web just created is found on its first request.
-- Anyone can create a vault naming this key as its agent, so only vaults on our devnet pool run (the data, reference
-  price and token checks are for that pool), 25 at most (`MAX_VAULTS`), first come: a running vault keeps its place, so new ones only take free places.
+- Anyone can create a vault naming this key as its agent, so only vaults on our devnet pools run (the data, reference
+  price and token checks have a profile for those pools alone), 25 at most (`MAX_VAULTS`), first come: a running vault keeps its place, so new ones only take free places.
   The others are logged once and left alone.
-  Known limit (out of the hackathon's scope): 25 spam vaults on our pool still keep a new user's vault from running;
+  Known limit (out of the hackathon's scope): 25 spam vaults on our pools still keep a new user's vault from running;
   closing that needs the web's create flow to register vaults.
 - Waits follow the vault's `readyAt` (the wait it stores for the current Tier, which the owner can change).
 - An owner's transaction expires about a minute after it is built. The sign screen asks for a fresh one with

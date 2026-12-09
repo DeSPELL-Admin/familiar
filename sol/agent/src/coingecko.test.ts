@@ -92,7 +92,7 @@ function setup(edit?: Edit, editMint?: Edit, samples: DerivativeSample[] = []) {
   const data = new CoinGeckoData({
     client,
     tokenSafety: { rpcFetch: rpc(editMint), retryDelayMs: 0 },
-    signals,
+    signals: () => signals,
     rest: demo,
   });
   const program = new FakeProgram(clock, [vault]);

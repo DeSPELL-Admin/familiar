@@ -26,11 +26,20 @@ import { chainProgram, enrolledVaults, FeeTotals, MAX_VAULTS } from "./chain.ts"
 import { CoinGeckoData } from "./coingecko.ts";
 import { hostOf, loadConfig } from "./config.ts";
 import { ChainDeposits, type DepositReader } from "./deposits.ts";
-import { devnetMints, devnetPoolRef, devnetStakePool, poolPriceReader, vaultAtPrice } from "./devnet.ts";
+import {
+  devnetMints,
+  devnetPoolRef,
+  devnetProfiles,
+  devnetStakePool,
+  poolPriceReader,
+  vaultAtPrice,
+} from "./devnet.ts";
 import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } from "./fake.ts";
 import { GoalWatch } from "./goal-watch.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
+import { PairedProgram, PoolProfiles } from "./pairs.ts";
+import { samplesFileFor } from "./pending-deps.ts";
 import { CoinGeckoPools, DemoPools, type PoolSource } from "./pools.ts";
 import type { MarketData, StakePool, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
@@ -55,7 +64,11 @@ let vaultLine = "demo vault (in memory)";
 let startVaults = [DEMO_VAULT];
 let listVaults: (() => Promise<string[]>) | undefined;
 // The meetings, for scoring past actions; filled once the agent exists.
-let signals: WatcherSignals | null = null;
+// The outside signals per base token's CoinGecko id (DES-991).
+const signalsByCoin = new Map<string, WatcherSignals>();
+// The pools this agent runs vaults on, and the program that fills each vault's pair from them.
+const profiles = new PoolProfiles(live ? devnetProfiles() : []);
+let paired: PairedProgram | null = null;
 let meetingsOf: (vault: string) => ReturnType<Agent["store"]["meetingsOf"]> = () => [];
 // What the state file keeps besides the agent's own parts: the scores kept and the chain's fee totals.
 const extraParts: Record<string, StatePart> = {};
@@ -69,29 +82,31 @@ if (live) {
   pools = new CoinGeckoPools(client, clock);
   if (config.program === "chain" && config.solana) {
     // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
-    const chain = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
-    extraParts.fees = chain;
+    const fees = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
+    extraParts.fees = fees;
+    const chain = new PairedProgram(fees, profiles);
+    paired = chain;
     // The vault page's "since deposit": the owner's deposits and withdrawals, from the program's events.
     deposits = new ChainDeposits(createSolanaRpc(config.solana.http), PROGRAM_ID, clock);
-    const pool = devnetPoolRef();
-    if (!pool) throw new Error("SOL_AGENT_PROGRAM=chain needs sol/devnet's devnet deployment record (the devnet pool)");
+    if (profiles.list.length === 0)
+      throw new Error("SOL_AGENT_PROGRAM=chain needs sol/devnet's devnet deployment record (a devnet pool)");
     program = chain;
     startVaults = [];
-    // Anyone can name this key as a vault's agent: only vaults on our pool are run, MAX_VAULTS at most.
+    // Anyone can name this key as a vault's agent: only vaults on our pools are run, MAX_VAULTS at most.
     const skipped = new Set<string>();
     listVaults = enrolledVaults({
       list: () => chain.list(),
       poolOf: async (vault) => (await chain.read(vault, { view: true })).pool,
-      pool: pool.address,
+      pools: profiles.pools,
       onSkip: (vault, why) => {
         if (skipped.has(`${vault} ${why}`)) return;
         skipped.add(`${vault} ${why}`);
         console.warn(`[vaults] not running ${vault}: ${why}`);
       },
     });
-    vaultLine = `on chain (${hostOf(config.solana.http)}): this key's vaults on our devnet pool, ${MAX_VAULTS} at most`;
+    vaultLine = `on chain (${hostOf(config.solana.http)}): this key's vaults on our devnet pools (${profiles.list.map((p) => p.pair.id).join(", ")}), ${MAX_VAULTS} at most`;
   } else {
-    const pool = devnetPoolRef();
+    const pool = profiles.byPool(devnetPoolRef()?.address ?? "")?.pool;
     // Without our devnet pool there are no devnet test tokens to check: every meeting would be blocked.
     if (!pool)
       throw new Error("SOL_AGENT_DATA=coingecko needs sol/devnet's devnet deployment record (the devnet pool)");
@@ -104,25 +119,53 @@ if (live) {
       mints: devnetMints(pool),
     };
     vaultLine = `demo vault on the devnet pool's price (${pool.address.slice(0, 4)}…${pool.address.slice(-4)})`;
-    program = new FakeProgram(clock, [vault], poolPriceReader({ pool }), vaultAtPrice);
-    extraParts.program = program as FakeProgram;
+    const fake = new FakeProgram(clock, [vault], poolPriceReader({ pool }), vaultAtPrice);
+    extraParts.program = fake;
+    paired = new PairedProgram(fake, profiles);
+    program = paired;
   }
-  const contexts = new ScoringContexts(() => loadScoringContext(client));
-  // The collector (sol/data `pnpm sample`) owns the file; the agent only reads it and judges with the newest sample.
-  signals = new WatcherSignals({
-    watcher: new SignalWatcher(client, new ReadOnlySampleStore(new FileSampleStore(config.samplesFile))),
-    clock,
-    // A meeting reuses the loop's reading for two intervals, so it does not check (and use up a wake) between them.
-    freshSec: Math.max(SIGNALS_FRESH_SEC, 2 * config.watchMinutes * 60),
+  // Each vault's pool scores with its own mainnet pool (DES-991); our pool's fee and spacing price its own moves.
+  const contexts = new ScoringContexts((address) => {
+    const profile = profiles.byPool(address) ?? profiles.list[0];
+    if (!profile) return Promise.reject(new Error(`no pool profile for ${address}`));
+    return loadScoringContext(client, {
+      pool: profile.scoringPool,
+      ourFeeRate: profile.pool.feeRate,
+      tickSpacing: profile.pool.tickSpacing,
+    });
   });
-  const results = new ResultBook({ contexts, meetings: (v) => meetingsOf(v), clock, windowHours: config.scoreHours });
+  // One watcher per base token: a vault wakes on its own coin's signals. The collector (sol/data `pnpm sample`) owns
+  // each coin's file; the agent only reads it and judges with the newest sample.
+  for (const profile of profiles.list) {
+    const coinId = profile.pair.coinId;
+    if (signalsByCoin.has(coinId)) continue;
+    const file = samplesFileFor(coinId, config.samplesFile);
+    signalsByCoin.set(
+      coinId,
+      new WatcherSignals({
+        watcher: new SignalWatcher(client, new ReadOnlySampleStore(new FileSampleStore(file)), {
+          pool: profile.scoringPool,
+        }),
+        clock,
+        // A meeting reuses the loop's reading for two intervals, so it does not check (and use up a wake) between them.
+        freshSec: Math.max(SIGNALS_FRESH_SEC, 2 * config.watchMinutes * 60),
+      }),
+    );
+  }
+  const results = new ResultBook({
+    contexts,
+    meetings: (v) => meetingsOf(v),
+    clock,
+    windowHours: config.scoreHours,
+    poolOf: (v) => paired?.poolOf(v) ?? null,
+  });
   extraParts.results = results;
   data = new CoinGeckoData({
     client,
     // The same devnet RPC as the pool and stake pool reads (SOLANA_DEVNET_RPC_URL when set).
     tokenSafety: { cluster: "devnet", rpcUrl: resolveCluster("devnet").rpcUrl },
     scoring: contexts,
-    signals,
+    signals: (coinId) => signalsByCoin.get(coinId) ?? null,
     results,
     rest: demo,
   });
@@ -176,15 +219,21 @@ if (config.stateDir) {
   setInterval(() => state?.trySave(), 60_000).unref();
 }
 
-const watch = signals
-  ? new SignalWatch({
-      feed: signals,
-      vaults: () => agent.vaults,
+// One watch loop per base token: a vault wakes on its own coin's signals. A vault not read yet (its pair unknown)
+// waits for its first regular meeting; with one coin every vault is that coin's.
+const watches = [...signalsByCoin].map(
+  ([coinId, feed]) =>
+    new SignalWatch({
+      feed,
+      vaults: () =>
+        agent.vaults.filter(
+          (v) => (paired?.pairOfVault(v)?.coinId ?? (signalsByCoin.size === 1 ? coinId : null)) === coinId,
+        ),
       meet: (vault, wake) => agent.council.meet(vault, wake),
       everyMinutes: config.watchMinutes,
-      log: (line) => console.log(`[watch] ${line}`),
-    })
-  : null;
+      log: (line) => console.log(`[watch ${coinId}] ${line}`),
+    }),
+);
 
 const schedule = new MeetingSchedule({
   everyMinutes: config.meetingEveryMinutes,
@@ -222,8 +271,8 @@ server.listen(config.port, config.host, () => {
   );
   console.log(
     `  outside signals: ${
-      watch && config.watchMinutes > 0
-        ? `checked every ${config.watchMinutes} min; history from ${config.samplesFile.replace(homedir(), "~")} (read only)`
+      watches.length > 0 && config.watchMinutes > 0
+        ? `checked every ${config.watchMinutes} min per coin (${[...signalsByCoin.keys()].join(", ")}); history from ${config.samplesFile.replace(homedir(), "~")} and its per-coin siblings (read only)`
         : live
           ? "checked at each meeting (watch loop off)"
           : "demo"
@@ -251,28 +300,28 @@ const refreshVaults = async () => {
   await agent.refreshVaults({ force: true }).catch((error: unknown) => {
     console.log(`[vaults] could not list the vaults: ${error instanceof Error ? error.message : error}`);
   });
-  if (watching && before === 0 && agent.vaults.length > 0) void watch?.tick();
+  if (watching && before === 0 && agent.vaults.length > 0) for (const w of watches) void w.tick();
 };
 let listTimer: ReturnType<typeof setInterval> | null = null;
 if (listVaults) {
   void refreshVaults().then(() => {
     console.log(`[vaults] ${agent.vaults.length} vault(s) on chain for this agent key`);
-    watch?.start();
+    for (const w of watches) w.start();
     schedule.start();
     goalWatch.start();
-    watching = watch !== null && config.watchMinutes > 0;
+    watching = watches.length > 0 && config.watchMinutes > 0;
   });
   listTimer = setInterval(() => void refreshVaults(), 60_000);
   listTimer.unref();
 } else {
-  watch?.start();
+  for (const w of watches) w.start();
   schedule.start();
   goalWatch.start();
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
-    watch?.stop();
+    for (const w of watches) w.stop();
     schedule.stop();
     goalWatch.stop();
     state?.trySave();

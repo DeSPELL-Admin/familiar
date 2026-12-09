@@ -377,7 +377,11 @@ function flowUsd(
   if (places === null) return null;
   const units = Number(flow.amount) / 10 ** places;
   const price = near?.price ?? vault.price;
-  if (flow.mint === vault.mints.sol || flow.mint === NATIVE_MINT) return units * price;
+  // `mints.sol` is the vault's base token (JUP in a JUP/USDC vault, DES-991), priced by the pool.
+  if (flow.mint === vault.mints.sol) return units * price;
+  // Native SOL in a vault whose base is another token: only stray lamports swept out with a withdrawal. The vault's
+  // value never counted them, so they take nothing off what the owner put in.
+  if (flow.mint === NATIVE_MINT) return 0;
   if (flow.mint === vault.mints.usdc) return units;
   if (flow.mint === vault.mints.jitoSol) {
     // The stake pool's rate when the agent last saw JitoSOL near then, else now.

@@ -11,6 +11,7 @@ import { shareAt } from "./jobs.ts";
 import { trackLedger, type VsHold, vsHoldOf } from "./ledger.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
+import { pairOf } from "./pairs.ts";
 import type { PoolSource } from "./pools.ts";
 import type { Clock, MarketData, MemoWriter, StakePool, VaultProgram, VaultState } from "./ports.ts";
 import { Scorer } from "./scorer.ts";
@@ -223,7 +224,7 @@ export class Agent {
   async vaultView(address: string): Promise<VaultView> {
     const vault = await this.#o.program.read(address, { view: true });
     // A CoinGecko outage must not take the vault page down: the chip says the reference could not be read.
-    const envelope = await this.#o.data.reference().catch(() => null);
+    const envelope = await this.#o.data.reference(vault).catch(() => null);
     const reference = envelope?.data ?? null;
     const chip = reference
       ? referenceChip(reference.at, Date.parse(this.#o.clock.now()))
@@ -247,6 +248,7 @@ export class Agent {
       agent: vault.agent,
       program: vault.program,
       pool: vault.pool,
+      pair: pairOf(vault),
       feeBps: vault.feeBps,
       price: vault.price,
       reference: {
@@ -279,8 +281,9 @@ export class Agent {
     };
   }
 
+  /** One summary per vault that could be read: a vault whose read fails is left out, the others still answer. */
   async vaultSummaries(): Promise<VaultSummary[]> {
-    return Promise.all(
+    const settled = await Promise.allSettled(
       this.vaults.map(async (address) => {
         const vault = await this.#o.program.read(address, { view: true });
         return {
@@ -293,6 +296,7 @@ export class Agent {
         };
       }),
     );
+    return settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
   }
 
   meetings(vault: string): MeetingSummary[] {
@@ -335,7 +339,9 @@ export class Agent {
 
   async signals(vault: string): Promise<SignalsView> {
     // A view: never checks on its own, so an unauthenticated page load cannot use up a wake.
-    const envelope = await this.#o.data.outsideSignals({ view: true });
+    // The signals of the vault's base token; a vault that cannot be read is taken as SOL/USDC (the view still answers).
+    const state = await this.#o.program.read(vault, { view: true }).catch(() => null);
+    const envelope = await this.#o.data.outsideSignals(state ?? { pool: "" }, { view: true });
     const d = envelope.data;
     const avg = d.fundingAverage;
     return {

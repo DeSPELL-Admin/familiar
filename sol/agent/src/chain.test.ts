@@ -76,13 +76,13 @@ describe("vault program on chain", () => {
         if (vault === "c" && failC) throw new Error("429");
         return pools[vault] ?? "";
       },
-      pool: "ours",
+      pools: new Set(["ours"]),
       max: 2,
       onSkip: (vault, why) => skipped.push(`${vault}: ${why}`),
     });
     // c's read fails: left out this time, so d takes the second place.
     assert.deepEqual(await list(), ["a", "d"]);
-    assert.deepEqual(skipped, ["b: not on our pool"]);
+    assert.deepEqual(skipped, ["b: not on our pools"]);
     assert.equal(reads, 4);
     failC = false;
     // d keeps its place: c waits over the limit instead of pushing d out, and is not read while there is no place.

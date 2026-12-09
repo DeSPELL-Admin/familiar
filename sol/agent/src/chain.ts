@@ -91,15 +91,15 @@ export const MAX_VAULTS = 25;
 
 /**
  * The vaults to run, out of the chain's vaults that name this agent key. Anyone can create a vault naming any agent,
- * so a listed vault is run only when it is on our pool (the market data, reference price and token checks are for
- * that pool alone), and at most `max` of them. A vault keeps its place once admitted, so new vaults (spam included)
+ * so a listed vault is run only when it is on one of our pools (the market data, reference price and token checks
+ * have a profile for those pools alone, DES-991), and at most `max` of them. A vault keeps its place once admitted, so new vaults (spam included)
  * only fill free places and never push out one already running; it leaves when it is no longer listed. A vault's pool
  * never changes, so each is read once; a failed read leaves it out until the next list.
  */
 export function enrolledVaults(options: {
   list: () => Promise<string[]>;
   poolOf: (vault: string) => Promise<string>;
-  pool: string;
+  pools: ReadonlySet<string>;
   max?: number;
   onSkip?: (vault: string, why: string) => void;
 }): () => Promise<string[]> {
@@ -120,9 +120,9 @@ export function enrolledVaults(options: {
       let ok = verdict.get(vault);
       if (ok === undefined) {
         try {
-          ok = (await options.poolOf(vault)) === options.pool;
+          ok = options.pools.has(await options.poolOf(vault));
           verdict.set(vault, ok);
-          if (!ok) options.onSkip?.(vault, "not on our pool");
+          if (!ok) options.onSkip?.(vault, "not on our pools");
         } catch {
           continue;
         }

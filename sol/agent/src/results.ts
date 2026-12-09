@@ -41,6 +41,8 @@ export interface ResultBookOptions {
   meetings: (vault: string) => readonly MeetingRecord[];
   clock: Clock;
   windowHours?: number;
+  /** The vault's pool, the key of its scoring context; none = the one context (""). */
+  poolOf?: (vault: string) => string | null;
 }
 
 export class ResultBook {
@@ -71,7 +73,8 @@ export class ResultBook {
       .filter(({ m }) => Date.parse(m.endedAt) + windowMs <= now)
       .sort((a, b) => a.m.endedAt.localeCompare(b.m.endedAt));
     if (due.length > 0) {
-      const ctx = await this.#o.contexts.get();
+      // One vault, one pool: the context of the vault's pool (DES-991).
+      const ctx = await this.#o.contexts.get(this.#o.poolOf?.(vault) ?? "");
       for (const { m, d } of due) {
         const result = scoreDecision(ctx, m, d, windowMs);
         // Scored in order: while one action's data does not reach the end of its window, the later ones wait too.

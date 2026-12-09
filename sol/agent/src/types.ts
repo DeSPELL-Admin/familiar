@@ -143,6 +143,7 @@ export interface TierChange {
 
 // ------------------------------------------------------------------------------------------------------ facts
 
+/** "sol" is an amount of the vault's base token: SOL, or `Fact.token` when that is another ("JUP"). */
 export type FactUnit = "usd" | "price" | "ratio" | "sol" | "count" | "minutes" | "days" | "multiple";
 
 /** Tools that produce numbers. CoinGecko tools read mainnet data; the rest compute from them or read the vault. */
@@ -173,6 +174,8 @@ export interface Fact {
   source: Source;
   provider: Provider;
   fetchedAt: string;
+  /** A "sol" amount's token when the vault's base is not SOL ("JUP"); absent = SOL. */
+  token?: string;
   /** Present on the fact that marks a rehearsal's forced choice (`SOL_AGENT_FORCE_ACTION`). */
   forced?: true;
 }
@@ -385,8 +388,24 @@ export interface SignatureRequest {
 
 // ------------------------------------------------------------------------------------------------------ vaults
 
+/**
+ * The vault's pool pair (DES-991). The field names that say "sol" (`lpSol`, `idleSol`, `targetSolShare`, `deltaSol`,
+ * `mints.sol`) keep their names and mean the pool's base token: SOL in a SOL/USDC vault, JUP in a JUP/USDC vault. The
+ * screens name the token from `base`.
+ */
+export interface Pair {
+  /** "sol-usdc", "jup-usdc": the pool card's id. */
+  id: string;
+  /** Base and quote symbols ("JUP", "USDC"). */
+  base: string;
+  quote: string;
+  /** The base token's CoinGecko id: the reference price, the perps and the outside signals. */
+  coinId: string;
+  decimals: { base: number; quote: number };
+}
+
 export interface Holdings {
-  /** SOL in the LP position. */
+  /** The base token (SOL, or JUP in a JUP/USDC vault) in the LP position. */
   lpSol: number;
   /** USDC in the LP position plus idle USDC. */
   usdc: number;
@@ -398,7 +417,7 @@ export interface Holdings {
   /** JitoSOL held for idle SOL, and its value in SOL. */
   jitoSol: number;
   jitoSolInSol: number;
-  /** SOL outside the position and not staked. */
+  /** The base token outside the position (and, for SOL, not staked). */
   idleSol: number;
 }
 
@@ -417,9 +436,12 @@ export interface VaultView {
   agent: string;
   program: string;
   pool: string;
+  /** The pool's pair: names the base token wherever a field says "sol". */
+  pair: Pair;
   feeBps: number;
+  /** USDC per base token. */
   price: number;
-  /** CoinGecko SOL/USD and its chip: "CoinGecko ref · 12s ago", or "CoinGecko stale · 3m" past two minutes. */
+  /** CoinGecko <base>/USD and its chip: "CoinGecko ref · 12s ago", or "CoinGecko stale · 3m" past two minutes. */
   /** `price` and `at` are null when CoinGecko could not be read; the chip then says so and counts as stale. */
   reference: { price: number | null; at: string | null; stale: boolean; ageSec: number | null; label: string } & Stamp;
   valueUsd: number;
