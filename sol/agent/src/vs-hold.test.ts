@@ -50,12 +50,14 @@ describe("vs. just holding", () => {
     const gap =
       (series.vaultUsd.at(-1) as number) / v0 - 1 - series.startSolShare * ((series.price.at(-1) as number) / p0 - 1);
     assert.notEqual(view.goal.vsHold, 0);
-    assert.ok(Math.abs(view.goal.vsHold - gap) < 1e-12, `${view.goal.vsHold} vs ${gap}`);
+    assert.ok(Math.abs((view.goal.vsHold ?? Number.NaN) - gap) < 1e-12, `${view.goal.vsHold} vs ${gap}`);
     assert.equal(view.goal.maxBehindHold, -0.03);
   });
 
-  it("keeps the adapter's figure until there are two points to compare", async () => {
+  it("is null, not the adapter's figure, until there are two points to compare", async () => {
     const agent = agentOver(chainVault({ goal: { maxBehindHold: -0.03, vsHold: 0.004 } }));
-    assert.equal((await agent.vaultView(VAULT)).goal.vsHold, 0.004);
+    const view = await agent.vaultView(VAULT);
+    assert.equal(view.goal.vsHold, null);
+    assert.equal(view.goal.maxBehindHold, -0.03);
   });
 });

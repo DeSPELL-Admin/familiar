@@ -8,7 +8,7 @@ import { type DepositReader, depositValueOf, flowValuesOf } from "./deposits.ts"
 import { Executor } from "./executor.ts";
 import { type GoalReading, type GoalStatus, goalStatusOf } from "./goal.ts";
 import { shareAt } from "./jobs.ts";
-import { trackLedger, vsHoldOf } from "./ledger.ts";
+import { trackLedger, type VsHold, vsHoldOf } from "./ledger.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type { PoolSource } from "./pools.ts";
@@ -121,11 +121,15 @@ export class Agent {
    * its deposit.
    */
   goalOf(vault: VaultState): GoalReading {
-    const reading = (vsHold: number): GoalReading => {
-      const status = goalStatusOf(vsHold, vault.goal.maxBehindHold);
-      return status ? { status, why: null } : { status: null, why: "no limit set" };
-    };
-    if (vault.provider === "demo") return reading(vault.goal.vsHold);
+    const r = this.measureVsHold(vault);
+    if (r.value === null) return { status: null, why: r.why };
+    const status = goalStatusOf(r.value, vault.goal.maxBehindHold);
+    return status ? { status, why: null } : { status: null, why: "no limit set" };
+  }
+
+  /** The vault against just holding (see `goalOf`), or why it is not known yet. */
+  measureVsHold(vault: VaultState): VsHold {
+    if (vault.provider === "demo") return { value: vault.goal.vsHold, why: null };
     const address = vault.address;
     const reads = [...(this.#recentReads.get(address) ?? []).filter((r) => r.readAt !== vault.readAt), vault].sort(
       (a, b) => Date.parse(a.readAt) - Date.parse(b.readAt),
@@ -134,15 +138,14 @@ export class Agent {
     const deposits = this.#o.deposits;
     if (!deposits) {
       this.#recentReads.set(address, [vault]);
-      const r = vsHoldOf(meetings, vault);
-      return r.value === null ? { status: null, why: r.why } : reading(r.value);
+      return vsHoldOf(meetings, vault);
     }
     void deposits.refresh(address);
     const flows = deposits.flows(address);
     const through = deposits.through(address);
     if (!flows || !through) {
       this.#recentReads.set(address, reads.slice(-RECENT_READS));
-      return { status: null, why: "the vault's deposits and withdrawals are not read yet" };
+      return { value: null, why: "the vault's deposits and withdrawals are not read yet" };
     }
     const throughMs = Date.parse(through);
     const seen = (s: { readAt: string }) => Date.parse(s.readAt) <= throughMs;
@@ -157,12 +160,11 @@ export class Agent {
       ...meetings.map((m) => m.state),
       ...reads,
     ]);
-    const r = vsHoldOf(
+    return vsHoldOf(
       meetings.filter((m) => seen(m.state)),
       reads.filter(seen).at(-1) ?? null,
       valued,
     );
-    return r.value === null ? { status: null, why: r.why } : reading(r.value);
   }
 
   /** The goal now, from a fresh view read (the goal watch). */
@@ -268,8 +270,9 @@ export class Agent {
         targetRatio: hedge.targetRatio,
         on: hedge.on,
       },
-      // The chain keeps no goal, so the adapter's vsHold is a fixed 0: the measured figure replaces it when known.
-      goal: { ...vault.goal, vsHold: this.goalOf(vault).status?.vsHold ?? vault.goal.vsHold },
+      // The chain keeps no goal, so the adapter's vsHold is a fixed 0: the measured figure replaces it, and until it is
+      // known (fewer than two points, the deposits not read yet) the page gets null, not a 0 that reads as "even".
+      goal: { maxBehindHold: vault.goal.maxBehindHold, vsHold: this.measureVsHold(vault).value },
       paused: vault.paused,
       lastMoveAt: this.store.lastMoveAt.get(address) ?? null,
       pendingSignatures: this.store.signaturesOf(address).filter((s) => s.status === "pending").length,

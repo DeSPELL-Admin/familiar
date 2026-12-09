@@ -142,7 +142,7 @@ describe("the vault page's goal with the chain's flow reader", () => {
     await firstMeeting(agent);
     const before = agent.goalOf(await program.read(VAULT));
     assert.equal(before.status, null, "no read the flows are complete through after the first meeting");
-    assert.equal((await agent.vaultView(VAULT)).goal.vsHold, 0.007, "the adapter's figure meanwhile");
+    assert.equal((await agent.vaultView(VAULT)).goal.vsHold, null, "not known meanwhile, not the adapter's figure");
     flows = [{ at: "2026-12-09T02:30:00.000Z", mint: USDC, amount: -1_000_000_000n }];
     through = "2026-12-09T03:00:00.000Z";
     const after = agent.goalOf(await program.read(VAULT));
