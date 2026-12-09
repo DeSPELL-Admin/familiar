@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "node --env-file-if-exists=../../.env.local --watch src/main.ts",
     "start": "node src/main.ts",
+    "replay": "node --env-file-if-exists=../../.env.local scripts/replay.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"src/**/*.test.ts\"",
     "test:validator": "node --test --test-concurrency=1 \"src/**/*.validator.ts\"",
