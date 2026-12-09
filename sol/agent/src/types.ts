@@ -371,6 +371,13 @@ export interface Holdings {
   idleSol: number;
 }
 
+/**
+ * Where `VaultView.depositUsd` comes from: the chain's deposit and withdrawal events (`chain`), the vault's value at
+ * its first meeting (`first-meeting`, before the chain record is read), its value now (`current-value`, nothing else
+ * known: "since deposit" is then zero by construction), or the demo vault's own figure (`demo`).
+ */
+export type DepositBasis = "chain" | "first-meeting" | "current-value" | "demo";
+
 export interface VaultView {
   id: string;
   name: string;
@@ -385,7 +392,10 @@ export interface VaultView {
   /** `price` and `at` are null when CoinGecko could not be read; the chip then says so and counts as stale. */
   reference: { price: number | null; at: string | null; stale: boolean; ageSec: number | null; label: string } & Stamp;
   valueUsd: number;
+  /** What the owner put in, net of withdrawals, USD; `depositSource` says how it was worked out. */
   depositUsd: number;
+  /** Optional only so the web's demo views compile without it; the agent always sends it. */
+  depositSource?: DepositBasis;
   feesUsd: number;
   range: { lower: number; upper: number };
   holdings: Holdings;
