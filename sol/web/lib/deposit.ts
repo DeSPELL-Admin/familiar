@@ -1,3 +1,4 @@
+import type { VaultView } from "./api-types.ts";
 import { amountsPerLiquidity, type PriceRange } from "./range.ts";
 
 /** Deposit amounts [token0, token1], like any Orca Whirlpool position: both tokens, in the ratio the range needs. */
@@ -35,4 +36,33 @@ export function exceedsBalance(amounts: Amounts, balances: Amounts): boolean {
 export function isAmount(text: string): boolean {
   const t = text.trim();
   return /^(\d+\.?\d*|\.\d+)$/.test(t) && Number.isFinite(Number(t));
+}
+
+/**
+ * What the position card's gain line measures against, from the agent's `depositSource`: the deposits on chain
+ * ("since deposit", Devnet), the first meeting's value when the record isn't read yet ("since first meeting"), or
+ * nothing when there's no meeting either (null: the line is hidden, a 0 gain would say nothing). Demo views, which
+ * have no `depositSource`, keep "since deposit".
+ */
+export function gainBasis(
+  view: Pick<VaultView, "depositSource">,
+): { label: string; devnet: boolean; title: string } | null {
+  switch (view.depositSource) {
+    case "chain":
+      return {
+        label: "since deposit",
+        devnet: true,
+        title: "Against what you deposited, net of withdrawals, read from chain",
+      };
+    case "first-meeting":
+      return {
+        label: "since first meeting",
+        devnet: false,
+        title: "The deposit record isn't read yet, so this is against the vault's value at its first meeting",
+      };
+    case "current-value":
+      return null;
+    default:
+      return { label: "since deposit", devnet: false, title: "Against the sample deposit" };
+  }
 }

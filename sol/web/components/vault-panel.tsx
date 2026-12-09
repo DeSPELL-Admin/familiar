@@ -1,6 +1,7 @@
 "use client";
 
 import type { Job as JobKey, SignalsView, Tier, VaultView } from "../lib/api-types.ts";
+import { gainBasis } from "../lib/deposit.ts";
 import { fmt, pct, usd } from "../lib/format.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, shortKey, type TokenSymbol } from "../lib/pools.ts";
@@ -139,6 +140,9 @@ export function VaultPanel(p: PanelProps) {
   const nearEdge = inRange && Math.min(px - lo, hi - px) < (hi - lo) * 0.1;
   const gain = view.valueUsd - view.depositUsd;
   const gainPct = view.depositUsd ? gain / view.depositUsd : 0;
+  const basis = gainBasis(view);
+  // Under a cent shows as $0.00: no sign and no colour, like every zero on these screens.
+  const gainZero = Math.abs(gain) < 0.005;
   const hedgeOn = view.hedge.on && p.tiers.hedge > 0;
   const fundingDay = p.signals?.fundingHourly == null ? null : p.signals.fundingHourly * 24;
   const dp = pool.priceDecimals;
@@ -166,11 +170,18 @@ export function VaultPanel(p: PanelProps) {
       <div className="card pos" data-testid="position">
         <div>
           <div className="val">{usd(view.valueUsd)}</div>
-          <div className={`chg${gain < 0 ? " neg" : ""}`}>
-            {gain < 0 ? "−" : "+"}
-            {usd(Math.abs(gain))} ({signedPct(gainPct, 2)}) since deposit
-            {pool.token0 !== "SOL" && " · test tokens"}
-          </div>
+          {basis && (
+            <div
+              className={`chg${gainZero ? " zero" : gain < 0 ? " neg" : ""}`}
+              title={basis.title}
+              data-testid="gain-line"
+            >
+              {gainZero ? "" : gain < 0 ? "−" : "+"}
+              {usd(Math.abs(gain))} ({signedPct(gainPct, 2)}) {basis.label}
+              {pool.token0 !== "SOL" && " · test tokens"}
+              {basis.devnet && <SourceTag source="devnet" />}
+            </div>
+          )}
         </div>
         <div className="posbtns">
           <button type="button" className="btn sm" onClick={() => p.onFunds("add")}>
@@ -254,7 +265,16 @@ export function VaultPanel(p: PanelProps) {
         <div className="kv">
           <span className="k">vs. just holding</span>
           <span className="v num">
-            <b style={{ color: view.goal.vsHold < 0 ? "var(--coral)" : "var(--mint)" }}>
+            <b
+              style={{
+                color:
+                  Math.abs(view.goal.vsHold) < 0.0005
+                    ? "var(--text)"
+                    : view.goal.vsHold < 0
+                      ? "var(--coral)"
+                      : "var(--mint)",
+              }}
+            >
               {signedPct(view.goal.vsHold, 1)}
             </b>
             <span style={{ color: "var(--dim)", fontWeight: 500 }}>· limit {signedPct(view.goal.maxBehindHold)}</span>
