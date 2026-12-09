@@ -335,10 +335,10 @@ function RequestCard({ request, onDone }: { request: SignatureRequest; onDone(te
         </span>
       )}
       <span style={{ color: "var(--coral)" }}>
-        {requestReasonText(request.reason)}
+        {requestReasonText(request.reason, paper)}
         {request.detail ? ` · ${request.detail}` : ""}
       </span>
-      <span className="note">{requestLimitNote(request, (n) => usd(n, 0))}</span>
+      <span className="note">{requestLimitNote(request, (n) => usd(n, 0), paper)}</span>
       <span className="note" data-testid="tx-note">
         {paper
           ? "A paper hedge: approving records it, nothing is sent on chain."

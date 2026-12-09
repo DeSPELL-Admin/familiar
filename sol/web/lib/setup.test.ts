@@ -289,5 +289,16 @@ describe("goal on a live vault", () => {
       requestLimitNote({ reason: "OverTierLimit", sizeUsd: 5, limitUsd: 1 }, usd),
       "Size $5 · the tier allows $1 alone",
     );
+    // A paper hedge at the limit is approved, not signed; a depeg also goes to the owner whatever the tier.
+    assert.equal(requestReasonText("GoalLimit", true), "At your goal limit — needs your approval");
+    assert.equal(
+      requestLimitNote({ reason: "GoalLimit", sizeUsd: 5, limitUsd: 9 }, usd, true),
+      "Size $5 · at your goal limit every move waits for you, whatever the tier",
+    );
+    assert.equal(
+      requestLimitNote({ reason: "Depeg", sizeUsd: 40, limitUsd: 200 }, usd),
+      "Size $40 · while JitoSOL is off its pool ratio this waits for you, whatever the tier",
+    );
+    assert.equal(vsHoldView(-0.0004).text, "0.0%");
   });
 });

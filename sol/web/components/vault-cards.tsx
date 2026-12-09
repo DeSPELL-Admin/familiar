@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { MemoRef, SignalsView, Stamp, VaultView } from "../lib/api-types.ts";
-import { fmt, pct, usd } from "../lib/format.ts";
+import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import type { MoveCheck } from "../lib/limits.ts";
 import type { LstFigures } from "../lib/lst.ts";
 import type { VaultExtras } from "../lib/vault-demo.ts";
@@ -16,12 +16,6 @@ import { LstIcon, TokenIcon } from "./tokens.tsx";
 const DASH = "—";
 
 /** A signed percent: "+24%", "−0.4%". */
-export function signedPct(fraction: number, decimals = 0): string {
-  const s = pct(Math.abs(fraction), decimals);
-  // A value that rounds to zero gets no sign ("0.0%", not "−0.0%").
-  if (Number(s.replace(/[^0-9.]/g, "")) === 0) return s;
-  return fraction < 0 ? `−${s}` : `+${s}`;
-}
 
 /** Why the council met, next to the divider. */
 export function Wake({ kind, text }: { kind: "price" | "out" | "chat"; text: string }) {

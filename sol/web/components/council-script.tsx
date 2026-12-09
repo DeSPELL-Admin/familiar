@@ -1,13 +1,13 @@
 import type { ReactNode } from "react";
 import type { SignalsView, VaultView } from "../lib/api-types.ts";
-import { fmt, pct, usd } from "../lib/format.ts";
+import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import { lpLimits, type MoveCheck } from "../lib/limits.ts";
 import type { LstFigures } from "../lib/lst.ts";
 import type { VaultExtras } from "../lib/vault-demo.ts";
 import type { AgentKey, Mood } from "./characters.tsx";
 import type { ChatItem } from "./chat.tsx";
 import { Tool } from "./sources.tsx";
-import { bestRow, type ScoreRow, scoreOf, signedPct, Wake } from "./vault-cards.tsx";
+import { bestRow, type ScoreRow, scoreOf, Wake } from "./vault-cards.tsx";
 
 /**
  * What the council says on the SOL/USDC vault screen: Council #13 and #14 (SPEC), the seven exception scenes and the
@@ -574,8 +574,11 @@ export function replyLines(r: Exclude<Reply, "adjust" | "lower">, s: ScriptInput
           "kit",
           <>
             6 calls today across four jobs, 5 beat their baseline
-            <Tool name="track_record" />. The vault is {pct(Math.abs(view.goal.vsHold ?? 0), 1)}{" "}
-            {(view.goal.vsHold ?? 0) >= 0 ? "ahead of" : "behind"} just holding, and fees so far are $6.10.
+            <Tool name="track_record" />.{" "}
+            {view.goal.vsHold === null
+              ? "The vault vs. just holding isn't measured yet"
+              : `The vault is ${pct(Math.abs(view.goal.vsHold), 1)} ${view.goal.vsHold >= 0 ? "ahead of" : "behind"} just holding`}
+            , and fees so far are $6.10.
           </>,
           { card: "today" },
         ),

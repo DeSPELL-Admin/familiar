@@ -2,8 +2,8 @@
 
 import type { Job as JobKey, SignalsView, Tier, VaultView } from "../lib/api-types.ts";
 import { gainBasis } from "../lib/deposit.ts";
-import { fmt, pct, usd } from "../lib/format.ts";
-import { vsHoldView } from "../lib/goal.ts";
+import { fmt, pct, signedPct, usd } from "../lib/format.ts";
+import { VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, shortKey, type TokenSymbol } from "../lib/pools.ts";
 import { amountsPerLiquidity } from "../lib/range.ts";
@@ -12,7 +12,7 @@ import { Avatar } from "./characters.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { CoinGeckoNote, SourceTag } from "./sources.tsx";
 import { LstIcon, TokenIcon } from "./tokens.tsx";
-import { HEDGE_TRIGGERS, signedPct, TriggerList } from "./vault-cards.tsx";
+import { HEDGE_TRIGGERS, TriggerList } from "./vault-cards.tsx";
 
 /**
  * The vault screen's right column, cut down to three parts (the owner's 12-08 ask): the position, one autonomy card
@@ -130,7 +130,6 @@ export interface PanelProps {
 }
 
 const TONE = { neutral: "var(--text)", pos: "var(--mint)", neg: "var(--coral)" } as const;
-const VS_HOLD_UNKNOWN = "Measured from the vault's first meeting: it shows once the agent has two meetings to compare";
 
 export function VaultPanel(p: PanelProps) {
   const { view, pool, extras } = p;

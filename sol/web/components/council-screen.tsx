@@ -4,6 +4,7 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import type { Job, SignalsView, Tier, VaultView } from "../lib/api-types.ts";
 import { DEMO_STAMP } from "../lib/demo.ts";
 import { fmt } from "../lib/format.ts";
+import { vsHoldView } from "../lib/goal.ts";
 import { checkMove, lpLimits, shrinkToFit } from "../lib/limits.ts";
 import { LST_DEMO } from "../lib/lst.ts";
 import { poolById } from "../lib/pools.ts";
@@ -624,7 +625,7 @@ export function CouncilScreen({ scene, speed }: { scene: Scene | null; speed: nu
         return (
           <Mini>
             <b style={{ color: "var(--text)" }} className="num">
-              +{fmt((view.goal.vsHold ?? 0) * 100, 1)}%
+              {vsHoldView(view.goal.vsHold).text}
             </b>
             vs. holding
             <span className="num">LP 2 of 3 · Hedge 1 of 1 · Rebalance 1 of 1 · LST 1 of 1</span>
