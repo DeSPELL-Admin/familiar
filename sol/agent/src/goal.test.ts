@@ -416,6 +416,34 @@ describe("the owner's goal (DES-1000)", () => {
     assert.equal(t.agent.store.goals.get(DEMO_VAULT)?.maxBehindHold, -0.01);
   });
 
+  it("saves no goal while a meeting runs, nor when the vault cannot be read", async () => {
+    const t = setup();
+    const goal = { maxBehindHold: -0.01, move: "normal", end: "any" };
+    const running = t.meet();
+    await assert.rejects(t.agent.setGoal(DEMO_VAULT, goal), MeetingBusyError);
+    await running;
+    const read = t.program.read.bind(t.program);
+    t.program.read = async () => {
+      throw new Error("RPC down");
+    };
+    await assert.rejects(t.agent.setGoal(DEMO_VAULT, goal), /RPC down/);
+    assert.equal(t.agent.store.goals.size, 0);
+    t.program.read = read;
+    assert.equal((await t.agent.setGoal(DEMO_VAULT, goal)).goal?.maxBehindHold, -0.01);
+  });
+
+  it("leaves out a saved goal that is not one of the flow's choices", () => {
+    const store = new AgentStore();
+    const saved = JSON.parse(JSON.stringify(store.dump()));
+    saved.goals = [
+      ["Bad", { maxBehindHold: 0, move: "normal", end: "any", setAt: AT }],
+      ["Good", { maxBehindHold: -0.01, move: "normal", end: "any", setAt: AT }],
+    ];
+    const back = new AgentStore();
+    back.restore(saved);
+    assert.deepEqual([...back.goals.keys()], ["Good"]);
+  });
+
   it("keeps the goal across a restart, and reads a state file from before it", () => {
     const store = new AgentStore();
     store.goals.set(DEMO_VAULT, { maxBehindHold: -0.05, move: "calm", end: "usd", setAt: AT });

@@ -3,7 +3,7 @@
  * the HTTP API serves.
  */
 
-import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
+import { Council, ForceOnce, MeetingBusyError, REFERENCE_MAX_AGE_SEC } from "./council.ts";
 import { type DepositReader, depositValueOf, flowValuesOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
 import { type GoalReading, type GoalStatus, goalStatusOf, OwnerGoals, parseOwnerGoal } from "./goal.ts";
@@ -182,7 +182,8 @@ export class Agent {
   /**
    * Saves the owner's goal for a vault (DES-1000). The caller checked that the owner asked: the web's proxy takes
    * only a write the vault's owner signed (sol/web lib/owner-check.ts). Returns the vault page's goal, or why the body
-   * is not a goal.
+   * is not a goal. Not while a meeting for the vault runs (`MeetingBusyError`): one meeting meets at one limit. The vault
+   * is read before saving, so a read that fails saves nothing.
    */
   async setGoal(
     address: string,
@@ -190,9 +191,17 @@ export class Agent {
   ): Promise<{ goal: VaultView["goal"]; error: null } | { goal: null; error: string }> {
     const parsed = parseOwnerGoal(body, this.#o.clock.now());
     if (!parsed.goal) return { goal: null, error: parsed.error };
+    const busy = () => new MeetingBusyError(`a meeting for ${address} is running: set the goal after it`);
+    if (this.council.running(address)) throw busy();
+    const vault = await this.#o.program.read(address, { view: true });
+    // Checked again after the read: a meeting may have started meanwhile. Saved with no await in between.
+    if (this.council.running(address)) throw busy();
     this.store.goals.set(address, parsed.goal);
     this.changed();
-    return { goal: this.#goalView(await this.#o.program.read(address, { view: true })), error: null };
+    return {
+      goal: this.#goalView({ ...vault, goal: { ...vault.goal, maxBehindHold: parsed.goal.maxBehindHold } }),
+      error: null,
+    };
   }
 
   /**

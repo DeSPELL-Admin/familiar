@@ -141,12 +141,15 @@ The limit (`goal.maxBehindHold`) is the owner's (DES-1000). The program keeps no
 mean deploying it again, so the goal picked in the new-vault flow is saved with the agent, in the state file
 (`store.goals`): `POST /vaults/:v/goal` with `{ maxBehindHold: -0.01 | -0.03 | -0.05, move: "normal" | "calm",
 end: "any" | "base" | "usd" }`, the flow's choices and nothing else. Like the agent's other writes it takes the admin
-token, and the web's proxy passes it only when the vault's owner signed it in their wallet (sol/web
-`lib/owner-check.ts`): no transaction, no fee. Every read of the vault (the council's, the goal watch's, the page's)
-then carries the owner's limit (`OwnerGoals`); a vault with none keeps the adapter's −3%. `GET /vaults/:v` says which
-in `goal.source` (`owner` or `default`) and gives the saved choice in `goal.chosen`. Only the limit changes what the
-council does: `move` and `end` are kept and shown back, not used yet. As on the ETH version, the goal only makes the
-council more careful (`src/goal.ts`):
+token; the owner's check is the web's: its proxy passes a write only when the vault's owner signed it in their wallet
+(sol/web `lib/owner-check.ts`), no transaction, no fee. The proxy does not take this path yet: the new-vault flow's
+call and the proxy's path list are the web's part of DES-1000. Every read of the vault (the council's, the goal
+watch's, the page's) then carries the owner's limit (`OwnerGoals`); a vault with none keeps the adapter's −3%.
+`GET /vaults/:v` says which in `goal.source` (`owner` or `default`) and gives the saved choice in `goal.chosen`. A
+goal is not saved while a meeting for the vault runs (409): one meeting meets at one limit. The vault is read before
+saving, so a failed read saves nothing. A saved entry that is not one of the flow's choices is left out at start. Only
+the limit changes what the council does: `move` and `end` are kept and shown back, not used yet. As on the ETH
+version, the goal only makes the council more careful (`src/goal.ts`):
 
 - From 80% of the limit Nyx warns, and the meeting's facts carry the figure and the limit.
 - At the limit every on-chain move (range move, rebalancing swap, staking) goes to the owner as a signature request

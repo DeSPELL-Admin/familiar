@@ -3,6 +3,8 @@
  * executor's idempotency keys. The Memo log is the public copy; this is what the API serves. In memory, and in the
  * state file when SOL_AGENT_STATE_DIR is set (`state.ts`), so a restart keeps them.
  */
+
+import { parseOwnerGoal } from "./goal.ts";
 import type {
   Job,
   MeetingRecord,
@@ -110,7 +112,16 @@ export class AgentStore {
     // A meeting cut off mid-action left "in progress": it never acts again, so it stays failed.
     // JSON wrote the in-progress limit (NaN) as null.
     for (const [k, v] of saved.handled) this.handled.set(k, { ...v, limit: v.limit ?? Number.NaN });
-    for (const [k, v] of saved.goals ?? []) this.goals.set(k, v);
+    // Checked as the POST checks it: an entry that is not one of the flow's choices (a hand edit) is left out, so the
+    // vault falls back to the default limit rather than to none.
+    for (const [k, v] of saved.goals ?? []) {
+      const parsed = parseOwnerGoal(
+        v as unknown as Record<string, unknown>,
+        typeof v?.setAt === "string" ? v.setAt : "",
+      );
+      if (parsed.goal) this.goals.set(k, parsed.goal);
+      else console.warn(`[state] goal for ${k} left out: ${parsed.error}`);
+    }
   }
 
   meetingsOf(vault: string): MeetingRecord[] {
