@@ -1,6 +1,7 @@
 /**
  * The facts table. Tools produce numbers; agents only cite them as `{F3}`. An answer that writes a digit itself, or
- * cites an id the table does not have, is rejected and the council falls back to its rules for that agent.
+ * cites an id the table does not have, is rejected: the council asks once more, then falls back to its rules for that
+ * agent.
  */
 import type { Fact, FactUnit, Source, Stamp, ToolName } from "./types.ts";
 
@@ -93,14 +94,49 @@ function trim(text: string): string {
 
 const CITATION = /\{(F\d+)\}/g;
 
+/**
+ * The time windows a label names: "24 h" in "Hold: fees, 24 h", "1h" in "Center on 1h TWAP", "8-hour" in
+ * "Funding vs its 8-hour average", "7-day" in "Funding vs its 7-day average".
+ */
+const LABEL_WINDOW = /\b(\d+)(?:\s?h\b|-hour\b|-day\b)/g;
+const HOURS = "h|hr|hrs|hour|hours";
+const DAYS = "d|day|days";
+
+/**
+ * Drops the time windows that the labels of the facts a statement cites name ("the 24-hour fees {F7}"): a fact's name,
+ * not a value, so an agent that repeats it has not written a number. Only the cited facts' windows count, so a window
+ * with no fact behind it ("within 24 hours") still fails, as does any other digit (DES-991: Lumen wrote "24-hour" next
+ * to the fact "Hold: fees, 24 h" and the whole turn fell back to the rules).
+ */
+function withoutWindows(text: string, cited: readonly Fact[]): string {
+  const windows = new Set<string>();
+  for (const fact of cited) {
+    for (const m of fact.label.matchAll(LABEL_WINDOW)) {
+      const units = m[0].endsWith("day") ? DAYS : HOURS;
+      windows.add(`${m[1]}[- ]?(?:${units})`);
+    }
+  }
+  if (windows.size === 0) return text;
+  return text.replace(new RegExp(`\\b(?:${[...windows].join("|")})\\b`, "gi"), "");
+}
+
 export type StatementCheck = { ok: true; text: string } | { ok: false; error: string };
 
 /** Checks an agent's statement and fills its citations with the formatted values. */
 export function fillStatement(template: string, table: FactTable): StatementCheck {
   if (typeof template !== "string" || template.trim() === "") return { ok: false, error: "empty statement" };
   if (template.length > 600) return { ok: false, error: "statement longer than 600 characters" };
-  const bare = template.replace(CITATION, "");
-  if (/\d/.test(bare.replace(/Tier \d/g, ""))) return { ok: false, error: "statement writes a digit itself" };
+  const cited = [...template.matchAll(CITATION)].flatMap((m) => table.facts.filter((f) => f.id === m[1]));
+  // The citations come out first, as they are filled; the rest is checked as plain text: a full-width brace is no
+  // citation, a full-width or any other script's digit is a digit, and a non-breaking hyphen or space joins a window
+  // as an ASCII one does ("24‑hour", "24 h").
+  const plain = template
+    .replace(CITATION, "")
+    .normalize("NFKC")
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/[\u00a0\u2007\u2009\u202f]/g, " ");
+  const bare = withoutWindows(plain.replace(/Tier \d/g, ""), cited);
+  if (/\p{Nd}/u.test(bare)) return { ok: false, error: "statement writes a digit itself" };
   let missing: string | null = null;
   const text = template.replace(CITATION, (_, id: string) => {
     const fact = table.facts.find((f) => f.id === id);

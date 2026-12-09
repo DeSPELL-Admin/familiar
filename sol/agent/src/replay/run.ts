@@ -121,7 +121,22 @@ export interface TierResult {
   strategies: StrategyResult[];
 }
 
+/** The mainnet pool a replay ran on (DES-991: SOL/USDC or JUP/USDC), for the report's labels. */
+export interface ReplayPool {
+  address: string;
+  /** "SOL / USDC" */
+  name: string;
+  /** The base token's symbol, "SOL" or "JUP": the replay's "SOL" fields hold it. */
+  base: string;
+  quote: string;
+  /** Whether the base has a stake pool (JitoSOL): only SOL. */
+  stakeable: boolean;
+  /** The mainnet pool's own swap fee (0.0004 = 0.04%), as the snapshot read it. */
+  feeRate: number;
+}
+
 export interface ReplayResult {
+  pool: ReplayPool;
   from: string;
   to: string;
   days: number;
@@ -132,9 +147,21 @@ export interface ReplayResult {
   startRange: { lower: number; upper: number };
   /** Hour marks of the series (ISO). */
   hours: string[];
-  /** SOL price at each hour mark. */
+  /** The base token's price (USDC) at each hour mark. */
   prices: number[];
   tiers: TierResult[];
+}
+
+export function replayPoolOf(world: ReplayWorld): ReplayPool {
+  const p = world.pool;
+  return {
+    address: p.address,
+    name: p.name,
+    base: p.base.symbol,
+    quote: p.quote.symbol,
+    stakeable: world.baseIsSol,
+    feeRate: world.snapshot.pool.feeRate,
+  };
 }
 
 export interface ReplayOptions {
@@ -194,7 +221,13 @@ export async function runReplay(world: ReplayWorld, options: ReplayOptions = {})
       const book = new Book(
         tier.rate,
         world.snapshot.activeLiquidity,
-        { price: P0, ratio: ratio0, sol: sol0, usdc: usdc0 },
+        {
+          price: P0,
+          ratio: ratio0,
+          sol: sol0,
+          usdc: usdc0,
+          ...(world.baseIsSol ? {} : { solPriceUsd: world.solPriceAt(t0) }),
+        },
         moves,
       );
       book.open(range.lower, range.upper);
@@ -210,6 +243,7 @@ export async function runReplay(world: ReplayWorld, options: ReplayOptions = {})
     tiers.push({ tier, strategies: [hold, fixed, council, signed, shift, max, maxShift] });
   }
   return {
+    pool: replayPoolOf(world),
     from: iso(t0),
     to: iso(end),
     days: span / 86_400,
@@ -347,7 +381,7 @@ async function runCouncil(
 ): Promise<StrategyResult> {
   const top = id === "max" || id === "maxShift";
   const clock = new ReplayClock(s.t0);
-  const program = new ReplayProgram(clock, book, top ? TOP_TIER : null);
+  const program = new ReplayProgram(clock, book, top ? TOP_TIER : null, s.world.pool);
   const data = new ReplayData(s.world, clock, tier, book.moves === "shift" ? book : null);
   const store = new AgentStore();
   const memo = new MemoLog({ writer: null, cluster: "devnet", now: () => clock.now() });

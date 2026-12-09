@@ -4,12 +4,12 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import type { VaultView } from "../lib/api-types.ts";
 import { pct } from "../lib/format.ts";
-import { type PoolOption, shortKey } from "../lib/pools.ts";
+import { type PoolOption, pairOf, shortKey } from "../lib/pools.ts";
 import { Icon } from "./icons.tsx";
 import { PairIcon, SolanaLogo } from "./tokens.tsx";
 
 /** The reference chip from the API's label: green while fresh, amber when stale or unread. */
-export function ReferenceChip({ reference }: { reference: VaultView["reference"] }) {
+export function ReferenceChip({ reference, base = "SOL" }: { reference: VaultView["reference"]; base?: string }) {
   const stale = reference.stale || reference.price === null;
   const demo = reference.provider === "demo";
   return (
@@ -22,7 +22,7 @@ export function ReferenceChip({ reference }: { reference: VaultView["reference"]
           ? "Sample reference price until the agent reads CoinGecko, not mainnet data"
           : stale
             ? "CoinGecko price is older than 2 min. Moves need your signature until it updates."
-            : "Mainnet SOL/USD from CoinGecko. Our devnet pool is kept near it by a price-follow bot."
+            : `Mainnet ${base}/USD from CoinGecko. Our devnet pool is kept near it by a price-follow bot.`
       }
     >
       <i className="dot" />
@@ -74,7 +74,7 @@ export function VaultTop({
             <span className="ell">Solana Devnet · Orca Whirlpool · {pct(view.feeBps / 10_000, 2)} fee</span>
           </span>
           <span className="chipsep">·</span>
-          <ReferenceChip reference={view.reference} />
+          <ReferenceChip reference={view.reference} base={pairOf(view, pool).base} />
         </div>
       </div>
       <nav className="tabs" aria-label="Vault views">

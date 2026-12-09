@@ -44,8 +44,9 @@ Whirlpool model the scoring tools read (Orca `Czfq…44zE` for SOL, Orca `4Ui9�
    test token is checked on devnet and as the mainnet token it stands for. Anything that blocks, or a check that
    cannot run, blocks every job. Also checks that the CoinGecko reference is at most 120 s old and the pool within 2%
    of it (else the on-chain jobs hold).
-3. Tools fill a facts table. Agents cite facts as `{F3}` and never write digits; an answer that does falls back to
-   cautious rules. Every fact keeps its source, provider and fetch time for the screen's tags. The outside signals
+3. Tools fill a facts table. Agents cite facts as `{F3}` and never write digits, except a time window a fact's label
+   names ("24-hour fees" from `Hold: fees, 24 h`). An answer that breaks this is asked once more, told why, and falls
+   back to cautious rules if it breaks it again; each rejection is logged with its reason. Every fact keeps its source, provider and fetch time for the screen's tags. The outside signals
    come judged from sol/data (below); one that is on makes Nyx more careful and sends the hedge to its tier cap, and
    never raises a limit.
 4. Formula gates per job. LP: gain over keeping the range must beat max(2 × cost, 0.1% of value) (the move, below).

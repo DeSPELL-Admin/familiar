@@ -12,11 +12,42 @@ const usd = (n: number) => `${n < 0 ? "−" : ""}$${Math.abs(n).toFixed(2)}`;
 const signedUsd = (n: number) => `${n >= 0 ? "+" : "−"}$${Math.abs(n).toFixed(2)}`;
 const signed3 = (n: number) => `${n < 0 ? "−" : ""}${Math.abs(n).toFixed(3)}`;
 const signedPct = (n: number) => `${n >= 0 ? "+" : "−"}${Math.abs(n * 100).toFixed(2)}%`;
+/** A fee rate as the tiers name it: 0.0004 → "0.04". */
+const feePct = (rate: number) => String(Number((rate * 100).toFixed(4)));
+/** A token price: cents for SOL, four places under $10 (JUP at $0.20, DES-991). */
+const px = (n: number) => n.toFixed(Math.abs(n) < 10 ? 4 : 2);
 
+/**
+ * The report is written for SOL/USDC; on another pool (JUP/USDC, DES-991) its "SOL" is the pool's base token, while
+ * JitoSOL, its ratio against SOL and a measurement quoted from the SOL/USDC pool stay SOL's.
+ */
+export function relabel(text: string, base: string): string {
+  if (base === "SOL") return text;
+  const kept = ["JitoSOL/SOL", "SOL/USDC"];
+  let out = text;
+  kept.forEach((k, i) => {
+    out = out.replaceAll(k, `\u0000${i}\u0000`);
+  });
+  out = out.replace(/\bSOL\b/g, base);
+  kept.forEach((k, i) => {
+    out = out.replaceAll(`\u0000${i}\u0000`, k);
+  });
+  return out;
+}
+
+/** Notes only a pool whose base is not SOL needs, written after the relabel (they speak of SOL itself). */
+function otherPoolNotes(r: ReplayResult): string[] {
+  if (r.pool.base === "SOL") return [];
+  return [
+    `${r.pool.base} has no liquid staking token, so the LST job does not run: JitoSOL yield and stakes stay 0.`,
+    `Network fees are paid in SOL and priced at SOL's price when the data was fetched, held fixed (0.00002 SOL a move, a fraction of a cent).`,
+    `The hedge is a ${r.pool.base} perp short (${r.pool.base} perps trade on a few venues, far thinner than SOL's); the same 0.05% taker fee is assumed.`,
+  ];
+}
 /** Notes that hold only when the windows section is in the report. */
 export const WINDOW_NOTES = [
   "The windows use hourly candles over 180 days, the most the keyless API serves. Past 90 days CoinGecko's JitoSOL ratio is daily, so staking yield there lands in daily steps.",
-  "The windows section also shows a conservative LVR: each candle's larger of the close-to-close LVR and the LVR its high and low imply (Parkinson variance). DEX candles' highs and lows include one-trade wicks, so the high-low LVR runs high: on the headline's days it is about twice the close LVR on both 15-minute and hourly candles.",
+  "The windows section also shows a conservative LVR: each candle's larger of the close-to-close LVR and the LVR its high and low imply (Parkinson variance). DEX candles' highs and lows include one-trade wicks, so the high-low LVR runs high: on SOL/USDC's headline days (DES-989) it was about twice the close LVR on both 15-minute and hourly candles.",
 ];
 
 export const REPLAY_NOTES = [
@@ -129,13 +160,15 @@ export function markdownReport(
   const t = headline(r);
   const minutes = r.barSec / 60;
   lines.push(
-    `# Mainnet replay: Orca SOL/USDC (${r.from.slice(0, 16)}Z to ${r.to.slice(0, 16)}Z, ${r.hours.length - 1} hourly meetings, ${minutes}-minute candles)`,
+    `# Mainnet replay: Orca ${r.pool.base}/${r.pool.quote} (${r.from.slice(0, 16)}Z to ${r.to.slice(0, 16)}Z, ${r.hours.length - 1} hourly meetings, ${minutes}-minute candles)`,
   );
   lines.push("");
   lines.push(
-    `$1,000 at 50% SOL, start range ${r.startRange.lower.toFixed(2)}–${r.startRange.upper.toFixed(2)} (the demo vault's −4.3%/+4.7%). ` +
-      `SOL ${r.startPrice.toFixed(2)} → ${r.endPrice.toFixed(2)} (${signedPct(r.endPrice / r.startPrice - 1)}). ` +
-      `Fee tier ${t.tier.id}%: the mainnet pool's own rate.`,
+    `$1,000 at 50% SOL, start range ${px(r.startRange.lower)}–${px(r.startRange.upper)} (the demo vault's −4.3%/+4.7%). ` +
+      `SOL ${px(r.startPrice)} → ${px(r.endPrice)} (${signedPct(r.endPrice / r.startPrice - 1)}). ` +
+      (Math.abs(t.tier.rate - r.pool.feeRate) < 1e-9
+        ? `Fee tier ${t.tier.id}%: the mainnet pool's own rate.`
+        : `Fee tier ${t.tier.id}%, not the mainnet pool's own ${feePct(r.pool.feeRate)}%: its volume counted at ${t.tier.id}%.`),
   );
   lines.push("");
   lines.push(HEADER);
@@ -211,6 +244,8 @@ export function markdownReport(
   for (const n of REPLAY_NOTES) lines.push(`- ${n}`);
   if (windows && windows.windows.length > 0) for (const n of WINDOW_NOTES) lines.push(`- ${n}`);
   lines.push("- Data provided by CoinGecko (GeckoTerminal pool candles, JitoSOL/SOL market chart).");
+  const notesAfter = otherPoolNotes(r).map((n) => `- ${n}`);
+  const notesEnd = lines.length;
 
   // Appendix: the upper bound.
   const upper = r.tiers[1];
@@ -221,7 +256,7 @@ export function markdownReport(
     );
     lines.push("");
     lines.push(
-      `Not a result: the ${upper.tier.id}% pools trade a small part of the 0.04% pool's volume, so this counts income no ${upper.tier.id}% position would get.`,
+      `Not a result: a ${upper.tier.id}% pool of the same pair, where there is one, trades a small part of the ${feePct(r.pool.feeRate)}% pool's volume, so this counts income no ${upper.tier.id}% position would get.`,
     );
     lines.push("");
     lines.push(HEADER);
@@ -229,7 +264,9 @@ export function markdownReport(
     for (const s of upper.strategies) lines.push(row(s));
     if (windows?.windows.some((w) => w.tiers[1])) lines.push("", ...windowsSection(windows, 1, false));
   }
-  return `${lines.join("\n")}\n`;
+  const body = relabel(lines.slice(0, notesEnd).join("\n"), r.pool.base);
+  const appendix = relabel(lines.slice(notesEnd).join("\n"), r.pool.base);
+  return `${[body, ...notesAfter].join("\n")}${appendix ? `\n${appendix}` : ""}\n`;
 }
 
 /** One line: what made ③a differ from ② (t15z asked why it trails with its moves all waiting for a signature). */
@@ -243,7 +280,7 @@ export function councilVsFixed(council: StrategyResult, fixed: StrategyResult, e
     const sol = legs.reduce((sum, a) => sum + Math.abs(a.idleSolChange), 0);
     if (!(sol > 0)) return null;
     const avg = legs.reduce((sum, a) => sum + Math.abs(a.idleSolChange) * a.price, 0) / sol;
-    return `${buy ? "bought" : "sold"} ${sol.toFixed(3)} SOL at $${avg.toFixed(2)} on average`;
+    return `${buy ? "bought" : "sold"} ${sol.toFixed(3)} SOL at $${px(avg)} on average`;
   };
   const sides = [side(true), side(false)].filter((x) => x !== null);
   const moves = council.counts.moves;
@@ -252,7 +289,7 @@ export function councilVsFixed(council: StrategyResult, fixed: StrategyResult, e
   const swapText =
     sides.length === 0
       ? "It made no rebalance swaps."
-      : `Its ${swaps.length} rebalance swaps ${sides.join(" and ")} (idle tokens); SOL ended at $${endPrice.toFixed(2)}, which is ${signedUsd(effect)}.`;
+      : `Its ${swaps.length} rebalance swaps ${sides.join(" and ")} (idle tokens); SOL ended at $${px(endPrice)}, which is ${signedUsd(effect)}.`;
   return (
     `③a against ②: ${signedUsd(gap)}. ${moves} range moves landed (${requests} LP moves waited for a signature), so ` +
     `fees − LVR − costs + JitoSOL yield differ by ${signedUsd(income)}. ${swapText} The rest is ${signedUsd(rest)}.`
@@ -445,7 +482,7 @@ export function chartSvg(r: ReplayResult): string {
   );
   out.push(`<rect width="${W}" height="${H}" fill="#ffffff"/>`);
   out.push(
-    `<text x="${pad.l}" y="24" font-size="15" font-weight="600">Mainnet replay · Orca SOL/USDC · ${r.from.slice(0, 10)} to ${r.to.slice(0, 10)} · fee tier ${tier.tier.id}%</text>`,
+    `<text x="${pad.l}" y="24" font-size="15" font-weight="600">Mainnet replay · Orca ${r.pool.base}/${r.pool.quote} · ${r.from.slice(0, 10)} to ${r.to.slice(0, 10)} · fee tier ${tier.tier.id}%</text>`,
   );
   out.push(
     `<text x="${pad.l}" y="42" fill="#666">$1,000 at 50% SOL, same start range. Data provided by CoinGecko.</text>`,
@@ -504,7 +541,7 @@ export function chartSvg(r: ReplayResult): string {
     out.push(`<text x="${lx + 26}" y="${ly}">${escapeXml(it.label)}</text>`);
   });
   out.push("</svg>");
-  return `${out.join("\n")}\n`;
+  return `${relabel(out.join("\n"), r.pool.base)}\n`;
 }
 
 function escapeXml(s: string): string {

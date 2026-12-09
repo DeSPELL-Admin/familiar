@@ -1,5 +1,5 @@
 /**
- * The replayed market (DES-985): the snapshot's candles on an even grid of their length (15 minutes or an hour), the
+ * The replayed market (DES-985; any scoring pool since DES-991): the snapshot's candles on an even grid of their length (15 minutes or an hour), the
  * JitoSOL ratio at any time, and the scoring context the council's tools would have loaded at a meeting time t. The context only holds data from
  * before t (candles that closed by t, ratio points up to t): the tools never see the future.
  */
@@ -12,14 +12,15 @@ import {
   type LstRatio,
   MOVE_NETWORK_FEE_SOL,
   marketStats,
-  ORCA_SOL_USDC,
   type PoolOhlcv,
+  type PoolRef,
+  poolDecimals,
   readLstRatio,
   type ScoringContext,
   type Sourced,
   type WhirlpoolState,
 } from "@familiar/sol-data";
-import type { ReplaySnapshot } from "./snapshot.ts";
+import { poolOfSnapshot, type ReplaySnapshot } from "./snapshot.ts";
 
 /** Days of candles and ratio points the tools look back over, as the live agent's scoring context does. */
 export const LOOKBACK_DAYS = 30;
@@ -33,6 +34,8 @@ export interface FeeTier {
 
 export class ReplayWorld {
   readonly snapshot: ReplaySnapshot;
+  /** The mainnet pool the candles are from (SOL/USDC, or JUP/USDC for DES-991): its coin, tokens and decimals. */
+  readonly pool: PoolRef;
   /** Every bar (`barSec` long) from the first candle to the last, oldest first; a missing candle is a flat bar, no volume. */
   readonly bars: FlowBar[];
   /** Candle length, seconds. */
@@ -44,10 +47,24 @@ export class ReplayWorld {
 
   constructor(snapshot: ReplaySnapshot, options: { lookbackDays?: number } = {}) {
     this.snapshot = snapshot;
+    this.pool = poolOfSnapshot(snapshot);
+    if (!this.baseIsSol && !(snapshot.solPriceUsd !== undefined && snapshot.solPriceUsd > 0)) {
+      throw new Error(`${this.pool.name}: the snapshot has no SOL price for the network fees`);
+    }
     this.barSec = snapshot.barSec;
     this.bars = evenBars(snapshot);
     this.#ratio = [...snapshot.lstRatio].sort((a, b) => a.t - b.t);
     this.#lookbackBars = Math.round(((options.lookbackDays ?? LOOKBACK_DAYS) * 86_400) / this.barSec);
+  }
+
+  /** Whether the pool's base token is SOL: only then is there a stake pool (JitoSOL) for its idle base. */
+  get baseIsSol(): boolean {
+    return this.pool.base.coinId === COIN_IDS.sol;
+  }
+
+  /** SOL in USD at t, for network fees: the replayed price on a SOL pool, the snapshot's fixed SOL price on another. */
+  solPriceAt(t: number): number {
+    return this.baseIsSol ? this.priceAt(t) : (this.snapshot.solPriceUsd as number);
   }
 
   /** Index of the bar that starts at `t`. */
@@ -114,8 +131,10 @@ export class ReplayWorld {
       cached: false,
       data,
     });
+    const pool = this.pool;
+    const solPrice = this.solPriceAt(t);
     const ohlcv: PoolOhlcv = {
-      pool: ORCA_SOL_USDC,
+      pool,
       timeframe: this.barSec === 3_600 ? "hour" : "minute",
       aggregate: this.barSec === 3_600 ? 1 : 15,
       currency: "token",
@@ -132,29 +151,31 @@ export class ReplayWorld {
       liquidity: this.snapshot.activeLiquidity,
       price,
       tickCurrent: 0,
-      mintA: ORCA_SOL_USDC.base.mint,
-      mintB: ORCA_SOL_USDC.quote.mint,
+      mintA: pool.base.mint,
+      mintB: pool.quote.mint,
     };
     return {
-      pool: ORCA_SOL_USDC,
+      pool,
       market: { bars, stats, reference: price },
       ohlcv: envelope("coingecko.pool_ohlcv", ohlcv),
       reference: envelope("coingecko.simple_price", {
-        coinId: COIN_IDS.sol,
+        coinId: pool.base.coinId,
         vsCurrency: "usd",
         price,
         priceAt: at,
       }),
       lst: envelope("coingecko.market_chart", this.lstAt(t)),
       whirlpool,
-      solPriceUsd: price,
+      solPriceUsd: solPrice,
       params: {
         feeRate: tier.rate,
         ourFeeRate: tier.rate,
         tickSpacing: DEVNET_POOL.tickSpacing,
         activeLiquidity: this.snapshot.activeLiquidity,
-        networkCostUsd: MOVE_NETWORK_FEE_SOL * price,
+        networkCostUsd: MOVE_NETWORK_FEE_SOL * solPrice,
         horizonHours: DEFAULT_HORIZON_HOURS,
+        decimals: poolDecimals(pool),
+        pair: `${pool.base.symbol}/${pool.quote.symbol}`,
       },
     };
   }

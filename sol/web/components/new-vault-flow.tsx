@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
 import type { PoolStats } from "../lib/api-types.ts";
-import { type Amounts, depositValue, splitValue } from "../lib/deposit.ts";
+import { type Amounts, depositValue, fitToBalance, splitValue } from "../lib/deposit.ts";
 import { agentAddress, createDevnetVaultClient, VaultTxError } from "../lib/devnet-vault-client.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { DEFAULT_GOAL, type Goal, goalLine } from "../lib/goal.ts";
@@ -219,7 +219,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
 
   const acceptRange = async () => {
     if (!pool || !range || step !== STEP.range || talking.current) return;
-    setAmounts(splitValue(START_VALUE_USD, pool.price, range));
+    setAmounts(fitToBalance(splitValue(START_VALUE_USD, pool.price, range), pool.sampleBalances));
     setStep(STEP.deposit);
     await run([
       { kind: "user", text: rangeLabel(range, pool) },

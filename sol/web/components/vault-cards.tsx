@@ -3,6 +3,7 @@ import type { MemoRef, SignalsView, Stamp, VaultView } from "../lib/api-types.ts
 import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import type { MoveCheck } from "../lib/limits.ts";
 import type { LstFigures } from "../lib/lst.ts";
+import { type PoolOption, pairOf } from "../lib/pools.ts";
 import type { VaultExtras } from "../lib/vault-demo.ts";
 import { Icon } from "./icons.tsx";
 import { SourceTag, Tool } from "./sources.tsx";
@@ -114,7 +115,18 @@ export function waitingText(s: SignalsView, kind: "open-interest" | "funding" | 
   return s.signals?.find((x) => x.kind === kind)?.waiting ?? null;
 }
 
-export function OutsideCard({ signals, view, extras }: { signals: SignalsView; view: VaultView; extras: VaultExtras }) {
+export function OutsideCard({
+  signals,
+  view,
+  pool,
+  extras,
+}: {
+  signals: SignalsView;
+  view: VaultView;
+  /** The vault's pool: names the base token when the view has no pair, and sets the price's decimals. */
+  pool?: PoolOption;
+  extras: VaultExtras;
+}) {
   const ref = view.reference.price;
   const gap = ref === null ? null : view.price / ref - 1;
   const oi = signals.openInterestChange1h;
@@ -122,6 +134,9 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
   const avg = fundingAverage(signals);
   const vol = extras.volatility;
   const volVsDay = signals.volatilityVsDay ?? null;
+  const { base, quote } = pairOf(view, pool);
+  // The pool's own price places (JUP 4, SOL 2) so a small gap still shows.
+  const dp = pool?.priceDecimals ?? 2;
   const hot = (kind: "open-interest" | "funding" | "volatility") =>
     signals.signals?.find((x) => x.kind === kind)?.on === true;
   const empty = (kind: "open-interest" | "funding" | "volatility") => {
@@ -144,14 +159,14 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
         </span>
       </div>
       <div className="sig">
-        <span>SOL perp open interest</span>
+        <span>{base} perp open interest</span>
         <span className={`v num${hot("open-interest") || (oi !== null && Math.abs(oi) >= 0.2) ? " hot" : ""}`}>
           {oi === null ? empty("open-interest") : `${signedPct(oi, Math.abs(oi) < 0.1 ? 1 : 0)} in 1h`}
         </span>
         <span className="src">CoinGecko derivatives · Hyperliquid, Drift, GMX Solana</span>
       </div>
       <div className="sig">
-        <span>SOL perp funding</span>
+        <span>{base} perp funding</span>
         <span className={`v num${hot("funding") || (avg !== null && avg.ratio >= 2) ? " hot" : ""}`}>
           {f === null ? empty("funding") : fundingText(f)}
           {f !== null && avg !== null && ` · ${fmt(avg.ratio, 1)}× ${avg.label}`}
@@ -168,7 +183,7 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
         <span>Pool vs. reference</span>
         <span className="v num">{gap === null ? DASH : signedPct(gap, 1)}</span>
         <span className="src">
-          Our devnet pool {fmt(view.price)} vs. CoinGecko SOL/USD {ref === null ? DASH : fmt(ref)}
+          Our devnet pool {fmt(view.price, dp)} vs. CoinGecko {base}/USD {ref === null ? DASH : fmt(ref, dp)}
         </span>
       </div>
       <div className="sig">
@@ -180,7 +195,9 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
               ? `last hour ${fmt(volVsDay, 1)}× the day's`
               : empty("volatility")}
         </span>
-        <span className="src">CoinGecko pool OHLCV · mainnet Orca SOL/USDC</span>
+        <span className="src">
+          CoinGecko pool OHLCV · mainnet Orca {base}/{quote}
+        </span>
       </div>
       <div className="note">
         <Icon.shield />
@@ -399,19 +416,19 @@ export function ScoreCard({
 
 /* ── LP hedge (hedge_paper) ──────────────────────────────────────────────── */
 
-/** When the paper hedge re-sizes on its own (SPEC: hedge triggers ① to ⑤). */
-export const HEDGE_TRIGGERS: readonly [string, string, string][] = [
-  ["①", "Right after an LP range move", "the LP’s SOL changes in one step, so the short follows"],
-  ["②", "Drift over 10% of target", "price moving inside the range changes the LP’s SOL"],
-  ["③", "Price leaves the range", "below: LP is all SOL, short goes to the cap · above: all USDC, short closes"],
+/** When the paper hedge re-sizes on its own (SPEC: hedge triggers ① to ⑤), for a pool whose base token is `base`. */
+export const hedgeTriggers = (base: string): readonly [string, string, string][] => [
+  ["①", "Right after an LP range move", `the LP’s ${base} changes in one step, so the short follows`],
+  ["②", "Drift over 10% of target", `price moving inside the range changes the LP’s ${base}`],
+  ["③", "Price leaves the range", `below: LP is all ${base}, short goes to the cap · above: all USDC, short closes`],
   ["④", "Funding costs shorts over 0.05% a day", "short cut to half; protection isn’t worth that price"],
   ["⑤", "Risk signal (open interest, volatility)", "target may rise to the Tier cap, never above it"],
 ];
 
-export function TriggerList() {
+export function TriggerList({ base = "SOL" }: { base?: string }) {
   return (
     <div className="trig">
-      {HEDGE_TRIGGERS.map(([n, a, b]) => (
+      {hedgeTriggers(base).map(([n, a, b]) => (
         <div key={n}>
           <b>{n}</b>
           <span>

@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { overlap, positionAmounts, positionValue } from "@familiar/sol-data";
+import { MOVE_NETWORK_FEE_SOL, ORCA_JUP_USDC, overlap, positionAmounts, positionValue } from "@familiar/sol-data";
 import { UNSTAKE_COST } from "../coingecko.ts";
 import type { ModelRequest } from "../model.ts";
+import { canStake, pairOf } from "../pairs.ts";
 import { kitSchema } from "../prompts.ts";
 import { Book, BookError, HEDGE_TAKER_FEE, highLowLvr, shiftedRange } from "./book.ts";
 import { type FineCandles, fineLvrOf, lvrOnCandles, realizedVariance } from "./fine.ts";
-import { readFunding, weightedFunding } from "./funding.ts";
+import { fundingCoin, readFunding, samplerFileCoin, weightedFunding } from "./funding.ts";
 import { REPLAY_VAULT, ReplayClock, ReplayProgram } from "./ports.ts";
-import { chartSvg, councilVsFixed, markdownReport, niceTicks } from "./report.ts";
+import { chartSvg, councilVsFixed, markdownReport, niceTicks, relabel } from "./report.ts";
 import { rulesModel, runReplay, runWindows, START_SOL_SHARE, START_USD, TOP_TIER } from "./run.ts";
-import { BAR_SEC, candleGaps, completeCandles, readSnapshot } from "./snapshot.ts";
+import { BAR_SEC, candleGaps, completeCandles, type ReplaySnapshot, readSnapshot, writeSnapshot } from "./snapshot.ts";
 import { ReplayWorld } from "./world.ts";
 
 // Four days of the mainnet pool's candles and JitoSOL ratio, cut from a real snapshot (2026-12-09).
@@ -488,5 +492,131 @@ describe("candle gaps (DES-991)", () => {
       0,
     );
     assert.equal(candleGaps([], 900).slots, 0);
+  });
+});
+
+describe("a replay on another pool (DES-991)", () => {
+  // The SOL fixture's path scaled to JUP's price (about $0.20) and moved onto the JUP/USDC pool's address.
+  async function jupSnapshot(solPriceUsd: number | null = 62): Promise<ReplaySnapshot> {
+    const s = await readSnapshot(FIXTURE);
+    const k = 1 / 700;
+    return {
+      ...s,
+      pool: { ...s.pool, address: ORCA_JUP_USDC.address },
+      candles: s.candles.map((c) => ({ ...c, open: c.open * k, high: c.high * k, low: c.low * k, close: c.close * k })),
+      ...(solPriceUsd === null ? {} : { solPriceUsd }),
+    };
+  }
+
+  it("scores with the pool's coin, its decimals, and SOL's fixed price for the network fees", async () => {
+    const w = new ReplayWorld(await jupSnapshot(), { lookbackDays: 2 });
+    assert.equal(w.pool, ORCA_JUP_USDC);
+    assert.equal(w.baseIsSol, false);
+    const t = Math.ceil(w.firstMeetingSec / 3600) * 3600;
+    const ctx = w.contextAt(t, { id: "0.04", rate: 0.0004, label: "" });
+    assert.equal(ctx.pool, ORCA_JUP_USDC);
+    assert.equal(ctx.reference.data.coinId, ORCA_JUP_USDC.base.coinId);
+    assert.deepEqual(ctx.params.decimals, { decimalsA: 6, decimalsB: 6 });
+    assert.equal(ctx.params.pair, "JUP/USDC");
+    assert.ok((ctx.market.reference ?? 1) < 1, "the reference is JUP's price");
+    assert.equal(ctx.solPriceUsd, 62);
+    assert.ok(Math.abs(ctx.params.networkCostUsd - MOVE_NETWORK_FEE_SOL * 62) < 1e-12);
+  });
+
+  it("refuses a JUP snapshot without SOL's price, and a pool it does not know", async () => {
+    await assert.rejects(async () => new ReplayWorld(await jupSnapshot(null)), /no SOL price/);
+    const s = await readSnapshot(FIXTURE);
+    assert.throws(() => new ReplayWorld({ ...s, pool: { ...s.pool, address: "x" } }), /not a pool the replay knows/);
+  });
+
+  it("the replay vault on JUP/USDC carries the pair, JUP's mints and no JitoSOL, so the council cannot stake", async () => {
+    const book = new Book(0.0004, 1e5, { price: 0.2, ratio: 1, sol: 2500, usdc: 500, solPriceUsd: 62 });
+    book.open(0.19, 0.21);
+    const vault = await new ReplayProgram(new ReplayClock(0), book, TOP_TIER, ORCA_JUP_USDC).read(REPLAY_VAULT);
+    assert.equal(vault.pair?.id, "jup-usdc");
+    assert.equal(vault.pair?.coinId, ORCA_JUP_USDC.base.coinId);
+    assert.deepEqual(vault.decimals, { base: 6, quote: 6 });
+    assert.equal(vault.mints.sol, ORCA_JUP_USDC.base.mint);
+    assert.equal(vault.mints.jitoSol, null);
+    assert.equal(canStake(pairOf(vault)), false);
+    const sol = await new ReplayProgram(new ReplayClock(0), book).read(REPLAY_VAULT);
+    assert.equal(sol.pair, undefined);
+    assert.equal(canStake(pairOf(sol)), true);
+  });
+
+  it("reading a saved JUP snapshot without SOL's price names the problem before any replay runs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "replay-"));
+    const path = join(dir, "snapshot.json");
+    await writeSnapshot(path, await jupSnapshot(null));
+    await assert.rejects(readSnapshot(path), /without SOL's price for the network fees; fetch it again/);
+    await writeSnapshot(path, await jupSnapshot(62));
+    assert.equal((await readSnapshot(path)).solPriceUsd, 62);
+  });
+
+  it("funding is tied to its coin: a sampler file by its name, a saved one without a coin is SOL's", async () => {
+    assert.deepEqual(samplerFileCoin("/x/derivatives-samples.jsonl"), { coinId: "solana", symbol: "SOL" });
+    assert.deepEqual(samplerFileCoin("/x/derivatives-samples-jupiter-exchange-solana.jsonl"), {
+      coinId: "jupiter-exchange-solana",
+      symbol: "JUP",
+    });
+    assert.equal(fundingCoin({ fundingHourly: 0, label: "" }), "solana");
+    const dir = await mkdtemp(join(tmpdir(), "funding-"));
+    const path = join(dir, "derivatives-samples-jupiter-exchange-solana.jsonl");
+    const market = { openInterestUsd: 1, fundingHourly: 0.00001 };
+    await writeFile(
+      path,
+      `${JSON.stringify({ at: "2026-12-09T00:00:00Z", markets: { "hyperliquid:JUP-USD": market } })}\n`,
+    );
+    const f = await readFunding(path);
+    assert.equal(fundingCoin(f), "jupiter-exchange-solana");
+    assert.match(f.label, /sampled JUP perp funding/);
+    // A SOL sampler file renamed to JUP's is refused by its markets, and the other way round.
+    await writeFile(
+      path,
+      `${JSON.stringify({ at: "2026-12-09T00:00:00Z", markets: { "hyperliquid:SOL-USD": market } })}\n`,
+    );
+    await assert.rejects(readFunding(path), /the file name says JUP, its markets are SOL's/);
+    const solPath = join(dir, "derivatives-samples.jsonl");
+    await writeFile(
+      solPath,
+      `${JSON.stringify({ at: "2026-12-09T00:00:00Z", markets: { "lighter:JUP_USDC": market } })}\n`,
+    );
+    await assert.rejects(readFunding(solPath), /the file name says SOL, its markets are JUP's/);
+  });
+
+  it("the book pays a move's network fee at SOL's price, not the base token's", () => {
+    const book = new Book(0.0004, 1e5, { price: 0.2, ratio: 1, sol: 2500, usdc: 500, solPriceUsd: 62 });
+    book.open(0.19, 0.21);
+    book.apply({ kind: "move_range", lower: 0.17, upper: 0.19 });
+    assert.ok(Math.abs(book.totals.networkUsd - MOVE_NETWORK_FEE_SOL * 62) < 1e-12);
+  });
+
+  it("a JUP replay runs the council without staking and reports JUP, its price to four places, at its pool's rate", async () => {
+    const w = new ReplayWorld(await jupSnapshot(), { lookbackDays: 2 });
+    const r = await runReplay(w, { days: 1 });
+    assert.equal(r.pool.base, "JUP");
+    assert.equal(r.pool.stakeable, false);
+    for (const t of r.tiers)
+      for (const s of t.strategies) {
+        assert.equal(s.counts.stakes, 0, s.id);
+        assert.equal(s.totals.stakingYieldUsd, 0, s.id);
+        assert.equal(s.council?.agent.lst ?? 0, 0, s.id);
+      }
+    const md = markdownReport(r);
+    assert.match(md, /^# Mainnet replay: Orca JUP\/USDC/);
+    assert.match(md, /JUP 0\.\d{4} → 0\.\d{4}/);
+    assert.match(md, /Fee tier 0\.04%: the mainnet pool's own rate/);
+    assert.doesNotMatch(md.split("Notes:")[0] ?? "", /\bSOL\b(?!\/)/);
+    assert.match(md, /JUP has no liquid staking token/);
+    assert.match(chartSvg(r), /Orca JUP\/USDC/);
+  });
+
+  it("the report names the base token where it said SOL, keeps JitoSOL/SOL and quotes of the SOL/USDC pool", () => {
+    assert.equal(
+      relabel("50% SOL · JitoSOL yield · JitoSOL/SOL chart · SOL exposure", "JUP"),
+      "50% JUP · JitoSOL yield · JitoSOL/SOL chart · JUP exposure",
+    );
+    assert.equal(relabel("50% SOL", "SOL"), "50% SOL");
+    assert.equal(relabel("SOL on SOL/USDC's days", "JUP"), "JUP on SOL/USDC's days");
   });
 });
