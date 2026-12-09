@@ -9,6 +9,7 @@ import {
   depositValueOf,
   type Flow,
   flowsOf,
+  MAX_SIGNATURES,
   priceNear,
 } from "./deposits.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
@@ -22,6 +23,19 @@ const OWNER = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
 const DEPOSITED = [111, 141, 26, 45, 161, 35, 100, 57];
 const WITHDRAWN = [20, 89, 223, 198, 194, 124, 219, 13];
 const TIERS = [126, 9, 150, 127, 199, 123, 136, 1];
+const PROGRAM = "9bA449bDoGxDN1AV4H9bRXmvtoAAAStYtjwK3CdnQG8y";
+const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const SPOOFER = "Spoof111111111111111111111111111111111111111";
+
+/** A top-level call of `program` that logs `inside` (as the runtime writes it). */
+function call(program: string, inside: string[], depth = 1): string[] {
+  return [
+    `Program ${program} invoke [${depth}]`,
+    ...inside,
+    `Program ${program} consumed 1000 of 200000 compute units`,
+    `Program ${program} success`,
+  ];
+}
 
 function key(address: string): number[] {
   return [...getBase58Encoder().encode(address)];
@@ -62,9 +76,11 @@ function fakeRpc(txs: { signature: string; blockTime: number; logs: string[]; er
     getSignaturesForAddress: (_address, config) => ({
       send: async () => {
         calls.signatures.push(config.until as string | undefined);
-        const newestFirst = [...txs].reverse();
+        let newestFirst = [...txs].reverse();
         const stop = config.until ? newestFirst.findIndex((t) => t.signature === config.until) : -1;
-        return (stop >= 0 ? newestFirst.slice(0, stop) : newestFirst).map((t) => ({
+        if (stop >= 0) newestFirst = newestFirst.slice(0, stop);
+        const start = config.before ? newestFirst.findIndex((t) => t.signature === config.before) + 1 : 0;
+        return newestFirst.slice(start, start + config.limit).map((t) => ({
           signature: t.signature,
           err: t.err ?? null,
           blockTime: BigInt(t.blockTime),
@@ -93,14 +109,21 @@ const T0 = Date.parse("2026-12-09T03:00:00.000Z") / 1000;
 describe("deposits (since deposit)", () => {
   it("reads the vault's deposits and withdrawals from the program's events, and nothing else", () => {
     const logs = [
-      "Program log: Instruction: Deposit",
-      deposited(VAULT, SOL, 50_000_000n),
-      deposited(OTHER_VAULT, USDC, 9_000_000n),
-      line([...TIERS, ...key(VAULT), 0, 1, 2]),
-      "Program data: not base64 !!",
-      withdrawn(VAULT, USDC, 1_000_000n, 2_039_280n),
+      ...call(PROGRAM, [
+        "Program log: Instruction: Deposit",
+        ...call(TOKEN, ["Program log: Instruction: Transfer"], 2),
+        deposited(VAULT, SOL, 50_000_000n),
+        deposited(OTHER_VAULT, USDC, 9_000_000n),
+        line([...TIERS, ...key(VAULT), 0, 1, 2]),
+        "Program data: not base64 !!",
+      ]),
+      ...call(PROGRAM, [withdrawn(VAULT, USDC, 1_000_000n, 2_039_280n)]),
+      // Anyone can name the vault and log the same bytes from their own program: not counted.
+      ...call(SPOOFER, [deposited(VAULT, USDC, 1_000_000_000_000n)]),
+      ...call(PROGRAM, [...call(SPOOFER, [deposited(VAULT, USDC, 7n)], 2)]),
+      deposited(VAULT, USDC, 8n),
     ];
-    assert.deepEqual(flowsOf(logs, VAULT, "2026-12-09T03:00:00.000Z"), [
+    assert.deepEqual(flowsOf(logs, VAULT, PROGRAM, "2026-12-09T03:00:00.000Z"), [
       { at: "2026-12-09T03:00:00.000Z", mint: SOL, amount: 50_000_000n },
       { at: "2026-12-09T03:00:00.000Z", mint: USDC, amount: -1_000_000n },
       { at: "2026-12-09T03:00:00.000Z", mint: SOL, amount: -2_039_280n },
@@ -142,11 +165,14 @@ describe("deposits (since deposit)", () => {
     const txs = Array.from({ length: DEPOSITS_PER_PASS + 2 }, (_, i) => ({
       signature: `sig${i}`,
       blockTime: T0 + i * 60,
-      logs: i === 0 ? [deposited(VAULT, SOL, 50_000_000n), deposited(VAULT, USDC, 5_000_000n)] : ["Program log: Swap"],
+      logs:
+        i === 0
+          ? call(PROGRAM, [deposited(VAULT, SOL, 50_000_000n), deposited(VAULT, USDC, 5_000_000n)])
+          : ["Program log: Swap"],
       ...(i === 1 ? { err: { InstructionError: [0, "Custom"] } } : {}),
     }));
     const { rpc, calls } = fakeRpc(txs);
-    const deposits = new ChainDeposits(rpc, clock, () => {});
+    const deposits = new ChainDeposits(rpc, PROGRAM, clock, () => {});
 
     await deposits.refresh(VAULT);
     // More than a pass's worth: not done yet, and due again at once.
@@ -154,21 +180,63 @@ describe("deposits (since deposit)", () => {
     assert.equal(calls.transactions.length, DEPOSITS_PER_PASS - 1);
     assert.ok(!calls.transactions.includes("sig1"));
     await deposits.refresh(VAULT);
-    assert.deepEqual(calls.signatures, [undefined, `sig${DEPOSITS_PER_PASS - 1}`]);
+    // One listing, read over two passes: the cursor moves only once it is all read.
+    assert.deepEqual(calls.signatures, [undefined]);
     assert.equal(deposits.flows(VAULT)?.length, 2);
     assert.equal(deposits.decimals(USDC), 6);
     assert.equal(deposits.decimals(SOL), 9);
     assert.equal(calls.accounts, 1);
 
     // Within the minute: no read. After it: only what came since.
-    txs.push({ signature: "sigW", blockTime: T0 + 3600, logs: [withdrawn(VAULT, USDC, 1_000_000n, 0n)] });
+    txs.push({
+      signature: "sigW",
+      blockTime: T0 + 3600,
+      logs: call(PROGRAM, [withdrawn(VAULT, USDC, 1_000_000n, 0n)]),
+    });
     await deposits.refresh(VAULT);
-    assert.equal(calls.signatures.length, 2);
+    assert.equal(calls.signatures.length, 1);
     clock.advance(2);
     await deposits.refresh(VAULT);
     assert.equal(calls.signatures.at(-1), `sig${DEPOSITS_PER_PASS + 1}`);
     assert.deepEqual(calls.transactions.at(-1), "sigW");
     assert.equal(deposits.flows(VAULT)?.at(-1)?.amount, -1_000_000n);
+  });
+
+  it("lists every page back to the last read before reading, so a burst of transactions skips nothing", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    const txs = Array.from({ length: 1001 }, (_, i) => ({
+      signature: `sig${i}`,
+      blockTime: T0 + i,
+      // The first deposit is the oldest: a single newest-1000 listing would miss it.
+      logs: i === 0 ? call(PROGRAM, [deposited(VAULT, USDC, 5_000_000n)]) : ["Program log: Swap"],
+    }));
+    const { rpc, calls } = fakeRpc(txs);
+    const deposits = new ChainDeposits(rpc, PROGRAM, clock, () => {});
+    for (let i = 0; i < 30 && deposits.flows(VAULT) === null; i += 1) await deposits.refresh(VAULT);
+    assert.deepEqual(deposits.flows(VAULT), [
+      { at: new Date(T0 * 1000).toISOString(), mint: USDC, amount: 5_000_000n },
+    ]);
+    assert.equal(calls.signatures.length, 2);
+    assert.equal(calls.transactions.length, 1001);
+  });
+
+  it("does not read a vault with more transactions than the cap, and the page falls back", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    const txs = Array.from({ length: MAX_SIGNATURES + 1 }, (_, i) => ({
+      signature: `sig${i}`,
+      blockTime: T0 + i,
+      logs: ["Program log: Swap"],
+    }));
+    const { rpc, calls } = fakeRpc(txs);
+    const warnings: string[] = [];
+    const deposits = new ChainDeposits(rpc, PROGRAM, clock, (l) => warnings.push(l));
+    await deposits.refresh(VAULT);
+    clock.advance(5);
+    await deposits.refresh(VAULT);
+    assert.equal(deposits.flows(VAULT), null);
+    assert.equal(calls.transactions.length, 0);
+    assert.equal(calls.signatures.length, 3);
+    assert.match(warnings[0] ?? "", /more than 2000 transactions/);
   });
 
   it("gives the vault page the deposit value and where it came from, not the value now", async () => {
@@ -178,10 +246,10 @@ describe("deposits (since deposit)", () => {
       {
         signature: "sig0",
         blockTime: T0 - 600,
-        logs: [deposited(VAULT, SOL, 50_000_000n), deposited(VAULT, USDC, 5_000_000n)],
+        logs: call(PROGRAM, [deposited(VAULT, SOL, 50_000_000n), deposited(VAULT, USDC, 5_000_000n)]),
       },
     ]);
-    const deposits = new ChainDeposits(rpc, clock, () => {});
+    const deposits = new ChainDeposits(rpc, PROGRAM, clock, () => {});
     const agent = new Agent({
       data: demo,
       stakePool: demo,

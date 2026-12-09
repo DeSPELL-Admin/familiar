@@ -2,8 +2,11 @@
  * What the owner put into a vault, for the vault page's "since deposit" (`VaultView.depositUsd`).
  *
  * The program keeps no deposit total in the vault account, but every deposit and withdrawal emits an event
- * (`Deposited`, `Withdrawn`) in its transaction's logs. `ChainDeposits` reads the vault's transactions once, keeps the
- * flows it found, and later reads only the transactions after the newest one it has seen. Each flow is valued at the
+ * (`Deposited`, `Withdrawn`) in its transaction's logs. `ChainDeposits` lists the vault's transactions back to the last
+ * one it read (all pages), reads them oldest first a few dozen per pass, and moves its cursor only once the whole list
+ * is read, so no stretch of history is skipped. An event counts only while the vault program itself is running: anyone
+ * can name the vault in a transaction of their own program and log the same bytes. A vault with more than
+ * MAX_SIGNATURES transactions is not read (the page falls back), so spam cannot make the agent read without end. Each flow is valued at the
  * pool price the agent saw nearest to it (a meeting's snapshot, else the price now): USDC is exact, SOL is as close as
  * the snapshots go.
  *
@@ -22,6 +25,9 @@ const WITHDRAWN = [20, 89, 223, 198, 194, 124, 219, 13];
 export const DEPOSITS_MIN_GAP_MS = 60_000;
 /** Transactions read per pass, oldest first: a long history is read over several passes, not in one burst. */
 export const DEPOSITS_PER_PASS = 40;
+/** Past this many transactions a vault's record is not read at all; its page falls back to the first meeting. */
+export const MAX_SIGNATURES = 2000;
+const PAGE = 1000;
 
 /** One token movement into (+) or out of (−) the vault, raw units of `mint`. */
 export interface Flow {
@@ -43,7 +49,7 @@ export interface DepositReader {
 export interface DepositRpc {
   getSignaturesForAddress(
     address: never,
-    config: { until?: never; limit: number; commitment: "confirmed" },
+    config: { until?: never; before?: never; limit: number; commitment: "confirmed" },
   ): { send(): Promise<readonly { signature: string; err: unknown; blockTime: bigint | number | null }[]> };
   getTransaction(
     signature: never,
@@ -57,29 +63,42 @@ export interface DepositRpc {
 
 interface VaultLog {
   flows: Flow[];
-  /** The newest transaction read; the next pass asks only for later ones. */
+  /** The newest transaction whose list was read through; the next listing stops there. */
   cursor: string | null;
+  /** Listed but not yet read, oldest first, and the newest of that listing (the cursor once they are read). */
+  pending: { signature: string; at: string; failed: boolean }[];
+  head: string | null;
   readAtMs: number;
   done: boolean;
+  /** Too many transactions to read: never counted. */
+  tooMany: boolean;
 }
 
 export class ChainDeposits implements DepositReader {
   readonly #rpc: DepositRpc;
+  readonly #program: string;
   readonly #clock: Clock;
   readonly #warn: (line: string) => void;
   readonly #logs = new Map<string, VaultLog>();
   readonly #running = new Map<string, Promise<void>>();
   readonly #decimals = new Map<string, number>();
 
-  constructor(rpc: DepositRpc, clock: Clock, warn: (line: string) => void = (line) => console.warn(line)) {
+  /** `program`: the vault program's id; only its events count. */
+  constructor(
+    rpc: DepositRpc,
+    program: string,
+    clock: Clock,
+    warn: (line: string) => void = (line) => console.warn(line),
+  ) {
     this.#rpc = rpc;
+    this.#program = program;
     this.#clock = clock;
     this.#warn = warn;
   }
 
   flows(vault: string): Flow[] | null {
     const log = this.#logs.get(vault);
-    return log?.done ? log.flows : null;
+    return log?.done && !log.tooMany ? log.flows : null;
   }
 
   decimals(mint: string): number | null {
@@ -92,8 +111,17 @@ export class ChainDeposits implements DepositReader {
     if (running) return running;
     const now = Date.parse(this.#clock.now());
     const log = this.#logs.get(vault);
-    if (log && now - log.readAtMs < DEPOSITS_MIN_GAP_MS) return Promise.resolve();
-    const pass = this.#pass(vault, log ?? { flows: [], cursor: null, readAtMs: now, done: false }, now)
+    if (log?.tooMany || (log && now - log.readAtMs < DEPOSITS_MIN_GAP_MS)) return Promise.resolve();
+    const fresh: VaultLog = {
+      flows: [],
+      cursor: null,
+      pending: [],
+      head: null,
+      readAtMs: now,
+      done: false,
+      tooMany: false,
+    };
+    const pass = this.#pass(vault, log ?? fresh, now)
       .catch((error) => this.#warn(`[deposits] ${vault}: could not read (${messageOf(error)})`))
       .finally(() => this.#running.delete(vault));
     this.#running.set(vault, pass);
@@ -101,18 +129,21 @@ export class ChainDeposits implements DepositReader {
   }
 
   async #pass(vault: string, log: VaultLog, now: number): Promise<void> {
-    const newer = await this.#rpc
-      .getSignaturesForAddress(vault as never, {
-        ...(log.cursor ? { until: log.cursor as never } : {}),
-        limit: 1000,
-        commitment: "confirmed",
-      })
-      .send();
-    // Newest first from the RPC: read the oldest ones first, so the cursor only ever moves past what was read.
-    const batch = [...newer].reverse().slice(0, DEPOSITS_PER_PASS);
+    let { pending, head } = log;
+    if (pending.length === 0) {
+      const listed = await this.#list(vault, log.cursor);
+      if (listed === null) {
+        this.#logs.set(vault, { ...log, tooMany: true, readAtMs: now });
+        this.#warn(`[deposits] ${vault}: more than ${MAX_SIGNATURES} transactions, the deposit record is not read`);
+        return;
+      }
+      pending = listed;
+      head = listed.at(-1)?.signature ?? log.cursor;
+    }
+    const batch = pending.slice(0, DEPOSITS_PER_PASS);
     const flows: Flow[] = [];
     for (const entry of batch) {
-      if (entry.err !== null) continue;
+      if (entry.failed) continue;
       const tx = await this.#rpc
         .getTransaction(entry.signature as never, {
           encoding: "json",
@@ -121,18 +152,48 @@ export class ChainDeposits implements DepositReader {
         })
         .send();
       if (!tx?.meta || tx.meta.err !== null) continue;
-      const at = entry.blockTime === null ? this.#clock.now() : new Date(Number(entry.blockTime) * 1000).toISOString();
-      flows.push(...flowsOf(tx.meta.logMessages ?? [], vault, at));
+      flows.push(...flowsOf(tx.meta.logMessages ?? [], vault, this.#program, entry.at));
     }
     for (const flow of flows) await this.#readDecimals(flow.mint);
-    const last = batch.at(-1);
+    const rest = pending.slice(batch.length);
     this.#logs.set(vault, {
+      ...log,
       flows: [...log.flows, ...flows],
-      cursor: last?.signature ?? log.cursor,
+      pending: rest,
+      head,
+      // The cursor moves only once the whole listing is read: a failed pass re-reads the same rest.
+      cursor: rest.length === 0 ? head : log.cursor,
       // A pass that left transactions unread is due again at once.
-      readAtMs: newer.length > batch.length ? Number.NEGATIVE_INFINITY : now,
-      done: log.done || newer.length <= batch.length,
+      readAtMs: rest.length > 0 ? Number.NEGATIVE_INFINITY : now,
+      done: log.done || rest.length === 0,
     });
+  }
+
+  /** Every transaction after `cursor`, oldest first, paging back through the RPC's newest-first lists; null past the cap. */
+  async #list(vault: string, cursor: string | null): Promise<VaultLog["pending"] | null> {
+    const newestFirst: VaultLog["pending"] = [];
+    let before: string | undefined;
+    for (;;) {
+      const page = await this.#rpc
+        .getSignaturesForAddress(vault as never, {
+          ...(cursor ? { until: cursor as never } : {}),
+          ...(before ? { before: before as never } : {}),
+          limit: PAGE,
+          commitment: "confirmed",
+        })
+        .send();
+      for (const entry of page) {
+        newestFirst.push({
+          signature: entry.signature,
+          at: entry.blockTime === null ? this.#clock.now() : new Date(Number(entry.blockTime) * 1000).toISOString(),
+          failed: entry.err !== null,
+        });
+      }
+      if (newestFirst.length > MAX_SIGNATURES) return null;
+      if (page.length < PAGE) break;
+      before = page.at(-1)?.signature;
+    }
+    return newestFirst.reverse();
   }
 
   async #readDecimals(mint: string): Promise<void> {
@@ -143,12 +204,25 @@ export class ChainDeposits implements DepositReader {
   }
 }
 
-/** The vault's deposits and withdrawals in one transaction's logs ("Program data: <base64 event>"). */
-export function flowsOf(logs: readonly string[], vault: string, at: string): Flow[] {
+/**
+ * The vault's deposits and withdrawals in one transaction's logs ("Program data: <base64 event>"), counted only while
+ * `program` is the one running (followed through the "Program <id> invoke [n]" / "success" / "failed" lines).
+ */
+export function flowsOf(logs: readonly string[], vault: string, program: string, at: string): Flow[] {
   const out: Flow[] = [];
   const base58 = getBase58Decoder();
+  const running: string[] = [];
   for (const line of logs) {
-    if (!line.startsWith("Program data: ")) continue;
+    const invoke = /^Program (\S+) invoke \[\d+\]$/.exec(line);
+    if (invoke?.[1]) {
+      running.push(invoke[1]);
+      continue;
+    }
+    if (/^Program \S+ (success|failed)/.test(line)) {
+      running.pop();
+      continue;
+    }
+    if (!line.startsWith("Program data: ") || running.at(-1) !== program) continue;
     let bytes: Uint8Array;
     try {
       bytes = new Uint8Array(getBase64Encoder().encode(line.slice("Program data: ".length)));

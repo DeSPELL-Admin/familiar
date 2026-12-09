@@ -19,6 +19,7 @@ import {
   SignalWatcher,
 } from "@familiar/sol-data";
 import { resolveCluster } from "@familiar/sol-devnet";
+import { PROGRAM_ID } from "@familiar/sol-program";
 import { createSolanaRpc } from "@solana/kit";
 import { Agent } from "./app.ts";
 import { chainProgram, enrolledVaults, FeeTotals, MAX_VAULTS } from "./chain.ts";
@@ -70,7 +71,7 @@ if (live) {
     const chain = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
     extraParts.fees = chain;
     // The vault page's "since deposit": the owner's deposits and withdrawals, from the program's events.
-    deposits = new ChainDeposits(createSolanaRpc(config.solana.http), clock);
+    deposits = new ChainDeposits(createSolanaRpc(config.solana.http), PROGRAM_ID, clock);
     const pool = devnetPoolRef();
     if (!pool) throw new Error("SOL_AGENT_PROGRAM=chain needs sol/devnet's devnet deployment record (the devnet pool)");
     program = chain;
