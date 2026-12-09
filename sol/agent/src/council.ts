@@ -519,6 +519,8 @@ export class Council {
 
     // ---- Kit
     const picks = new Map<Job, string>();
+    /** Jobs held only because Kit did not answer: not a decision to drop their requests. */
+    const undecided = new Set<Job>();
     const toChoose = plans.filter((p) => p.options.length > 1);
     for (const plan of plans) if (plan.options.length === 1) picks.set(plan.job, plan.options[0] as string);
     if (active.length > 0) {
@@ -538,7 +540,12 @@ export class Council {
       } else {
         say("kit", null, "The model did not answer, so nothing is done alone this meeting beyond forced safety steps.");
         // A forced plan (giving the LP its SOL back, a depeg for the owner) is a safety step, not a choice: it stays.
-        for (const plan of plans) if (!plan.forced) picks.set(plan.job, "hold");
+        for (const plan of plans) {
+          if (plan.forced) continue;
+          picks.set(plan.job, "hold");
+          // Only a job the formula wanted to act on was left undecided; one the formula held itself was decided.
+          if (plan.options.some((o) => o !== "hold")) undecided.add(plan.job);
+        }
       }
     } else {
       say("kit", null, "Nothing clears its bar this meeting, so every job holds.");
@@ -573,6 +580,7 @@ export class Council {
         ? lpDecision.choice.candidate
         : "hold";
     const lvr24hUsd = lp.rows.find((r) => r.c.id === kept)?.c.lvrUsd ?? null;
+    this.#expireDropped(vault.address, id, decisions, undecided);
     return this.#finish({
       id,
       number,
@@ -1168,6 +1176,24 @@ export class Council {
   }
 
   // ------------------------------------------------------------------------------------------------ finish
+
+  /**
+   * A meeting that holds a job no longer wants what an older request for that job asks: the request expires, so the
+   * owner is not left a move the council has dropped to sign (a later move it wants asks again). Blocked meetings never
+   * get here; a job waiting out its clock is not held, and one held because Kit did not answer was not decided, so
+   * their requests stay. A rehearsal's forced request stays too: the formula never wanted that move, and the forced
+   * choice is spent, so it would not come back.
+   */
+  #expireDropped(vault: string, meeting: string, decisions: readonly JobDecision[], undecided: ReadonlySet<Job>): void {
+    for (const d of decisions) {
+      if (d.choice.kind !== "hold" || d.outcome.status !== "held" || undecided.has(d.job)) continue;
+      for (const s of this.#o.store.signatures) {
+        if (s.vault === vault && s.job === d.job && s.status === "pending" && s.meeting !== meeting && !s.forced) {
+          s.status = "expired";
+        }
+      }
+    }
+  }
 
   async #finish(m: {
     id: string;

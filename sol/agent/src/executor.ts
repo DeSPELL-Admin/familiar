@@ -291,7 +291,12 @@ export class Executor {
   ): Promise<SignatureRequest> {
     const request = this.#store.signature(id);
     if (!request) throw new ResolveError(404, `no signature request ${id}`);
-    if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
+    // An expired request still takes the owner's transaction once it is confirmed on chain: the move happened (the
+    // request may have expired while the owner signed), so the record says so. Any other answer needs it pending.
+    const late = request.status === "expired" && answer.status === "signed" && request.job !== "hedge";
+    if (request.status !== "pending" && !late) {
+      throw new ResolveError(409, `request ${id} is already ${request.status}`);
+    }
     if (answer.status === "rejected") {
       request.status = "rejected";
       return request;
@@ -320,8 +325,10 @@ export class Executor {
       // An owner's older transaction with the same instruction cannot answer a newer request.
       after: request.createdAt,
     });
-    // Re-checked after the awaits: another answer may have landed meanwhile.
-    if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
+    // Re-checked after the awaits: another answer may have landed meanwhile (expiring meanwhile is no answer).
+    if (request.status !== "pending" && request.status !== "expired") {
+      throw new ResolveError(409, `request ${id} is already ${request.status}`);
+    }
     if (this.#store.signatures.some((s) => s.signature === signature)) {
       throw new ResolveError(409, `transaction ${signature} already answers another request`);
     }

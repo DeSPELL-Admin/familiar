@@ -1,11 +1,31 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEMO_VAULT } from "./fake.ts";
+import { DEMO_VAULT, demoModel } from "./fake.ts";
+import { ScriptedModel } from "./model.ts";
 import { START, setup } from "./test-helpers.ts";
 
 /** The CoinGecko quote the meeting checked: at the pool price, fresh. */
 const ref = { price: 142.38, at: START };
 const move = { kind: "move_range" as const, candidate: "price", lower: 138.1, upper: 151.2, widthChange: false };
+const swapAction = { kind: "swap" as const, side: "buy_sol" as const, amountUsd: 2 };
+
+/** A Tier 0 rebalance swap the owner is asked to sign, from an earlier meeting. */
+async function fileSwap(t: ReturnType<typeof setup>) {
+  t.vault().tiers.rebalance.tier = 0;
+  await t.agent.executor.act({
+    vault: DEMO_VAULT,
+    meeting: "m-old",
+    job: "rebalance",
+    choice: swapAction,
+    size: 2,
+    base: 1021.8,
+    reference: ref,
+  });
+  const request = t.agent.store.signatures.at(-1);
+  assert.equal(request?.status, "pending");
+  if (!request) throw new Error("no request");
+  return request;
+}
 
 describe("executor", () => {
   it("does not accept one owner transaction for two requests", async () => {
@@ -76,6 +96,95 @@ describe("executor", () => {
     assert.equal(first?.status, "expired");
     assert.equal(second?.status, "pending");
     await assert.rejects(t.agent.executor.resolve(first?.id ?? "", { status: "rejected" }), /already expired/);
+  });
+
+  it("expires a job's request when a later meeting holds that job, so the owner is not left a dropped move", async () => {
+    const t = setup();
+    const request = await fileSwap(t);
+    // The next meeting finds no swap worth its cost: it holds the rebalance job.
+    t.data.rebalance = { ...t.data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+    const m = await t.meet();
+    const rebalance = m.decisions.find((d) => d.job === "rebalance");
+    assert.equal(rebalance?.choice.kind, "hold");
+    assert.equal(rebalance?.outcome.status, "held");
+    assert.equal(request.status, "expired");
+    await assert.rejects(t.agent.executor.resolve(request.id, { status: "rejected" }), /already expired/);
+    // A transaction that did not land does not answer it either.
+    await assert.rejects(t.agent.executor.resolve(request.id, { status: "signed", signature: "Late" }), /not-found/);
+    assert.equal(request.status, "expired");
+  });
+
+  it("leaves other vaults', other jobs' and waiting jobs' requests, and a blocked meeting expires nothing", async () => {
+    const t = setup();
+    const request = await fileSwap(t);
+    const otherVault = { ...request, id: "sig-other-vault", vault: "OtherVault1111111111111111111111111111111111" };
+    // The LP's request, with the LP waiting out its clock this meeting (Tier 2 waits 15 minutes).
+    const waiting = { ...request, id: "sig-lp-waiting", job: "lp" as const, choice: move };
+    t.agent.store.signatures.push(otherVault, waiting);
+    t.vault().lastActionAt.lp = new Date(Date.parse(t.clock.now()) - 5 * 60_000).toISOString();
+    t.data.rebalance = { ...t.data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+
+    // Blocked: a token check fails, so nothing is decided and no request expires.
+    const usdc = t.data.tokens[t.vault().mints.usdc];
+    assert.ok(usdc);
+    Object.assign(usdc, { ok: false, blocks: ["Someone can freeze it: freeze authority 9xQe…VFin."] });
+    const blocked = await t.meet();
+    assert.ok(blocked.decisions.every((d) => d.outcome.status === "blocked"));
+    assert.deepEqual([request.status, otherVault.status, waiting.status], ["pending", "pending", "pending"]);
+
+    Object.assign(usdc, { ok: true, blocks: [] });
+    const m = await t.meet();
+    assert.equal(m.decisions.find((d) => d.job === "lp")?.outcome.status, "waiting");
+    assert.equal(m.decisions.find((d) => d.job === "rebalance")?.outcome.status, "held");
+    assert.equal(request.status, "expired");
+    assert.equal(otherVault.status, "pending");
+    assert.equal(waiting.status, "pending");
+  });
+
+  it("leaves the request when the job held only because Kit did not answer", async () => {
+    const t = setup({
+      model: new ScriptedModel((r) => {
+        if (r.agent === "kit") throw new Error("Kit timed out");
+        return demoModel().complete(r);
+      }),
+    });
+    const request = await fileSwap(t);
+    // The swap still clears its bar (0.19 > 2 x 0.09), so Kit had it to choose; the range stays, so no re-centering.
+    for (const c of t.data.candidates) if (c.id !== "hold") c.lvrUsd = 99;
+    t.data.rebalance = { ...t.data.rebalance, side: "sell_sol", swapUsd: 71.5, gainUsd: 0.19, costUsd: 0.09 };
+    const m = await t.meet();
+    assert.ok(m.turns.some((x) => x.agent === "kit" && /did not answer/.test(x.text)));
+    const kept = m.facts.find((f) => f.label === "Rebalance: bar to clear");
+    assert.equal(kept?.value, 0.18);
+    assert.equal(m.decisions.find((d) => d.job === "rebalance")?.outcome.status, "held");
+    assert.equal(request.status, "pending");
+    // Kit silent again, but now the formula holds the swap itself: that is a decision, so the request expires.
+    t.data.rebalance = { ...t.data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+    await t.meet();
+    assert.equal(request.status, "expired");
+  });
+
+  it("records the owner's transaction when it lands after the request expired: the move happened", async () => {
+    const t = setup();
+    const request = await fileSwap(t);
+    t.data.rebalance = { ...t.data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+    await t.meet();
+    assert.equal(request.status, "expired");
+    t.program.ownerTxs.set("OwnerLate1", { vault: DEMO_VAULT, owner: t.vault().owner, action: swapAction });
+    const signed = await t.agent.executor.resolve(request.id, { status: "signed", signature: "OwnerLate1" });
+    assert.equal(signed.status, "signed");
+    assert.equal(signed.signature, "OwnerLate1");
+  });
+
+  it("records the owner's transaction when the request expires while it is being confirmed", async () => {
+    const t = setup();
+    const request = await fileSwap(t);
+    t.program.ownerTxs.set("OwnerSig2", { vault: DEMO_VAULT, owner: t.vault().owner, action: swapAction });
+    const answer = t.agent.executor.resolve(request.id, { status: "signed", signature: "OwnerSig2" });
+    request.status = "expired"; // a meeting that held the job, between the owner's answer and its confirmation
+    const signed = await answer;
+    assert.equal(signed.status, "signed");
+    assert.equal(signed.signature, "OwnerSig2");
   });
 
   it("keeps vaults apart: the same meeting id on two vaults is two actions", async () => {
