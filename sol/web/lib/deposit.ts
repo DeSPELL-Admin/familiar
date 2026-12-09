@@ -31,6 +31,15 @@ export function fitToBalance(amounts: Amounts, balances: Amounts, share = 0.9): 
   return [amounts[0] * k, amounts[1] * k];
 }
 
+/**
+ * The deposit card's first amounts: `start` fitted to the balances, unless a token the range needs has none. Then the
+ * unscaled start stays, so the card says "Not enough balance" (and where test tokens come from) instead of 0 and 0.
+ */
+export function startAmounts(start: Amounts, balances: Amounts): Amounts {
+  const fit = fitToBalance(start, balances);
+  return fit[0] > 0 || fit[1] > 0 ? fit : start;
+}
+
 export function depositValue(amounts: Amounts, price: number): number {
   return amounts[0] * price + amounts[1];
 }

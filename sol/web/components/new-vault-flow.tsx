@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
 import type { PoolStats } from "../lib/api-types.ts";
-import { type Amounts, depositValue, fitToBalance, splitValue } from "../lib/deposit.ts";
+import { type Amounts, depositValue, splitValue, startAmounts } from "../lib/deposit.ts";
 import { agentAddress, createDevnetVaultClient, VaultTxError } from "../lib/devnet-vault-client.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { DEFAULT_GOAL, type Goal, goalLine } from "../lib/goal.ts";
@@ -42,6 +42,15 @@ import {
 } from "../lib/vault-client.ts";
 import { saveVault } from "../lib/vault-store.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
+import {
+  balanceNote,
+  DEPOSIT_SOL_RESERVE,
+  depositBalances,
+  SOL_RESERVE,
+  shortTokens,
+  type WalletRead,
+  walletBalances,
+} from "../lib/wallet-balances.ts";
 import { BrandMark } from "./brand-mark.tsx";
 import { type ChatItem, Thread, useThread } from "./chat.tsx";
 import { Composer } from "./composer.tsx";
@@ -86,6 +95,12 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   const [range, setRange] = useState<PriceRange | null>(null);
   const [mode, setMode] = useState<RangeMode>(DEFAULT_RANGE_MODE);
   const [amounts, setAmounts] = useState<Amounts>([0, 0]);
+  /** The connected wallet's devnet balances for the chosen pool, keyed by account and pool; null until read. */
+  const [walletRead, setWalletRead] = useState<WalletRead | null>(null);
+  /** Bumped to read the balances again (every 15 s while the deposit or sign card waits on them). */
+  const [balanceTick, setBalanceTick] = useState(0);
+  /** Set once the owner types an amount, so balances read late don't overwrite it. */
+  const amountsEdited = useRef(false);
   const [goal, setGoal] = useState<Goal>(DEFAULT_GOAL);
   /** What the owner went on with: null when they skipped the goal. */
   const [goalSet, setGoalSet] = useState<Goal | null>(null);
@@ -127,6 +142,45 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   };
 
   useFollowBottom(items.length * 2 + (typing ? 1 : 0));
+
+  // The deposit card's balances: the connected wallet's own on devnet when the vault is really created there, read
+  // when a pool is chosen and again every 15 s until signing (test tokens the team sends show up); the sample otherwise.
+  const owner = simulated ? null : wallet.publicKey;
+  const connection = wallet.connection;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: balanceTick only asks for a fresh read
+  useEffect(() => {
+    if (!owner || !poolId) return;
+    let live = true;
+    const key = `${owner.toBase58()}:${poolId}`;
+    walletBalances(connection, owner, poolById(poolId)).then(
+      (a) => live && setWalletRead({ key, amounts: a }),
+      (error: unknown) => {
+        console.warn("Couldn't read the wallet's devnet balances", error);
+        // A failed re-read keeps the last balances read for this account and pool; only a first read failing shows.
+        if (live) setWalletRead((prev) => (prev?.key === key && !("failed" in prev) ? prev : { key, failed: true }));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [owner, poolId, connection, balanceTick]);
+  const waitingOnBalances = owner !== null && !created && (step === STEP.deposit || step === STEP.sign);
+  useEffect(() => {
+    if (!waitingOnBalances) return;
+    const t = setInterval(() => setBalanceTick((n) => n + 1), 15_000);
+    return () => clearInterval(t);
+  }, [waitingOnBalances]);
+  const balances = depositBalances(pool, owner?.toBase58() ?? null, walletRead);
+  // Wallet balances that arrive while the deposit card is open set its start again, unless the owner typed one. Runs
+  // once per read: the pool object is new on every render once its price is live, so it is read from a ref.
+  const latest = useRef({ step, pool, range, owner });
+  latest.current = { step, pool, range, owner };
+  useEffect(() => {
+    const { step: s, pool: p, range: r, owner: o } = latest.current;
+    const b = depositBalances(p, o?.toBase58() ?? null, walletRead);
+    if (b.source !== "wallet" || s !== STEP.deposit || amountsEdited.current || !p || !r) return;
+    setAmounts(startAmounts(splitValue(START_VALUE_USD, p.price, r), b.amounts));
+  }, [walletRead]);
 
   const run = async (list: ChatItem[]) => {
     talking.current = true;
@@ -219,7 +273,9 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
 
   const acceptRange = async () => {
     if (!pool || !range || step !== STEP.range || talking.current) return;
-    setAmounts(fitToBalance(splitValue(START_VALUE_USD, pool.price, range), pool.sampleBalances));
+    amountsEdited.current = false;
+    setAmounts(startAmounts(splitValue(START_VALUE_USD, pool.price, range), balances.amounts));
+    setBalanceTick((n) => n + 1); // read again now: the start fits the balances as they are when the card opens
     setStep(STEP.deposit);
     await run([
       { kind: "user", text: rangeLabel(range, pool) },
@@ -313,7 +369,19 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     ]);
   };
 
+  // Set from the first press until signing ends: the balance read before signing awaits, and a second press then would
+  // run the steps twice (two Phantom windows, two deposits).
+  const signing = useRef(false);
   const sign = async () => {
+    if (signing.current) return;
+    signing.current = true;
+    try {
+      await signOnce();
+    } finally {
+      signing.current = false;
+    }
+  };
+  const signOnce = async () => {
     if (!pool || !draft || busy || created || talking.current) return;
     if (wallet.status !== "connected" || !wallet.address) {
       wallet.connect();
@@ -321,6 +389,30 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       return;
     }
     const owner = wallet.address;
+    // The deposit was checked against the balances on screen then; a wallet connected only now (or emptied since) is
+    // checked here before anything is signed.
+    const depositLeft = steps.slice(signDone).some((s) => s.kind === "deposit");
+    if (!simulated && depositLeft && wallet.publicKey) {
+      // The vault already exists after a rejected or failed deposit: keep back only what the deposit costs.
+      const reserve = signDone > 0 ? DEPOSIT_SOL_RESERVE : SOL_RESERVE;
+      setBusy(true);
+      const short = await walletBalances(wallet.connection, wallet.publicKey, pool, reserve).then(
+        (b) => shortTokens(amounts, b, pool),
+        () => [],
+      );
+      setBusy(false);
+      if (short.length > 0) {
+        await run([
+          {
+            kind: "agent",
+            agent: "kit",
+            mood: "alert",
+            text: `This wallet holds less ${short.join(" and ")} on devnet than the deposit needs, so nothing was signed. ${balanceNote("wallet", short, false)}, or start a new vault with a smaller deposit.`,
+          },
+        ]);
+        return;
+      }
+    }
     // A vault belongs to the wallet that signed "Create vault": another account starts again from step 1.
     let from = signDone;
     if (from > 0 && signer.current !== owner) {
@@ -438,9 +530,13 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
             pool={pool}
             range={range}
             amounts={amounts}
-            balances={pool.sampleBalances}
+            balances={balances.amounts}
+            balanceSource={balances.source}
             locked={step !== STEP.deposit}
-            onChange={setAmounts}
+            onChange={(a) => {
+              amountsEdited.current = true;
+              setAmounts(a);
+            }}
             onContinue={() => void continueDeposit()}
           />
         ) : null;

@@ -20,6 +20,7 @@ import { feeBasis, type PoolId, type PoolOption, shortKey, type TokenSymbol } fr
 import { amountsPerLiquidity, type PriceRange } from "../lib/range.ts";
 import type { Authority, TokenCheckRow } from "../lib/token-check.ts";
 import type { CreatedVault, SignStep } from "../lib/vault-client.ts";
+import { balanceNote, type DepositBalances, shortTokens } from "../lib/wallet-balances.ts";
 import { Avatar } from "./characters.tsx";
 import { Icon } from "./icons.tsx";
 import { CoinGeckoNote, SourceTag } from "./sources.tsx";
@@ -154,6 +155,7 @@ export function DepositCard({
   range,
   amounts,
   balances,
+  balanceSource = "sample",
   locked,
   onChange,
   onContinue,
@@ -161,8 +163,9 @@ export function DepositCard({
   pool: PoolOption;
   range: PriceRange;
   amounts: Amounts;
-  /** Devnet test-token balances. */
+  /** Devnet balances: the connected wallet's (SOL less what creating the vault costs), or the pool's sample. */
   balances: Amounts;
+  balanceSource?: DepositBalances["source"];
   locked: boolean;
   onChange(a: Amounts): void;
   onContinue(): void;
@@ -228,13 +231,14 @@ export function DepositCard({
       </div>
       <FeeRows locked={locked} />
       <div className="acts end hide-when-locked">
-        {over ? (
+        {over && (
           <span className="pill coral" data-testid="balance-blocked">
             Not enough balance
           </span>
-        ) : (
-          <span className="cgnote plain">Devnet test tokens sent by the Familiar team · no real value</span>
         )}
+        <span className="cgnote plain" data-testid="balance-source" data-source={balanceSource}>
+          {balanceNote(balanceSource, shortTokens(amounts, balances, pool), pool.token0 === "SOL")}
+        </span>
         {(invalid[0] || invalid[1]) && <span className="pill coral">Enter an amount like 0.25</span>}
         <button
           type="button"
