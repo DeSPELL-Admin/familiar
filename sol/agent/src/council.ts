@@ -11,8 +11,9 @@
  */
 import type { Executor } from "./executor.ts";
 import { FactTable, fillStatement } from "./facts.ts";
-import { formatLimit, type GoalStatus, goalDetail } from "./goal.ts";
+import { formatLimit, type GoalReading, goalDetail } from "./goal.ts";
 import { POLICIES, shareAt } from "./jobs.ts";
+import { NOT_TWO_POINTS } from "./ledger.ts";
 import type { MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type {
@@ -89,7 +90,7 @@ export interface CouncilOptions {
   /** A rehearsal's one forced choice (`SOL_AGENT_FORCE_ACTION`), for the next meeting that can make it. */
   force?: ForceOnce;
   /** The vault against just holding and its limit (the vault page's figure); null when not known. */
-  goalOf?: (vault: VaultState) => GoalStatus | null;
+  goalOf?: (vault: VaultState) => GoalReading;
   /** After each meeting, held or failed: the state file writes the records. */
   afterMeeting?: () => void;
 }
@@ -279,7 +280,15 @@ export class Council {
       }
     }
     facts.add("Vault value", vault.valueUsd, "usd", "vault_state", "devnet");
-    const goal = this.#o.goalOf?.(vault) ?? null;
+    const goalReading = this.#o.goalOf?.(vault) ?? null;
+    const goal = goalReading?.status ?? null;
+    if (goalReading?.why && goalReading.why !== NOT_TWO_POINTS) {
+      say(
+        "nyx",
+        null,
+        `Not measured against just holding (${goalReading.why}): the goal's limit is not checked this meeting.`,
+      );
+    }
     if (goal) {
       facts.add("Vault vs. just holding", goal.vsHold, "ratio", "vault_state", "devnet");
       facts.add("Goal limit behind holding", goal.maxBehindHold, "ratio", "vault_state", "devnet");

@@ -46,6 +46,11 @@ export interface Flow {
 export interface DepositReader {
   /** The vault's flows so far; null before the first read finished. Never throws. */
   flows(vault: string): Flow[] | null;
+  /**
+   * When the listing the flows are complete up to was taken (ISO); null while `flows` is null. A read of the vault
+   * after it may already hold a flow the reader has not seen.
+   */
+  through(vault: string): string | null;
   /** Reads the vault's new transactions when a pass is due (a minute after the last, sooner mid-listing). Never throws. */
   refresh(vault: string): Promise<void>;
   /** Decimals of a mint (SOL: 9; others cached after the first read); null when not read yet. */
@@ -75,6 +80,10 @@ interface VaultLog {
   /** Listed but not yet read, oldest first, and the newest of that listing (the cursor once they are read). */
   pending: { signature: string; at: string }[];
   head: string | null;
+  /** When the pending listing was taken, ms. */
+  listedAtMs: number;
+  /** When the listing the flows are complete up to was taken, ms; null before the first is read through. */
+  throughMs: number | null;
   done: boolean;
   /** Too many transactions to read: not counted, the listing is tried again after TOO_MANY_RETRY_MS. */
   tooMany: boolean;
@@ -109,6 +118,11 @@ export class ChainDeposits implements DepositReader {
     return log?.done && !log.tooMany ? log.flows : null;
   }
 
+  through(vault: string): string | null {
+    const log = this.#logs.get(vault);
+    return log?.done && !log.tooMany && log.throughMs !== null ? new Date(log.throughMs).toISOString() : null;
+  }
+
   decimals(mint: string): number | null {
     if (mint === NATIVE_MINT) return 9;
     return this.#decimals.get(mint) ?? null;
@@ -125,6 +139,8 @@ export class ChainDeposits implements DepositReader {
       cursor: null,
       pending: [],
       head: null,
+      listedAtMs: 0,
+      throughMs: null,
       done: false,
       tooMany: false,
       dueAtMs: 0,
@@ -139,7 +155,7 @@ export class ChainDeposits implements DepositReader {
    * what was read even when a call fails partway; a failed pass waits the usual minute, not the next page load.
    */
   async #pass(vault: string, log: VaultLog, now: number): Promise<void> {
-    let { pending, head } = log;
+    let { pending, head, listedAtMs } = log;
     try {
       if (pending.length === 0) {
         const listed = await this.#list(vault, log.cursor);
@@ -152,6 +168,7 @@ export class ChainDeposits implements DepositReader {
         }
         pending = listed.toRead;
         head = listed.newest ?? log.cursor;
+        listedAtMs = now;
       }
     } catch (error) {
       this.#logs.set(vault, { ...log, dueAtMs: now + DEPOSITS_MIN_GAP_MS });
@@ -192,6 +209,8 @@ export class ChainDeposits implements DepositReader {
       head,
       // The cursor moves only once the whole listing is read.
       cursor: rest.length === 0 ? head : log.cursor,
+      listedAtMs,
+      throughMs: rest.length === 0 ? listedAtMs : log.throughMs,
       done: log.done || rest.length === 0,
       tooMany: false,
       dueAtMs: failure
@@ -338,20 +357,14 @@ export function depositValueOf(
   return { usd: vault.valueUsd, source: "current-value" };
 }
 
-/** Each flow in USD at its time (+ in, − out); null when one cannot be valued (the agent does not know the vault's net). */
+/** Each flow in USD at its time (+ in, − out), valued at the snapshot nearest to it; null for one it cannot value. */
 export function flowValuesOf(
   vault: VaultState,
   flows: readonly Flow[],
   decimals: (mint: string) => number | null,
   snapshots: readonly PriceSnapshot[],
-): { at: string; usd: number }[] | null {
-  const values: { at: string; usd: number }[] = [];
-  for (const flow of flows) {
-    const usd = flowUsd(flow, vault, decimals, snapshotNear(flow.at, snapshots));
-    if (usd === null) return null;
-    values.push({ at: flow.at, usd });
-  }
-  return values;
+): { at: string; usd: number | null }[] {
+  return flows.map((flow) => ({ at: flow.at, usd: flowUsd(flow, vault, decimals, snapshotNear(flow.at, snapshots)) }));
 }
 
 function flowUsd(

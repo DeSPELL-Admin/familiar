@@ -2,15 +2,20 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Agent } from "./app.ts";
 import { MeetingBusyError } from "./council.ts";
-import type { DepositReader } from "./deposits.ts";
+import type { DepositReader, Flow } from "./deposits.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
-import { type GoalStatus, GoalWatch, goalStatusOf } from "./goal.ts";
-import { vsHoldOf } from "./ledger.ts";
+import { type GoalReading, goalStatusOf } from "./goal.ts";
+import { GoalWatch } from "./goal-watch.ts";
+import { NOT_TWO_POINTS, vsHoldOf } from "./ledger.ts";
 import type { VaultState } from "./ports.ts";
-import { setup } from "./test-helpers.ts";
+import { START, setup } from "./test-helpers.ts";
 import type { Job, JobDecision, MeetingRecord, ScoredResult } from "./types.ts";
 
 const VAULT = "FJMUJt1gBkhyqz53MrP57TGAu7xzFKXtkjzHts39vLuQ";
+const USDC = demoVault().mints.usdc;
+const SOL = demoVault().mints.sol;
+/** All USDC: a start SOL share of 0, so vs. holding is the vault's own change. */
+const CASH = { lpSol: 0, usdc: 0, jitoSol: 0, jitoSolInSol: 0, idleSol: 0 };
 
 const decision = (m: MeetingRecord, job: Job): JobDecision => {
   const d = m.decisions.find((x) => x.job === job);
@@ -20,7 +25,7 @@ const decision = (m: MeetingRecord, job: Job): JobDecision => {
 
 /** A meeting record with only the snapshot the ledger reads. */
 const snapshot = (state: VaultState) => ({ state }) as unknown as MeetingRecord;
-const USDC = demoVault().mints.usdc;
+const near0 = (x: number | null | undefined) => x !== null && x !== undefined && Math.abs(x) < 1e-12;
 
 describe("goal status", () => {
   it("is ok, near from 80% of the limit and over at the limit", () => {
@@ -35,57 +40,134 @@ describe("goal status", () => {
 
 describe("vs. just holding with deposits", () => {
   const first = { ...demoVault(), price: 140, valueUsd: 1000, readAt: "2026-12-09T01:00:00.000Z" };
+  const at = (iso: string, valueUsd: number) => ({ ...first, valueUsd, readAt: iso });
 
   it("does not count a deposit as a gain, nor a withdrawal as a loss", () => {
-    const doubled = { ...first, valueUsd: 2000, readAt: "2026-12-09T03:00:00.000Z" };
+    const doubled = at("2026-12-09T03:00:00.000Z", 2000);
     const deposit = [{ at: "2026-12-09T02:00:00.000Z", usd: 1000 }];
-    assert.ok(Math.abs((vsHoldOf([snapshot(first)], doubled) ?? Number.NaN) - 1) < 1e-12, "without the flow: +100%");
-    assert.ok(Math.abs(vsHoldOf([snapshot(first)], doubled, deposit) ?? Number.NaN) < 1e-12);
-    const halved = { ...first, valueUsd: 500, readAt: "2026-12-09T03:00:00.000Z" };
+    assert.ok(Math.abs((vsHoldOf([snapshot(first)], doubled).value ?? Number.NaN) - 1) < 1e-12, "without it: +100%");
+    assert.ok(near0(vsHoldOf([snapshot(first)], doubled, deposit).value));
     const withdrawal = [{ at: "2026-12-09T02:00:00.000Z", usd: -500 }];
-    assert.ok(Math.abs(vsHoldOf([snapshot(first)], halved, withdrawal) ?? Number.NaN) < 1e-12);
+    assert.ok(near0(vsHoldOf([snapshot(first)], at("2026-12-09T03:00:00.000Z", 500), withdrawal).value));
   });
 
-  it("chains the vault's change around a flow between meetings, and leaves out flows before the first point", () => {
-    // +10% before a $1000 deposit, then flat: the vault is 10% ahead of holding (the price did not move).
-    const second = { ...first, valueUsd: 1100, readAt: "2026-12-09T02:00:00.000Z" };
-    const third = { ...first, valueUsd: 2100, readAt: "2026-12-09T04:00:00.000Z" };
+  it("chains the vault's change around a flow, leaving out flows before the first point even if not valued", () => {
+    // +10% before a $1000 deposit, then flat: 10% ahead of holding (the price did not move).
     const flows = [
-      { at: "2026-12-09T00:30:00.000Z", usd: 1000 },
+      { at: "2026-12-09T00:30:00.000Z", usd: null },
       { at: "2026-12-09T03:00:00.000Z", usd: 1000 },
     ];
-    const got = vsHoldOf([snapshot(first), snapshot(second)], third, flows) ?? Number.NaN;
-    assert.ok(Math.abs(got - 0.1) < 1e-12, `${got}`);
+    const got = vsHoldOf(
+      [snapshot(first), snapshot(at("2026-12-09T02:00:00.000Z", 1100))],
+      at("2026-12-09T04:00:00.000Z", 2100),
+      flows,
+    );
+    assert.ok(Math.abs((got.value ?? Number.NaN) - 0.1) < 1e-12, JSON.stringify(got));
+    const unvalued = vsHoldOf([snapshot(first)], at("2026-12-09T04:00:00.000Z", 2100), [
+      { at: "2026-12-09T03:00:00.000Z", usd: null },
+    ]);
+    assert.deepEqual(unvalued, { value: null, why: "a deposit or withdrawal it cannot value" });
   });
 
-  it("takes the chain's deposits out on the vault page, and is not known before they are read", async () => {
+  it("leaves out a read that may or may not hold a flow, and never gives a figure from a negative stretch", () => {
+    // A $1500 deposit at 02:00:09; a lagging node's read half a second later still shows $1000.
+    const flow = [{ at: "2026-12-09T02:00:09.000Z", usd: 1500 }];
+    const lagging = at("2026-12-09T02:00:09.500Z", 1000);
+    const got = vsHoldOf([snapshot(first), snapshot(lagging)], at("2026-12-09T03:00:00.000Z", 2500), flow);
+    assert.ok(near0(got.value), JSON.stringify(got));
+    // A flow placed in a stretch whose end did not hold it: no figure rather than a −150% stretch.
+    const misplaced = vsHoldOf([snapshot(first)], at("2026-12-09T03:00:00.000Z", 1000), [
+      { at: "2026-12-09T02:00:00.000Z", usd: 1500 },
+    ]);
+    assert.equal(misplaced.value, null);
+    assert.equal(vsHoldOf([snapshot(first)], null).why, NOT_TWO_POINTS);
+  });
+});
+
+describe("the vault page's goal with the chain's flow reader", () => {
+  function chainAgent(now: () => VaultState, reader: DepositReader) {
     const clock = fixedClock("2026-12-09T03:00:00.000Z");
-    const start = { ...demoVault(), address: VAULT, provider: "solana" as const, price: 140, valueUsd: 1000 };
-    let flows: ReturnType<DepositReader["flows"]> = null;
-    const deposits: DepositReader = {
-      flows: () => flows,
-      refresh: async () => {},
-      decimals: (mint) => (mint === USDC ? 6 : 9),
-    };
-    const demo = new FakeData(clock);
+    const data = new FakeData(clock);
+    const program = new FakeProgram(clock, [now()]);
     const agent = new Agent({
-      data: demo,
-      stakePool: demo,
-      // Now: $1000 more USDC came in, and nothing else changed.
-      program: new FakeProgram(clock, [{ ...start, valueUsd: 2000, goal: { maxBehindHold: -0.03, vsHold: 0.007 } }]),
+      data,
+      stakePool: data,
+      program,
       model: demoModel(),
       memoWriter: null,
       cluster: "devnet",
       clock,
       vaults: [VAULT],
-      deposits,
+      deposits: reader,
     });
+    return { agent, program, clock };
+  }
+  const start = {
+    ...demoVault(),
+    address: VAULT,
+    provider: "solana" as const,
+    price: 140,
+    valueUsd: 2000,
+    holdings: { ...CASH, usdc: 2000 },
+    goal: { maxBehindHold: -0.03, vsHold: 0.007 },
+  };
+  async function firstMeeting(agent: Agent) {
     const record = await agent.council.meet(VAULT, { reason: "owner", detail: "test" });
     const stored = agent.store.meeting(record.id);
     if (stored) stored.state = { ...start, readAt: "2026-12-09T01:00:00.000Z" };
-    assert.equal((await agent.vaultView(VAULT)).goal.vsHold, 0.007, "flows not read: the adapter's figure");
-    flows = [{ at: "2026-12-09T02:00:00.000Z", mint: USDC, amount: 1_000_000_000n }];
-    assert.ok(Math.abs((await agent.vaultView(VAULT)).goal.vsHold) < 1e-12);
+  }
+
+  it("does not read a withdrawal the reader has not seen yet as a loss", async () => {
+    let flows: Flow[] = [];
+    let through = "2026-12-09T02:00:00.000Z";
+    const reader: DepositReader = {
+      flows: () => flows,
+      through: () => through,
+      refresh: async () => {},
+      decimals: (mint) => (mint === USDC ? 6 : 9),
+    };
+    // Now: the owner took $1000 out at 02:30; the reader listed through 02:00 only.
+    const { agent, program } = chainAgent(() => ({ ...start, valueUsd: 1000 }), reader);
+    await firstMeeting(agent);
+    const before = agent.goalOf(await program.read(VAULT));
+    assert.equal(before.status, null, "no read the flows are complete through after the first meeting");
+    assert.equal((await agent.vaultView(VAULT)).goal.vsHold, 0.007, "the adapter's figure meanwhile");
+    flows = [{ at: "2026-12-09T02:30:00.000Z", mint: USDC, amount: -1_000_000_000n }];
+    through = "2026-12-09T03:00:00.000Z";
+    const after = agent.goalOf(await program.read(VAULT));
+    assert.ok(near0(after.status?.vsHold), JSON.stringify(after));
+  });
+
+  it("values a deposit after the last meeting at the latest read's price", async () => {
+    // 10 SOL deposited at 02:30 when SOL is $130 (the meeting saw $140): worth $1300, not $1400.
+    const reader: DepositReader = {
+      flows: () => [{ at: "2026-12-09T02:30:00.000Z", mint: SOL, amount: 10_000_000_000n }],
+      through: () => "2026-12-09T03:00:00.000Z",
+      refresh: async () => {},
+      decimals: () => 9,
+    };
+    const now = () => ({ ...start, price: 130, valueUsd: 3300, holdings: { ...CASH, usdc: 2000, idleSol: 10 } });
+    const { agent, program } = chainAgent(now, reader);
+    await firstMeeting(agent);
+    // A read near the deposit (its price), then the read now.
+    agent.goalOf({ ...now(), readAt: "2026-12-09T02:31:30.000Z" });
+    const got = agent.goalOf(await program.read(VAULT));
+    assert.ok(near0(got.status?.vsHold), JSON.stringify(got));
+  });
+
+  it("is not known before the flows are read", async () => {
+    const reader: DepositReader = {
+      flows: () => null,
+      through: () => null,
+      refresh: async () => {},
+      decimals: () => 9,
+    };
+    const { agent, program } = chainAgent(() => ({ ...start, valueUsd: 1900 }), reader);
+    await firstMeeting(agent);
+    assert.deepEqual(agent.goalOf(await program.read(VAULT)), {
+      status: null,
+      why: "the vault's deposits and withdrawals are not read yet",
+    });
   });
 
   it("keeps a demo vault's scripted figure, as it keeps its deposit", async () => {
@@ -100,7 +182,10 @@ describe("vs. just holding with deposits", () => {
 });
 
 describe("council at the goal limit", () => {
-  const at = (vsHold: number) => (): GoalStatus | null => goalStatusOf(vsHold, -0.03);
+  const at = (vsHold: number) => (): GoalReading => ({
+    status: goalStatusOf(vsHold, -0.03) as NonNullable<GoalReading["status"]>,
+    why: null,
+  });
 
   it("asks the owner for every on-chain move, keeps the paper hedge and tells why", async () => {
     const t = setup();
@@ -116,9 +201,8 @@ describe("council at the goal limit", () => {
       t.program.sent.every((s) => s.tx.signer !== "agent" || s.tx.action.kind === "set_tier"),
       "nothing sent alone with the agent key",
     );
-    const requests = t.agent.store.signaturesOf(DEMO_VAULT);
     assert.deepEqual(
-      requests.map((r) => [r.job, r.reason]),
+      t.agent.store.signaturesOf(DEMO_VAULT).map((r) => [r.job, r.reason]),
       [
         ["lp", "GoalLimit"],
         ["lst", "GoalLimit"],
@@ -127,6 +211,15 @@ describe("council at the goal limit", () => {
     assert.ok(m.facts.some((f) => f.label === "Vault vs. just holding" && f.value === -0.031));
     assert.ok(m.facts.some((f) => f.label === "Goal limit behind holding" && f.value === -0.03));
     assert.ok(m.turns.some((x) => x.agent === "nyx" && /At the −3% limit against just holding/.test(x.text)));
+  });
+
+  it("shows a job in its wait as waiting, not as a request, at the limit", async () => {
+    const t = setup();
+    t.vault().lastActionAt.lp = START;
+    t.agent.goalOf = at(-0.031);
+    const m = await t.meet();
+    assert.equal(decision(m, "lp").outcome.status, "waiting");
+    assert.ok(t.agent.store.signaturesOf(DEMO_VAULT).every((r) => r.job !== "lp"));
   });
 
   it("raises no tier at the limit, and the results raise it at the next meeting under it", async () => {
@@ -166,6 +259,19 @@ describe("council at the goal limit", () => {
       ),
     );
   });
+
+  it("says when the goal cannot be measured, but not for a new vault", async () => {
+    const t = setup();
+    t.agent.goalOf = () => ({ status: null, why: "the vault's deposits and withdrawals are not read yet" });
+    const m = await t.meet();
+    assert.ok(
+      m.turns.some((x) => x.agent === "nyx" && /^Not measured against just holding \(the vault's/.test(x.text)),
+    );
+    t.agent.goalOf = () => ({ status: null, why: NOT_TWO_POINTS });
+    t.clock.advance(60);
+    const fresh = await t.meet();
+    assert.ok(fresh.turns.every((x) => !/Not measured/.test(x.text)));
+  });
 });
 
 describe("goal watch", () => {
@@ -179,7 +285,7 @@ describe("goal watch", () => {
         const v = figures[i++];
         return v === null || v === undefined ? null : goalStatusOf(v, -0.03);
       },
-      meet: async (_vault, wake) => {
+      meet: async (_vault: string, wake: { detail: string }) => {
         woke.push(wake.detail);
         return {} as MeetingRecord;
       },
@@ -192,8 +298,8 @@ describe("goal watch", () => {
     ]);
   });
 
-  it("tries again after a failed meeting, not after a busy one", async () => {
-    const outcomes: (Error | null)[] = [new Error("rpc down"), null, new MeetingBusyError("running")];
+  it("tries again after a failed or busy meeting, and not once one was held", async () => {
+    const outcomes: (Error | null)[] = [new Error("rpc down"), null, new MeetingBusyError("running"), null];
     let calls = 0;
     const watch = new GoalWatch({
       vaults: () => ["A", "B"],
@@ -205,10 +311,9 @@ describe("goal watch", () => {
       },
     });
     assert.deepEqual(await watch.check(), ["B"], "A failed, B met");
-    // A again (busy this time: the running meeting applies the rule); B is already over.
+    assert.deepEqual(await watch.check(), [], "A busy: the running meeting may have read it before the crossing");
+    assert.deepEqual(await watch.check(), ["A"]);
     assert.deepEqual(await watch.check(), []);
-    assert.equal(calls, 3);
-    assert.deepEqual(await watch.check(), []);
-    assert.equal(calls, 3);
+    assert.equal(calls, 4);
   });
 });

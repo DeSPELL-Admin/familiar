@@ -28,7 +28,7 @@ import { hostOf, loadConfig } from "./config.ts";
 import { ChainDeposits, type DepositReader } from "./deposits.ts";
 import { devnetMints, devnetPoolRef, devnetStakePool, poolPriceReader, vaultAtPrice } from "./devnet.ts";
 import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } from "./fake.ts";
-import { GoalWatch } from "./goal.ts";
+import { GoalWatch } from "./goal-watch.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
 import { CoinGeckoPools, DemoPools, type PoolSource } from "./pools.ts";

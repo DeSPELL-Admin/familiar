@@ -127,33 +127,47 @@ export function trackLedger(
   return ledger;
 }
 
+/** A vault read this close to a deposit or withdrawal may or may not hold it (block times are whole seconds, nodes lag). */
+export const FLOW_MARGIN_MS = 60_000;
+/** Why there is no figure when that is only for lack of history (a new vault): no warning about it. */
+export const NOT_TWO_POINTS = "fewer than two snapshots yet";
+
+export type VsHold = { value: number; why: null } | { value: null; why: string };
+
 /**
- * The vault against just holding its start mix, as a share of the start value: the end of the Track record's value
- * series (vault change − start SOL share × price change), so the vault page and the Track record read the same.
- * Deposits and withdrawals (`flows`, USD at their time) are no gain or loss: the vault's change is chained from one
- * point to the next with each flow taken out of the point after it (a time-weighted return), which is the plain
- * change when there are none. Null until there are two points (a first meeting and a later read or meeting).
+ * The vault against just holding its start mix, as a share of the start value: vault change − start SOL share × price
+ * change, as at the end of the Track record's value series. Deposits and withdrawals (`flows`, USD at their time) are
+ * no gain or loss here: the vault's change is chained from one point to the next with each flow taken out of the
+ * point after it (a time-weighted return). Without flows this is the Track record's figure; the Track record still
+ * shows a flow as a jump. A point within FLOW_MARGIN_MS of a flow is left out, since it may or may not hold it.
  */
 export function vsHoldOf(
   meetings: readonly MeetingRecord[],
   last: VaultState | null,
-  flows: readonly { at: string; usd: number }[] = [],
-): number | null {
-  const points = pointsOf(meetings, last);
+  flows: readonly { at: string; usd: number | null }[] = [],
+): VsHold {
+  const flowAt = flows.map((f) => Date.parse(f.at));
+  const points = pointsOf(meetings, last).filter((p) => !flowAt.some((t) => Math.abs(p.at - t) < FLOW_MARGIN_MS));
   const first = points[0];
   const end = points.at(-1);
-  if (!first || !end || points.length < 2) return null;
+  if (!first || !end || points.length < 2) return { value: null, why: NOT_TWO_POINTS };
   let growth = 1;
   for (let i = 1; i < points.length; i++) {
     const before = points[i - 1] as Point;
     const after = points[i] as Point;
-    const flowUsd = flows.reduce((sum, f) => {
-      const at = Date.parse(f.at);
-      return at > before.at && at <= after.at ? sum + f.usd : sum;
-    }, 0);
-    growth *= (after.valueUsd - flowUsd) / before.valueUsd;
+    let flowUsd = 0;
+    for (const [j, flow] of flows.entries()) {
+      const at = flowAt[j] as number;
+      if (!(at > before.at && at <= after.at)) continue;
+      if (flow.usd === null) return { value: null, why: "a deposit or withdrawal it cannot value" };
+      flowUsd += flow.usd;
+    }
+    const factor = (after.valueUsd - flowUsd) / before.valueUsd;
+    if (!(factor > 0)) return { value: null, why: "a deposit or withdrawal it cannot place between reads" };
+    growth *= factor;
   }
-  return growth - 1 - first.solShare * (end.price / first.price - 1);
+  const value = growth - 1 - first.solShare * (end.price / first.price - 1);
+  return Number.isFinite(value) ? { value, why: null } : { value: null, why: "no finite figure" };
 }
 
 // ------------------------------------------------------------------------------------------------------ points

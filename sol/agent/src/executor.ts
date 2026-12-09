@@ -156,7 +156,13 @@ export class Executor {
       }
       return { outcome: this.#request(input, vault, reason, detail, check.limit, owner), limit: check.limit };
     };
-    if (input.ownerOnly) return askOwner(input.ownerOnly.reason, input.ownerOnly.detail);
+    if (input.ownerOnly) {
+      // At the goal limit a running wait is still a waiting card: the owner is asked only for what could go now.
+      if (input.ownerOnly.reason === "GoalLimit" && !check.ok && check.error === "CooldownActive") {
+        return { outcome: waiting(check.waitUntil), limit: check.limit };
+      }
+      return askOwner(input.ownerOnly.reason, input.ownerOnly.detail);
+    }
     if (!check.ok) {
       if (check.error === "CooldownActive") return { outcome: waiting(check.waitUntil), limit: check.limit };
       return askOwner(check.error, check.detail);
