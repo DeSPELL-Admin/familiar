@@ -22,11 +22,13 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
 } from "@solana/kit";
 import {
+  amountsForLiquidity,
   decodeLookupTable,
   decodePosition,
   decodeStakePool,
   decodeTickArrayFees,
   decodeWhirlpool,
+  liquidityForAmounts,
   positionFees,
   SYSTEM_PROGRAM_ID,
   stakePoolRatio,
@@ -47,9 +49,12 @@ import {
   type AgentTransactionScope,
   checkAgentTransaction,
   DEFAULT_USD_MINTS,
+  fellShort,
   landedInstructions,
+  OPEN_PRICE_BAND,
   pairSides,
   rangeTicks,
+  reopenLiquidity,
 } from "./vault-program.ts";
 
 const { BN, BorshInstructionCoder } = anchor;
@@ -561,4 +566,64 @@ test("ranges for a 6/6-decimal pair with the base as token B: aligned ticks come
   // Widened out for the owner: the ticks hold the asked prices.
   const owner = rangeTicks(pair, 0.4, 0.6, "owner");
   assert.ok(usd(owner.tickUpper) <= 0.4 && usd(owner.tickLower) >= 0.6);
+});
+
+test("an opening from idle rides out its price band, wider ranges keeping less back, and gives way beside the price", () => {
+  const sp = Math.sqrt(150);
+  // Tokens that exactly fill a range at today's price: the band then costs the steeper side's slope times the move.
+  const centred = (half: number) => {
+    const sl = sp / Math.sqrt(1 + half);
+    const su = sp * Math.sqrt(1 + half);
+    const { a, b } = amountsForLiquidity(1_000_000, sp, sl, su);
+    return (move?: number) => reopenLiquidity(a, b, sp, sl, su, move) / 1_000_000;
+  };
+  const wide = centred(0.13);
+  const narrow = centred(0.02);
+  assert.ok(wide() > 0.985 && wide() < 0.995, `13% either side: ${wide()}`);
+  assert.ok(wide(OPEN_PRICE_BAND) > 0.95 && wide(OPEN_PRICE_BAND) < 0.97, `after a miss: ${wide(OPEN_PRICE_BAND)}`);
+  assert.ok(narrow() > 0.94 && narrow() < 0.96, `2% either side: ${narrow()}`);
+  assert.ok(narrow(OPEN_PRICE_BAND) > 0.7 && narrow(OPEN_PRICE_BAND) < 0.8, `after a miss: ${narrow(OPEN_PRICE_BAND)}`);
+
+  // One tick spacing (0.32% either side): 0.5% is wider than the range, so after a miss it keeps the 0.1% band.
+  const spacing = centred(0.0032);
+  assert.equal(spacing(OPEN_PRICE_BAND), spacing());
+  assert.ok(spacing() > 0.5 && spacing() < 0.9, `one spacing: ${spacing()}`);
+
+  // A range just above the price, SOL only: a step up into it would need USDC there is none of. Rather than open next
+  // to nothing, it opens what the SOL fills at today's price less 0.5%.
+  const sl = sp * Math.sqrt(1.0005);
+  const su = sp * Math.sqrt(1.27);
+  const filled = liquidityForAmounts(5_000, 0, sp, sl, su);
+  assert.equal(reopenLiquidity(5_000, 0, sp, sl, su), filled * 0.995);
+  // Well clear of the price the band changes nothing but rounding.
+  const clear = sp * Math.sqrt(1.02);
+  assert.equal(reopenLiquidity(5_000, 0, sp, clear, su), liquidityForAmounts(5_000, 0, sp, clear, su) * 0.999);
+});
+
+test("a failed reopening fell short of tokens only when a program under the vault failed it", () => {
+  const vault = PROGRAM_ID;
+  const token = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+  // Orca's transfer from the vault's token account: the token program fails first, then Orca, then the vault.
+  const shortfall = [
+    `Program ${vault} invoke [1]`,
+    `Program ${WHIRLPOOL_PROGRAM_ID} invoke [2]`,
+    `Program ${token} invoke [3]`,
+    "Program log: Error: insufficient funds",
+    `Program ${token} failed: custom program error: 0x1`,
+    `Program ${WHIRLPOOL_PROGRAM_ID} failed: custom program error: 0x1`,
+    `Program ${vault} failed: custom program error: 0x1`,
+  ];
+  assert.equal(fellShort(shortfall), true);
+  // The vault's own check, and the vault failing otherwise.
+  assert.equal(
+    fellShort([`Program ${vault} invoke [1]`, `Program ${vault} failed: custom program error: 0x1771`]),
+    false,
+  );
+  assert.equal(
+    fellShort([`Program ${vault} invoke [1]`, `Program ${vault} failed: Program failed to complete`]),
+    false,
+  );
+  // Before any program ran (the fee payer short of SOL, an expired blockhash): no failed program in the logs.
+  assert.equal(fellShort([]), false);
+  assert.equal(fellShort(["Program log: Instruction: OpenPosition"]), false);
 });
