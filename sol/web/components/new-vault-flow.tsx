@@ -7,6 +7,7 @@ import { type Amounts, depositValue, splitValue, startAmounts } from "../lib/dep
 import { agentAddress, createDevnetVaultClient, VaultTxError } from "../lib/devnet-vault-client.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { DEFAULT_GOAL, type Goal, goalLine } from "../lib/goal.ts";
+import { goalSaveLine, saveOwnerGoal } from "../lib/goal-save.ts";
 import {
   type Ceilings,
   ceilingLine,
@@ -18,6 +19,7 @@ import {
   jobsFor,
 } from "../lib/jobs.ts";
 import { LST_DEMO } from "../lib/lst.ts";
+import { setPendingGoal } from "../lib/pending-goal.ts";
 import { hasSol, POOLS, type PoolId, poolById, START_VALUE_USD, withPrice, withStats } from "../lib/pools.ts";
 import { sampleHistorySource } from "../lib/price-history.ts";
 import {
@@ -109,6 +111,8 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   const [signDone, setSignDone] = useState(0);
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<CreatedVault | null>(null);
+  /** Saving the picked goal with the agent after the vault is made on devnet (DES-1000); null when there is none to save. */
+  const [goalSave, setGoalSave] = useState<"waiting" | "saving" | "saved" | "failed" | null>(null);
   const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
   const talking = useRef(false);
   const started = useRef(false);
@@ -363,7 +367,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
         kind: "agent",
         agent: "kit",
         mood: "happy",
-        text: "All set. Two signatures in Phantom: one creates your vault with these rules, one deposits and opens the position.",
+        text: `All set. Two signatures in Phantom: one creates your vault with these rules, one deposits and opens the position.${goalSet && !simulated ? " Then one message, no fee, saves your goal with us." : ""}`,
         card: "sign",
       },
     ]);
@@ -393,8 +397,9 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     // checked here before anything is signed.
     const depositLeft = steps.slice(signDone).some((s) => s.kind === "deposit");
     if (!simulated && depositLeft && wallet.publicKey) {
-      // The vault already exists after a rejected or failed deposit: keep back only what the deposit costs.
-      const reserve = signDone > 0 ? DEPOSIT_SOL_RESERVE : SOL_RESERVE;
+      // The vault already exists after a rejected or failed deposit: keep back only what the deposit costs. Another
+      // account starts again from step 1 (below), so it pays for creating a vault too.
+      const reserve = signDone > 0 && signer.current === owner ? DEPOSIT_SOL_RESERVE : SOL_RESERVE;
       setBusy(true);
       const short = await walletBalances(wallet.connection, wallet.publicKey, pool, reserve).then(
         (b) => shortTokens(amounts, b, pool),
@@ -484,6 +489,17 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       simulated,
       createdAt: new Date().toISOString(),
     });
+    // The goal starts saving now, next to the closing lines; its outcome is said after them. It is also kept in this
+    // browser, so the vault screen can still save it if the owner opens the vault or closes the tab first.
+    let closed = () => {};
+    const closing = new Promise<void>((r) => {
+      closed = r;
+    });
+    let goalSaving: Promise<void> | null = null;
+    if (made.address && !simulated && goalSet) {
+      setPendingGoal(made.address, goalSet);
+      goalSaving = saveGoal(made.address, closing);
+    }
     await run([
       {
         kind: "agent",
@@ -497,6 +513,57 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       },
       { kind: "agent", agent: "nyx", text: "I’ll bring the limits." },
     ]);
+    closed();
+    await goalSaving;
+  };
+
+  /** Saves the picked goal with the agent: one Phantom message, no transaction. Until it is saved the agent uses −3%. */
+  const savingGoal = useRef(false);
+  // Stops a goal save still waiting on the agent when the page goes away, so no Phantom prompt follows the owner.
+  const leaving = useRef(new AbortController());
+  useEffect(() => {
+    const c = new AbortController();
+    leaving.current = c;
+    return () => c.abort();
+  }, []);
+  /**
+   * Saves the picked goal with the agent: one Phantom message, no transaction. Until it is saved the agent uses −3%.
+   * Signed by the account that created the vault: the owner check refuses any other.
+   */
+  const saveGoal = async (vault: string, after: Promise<void> = Promise.resolve()) => {
+    if (!goalSet || savingGoal.current) return;
+    const creator = signer.current;
+    const say = async (line: ReturnType<typeof goalSaveLine>) => {
+      await after; // the closing lines first, when it started with them
+      await run([{ kind: "agent", ...line }]);
+    };
+    if (!wallet.signMessage || !wallet.address || wallet.address !== creator) {
+      setGoalSave("failed");
+      await say({
+        agent: "kit",
+        text: `To save your goal, connect Phantom on ${creator ? shortAddress(creator) : "the account that created the vault"}, then press Save goal. Until it’s saved we use −3%.`,
+      });
+      return;
+    }
+    savingGoal.current = true;
+    setGoalSave("waiting");
+    let r: Awaited<ReturnType<typeof saveOwnerGoal>>;
+    try {
+      r = await saveOwnerGoal({
+        vault,
+        goal: goalSet,
+        owner: wallet.address,
+        signMessage: wallet.signMessage,
+        signal: leaving.current.signal,
+        onSigning: () => setGoalSave("saving"),
+      });
+    } finally {
+      savingGoal.current = false;
+    }
+    if (r.ok === false && r.why === "stopped") return;
+    if (r.ok) setPendingGoal(vault, null);
+    setGoalSave(r.ok ? "saved" : "failed");
+    await say(goalSaveLine(r, goalSet));
   };
 
   /* ── cards ── */
@@ -579,7 +646,21 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       case "sign":
         if (!pool || !range) return null;
         return created ? (
-          <LiveCard pool={pool} created={created} simulated={simulated} simReason={program.reason} />
+          <LiveCard
+            pool={pool}
+            created={created}
+            simulated={simulated}
+            simReason={program.reason}
+            goal={
+              goalSet && goalSave && created.address
+                ? {
+                    text: goalLine(goalSet, pool),
+                    state: goalSave,
+                    onSave: () => void saveGoal(created.address as string),
+                  }
+                : undefined
+            }
+          />
         ) : (
           <SignCard
             pool={pool}

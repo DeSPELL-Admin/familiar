@@ -40,12 +40,13 @@ export function agentReadPath(segments: readonly string[]): string | null {
   return ok ? `/${segments.join("/")}` : null;
 }
 
-/** `/api/agent/<segments>` for a POST: /vaults/<vault>/meetings or /signatures/<id>; null for anything else. */
+/** `/api/agent/<segments>` for a POST: /vaults/<vault>/meetings, /vaults/<vault>/goal or /signatures/<id>; null otherwise. */
 export function agentWritePath(segments: readonly string[]): string | null {
   if (!segments.every((s) => SEGMENT.test(s))) return null;
   const [head, id, sub, ...rest] = segments;
   if (rest.length > 0 || id === undefined) return null;
-  const ok = (head === "vaults" && sub === "meetings") || (head === "signatures" && sub === undefined);
+  const ok =
+    (head === "vaults" && (sub === "meetings" || sub === "goal")) || (head === "signatures" && sub === undefined);
   return ok ? `/${segments.join("/")}` : null;
 }
 

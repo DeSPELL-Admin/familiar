@@ -62,8 +62,8 @@ async function agentJson(path: string, fetchImpl: typeof fetch): Promise<Record<
 export function agentLookups(fetchImpl: typeof fetch = fetch): { vaultOf: VaultOf; ownerOf: OwnerOf } {
   return {
     async vaultOf(path) {
-      const meeting = /^\/vaults\/([^/]+)\/meetings$/.exec(path);
-      if (meeting) return meeting[1] ?? null;
+      const ofVault = /^\/vaults\/([^/]+)\/(?:meetings|goal)$/.exec(path);
+      if (ofVault) return ofVault[1] ?? null;
       const request = /^\/signatures\/([^/]+)$/.exec(path);
       if (!request) return null;
       const r = await agentJson(path, fetchImpl);

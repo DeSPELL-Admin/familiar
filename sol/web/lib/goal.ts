@@ -1,4 +1,4 @@
-import type { MeetingSummary, SignatureRequest } from "./api-types.ts";
+import type { MeetingSummary, OwnerGoal, SignatureRequest, VaultView } from "./api-types.ts";
 import { signedPct } from "./format.ts";
 import type { PoolOption } from "./pools.ts";
 
@@ -41,7 +41,21 @@ export function goalLine(goal: Goal, pool: PoolOption): string {
   return [LOSS_LIMITS[goal.loss]?.[0], MOVE_STYLES[goal.move]?.[0], endChoices(pool)[goal.end]?.[0]].join(" · ");
 }
 
+/** The goal as the agent saves it (POST /vaults/<vault>/goal): the picks' indices turned into its values. */
+export function goalBody(goal: Goal): Omit<OwnerGoal, "setAt"> {
+  return {
+    maxBehindHold: ([-0.01, -0.03, -0.05] as const)[goal.loss] ?? -0.03,
+    move: (["normal", "calm"] as const)[goal.move] ?? "normal",
+    end: (["any", "base", "usd"] as const)[goal.end] ?? "any",
+  };
+}
+
 // --------------------------------------------------------------------------------------------- the goal on a live vault
+
+/** " (default)" after the limit when the owner saved no goal and the agent uses its own −3%; "" otherwise. */
+export function goalSourceNote(goal: Pick<VaultView["goal"], "source">): string {
+  return goal.source === "default" ? " (default)" : "";
+}
 
 /** Why the position card shows a dash for vs. just holding: the agent sends null until it can measure it. */
 export const VS_HOLD_UNKNOWN = "Not measured yet: the agent needs two meetings and the vault's deposits to compare";

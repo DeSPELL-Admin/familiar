@@ -13,7 +13,7 @@ import { walletOwnerCheck } from "../../../../lib/owner-check.ts";
 // Writes go through only for the vault's owner, proven by a Phantom signature over the request (DES-972).
 installOwnerCheck(walletOwnerCheck());
 
-/** The page's way to the sol/agent API (see lib/agent-proxy.ts): its reads, its two owner-checked writes,
+/** The page's way to the sol/agent API (see lib/agent-proxy.ts): its reads, its three owner-checked writes,
  * and rebuilding a signature request's transaction, with the admin token added here. */
 export async function GET(_request: NextRequest, context: { params: Promise<{ path: string[] }> }): Promise<Response> {
   const { path } = await context.params;

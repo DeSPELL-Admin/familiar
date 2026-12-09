@@ -21,6 +21,7 @@ import { choiceWords } from "../lib/position.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
+import { PendingGoalCard } from "./pending-goal-card.tsx";
 import { Side } from "./side.tsx";
 import { SourceTag } from "./sources.tsx";
 import { ExplorerLink, Links, MemoLink, OutsideCard } from "./vault-cards.tsx";
@@ -100,6 +101,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
               <span>{note}</span>
             </div>
           )}
+          <PendingGoalCard vault={id} view={v} pool={pool} onSaved={() => view.reload()} />
           {pending.map((r) => (
             <RequestCard
               key={r.id}
