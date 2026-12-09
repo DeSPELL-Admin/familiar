@@ -184,19 +184,29 @@ export function nextToPrice(
   const tickLower = Math.round(priceToTick(vault.range.lower));
   const tickUpper = Math.round(priceToTick(vault.range.upper));
   const width = Math.max(spacing, Math.round((tickUpper - tickLower) / spacing) * spacing);
-  const current = Math.floor(priceToTick(vault.price));
+  // The price's tick from a float price: on a tick boundary it can land a hair either side of the pool's own tick.
+  // Each side rounds the way that keeps the new range off the price (Orca counts tickLower <= tickCurrent < tickUpper
+  // as in range, which would need the token the position no longer has).
+  const exact = priceToTick(vault.price);
   let lower: number;
-  if (current < tickLower) {
+  if (exact < tickLower) {
+    const current = Math.floor(exact + TICK_EPSILON);
     lower = (Math.floor(current / spacing) + 1) * spacing;
-  } else if (current >= tickUpper) {
+  } else if (exact >= tickUpper) {
+    const current = Math.floor(exact - TICK_EPSILON);
     lower = Math.floor(current / spacing) * spacing - width;
   } else {
     return null;
   }
-  // Less than a spacing outside the range, the next aligned range is the range itself: nothing to move to.
-  if (lower === tickLower && lower + width === tickUpper) return null;
+  // A move goes toward the price: down when it is below the range, up when above. Less than a spacing outside the
+  // range the next aligned range is the range itself, and on the boundary the rounding above could point the other
+  // way: nothing to move to.
+  if (exact < tickLower ? lower >= tickLower : lower + width <= tickUpper) return null;
   return { lower: tickToPrice(lower), upper: tickToPrice(lower + width) };
 }
+
+/** Float error allowed on a price's tick (a log of a float price), in ticks. */
+const TICK_EPSILON = 1e-6;
 
 /** How far a move shifts the range, in range widths (the program's LP limit: 1/2/4 widths at Tier 1/2/3). */
 export function shiftWidths(from: { lower: number; upper: number }, to: { lower: number; upper: number }): number {

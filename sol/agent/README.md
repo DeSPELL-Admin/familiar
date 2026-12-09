@@ -6,8 +6,10 @@ Over it, the owner gets a signature request. Each meeting and each Tier change i
 
 ```
 pnpm -C sol/agent test             # unit tests on in-memory fakes and sol/data's recorded CoinGecko answers
-pnpm -C sol/agent test:validator   # a local solana-test-validator (ports 8931/8932/9931/8031/8300-8330):
-                                   # two meetings, one Tier up, one Tier down, every Memo read back from the chain
+pnpm -C sol/agent test:validator   # local solana-test-validators (Memo: ports 8931/8932/9931/8031/8300-8330):
+                                   # two meetings, one Tier up, one Tier down, every Memo read back from the chain;
+                                   # (vault: 8971/8972/9971/8071/8340-8370) the council on a real familiar_vault,
+                                   # a move without a swap (close -> open only) and one past the shift to the owner
 pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_AGENT_* in the root env example)
 ```
 
@@ -64,6 +66,10 @@ so the rebalancing job's swap still goes ahead in the same meeting; only a move 
 
 Above the range the position is all USDC, and its share of the vault's USDC is read from `holdings.lpUsdc` when the
 reader gives it (the chain adapter); otherwise all the USDC counts as the position's.
+
+On chain, the move is sol/program's `move_range` with `swap: false` (DES-961): close_position -> open_position in one
+transaction, 99.5% of the liquidity the tokens make, the rest idle. The local validator test checks there is no swap
+instruction anywhere in the agent's or the owner's transaction, and that the vault's USDC is what it was.
 
 The program measures a move's tier share by its swap, which is now 0, so the limit that holds a move without a swap
 is how far it shifts the range: at most 1/2/4 range widths at LP Tier 1/2/3 (the program's `LP_SHIFT_MULTIPLE`). The

@@ -89,6 +89,46 @@ describe("the range a move opens without a swap", () => {
     assert.ok(nextToPrice({ ...v, price: tickToPrice(hi + SPACING + 1) }, SPACING));
   });
 
+  it("never moves away from the price when it sits on the range's own boundary", () => {
+    const v = aligned(140);
+    const lo = Math.round(priceToTick(v.range.lower));
+    const hi = Math.round(priceToTick(v.range.upper));
+    // On the boundary, or a float hair outside it, the range is already next to the price: no move.
+    for (const price of [tickToPrice(hi), tickToPrice(hi) * (1 + 1e-12), tickToPrice(lo) * (1 - 1e-12)]) {
+      assert.equal(nextToPrice({ ...v, price }, SPACING), null, `price ${price}`);
+    }
+    for (const nudge of [1 - 1e-12, 1, 1 + 1e-12]) {
+      for (const tick of [lo, hi]) {
+        const next = nextToPrice({ ...v, price: tickToPrice(tick) * nudge }, SPACING);
+        if (!next) continue;
+        // Only a move toward the price: below the range the range goes down, above it up.
+        const newLo = Math.round(priceToTick(next.lower));
+        const p = priceToTick(tickToPrice(tick) * nudge);
+        assert.ok(p < lo ? newLo < lo : newLo > lo, `tick ${tick} nudge ${nudge}: lower ${lo} -> ${newLo}`);
+      }
+    }
+  });
+
+  it("keeps the new range off a price on a tick boundary, however the float price lands around it", () => {
+    const v = aligned(140);
+    const lo = Math.round(priceToTick(v.range.lower));
+    const hi = Math.round(priceToTick(v.range.upper));
+    // Below the range: the pool's tick may be the boundary itself, so the range opens a spacing above it.
+    const below = lo - 3 * SPACING;
+    for (const nudge of [1 - 1e-12, 1, 1 + 1e-12]) {
+      const next = nextToPrice({ ...v, price: tickToPrice(below) * nudge }, SPACING);
+      assert.ok(next);
+      assert.equal(Math.round(priceToTick(next.lower)), below + SPACING, `nudge ${nudge}`);
+    }
+    // Above it: the pool's tick may be one under the boundary, so the range closes a spacing below it.
+    const above = hi + 3 * SPACING;
+    for (const nudge of [1 - 1e-12, 1, 1 + 1e-12]) {
+      const next = nextToPrice({ ...v, price: tickToPrice(above) * nudge }, SPACING);
+      assert.ok(next);
+      assert.equal(Math.round(priceToTick(next.upper)), above - SPACING, `nudge ${nudge}`);
+    }
+  });
+
   it("below the range (all SOL) opens just above the price; above it (all USDC) just below, same width", () => {
     const v = aligned(140);
     const width = Math.round(priceToTick(v.range.upper) - priceToTick(v.range.lower));
