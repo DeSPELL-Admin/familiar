@@ -58,7 +58,10 @@ export function segmentOut(segment: { h: number; out?: true }): boolean {
   return segment.out === true;
 }
 
-/** A meeting line's choice in words: the exit (`close_range`) reads "left the pool", the rest as named. */
+/**
+ * A meeting line's choice in words, named like the rest ("move range"): the exit (`close_range`) reads "leave the pool".
+ * Not past tense: the line can still wait for a signature, or end blocked or failed with the vault still in the pool.
+ */
 export function choiceWords(kind: string): string {
-  return kind === "close_range" ? "left the pool" : kind.replace(/_/g, " ");
+  return kind === "close_range" ? "leave the pool" : kind.replace(/_/g, " ");
 }

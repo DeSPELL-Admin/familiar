@@ -442,7 +442,7 @@ describe("a vault out of the pool", () => {
   });
 
   it("says the exit in words", () => {
-    assert.equal(choiceWords("close_range"), "left the pool");
+    assert.equal(choiceWords("close_range"), "leave the pool");
     assert.equal(choiceWords("move_range"), "move range");
   });
 });

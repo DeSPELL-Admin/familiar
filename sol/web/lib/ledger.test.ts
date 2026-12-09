@@ -358,6 +358,12 @@ describe("ledgerFromRecord", () => {
     const u = ledgerFromRecord(record, view, sent);
     assert.equal(u.log[0]?.memo?.unconfirmed, true);
     assert.equal(logCsv(u.log)[1]?.at(-1), "#2 (unconfirmed)");
+
+    // A failed exit (DES-991): the vault is still in the pool, so the line names the choice, not "left the pool".
+    const exit = [
+      { ...meetings[0], lines: [{ job: "lp", choice: "close_range", status: "failed" }] },
+    ] as unknown as MeetingSummary[];
+    assert.equal(ledgerFromRecord(record, view, exit).log[0]?.what, "LP range · leave the pool failed · council #2");
   });
 });
 

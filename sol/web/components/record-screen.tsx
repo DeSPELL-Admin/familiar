@@ -888,6 +888,9 @@ function RangeCard({ range, stamp, base, dp }: { range: RangeHistory | null; sta
     return <NotYet title={title}>Range history comes once the agent keeps the vault’s moves over time.</NotYet>;
   const moves = range.ranges.filter((r) => r.memo !== null).map((r) => `#${r.memo}`);
   const forced = range.ranges.some((r) => r.forced);
+  const anyOut = range.ranges.some(segmentOut);
+  // Out of the pool at the end: no LP left for the paper short to follow.
+  const endsOut = range.ranges.length > 0 && segmentOut(range.ranges[range.ranges.length - 1] ?? { h: 0 });
   const first = range.shorts.find((s) => !s.shadow);
   const lastShort = range.shorts.at(-1);
   return (
@@ -907,7 +910,7 @@ function RangeCard({ range, stamp, base, dp }: { range: RangeHistory | null; sta
             </svg>
             Range
           </span>
-          {range.ranges.some(segmentOut) && (
+          {anyOut && (
             <span>
               <svg width="18" height="10" aria-hidden="true">
                 <line x1="0" x2="18" y1="5" y2="5" stroke="var(--dim)" strokeWidth="1.5" strokeDasharray="4 3" />
@@ -945,12 +948,14 @@ function RangeCard({ range, stamp, base, dp }: { range: RangeHistory | null; sta
         <RangeChart r={range} base={base} dp={dp} />
       </div>
       <div className="note">
-        {moves.length > 0 ? `Each move is one Memo on devnet (${moves.join(", ")}). ` : ""}Holds and rejected moves
-        moved nothing and are logged, not scored.
+        {moves.length > 0
+          ? `Each ${anyOut ? "move or exit" : "move"} is one Memo on devnet (${moves.join(", ")}). `
+          : ""}
+        Holds and rejected moves moved nothing and are logged, not scored.
         {forced
           ? " A move marked forced was a rehearsal’s, not the formula’s: the tier and your signature still applied, and it is not scored."
           : ""}
-        {first && lastShort
+        {first && lastShort && !endsOut
           ? ` After the last move more ${base} sat in the LP, and the paper short followed from ${first.sol.toFixed(2)} to ${lastShort.sol.toFixed(2)} ${base}.`
           : ""}
       </div>
@@ -1083,10 +1088,20 @@ function RangeChart({ r, base, dp }: { r: RangeHistory; base: string; dp: number
       </text>
       {last && (
         <>
-          <text x={W - P.r + 8} y={y(last.upper) + 4} fill="var(--mint)" fontSize="11">
+          <text
+            x={W - P.r + 8}
+            y={y(last.upper) + 4}
+            fill={segmentOut(last) ? "var(--dim)" : "var(--mint)"}
+            fontSize="11"
+          >
             {last.upper.toFixed(dp)}
           </text>
-          <text x={W - P.r + 8} y={y(last.lower) + 4} fill="var(--mint)" fontSize="11">
+          <text
+            x={W - P.r + 8}
+            y={y(last.lower) + 4}
+            fill={segmentOut(last) ? "var(--dim)" : "var(--mint)"}
+            fontSize="11"
+          >
             {last.lower.toFixed(dp)}
           </text>
         </>
