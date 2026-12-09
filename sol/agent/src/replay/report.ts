@@ -185,7 +185,7 @@ export function markdownReport(
     lines.push(HEADER);
     lines.push(RULE);
     for (const s of upper.strategies) lines.push(row(s));
-    if (windows && windows.windows.some((w) => w.tiers[1])) lines.push("", ...windowsSection(windows, 1, false));
+    if (windows?.windows.some((w) => w.tiers[1])) lines.push("", ...windowsSection(windows, 1, false));
   }
   return `${lines.join("\n")}\n`;
 }
