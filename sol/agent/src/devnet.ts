@@ -17,9 +17,9 @@ import {
   SOLANA_NETWORK,
   WSOL_MINT,
 } from "@familiar/sol-data";
-import { createStakePoolReader, readDeployment, resolveCluster } from "@familiar/sol-devnet";
+import { createStakePoolReader, readDeployment, readJupDeployment, resolveCluster } from "@familiar/sol-devnet";
 import { JUP_USDC, type PoolProfile, pairFromPool, SOL_USDC } from "./pairs.ts";
-import { ORCA_JUP_USDC, readJupDeployment } from "./pending-deps.ts";
+import { ORCA_JUP_USDC } from "./pending-deps.ts";
 import type { StakePool, VaultState } from "./ports.ts";
 
 /** The devnet SOL/USDC pool from sol/devnet's record, as sol/data's Whirlpool reader takes it; null before setup ran. */

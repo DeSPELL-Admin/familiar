@@ -13,7 +13,10 @@
  *     the owner signs it and the answer is confirmed against the chain (a move with a swap, as a rehearsal's is);
  *   - the council's own move, without a swap (DES-965): a position out of range is closed and reopened next to the
  *     price with no swap in the transaction, and a move past LP Tier 1's one-width shift goes to the owner, who signs
- *     a transaction without a swap too.
+ *     a transaction without a swap too;
+ *   - a second pool without SOL (DES-991): a JUP/USDC-like vault (two 6-decimal tokens, the base as token B) runs next
+ *     to the SOL vault on one agent; its out-of-range position moves next to the price on the 6/6 tick grid without a
+ *     swap, the reference check names JUP, and its LST job holds without reading a stake pool.
  * The market data and the council model are the demo ones, pointed at this pool's price and mints.
  *
  * Set EVIDENCE_FILE to write what happened as JSON (to its name with ".chain" before the extension: the Memo test
@@ -46,6 +49,7 @@ import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from 
 import {
   chainTime,
   createMarket,
+  createPairMarket,
   fund,
   type Market,
   send,
@@ -53,9 +57,10 @@ import {
   wrapSolInstructions,
 } from "../../program/tests/support.ts";
 import { Agent } from "./app.ts";
-import { chainProgram, FeeTotals } from "./chain.ts";
+import { chainProgram, enrolledVaults, FeeTotals } from "./chain.ts";
 import { demoModel, demoSignals, FakeData } from "./fake.ts";
-import type { ProgramAction, RangeCandidate, TokenCheck, VaultProgram } from "./ports.ts";
+import { JUP_USDC, PairedProgram, type PoolProfile, PoolProfiles, SOL_USDC } from "./pairs.ts";
+import type { ProgramAction, RangeCandidate, TokenCheck, VaultPair, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
 import { nextToPrice, shiftWidths } from "./scoring.ts";
 
@@ -463,6 +468,199 @@ describe("the vault program on a local validator", { timeout: 600_000, skip: !ex
       rangeAfter: after2.range,
     };
     record("noSwapMove", evidence);
+  });
+
+  it("runs a JUP/USDC vault beside the SOL one, and moves it next to the price on its 6/6 grid without a swap", async () => {
+    // A pool without SOL: test USDC and a 6-decimal base token (JUP's stand-in), the base as token B.
+    const pair = await createPairMarket(connection, payer, [owner.publicKey]);
+    const provider = new AnchorProvider(connection, new Wallet(payer), { commitment: "confirmed" });
+    const program = new Program<FamiliarVault>(idl as unknown as FamiliarVault, provider);
+    const pda = (seeds: Buffer[]) => PublicKey.findProgramAddressSync(seeds, new PublicKey(PROGRAM_ID))[0];
+    const jupVault = pda([Buffer.from("vault"), owner.publicKey.toBuffer(), pair.whirlpool.toBuffer()]);
+    const jupAddress = jupVault.toBase58();
+    const vaultUsdc = getAssociatedTokenAddressSync(pair.usdc, jupVault, true);
+    const vaultBase = getAssociatedTokenAddressSync(pair.base, jupVault, true);
+    const from = (mint: PublicKey) => getAssociatedTokenAddressSync(mint, owner.publicKey);
+    await send(connection, owner, [
+      await program.methods
+        .createVault({
+          agent: agentKey.publicKey,
+          caps: [3, 3, 3, 3],
+          cooldowns: [COOLDOWNS, COOLDOWNS, COOLDOWNS, COOLDOWNS],
+          maxReferenceAgeSecs: 120,
+          maxReferenceDeviationBps: 200,
+        })
+        .accountsPartial({
+          owner: owner.publicKey,
+          whirlpool: pair.whirlpool,
+          mintA: pair.usdc,
+          mintB: pair.base,
+          vault: jupVault,
+          solVault: pda([Buffer.from("sol"), jupVault.toBuffer()]),
+          vaultTokenA: vaultUsdc,
+          vaultTokenB: vaultBase,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+        })
+        .instruction(),
+      await program.methods
+        .deposit(new BN((1_000n * USDC).toString()))
+        .accountsPartial({
+          owner: owner.publicKey,
+          vault: jupVault,
+          from: from(pair.usdc),
+          to: vaultUsdc,
+          tokenProgram: TOKEN_PROGRAM_ID,
+        })
+        .instruction(),
+      await program.methods
+        .deposit(new BN((4_000n * USDC).toString()))
+        .accountsPartial({
+          owner: owner.publicKey,
+          vault: jupVault,
+          from: from(pair.base),
+          to: vaultBase,
+          tokenProgram: TOKEN_PROGRAM_ID,
+        })
+        .instruction(),
+    ]);
+
+    // The agent as main.ts wires it in chain mode: one profile per pool, the pair filled on every read, the vault
+    // list admitting either pool. (The scoring pools are not read here: the market data is the demo's.)
+    const ref = (address: PublicKey, base: string) =>
+      ({ address: address.toBase58(), base: { symbol: base }, quote: { symbol: "USDC" } }) as PoolProfile["pool"];
+    const profiles = new PoolProfiles([
+      { pair: SOL_USDC, pool: ref(market.whirlpool, "SOL"), scoringPool: ref(market.whirlpool, "SOL") },
+      { pair: JUP_USDC, pool: ref(pair.whirlpool, "JUP"), scoringPool: ref(pair.whirlpool, "JUP") },
+    ]);
+    const chain = new PairedProgram(
+      new FeeTotals(
+        chainProgram({
+          rpc: HTTP,
+          agent: getBase58Decoder().decode(agentKey.secretKey),
+          usdMints: [pair.usdc.toBase58()],
+        }),
+      ),
+      profiles,
+    );
+    const evidence: Record<string, unknown> = { vault: jupAddress, pool: pair.whirlpool.toBase58() };
+
+    // The owner: LP Tier 2, then a range above the price from idle base tokens, opened without a swap (all base).
+    const ownerJup = async (action: ProgramAction) =>
+      ownerSends((await chain.prepare(jupAddress, action, "owner", null)).base64);
+    await ownerJup({ kind: "set_tier", job: "lp", tier: 2 });
+    let state = await chain.read(jupAddress);
+    assert.deepEqual(state.pair, JUP_USDC);
+    assert.deepEqual(state.decimals, { base: 6, quote: 6 });
+    close(state.price, 0.5, 0.001, "price, USDC per base token");
+    await ownerJup({ kind: "move_range", lower: state.price * 1.08, upper: state.price * 1.24, swap: false });
+    state = await chain.read(jupAddress);
+    assert.ok(state.price < state.range.lower, `price ${state.price} below ${JSON.stringify(state.range)}`);
+    assert.ok(state.holdings.lpSol > 0, "the position holds the base token");
+
+    const clock = systemClock;
+    const data = new FakeData(clock);
+    data.tokens = {
+      [state.mints.sol]: passing(state.mints.sol, "JUP"),
+      [state.mints.usdc]: passing(state.mints.usdc, "USDC"),
+      [market.usdc.toBase58()]: passing(market.usdc.toBase58(), "USDC"),
+      [NATIVE_MINT.toBase58()]: passing(NATIVE_MINT.toBase58(), "SOL"),
+    };
+    data.outsideNow = demoSignals({ oi: null, fundingVs: null });
+    data.rebalance = { ...data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+    data.hedge = { ...data.hedge, justMoved: false };
+    // The reference is asked for the vault's own coin.
+    const referenceFor: string[] = [];
+    const reference = data.reference.bind(data);
+    data.reference = async (vault?: VaultPair) => {
+      referenceFor.push(vault?.pair?.coinId ?? "none");
+      return reference();
+    };
+    let stakePoolReads = 0;
+    const poolRatio = data.poolRatio.bind(data);
+    data.poolRatio = async () => {
+      stakePoolReads += 1;
+      return poolRatio();
+    };
+    // move_economics as scoring.ts builds it: hold, and the range next to the price without a swap, on the pair's grid.
+    const next = nextToPrice(state, TICK_SPACING);
+    assert.ok(next, "the price is out of the range");
+    const target: RangeCandidate = {
+      id: "price",
+      label: "Center on price",
+      lower: next.lower,
+      upper: next.upper,
+      feeUsd: 10,
+      lvrUsd: 0.5,
+      costUsd: 0.01,
+      swapUsd: 0,
+      narrower: false,
+      swap: false,
+      movedUsd: state.holdings.lpSol * state.price + (state.holdings.lpUsdc ?? 0),
+      shiftWidths: shiftWidths(state.range, next),
+    };
+    data.candidates = [
+      { ...data.candidates[0], lower: state.range.lower, upper: state.range.upper } as RangeCandidate,
+      target,
+    ];
+
+    const agent = new Agent({
+      data,
+      stakePool: data,
+      program: chain,
+      model: demoModel(),
+      memoWriter: null,
+      cluster: { custom: HTTP },
+      clock,
+      vaults: [],
+      listVaults: enrolledVaults({
+        list: () => chain.list(),
+        poolOf: async (v) => (await chain.read(v, { view: true })).pool,
+        pools: profiles.pools,
+      }),
+    });
+    assert.equal(await agent.knows(jupAddress), true);
+    assert.deepEqual([...agent.vaults].sort(), [vaultAddress, jupAddress].sort(), "both pools' vaults run");
+
+    await waitForChain(state.readyAt.lp);
+    data.referencePrice = state.price;
+    data.referenceAgeSec = 3;
+    const meeting = await agent.council.meet(jupAddress, { reason: "owner", detail: "chain e2e, JUP/USDC" });
+    assert.deepEqual(referenceFor, [JUP_USDC.coinId]);
+    assert.ok(meeting.checks.some((c) => c.subject === "Pool vs CoinGecko JUP/USD" && c.ok));
+    const lp = meeting.decisions.find((d) => d.job === "lp");
+    assert.equal(lp?.outcome.status, "executed", JSON.stringify(lp?.outcome));
+    const signature = lp.outcome.status === "executed" ? lp.outcome.signature : null;
+    assert.ok(signature);
+    const logs = await logsOf(signature);
+    assertNoSwap(logs);
+    const moved = await chain.read(jupAddress);
+    // The bounds the council asked for are the ones that opened: they sit on the pool's own 6/6 grid.
+    close(moved.range.lower, target.lower, 1e-6, "lower");
+    close(moved.range.upper, target.upper, 1e-6, "upper");
+    assert.ok(moved.range.lower > moved.price, "next to the price, above it");
+    assert.ok(moved.range.lower < state.range.lower, "toward the price");
+    close(moved.holdings.usdc, state.holdings.usdc, 1e-6, "USDC");
+    const lst = meeting.decisions.find((d) => d.job === "lst");
+    assert.equal(lst?.outcome.status, "held");
+    assert.match(lst?.outcome.status === "held" ? lst.outcome.reason : "", /JUP has no liquid staking token/);
+    assert.equal(stakePoolReads, 0);
+    assert.ok(meeting.facts.filter((f) => f.unit === "sol").every((f) => f.token === "JUP"));
+    evidence.meeting = {
+      lp: lp.outcome,
+      lst: lst?.outcome,
+      reference: referenceFor,
+      shiftWidths: target.shiftWidths,
+      rangeBefore: state.range,
+      rangeAfter: moved.range,
+      priceAfter: moved.price,
+      holdingsBefore: state.holdings,
+      holdingsAfter: moved.holdings,
+      vaultInstructions: vaultInstructions(logs),
+      vaults: [...agent.vaults],
+    };
+    record("jupPair", evidence);
   });
 });
 

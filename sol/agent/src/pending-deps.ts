@@ -1,9 +1,8 @@
 /**
- * TEMPORARY (DES-991): the sol/data (DES-963) and sol/devnet (DES-962) exports this branch builds on, until their
- * branches merge. Each comes from the package when it exports it; this file goes away on the rebase onto them.
+ * TEMPORARY (DES-991): the sol/data (DES-963) exports this branch builds on, until that branch merges. Each comes
+ * from the package when it exports it; this file goes away on the rebase onto it.
  */
 import * as data from "@familiar/sol-data";
-import * as devnet from "@familiar/sol-devnet";
 
 type Loose = Record<string, unknown>;
 
@@ -29,20 +28,4 @@ export function samplesFileFor(coinId: string, solFile: string): string {
   const fromData = (data as Loose).samplesFileFor as ((c: string, f: string) => string) | undefined;
   if (fromData) return fromData(coinId, solFile);
   return coinId === "solana" ? solFile : solFile.replace(/\.jsonl$/, `-${coinId}.jsonl`);
-}
-
-/** sol/devnet's JUP/USDC pool record (962). */
-export interface JupPoolDeployment {
-  pool: string;
-  jupMint: string;
-  jupDecimals: number;
-  usdcMint: string;
-  usdcDecimals: number;
-  feeRate: number;
-  tickSpacing: number;
-}
-
-export function readJupDeployment(cluster: "devnet"): JupPoolDeployment | null {
-  const fromDevnet = (devnet as Loose).readJupDeployment as ((c: string) => JupPoolDeployment | null) | undefined;
-  return fromDevnet ? fromDevnet(cluster) : null;
 }

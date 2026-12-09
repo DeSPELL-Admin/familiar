@@ -82,7 +82,9 @@ if (live) {
   pools = new CoinGeckoPools(client, clock);
   if (config.program === "chain" && config.solana) {
     // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
-    const fees = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
+    // Each pool's USD token is its quote (our devnet test USDC): the adapter reads the other token as the base.
+    const usdMints = [...new Set(profiles.list.map((p) => p.pool.quote.mint))];
+    const fees = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret, usdMints }));
     extraParts.fees = fees;
     const chain = new PairedProgram(fees, profiles);
     paired = chain;
