@@ -149,10 +149,19 @@ describe("executor", () => {
       }),
     });
     const request = await fileSwap(t);
+    // The swap still clears its bar (0.19 > 2 x 0.09), so Kit had it to choose; the range stays, so no re-centering.
+    for (const c of t.data.candidates) if (c.id !== "hold") c.lvrUsd = 99;
+    t.data.rebalance = { ...t.data.rebalance, side: "sell_sol", swapUsd: 71.5, gainUsd: 0.19, costUsd: 0.09 };
     const m = await t.meet();
     assert.ok(m.turns.some((x) => x.agent === "kit" && /did not answer/.test(x.text)));
+    const kept = m.facts.find((f) => f.label === "Rebalance: bar to clear");
+    assert.equal(kept?.value, 0.18);
     assert.equal(m.decisions.find((d) => d.job === "rebalance")?.outcome.status, "held");
     assert.equal(request.status, "pending");
+    // Kit silent again, but now the formula holds the swap itself: that is a decision, so the request expires.
+    t.data.rebalance = { ...t.data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+    await t.meet();
+    assert.equal(request.status, "expired");
   });
 
   it("records the owner's transaction when it lands after the request expired: the move happened", async () => {

@@ -543,7 +543,8 @@ export class Council {
         for (const plan of plans) {
           if (plan.forced) continue;
           picks.set(plan.job, "hold");
-          undecided.add(plan.job);
+          // Only a job the formula wanted to act on was left undecided; one the formula held itself was decided.
+          if (plan.options.some((o) => o !== "hold")) undecided.add(plan.job);
         }
       }
     } else {
