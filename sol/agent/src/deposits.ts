@@ -73,7 +73,7 @@ interface VaultLog {
   /** The newest transaction whose list was read through; the next listing stops there. */
   cursor: string | null;
   /** Listed but not yet read, oldest first, and the newest of that listing (the cursor once they are read). */
-  pending: { signature: string; at: string; failed: boolean }[];
+  pending: { signature: string; at: string }[];
   head: string | null;
   done: boolean;
   /** Too many transactions to read: not counted, the listing is tried again after TOO_MANY_RETRY_MS. */
@@ -148,8 +148,8 @@ export class ChainDeposits implements DepositReader {
           this.#warn(`[deposits] ${vault}: more than ${MAX_SIGNATURES} new transactions, not read; again in an hour`);
           return;
         }
-        pending = listed;
-        head = listed.at(-1)?.signature ?? log.cursor;
+        pending = listed.toRead;
+        head = listed.newest ?? log.cursor;
       }
     } catch (error) {
       this.#logs.set(vault, { ...log, dueAtMs: now + DEPOSITS_MIN_GAP_MS });
@@ -161,7 +161,7 @@ export class ChainDeposits implements DepositReader {
     let failure: unknown = null;
     try {
       for (const entry of pending.slice(0, DEPOSITS_PER_PASS)) {
-        if (!entry.failed) {
+        {
           const tx = await this.#rpc
             .getTransaction(entry.signature as never, {
               encoding: "json",
@@ -204,9 +204,14 @@ export class ChainDeposits implements DepositReader {
   }
 
   /** Every transaction after `cursor`, oldest first, paging back through the RPC's newest-first lists; null past the cap. */
-  async #list(vault: string, cursor: string | null): Promise<VaultLog["pending"] | null> {
+  async #list(
+    vault: string,
+    cursor: string | null,
+  ): Promise<{ toRead: VaultLog["pending"]; newest: string | null } | null> {
+    // Only transactions that succeeded are kept to read; failed ones move the cursor and count toward MAX_LISTED.
     const newestFirst: VaultLog["pending"] = [];
-    let toRead = 0;
+    let newest: string | null = null;
+    let listed = 0;
     let before: string | undefined;
     for (;;) {
       const page = await this.#rpc
@@ -217,20 +222,21 @@ export class ChainDeposits implements DepositReader {
           commitment: "confirmed",
         })
         .send();
+      newest ??= page[0]?.signature ?? null;
+      listed += page.length;
       for (const entry of page) {
-        if (entry.err === null) toRead += 1;
+        if (entry.err !== null) continue;
         newestFirst.push({
           signature: entry.signature,
           at: entry.blockTime === null ? this.#clock.now() : new Date(Number(entry.blockTime) * 1000).toISOString(),
-          failed: entry.err !== null,
         });
       }
       // Failed transactions are not read, so they count only toward the listing's own, higher cap.
-      if (toRead > MAX_SIGNATURES || newestFirst.length > MAX_LISTED) return null;
+      if (newestFirst.length > MAX_SIGNATURES || listed > MAX_LISTED) return null;
       if (page.length < PAGE) break;
       before = page.at(-1)?.signature;
     }
-    return newestFirst.reverse();
+    return { toRead: newestFirst.reverse(), newest };
   }
 
   async #readDecimals(mint: string): Promise<void> {
@@ -326,7 +332,7 @@ export function depositValueOf(
     }
     if (known && usd > 0) return { usd, source: "chain" };
   }
-  if (firstMeetingUsd !== null) return { usd: firstMeetingUsd, source: "first-meeting" };
+  if (firstMeetingUsd !== null && firstMeetingUsd > 0) return { usd: firstMeetingUsd, source: "first-meeting" };
   return { usd: vault.valueUsd, source: "current-value" };
 }
 

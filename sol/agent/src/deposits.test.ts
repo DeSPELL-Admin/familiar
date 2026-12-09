@@ -176,12 +176,13 @@ describe("deposits (since deposit)", () => {
     const deposits = new ChainDeposits(rpc, PROGRAM, clock, () => {});
 
     await deposits.refresh(VAULT);
-    // More than a pass's worth: not done yet, and due again in a few seconds (not on the very next page load).
+    // More than a pass's worth: not done yet, and due again in a few seconds (not on the very next page load). The
+    // failed transaction is not kept to read, so the pass reads a full DEPOSITS_PER_PASS of the others.
     assert.equal(deposits.flows(VAULT), null);
-    assert.equal(calls.transactions.length, DEPOSITS_PER_PASS - 1);
+    assert.equal(calls.transactions.length, DEPOSITS_PER_PASS);
     assert.ok(!calls.transactions.includes("sig1"));
     await deposits.refresh(VAULT);
-    assert.equal(calls.transactions.length, DEPOSITS_PER_PASS - 1);
+    assert.equal(calls.transactions.length, DEPOSITS_PER_PASS);
     clock.advance(0.1);
     await deposits.refresh(VAULT);
     // One listing, read over two passes: the cursor moves only once it is all read.
@@ -330,6 +331,32 @@ describe("deposits (since deposit)", () => {
     await deposits.refresh(VAULT);
     assert.equal(deposits.decimals(USDC), 6);
     assert.equal(calls.accounts, 1);
+  });
+
+  it("skips an empty first meeting for the fallback, as the Track record's start does", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    const demo = new FakeData(clock);
+    const agent = new Agent({
+      data: demo,
+      stakePool: demo,
+      program: new FakeProgram(clock, [chainVault()]),
+      model: demoModel(),
+      memoWriter: null,
+      cluster: "devnet",
+      clock,
+      vaults: [VAULT],
+    });
+    const empty = { ...chainVault(), valueUsd: 0, readAt: "2026-12-09T02:00:00.000Z" };
+    const funded = { ...chainVault(), valueUsd: 11.7395, readAt: "2026-12-09T02:10:00.000Z" };
+    // Two meetings held, then their snapshots set: an empty vault first (made before the deposit), then funded.
+    for (const state of [empty, funded]) {
+      const record = await agent.council.meet(VAULT, { reason: "owner", detail: "test" });
+      const stored = agent.store.meeting(record.id);
+      if (stored) stored.state = state;
+    }
+    const view = await agent.vaultView(VAULT);
+    assert.deepEqual([view.depositUsd, view.depositSource], [11.7395, "first-meeting"]);
+    assert.equal(depositValueOf(chainVault(), null, () => null, [], 0).source, "current-value");
   });
 
   it("falls back when more was taken out than put in, and skips flows that move nothing", () => {

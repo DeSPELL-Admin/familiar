@@ -172,7 +172,8 @@ export class Agent {
       this.#o.deposits?.flows(address) ?? null,
       (mint) => this.#o.deposits?.decimals(mint) ?? null,
       meetings.map((m) => m.state),
-      meetings[0]?.state.valueUsd ?? null,
+      // The Track record's startUsd: the first meeting with a price and a value (an empty new vault's is skipped).
+      meetings.find((m) => m.state.price > 0 && m.state.valueUsd > 0)?.state.valueUsd ?? null,
     );
     return {
       id: vault.address,
