@@ -38,6 +38,29 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
    files a signature request with the owner's unsigned transaction. A running wait (CooldownActive) is a waiting
    card, not a request. The hedge is paper only: nothing is sent.
 
+## Goal against just holding
+
+The vault page's "vs. just holding" (`goal.vsHold` in `GET /vaults/:v`) is the vault's change since its first meeting
+less the start SOL share × the price change, as at the end of the Track record's value series. The chain's deposits
+and withdrawals are taken out of it (the vault's change is chained around each flow, each valued at the read nearest to
+it and weighted by the share of its stretch it was in the vault), so they are no gain or loss; without any, it is the Track record's figure (the Track record still shows a flow as
+a jump). It stops at the last vault read the flow reader is complete through, since a later read may hold a flow not
+read yet, and leaves out a read within a minute of a flow. It is not known, and the page keeps the adapter's figure,
+before a second point, before the flows are read (or past the reader's cap), or with a flow it cannot value or place;
+a meeting says so when it is not for lack of history. A demo vault keeps its scripted figure.
+
+The limit (`goal.maxBehindHold`) is the adapter's −3%: the program keeps no goal, and the goal picked in the new-vault
+flow is not stored yet. As on the ETH version, the goal only makes the council more careful (`src/goal.ts`):
+
+- From 80% of the limit Nyx warns, and the meeting's facts carry the figure and the limit.
+- At the limit every on-chain move (range move, rebalancing swap, staking) goes to the owner as a signature request
+  ("GoalLimit") instead of going alone, and no Tier is raised (the results wait for a meeting under the limit). A job
+  in its wait is still a waiting card. An unstake back to SOL and the paper hedge go on. The pool off the reference
+  still holds instead.
+- Each minute the agent measures every vault (`src/goal-watch.ts`); crossing 80% or the limit wakes a meeting
+  ("goal"), once per crossing, again only after the loss has dropped back. A crossing whose meeting failed or found one
+  running is tried again the next minute.
+
 ## Outside signals
 
 sol/data (DES-970) judges SOL perp open interest (±20% within an hour), funding (3× its average, with floors so
