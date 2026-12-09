@@ -118,6 +118,15 @@ export interface RangeCandidate {
   swapUsd: number;
   /** true when the candidate is narrower than the vault's current width. */
   narrower: boolean;
+  /**
+   * false: the move reopens the position with its own tokens, no swap (the agent's moves since DES-965's no-swap rule;
+   * the adapter then builds close -> open only). Left out: the adapter swaps to the new range's mix.
+   */
+  swap?: false;
+  /** The LP value the move closes and reopens, USD (for the record; the tier share measures the swap). */
+  movedUsd?: number;
+  /** How far the move shifts the range, in range widths: the program's LP limit (1/2/4 widths at Tier 1/2/3). */
+  shiftWidths?: number;
 }
 
 /** rebalance_economics: the swap that brings the vault back to its target ratio. */
@@ -260,7 +269,8 @@ export interface VaultState {
 }
 
 export type ProgramAction =
-  | { kind: "move_range"; lower: number; upper: number }
+  /** swap: false = close and reopen with the position's own tokens, no swap (what is left over stays idle). */
+  | { kind: "move_range"; lower: number; upper: number; swap?: false }
   | { kind: "swap"; side: "sell_sol" | "buy_sol"; amountUsd: number }
   | { kind: "stake"; sol: number }
   | { kind: "unstake"; sol: number }
@@ -298,7 +308,7 @@ export interface VaultProgram {
    * (StaleReference) or more than the vault's deviation off the pool (ReferenceMismatch). The owner passes null.
    *
    * The adapter over the IDL maps these actions: move_range is close_position -> swap (job lp) -> open_position with
-   * the same width, in one transaction when it fits (several transactions otherwise, still one meeting Memo); swap is
+   * the same width (no swap with `swap: false`), in one transaction when it fits (several transactions otherwise, still one meeting Memo); swap is
    * a raw token amount with a_to_b and job rebalance; stake/unstake are lamports and pool tokens; set_tier raises one
    * step at a time up to the cap.
    */

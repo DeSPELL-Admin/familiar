@@ -30,13 +30,31 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
    cautious rules. Every fact keeps its source, provider and fetch time for the screen's tags. The outside signals
    come judged from sol/data (below); one that is on makes Nyx more careful and sends the hedge to its tier cap, and
    never raises a limit.
-4. Formula gates per job. LP: gain over keeping the range must beat max(2 × cost, 0.1% of value). Rebalance
+4. Formula gates per job. LP: gain over keeping the range must beat max(2 × cost, 0.1% of value) (the move, below).
+   Rebalance
    (DES-966): when the vault is off its target SOL share, a swap in the same pool only when its gain over not swapping
    beats 2 × its cost; the held card says why (gain too small, no idle token to swap, at target). Nyx reviews each
    active job; on a close call her objection adds "hold". Kit picks.
 5. The executor reads the vault again, checks the Tier limit, simulates and sends with the agent key. Otherwise it
    files a signature request with the owner's unsigned transaction. A running wait (CooldownActive) is a waiting
    card, not a request. The hedge is paper only: nothing is sent.
+
+## LP moves without a swap
+
+The council moves the LP range without swapping (DES-965): close the position, then open the same width with the
+tokens it returned. While the price is inside the range those tokens fill it as it is, so there is no move and the
+LP job holds with that reason. Once the price leaves the range the position is all SOL (below) or all USDC (above),
+and the one candidate is the same-width range on the aligned ticks right next to the price on that side, the range
+those tokens fill whole. It is scored as that exact range (the adapter keeps the ticks), with the liquidity they make
+there at 99.5% (the adapter's margin for the price moving between prepare and send; the rest stays idle), and costs
+only the network fee. The old rule swapped back to the target mix on every move, about half the vault, so in the
+mainnet replay (DES-985) every move was over the LP tier and waited for the owner.
+
+The program measures a move's tier share by its swap, which is now 0, so the limit that holds a move without a swap
+is how far it shifts the range: at most 1/2/4 range widths at LP Tier 1/2/3 (the program's `LP_SHIFT_MULTIPLE`). The
+agent checks the same before simulating; further goes to the owner, still without a swap. The decision and the facts
+carry the LP value moved (`movedUsd`) and the shift (`shiftWidths`) as a record. The rebalancing job still swaps on
+its own, against its own tier. The result scorer reopens the same tokens: what does not fit stays idle.
 
 ## Goal against just holding
 
@@ -235,7 +253,8 @@ first meeting, the Track record's `startUsd`), and with no meeting yet `current-
 The demo vault keeps its own figure (`demo`).
 
 sol/program's adapter is behind `VaultProgram` (see `prepare` in `src/ports.ts`): a range move is close_position, swap
-(job lp) and open_position with the same width in one transaction; a rebalance is swap with a raw amount and job
+(job lp) and open_position with the same width in one transaction, and without the swap for the council's moves
+(`swap: false`); a rebalance is swap with a raw amount and job
 rebalance; every agent instruction but set_tier carries the meeting's CoinGecko reference.
 
 With the chain program:

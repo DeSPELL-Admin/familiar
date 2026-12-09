@@ -2,7 +2,9 @@
  * Per-job tier limits (SPEC "일마다 따로 Tier"). The vault program holds the same table and enforces it; the agent checks
  * it first so an over-limit action becomes a signature request instead of a failed transaction.
  *
- *   LP range   Tier 0/1/2/3: moves up to 0/10/25/50% of the vault alone, then waits —/30/15/5 min.
+ *   LP range   Tier 0/1/2/3: moves up to 0/10/25/50% of the vault alone, then waits —/30/15/5 min. The share measures
+ *              the move's swap; a move without one (the agent's, DES-965) is held instead by how far it shifts the
+ *              range: at most 0/1/2/4 range widths.
  *   Rebalance  Tier 0/1/2/3: swaps up to 0/10/25/50% of the vault alone.
  *   Hedge      Tier 0/1/2/3: a paper short up to 0/25/50/75% of the LP's SOL delta. Paper only: no order is sent.
  *   LST        Tier 0/1/2/3: stakes up to 0/5/10/20% of the vault alone.
@@ -29,6 +31,9 @@ export const POLICIES: Record<Job, JobPolicy> = {
   lst: { share: [0, 0.05, 0.1, 0.2], base: "vault", cooldownMin: [null, null, null, null], paper: false },
 };
 
+/** How far the agent may shift the LP range per move, in range widths, by tier (the program's LP_SHIFT_MULTIPLE). */
+export const LP_SHIFT_WIDTHS: readonly [number, number, number, number] = [0, 1, 2, 4];
+
 export function shareAt(job: Job, tier: Tier): number {
   return POLICIES[job].share[tier];
 }
@@ -43,6 +48,8 @@ export interface LimitInput {
   size: number;
   /** The action narrows the LP range width. */
   narrowsWidth?: boolean;
+  /** An LP move's shift, in range widths (checked against LP_SHIFT_WIDTHS). */
+  shiftWidths?: number;
   /** When the job's wait at its tier ends (the vault's `readyAt`; null: no wait), and now. */
   readyAt: string | null;
   now: string;
@@ -71,6 +78,16 @@ export function checkLimits(input: LimitInput): LimitCheck {
     return { ok: false, limit, error: "StaleReference", detail: "The CoinGecko reference price is too old" };
   }
   if (input.reducesOnly) return { ok: true, limit };
+  // The program counts the shift in ticks; a hair of slack keeps float rounding of whole widths on the right side.
+  const maxShift = input.job === "lp" ? LP_SHIFT_WIDTHS[input.tier] : Number.POSITIVE_INFINITY;
+  if (input.tier !== 0 && input.shiftWidths !== undefined && !(input.shiftWidths <= maxShift + 1e-6)) {
+    return {
+      ok: false,
+      limit,
+      error: "OverTierLimit",
+      detail: `lp Tier ${input.tier} shifts the range ${maxShift} width(s) alone; this is ${round(input.shiftWidths)}`,
+    };
+  }
   if (!(input.size <= limit) || input.tier === 0) {
     return {
       ok: false,

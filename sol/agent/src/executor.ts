@@ -26,6 +26,8 @@ export interface ActInput {
   /** The base the tier share applies to, in the same unit. */
   base: number;
   narrowsWidth?: boolean;
+  /** An LP move's shift in range widths: the program's limit on a move without a swap. */
+  shiftWidths?: number;
   referenceStale?: boolean;
   /** Smaller hedge, unstake back to SOL: allowed at any tier. */
   reducesOnly?: boolean;
@@ -140,6 +142,7 @@ export class Executor {
       base,
       size: input.size,
       narrowsWidth: input.narrowsWidth ?? false,
+      ...(input.shiftWidths !== undefined ? { shiftWidths: input.shiftWidths } : {}),
       referenceStale: input.referenceStale ?? false,
       reducesOnly: input.reducesOnly ?? false,
       readyAt: vault.readyAt[input.job],
@@ -325,7 +328,12 @@ export class ResolveError extends Error {
 export function toAction(choice: Exclude<JobChoice, { kind: "hold" }>): ProgramAction {
   switch (choice.kind) {
     case "move_range":
-      return { kind: "move_range", lower: choice.lower, upper: choice.upper };
+      return {
+        kind: "move_range",
+        lower: choice.lower,
+        upper: choice.upper,
+        ...(choice.swap === false ? { swap: false as const } : {}),
+      };
     case "swap":
       return { kind: "swap", side: choice.side, amountUsd: choice.amountUsd };
     case "stake":

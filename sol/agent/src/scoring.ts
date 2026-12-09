@@ -13,10 +13,12 @@ import {
   moveEconomicsOf,
   type PerpSummary,
   positionAmounts,
+  priceToTick,
   type RangeTable,
   type RebalanceVault,
   rebalanceEconomicsOf,
   type ScoringContext,
+  tickToPrice,
 } from "@familiar/sol-data";
 import {
   type HedgeInput,
@@ -102,9 +104,86 @@ export class ScoringContexts {
   }
 }
 
+/**
+ * Share of the liquidity the LP's own tokens make that a move without a swap reopens (DES-961's adapter, the same
+ * factor): the close and the open share one transaction, so a price move between building it and its landing shifts
+ * what the close returns the way the new range wants, and 0.5% covers what is left. The rest stays idle.
+ */
+export const NO_SWAP_REOPEN = 0.995;
+
+/** The no-swap move's label in the facts table ("…: cost"), and the result scorer's key to its cost. */
+export const NO_SWAP_LABEL = "Next to the price, with the LP's own tokens (no swap)";
+
+/**
+ * move_economics: keep the range, or move it without a swap (DES-965). A move closes the position and reopens it with
+ * the tokens it returns as they are; it never swaps (a re-centering swap is about half the vault, over every LP tier,
+ * so every such move waited for the owner). While the price is inside the range those tokens fill exactly the range
+ * the vault has, so there is no move. Once it leaves, the position is all SOL (below) or all USDC (above), and the one
+ * range of the same width those tokens fill whole sits next to the price: just above it, or just below.
+ *
+ * The candidate is priced as the range that will open: the tick-aligned bounds the adapter keeps as they are, and the
+ * liquidity the tokens make there times NO_SWAP_REOPEN. Its cost is the network fee only; its swap is 0, so the LP tier
+ * share never blocks it (the program's limit for it is how far it shifts: `shiftWidths`).
+ */
 export async function moveEconomics(contexts: ScoringContexts, vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
-  const table = moveEconomicsOf(await contexts.get(), positionOf(vault));
-  return envelope(table, candidatesFrom(table.data));
+  const ctx = await contexts.get();
+  const position = positionOf(vault);
+  const table = moveEconomicsOf(ctx, position);
+  const hold = candidatesFrom(table.data).find((c) => c.id === "hold");
+  if (!hold) return envelope(table, []);
+  const next = nextToPrice(vault, ctx.params.tickSpacing);
+  if (!next) return envelope(table, [hold]);
+  const lp = { amountA: position.lp.amountA * NO_SWAP_REOPEN, amountB: position.lp.amountB * NO_SWAP_REOPEN };
+  // sol/data prices the range it is given as `hold`, with the liquidity those tokens make there: the range that opens.
+  const row = moveEconomicsOf(ctx, { ...position, lp, range: next }).data.rows.find((r) => r.id === "hold");
+  if (!row) return envelope(table, [hold]);
+  const candidate: RangeCandidate = {
+    id: "price",
+    label: NO_SWAP_LABEL,
+    lower: next.lower,
+    upper: next.upper,
+    feeUsd: row.feeUsd,
+    lvrUsd: row.lvrUsd,
+    costUsd: ctx.params.networkCostUsd,
+    swapUsd: 0,
+    narrower: false,
+    swap: false,
+    movedUsd: position.lp.amountA * vault.price + position.lp.amountB,
+    shiftWidths: shiftWidths(vault.range, next),
+  };
+  return envelope(table, [hold, candidate]);
+}
+
+/**
+ * The range of the vault's width that the LP's tokens fill whole without a swap, once the price has left the range;
+ * null while it is inside (the tokens fill the range the vault has) or with no range yet. Ticks are our pool's (SOL is
+ * token A, sol/data priceToTick): all SOL opens at the first aligned tick above the price's tick, all USDC closes at the
+ * last aligned tick at or below it, as Orca counts a position wholly in one token.
+ */
+export function nextToPrice(
+  vault: Pick<VaultState, "price" | "range">,
+  spacing: number,
+): { lower: number; upper: number } | null {
+  if (!hasRange(vault.range) || !(vault.price > 0)) return null;
+  const tickLower = Math.round(priceToTick(vault.range.lower));
+  const tickUpper = Math.round(priceToTick(vault.range.upper));
+  const width = Math.max(spacing, Math.round((tickUpper - tickLower) / spacing) * spacing);
+  const current = Math.floor(priceToTick(vault.price));
+  let lower: number;
+  if (current < tickLower) {
+    lower = (Math.floor(current / spacing) + 1) * spacing;
+  } else if (current >= tickUpper) {
+    lower = Math.floor(current / spacing) * spacing - width;
+  } else {
+    return null;
+  }
+  return { lower: tickToPrice(lower), upper: tickToPrice(lower + width) };
+}
+
+/** How far a move shifts the range, in range widths (the program's LP limit: 1/2/4 widths at Tier 1/2/3). */
+export function shiftWidths(from: { lower: number; upper: number }, to: { lower: number; upper: number }): number {
+  const width = Math.log(from.upper / from.lower);
+  return width > 0 ? Math.abs(Math.log(to.lower / from.lower)) / width : Number.POSITIVE_INFINITY;
 }
 
 export async function rebalanceEconomics(

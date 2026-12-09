@@ -613,6 +613,13 @@ export class Council {
       if (c.id !== "hold") {
         ids.push(facts.add(`${c.label}: gain over holding`, gain, "usd", "move_economics", "mainnet-data"));
         ids.push(facts.add(`${c.label}: bar to clear`, threshold, "usd", "move_economics", "mainnet-data"));
+        // A move without a swap: what it reopens and how far, the program's limit on it (the vault's own numbers).
+        if (c.movedUsd !== undefined) {
+          ids.push(facts.add(`${c.label}: LP value moved`, c.movedUsd, "usd", "vault_state", "devnet"));
+        }
+        if (c.shiftWidths !== undefined) {
+          ids.push(facts.add(`${c.label}: shift, range widths`, c.shiftWidths, "multiple", "vault_state", "devnet"));
+        }
       }
       return { c, gain, threshold, ids };
     });
@@ -644,7 +651,7 @@ export class Council {
       options: [c.id],
       choices: {
         hold: { kind: "hold" },
-        [c.id]: { kind: "move_range", candidate: c.id, lower: c.lower, upper: c.upper, widthChange: c.narrower },
+        [c.id]: moveChoice(c),
       },
       close: false,
       forced: true,
@@ -661,13 +668,7 @@ export class Council {
       .sort((a, b) => b.gain - a.gain);
     const choices: Record<string, JobChoice> = { hold: { kind: "hold" } };
     for (const r of passing) {
-      choices[r.c.id] = {
-        kind: "move_range",
-        candidate: r.c.id,
-        lower: r.c.lower,
-        upper: r.c.upper,
-        widthChange: r.c.narrower,
-      };
+      choices[r.c.id] = moveChoice(r.c);
     }
     const best = passing[0];
     return {
@@ -681,7 +682,9 @@ export class Council {
         ? "No range yet: the owner places the vault's first range"
         : passing.length > 0
           ? "Kit kept the range"
-          : "No candidate range gains more than its bar over keeping the range",
+          : lp.moves.length === 0
+            ? "The price is inside the range: the LP's own tokens fill it as it is, so there is no move without a swap"
+            : "No candidate range gains more than its bar over keeping the range",
     };
   }
 
@@ -906,6 +909,7 @@ export class Council {
       choice.kind === "move_range"
         ? (lp.rows.find((r) => r.c.id === choice.candidate)?.c.costUsd ?? 0)
         : (plan.costOf?.(choice, vault.price) ?? 0);
+    const moved = choice.kind === "move_range" ? lp.rows.find((r) => r.c.id === choice.candidate)?.c : undefined;
     const decision = (outcome: Outcome, sizeUsd: number, limitUsd: number): JobDecision => ({
       job,
       tier,
@@ -917,6 +921,8 @@ export class Council {
       outcome,
       facts: plan.facts,
       ...(choice.kind === "hold" ? {} : { costUsd }),
+      ...(moved?.movedUsd !== undefined ? { movedUsd: moved.movedUsd } : {}),
+      ...(moved?.shiftWidths !== undefined ? { shiftWidths: moved.shiftWidths } : {}),
       ...(plan.forcedBy && choice.kind !== "hold" ? { forced: true, forcedReason: FORCED_REASON } : {}),
     });
     if (choice.kind === "hold") {
@@ -963,6 +969,7 @@ export class Council {
       size,
       base,
       narrowsWidth,
+      ...(moved?.shiftWidths !== undefined ? { shiftWidths: moved.shiftWidths } : {}),
       referenceStale: reference.stale,
       reference: reference.quote,
       reducesOnly,
@@ -1138,6 +1145,18 @@ function blocked(job: Job, vault: VaultState, reason: string): JobDecision {
     nyx: "skip",
     outcome: { status: "blocked", reason },
     facts: [],
+  };
+}
+
+/** A range candidate as Kit's choice: a move without a swap says so, so the adapter builds close -> open only. */
+function moveChoice(c: RangeCandidate): Extract<JobChoice, { kind: "move_range" }> {
+  return {
+    kind: "move_range",
+    candidate: c.id,
+    lower: c.lower,
+    upper: c.upper,
+    widthChange: c.narrower,
+    ...(c.swap === false ? { swap: false as const } : {}),
   };
 }
 
