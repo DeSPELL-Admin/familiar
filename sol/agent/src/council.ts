@@ -1068,7 +1068,7 @@ export class Council {
       for (const [job, template] of statements) {
         const filled = fillStatement(template, facts);
         if (filled.ok) jobTurns.set(job, { agent, job, text: filled.text, template, model });
-        else rejected.push(`${job}: ${filled.error} in ${JSON.stringify(template)}`);
+        else rejected.push(`${job}: ${filled.error} in ${shown(template)}`);
       }
       if (rejected.length > 0) return { ok: false, error: rejected.join("; ") };
       const first = [...jobTurns.values()][0];
@@ -1078,7 +1078,7 @@ export class Council {
     const template = (answer as { statement?: unknown } | null)?.statement;
     if (typeof template !== "string") return { ok: false, error: "the answer has no statement" };
     const filled = fillStatement(template, facts);
-    if (!filled.ok) return { ok: false, error: `${filled.error} in ${JSON.stringify(template)}` };
+    if (!filled.ok) return { ok: false, error: `${filled.error} in ${shown(template)}` };
     return { ok: true, value: { answer, turn: { agent, job: null, text: filled.text, template, model } } };
   }
 
@@ -1322,4 +1322,9 @@ function tokenLabel(t: TokenCheck): string {
 /** "7-day" once the average covers a week, "26-hour" before (sol/data averages what it has, 24 h at least). */
 function averageWindow(hours: number): string {
   return hours >= 7 * 24 - 1 ? "7-day" : `${Math.round(hours)}-hour`;
+}
+
+/** A rejected statement as the log and the retry show it: whole up to the 600 characters a statement may have. */
+function shown(template: string): string {
+  return JSON.stringify(template.length > 600 ? `${template.slice(0, 600)}…` : template);
 }

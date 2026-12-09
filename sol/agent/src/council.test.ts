@@ -514,6 +514,21 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.ok(asked[1]?.startsWith(asked[0] ?? "-"), "the retry keeps the whole first prompt");
   });
 
+  it("shows a rejected statement over 600 characters cut at 600 in the retry", async () => {
+    let lumenCalls = 0;
+    const long = `Price is up 5% today.${" And so on.".repeat(100)}`;
+    const model = new ScriptedModel((r) => {
+      if (r.agent !== "lumen") return demoModel().complete(r);
+      lumenCalls += 1;
+      return { read: "range-bound", proposed: [], statement: lumenCalls === 1 ? long : "The pool price sits at {F1}." };
+    });
+    const t = setup({ model });
+    await t.meet();
+    const retry = model.calls.filter((c) => c.agent === "lumen")[1]?.prompt ?? "";
+    assert.ok(retry.includes(`${JSON.stringify(`${long.slice(0, 600)}…`)}`));
+    assert.ok(!retry.includes(long));
+  });
+
   it("does not ask again when the call itself fails", async () => {
     const model = new ScriptedModel((r) => {
       if (r.agent === "lumen") throw new Error("overloaded");
