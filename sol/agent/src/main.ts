@@ -19,10 +19,13 @@ import {
   SignalWatcher,
 } from "@familiar/sol-data";
 import { resolveCluster } from "@familiar/sol-devnet";
+import { PROGRAM_ID } from "@familiar/sol-program";
+import { createSolanaRpc } from "@solana/kit";
 import { Agent } from "./app.ts";
 import { chainProgram, enrolledVaults, FeeTotals, MAX_VAULTS } from "./chain.ts";
 import { CoinGeckoData } from "./coingecko.ts";
 import { hostOf, loadConfig } from "./config.ts";
+import { ChainDeposits, type DepositReader } from "./deposits.ts";
 import { devnetMints, devnetPoolRef, devnetStakePool, poolPriceReader, vaultAtPrice } from "./devnet.ts";
 import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
@@ -45,6 +48,7 @@ const live = config.data === "coingecko";
 let data: MarketData = demo;
 let stakePool: StakePool = demo;
 let pools: PoolSource = new DemoPools(clock);
+let deposits: DepositReader | undefined;
 let program: VaultProgram;
 let vaultLine = "demo vault (in memory)";
 let startVaults = [DEMO_VAULT];
@@ -66,6 +70,8 @@ if (live) {
     // The chain's vaults: mints, pool, fee, holdings and tiers come from the vault and pool accounts.
     const chain = new FeeTotals(chainProgram({ rpc: config.solana.http, agent: config.solana.secret }));
     extraParts.fees = chain;
+    // The vault page's "since deposit": the owner's deposits and withdrawals, from the program's events.
+    deposits = new ChainDeposits(createSolanaRpc(config.solana.http), PROGRAM_ID, clock);
     const pool = devnetPoolRef();
     if (!pool) throw new Error("SOL_AGENT_PROGRAM=chain needs sol/devnet's devnet deployment record (the devnet pool)");
     program = chain;
@@ -133,6 +139,7 @@ const memoWriter = config.solana
 
 const agent = new Agent({
   pools,
+  ...(deposits ? { deposits } : {}),
   data,
   stakePool,
   program,

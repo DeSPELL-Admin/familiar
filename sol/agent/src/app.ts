@@ -4,6 +4,7 @@
  */
 
 import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
+import { type DepositReader, depositValueOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
 import { shareAt } from "./jobs.ts";
 import { trackLedger } from "./ledger.ts";
@@ -53,6 +54,8 @@ export interface AgentOptions {
   onChange?: () => void;
   /** The pool cards' numbers (`GET /pools`); none = an empty list. */
   pools?: PoolSource;
+  /** The chain's deposit and withdrawal events per vault (chain mode); none = first meeting's value. */
+  deposits?: DepositReader;
 }
 
 /** The shortest gap between two reads of the vault list. */
@@ -161,6 +164,17 @@ export class Agent {
       ? referenceChip(reference.at, Date.parse(this.#o.clock.now()))
       : { stale: true, ageSec: null, label: "CoinGecko ref · could not read" };
     const hedge = this.store.hedge(address);
+    // Answered from what was read; the read runs behind, at most once a minute per vault.
+    void this.#o.deposits?.refresh(address);
+    const meetings = this.store.meetingsOf(address);
+    const deposit = depositValueOf(
+      vault,
+      this.#o.deposits?.flows(address) ?? null,
+      (mint) => this.#o.deposits?.decimals(mint) ?? null,
+      meetings.map((m) => m.state),
+      // The Track record's startUsd: the first meeting with a price and a value (an empty new vault's is skipped).
+      meetings.find((m) => m.state.price > 0 && m.state.valueUsd > 0)?.state.valueUsd ?? null,
+    );
     return {
       id: vault.address,
       name: vault.name,
@@ -178,7 +192,8 @@ export class Agent {
         fetchedAt: envelope?.fetchedAt ?? this.#o.clock.now(),
       },
       valueUsd: vault.valueUsd,
-      depositUsd: vault.depositUsd,
+      depositUsd: deposit.usd,
+      depositSource: deposit.source,
       feesUsd: vault.feesUsd,
       range: vault.range,
       holdings: vault.holdings,
