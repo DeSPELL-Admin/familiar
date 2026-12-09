@@ -514,6 +514,38 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.ok(asked[1]?.startsWith(asked[0] ?? "-"), "the retry keeps the whole first prompt");
   });
 
+  it("does not ask again when the call itself fails", async () => {
+    const model = new ScriptedModel((r) => {
+      if (r.agent === "lumen") throw new Error("overloaded");
+      return demoModel().complete(r);
+    });
+    const t = setup({ model });
+    const m = await t.meet();
+    assert.equal(m.turns.find((x) => x.agent === "lumen")?.model, "rules");
+    assert.equal(model.calls.filter((c) => c.agent === "lumen").length, 1);
+  });
+
+  it("asks Nyx once more when one job's statement is rejected, showing the statement, and keeps the answer", async () => {
+    let nyxCalls = 0;
+    const model = new ScriptedModel(async (r) => {
+      const answer = (await demoModel().complete(r)) as Record<string, { verdict: string; statement: string }>;
+      if (r.agent !== "nyx") return answer;
+      nyxCalls += 1;
+      if (nyxCalls === 1) {
+        const [first] = Object.keys(answer);
+        answer[first as string] = { verdict: "pass", statement: "Down 7% since yesterday." };
+      }
+      return answer;
+    });
+    const t = setup({ model });
+    const m = await t.meet();
+    const asked = model.calls.filter((c) => c.agent === "nyx").map((c) => c.prompt);
+    assert.equal(asked.length, 2);
+    assert.match(asked[1] ?? "", /statement writes a digit itself in "Down 7% since yesterday\."/);
+    assert.ok(m.turns.some((x) => x.agent === "nyx" && x.model === "scripted"));
+    assert.ok(!m.turns.some((x) => x.agent === "nyx" && /did not answer/.test(x.text)));
+  });
+
   it("only one meeting per vault at a time", async () => {
     const t = setup();
     const first = t.meet();

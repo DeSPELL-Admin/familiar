@@ -37,6 +37,14 @@ describe("facts", () => {
       assert.equal(fillStatement(said, windows).ok, true, said);
     }
     for (const said of [
+      "Fees over 24\u2011hour of {F1}.",
+      "The 24\u00a0h fees are {F1}.",
+      "The 24\u202fh fees are {F1}.",
+    ]) {
+      assert.equal(fillStatement(said, windows).ok, true, JSON.stringify(said));
+    }
+    assert.equal(fillStatement("Fees of {F1}, up \uff15%.", windows).ok, false, "a full-width digit is a digit");
+    for (const said of [
       "The vault holds {F5} and the price may leave the range within 24 hours.",
       "Fees over 48 hours are {F1}.",
       "Fees of {F1} over 24 hours are up 5%.",

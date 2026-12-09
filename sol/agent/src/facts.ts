@@ -127,7 +127,13 @@ export function fillStatement(template: string, table: FactTable): StatementChec
   if (typeof template !== "string" || template.trim() === "") return { ok: false, error: "empty statement" };
   if (template.length > 600) return { ok: false, error: "statement longer than 600 characters" };
   const cited = [...template.matchAll(CITATION)].flatMap((m) => table.facts.filter((f) => f.id === m[1]));
-  const bare = withoutWindows(template.replace(CITATION, "").replace(/Tier \d/g, ""), cited);
+  // Checked as plain text: full-width digits count as digits, and a non-breaking hyphen or space joins a window as an
+  // ASCII one does ("24‑hour", "24 h").
+  const plain = template
+    .normalize("NFKC")
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/[\u00a0\u2007\u2009\u202f]/g, " ");
+  const bare = withoutWindows(plain.replace(CITATION, "").replace(/Tier \d/g, ""), cited);
   if (/\d/.test(bare)) return { ok: false, error: "statement writes a digit itself" };
   let missing: string | null = null;
   const text = template.replace(CITATION, (_, id: string) => {

@@ -418,7 +418,14 @@ export class Council {
 
     // ---- Lumen
     const lp = this.#lpFacts(facts, vault, candidates);
-    const lumen = await this.#ask("lumen", SYSTEM.lumen, this.#lumenPrompt(vault, wake, facts), LUMEN_SCHEMA, facts);
+    const lumen = await this.#ask(
+      address,
+      "lumen",
+      SYSTEM.lumen,
+      this.#lumenPrompt(vault, wake, facts),
+      LUMEN_SCHEMA,
+      facts,
+    );
     const proposed = parseProposed(lumen?.answer) ?? lp.movable.map((c) => c.id);
     if (lumen) turns.push(lumen.turn);
     else say("lumen", null, "The model did not answer, so every candidate range is scored.");
@@ -474,6 +481,7 @@ export class Council {
     const active = plans.filter((p) => p.options.some((o) => o !== "hold"));
     if (active.length > 0) {
       const nyx = await this.#ask(
+        address,
         "nyx",
         SYSTEM.nyx,
         this.#nyxPrompt(vault, active, facts, checks, riskLines),
@@ -506,6 +514,7 @@ export class Council {
     if (active.length > 0) {
       const options = Object.fromEntries(toChoose.map((p) => [p.job, p.options]));
       const kit = await this.#ask(
+        address,
         "kit",
         SYSTEM.kit,
         this.#kitPrompt(plans, verdicts, lumen?.turn.text ?? null, facts),
@@ -1006,6 +1015,7 @@ export class Council {
   // ------------------------------------------------------------------------------------------------ models
 
   async #ask(
+    vault: string,
     agent: AgentName,
     system: string,
     prompt: string,
@@ -1014,25 +1024,27 @@ export class Council {
     perJob?: (answer: unknown) => Map<Job, string> | null,
   ): Promise<{ answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } | null> {
     const requested = this.#models[agent];
+    const who = `[council] ${vault.slice(0, 8)} ${agent} (${requested})`;
     let asked = prompt;
     // One more try when the model answered but the answer was rejected (a digit, an unknown id, a missing statement):
-    // told why, the model nearly always fixes it, and a meeting whose agent fell back to the rules reads as broken
-    // (DES-991). A call that throws is not retried: the client already retries what is worth retrying.
+    // shown its statement and told why, so a meeting does not fall back to the rules over one word (DES-991). A call
+    // that throws is not retried: the client already retries what is worth retrying.
     for (let attempt = 1; attempt <= 2; attempt++) {
       let answer: unknown;
       try {
         answer = await this.#o.model.complete({ agent, model: requested, system, prompt: asked, schema });
       } catch (err) {
-        console.warn(`[council] ${agent} (${requested}) did not answer: ${err instanceof Error ? err.message : err}`);
+        console.warn(`${who} did not answer: ${err instanceof Error ? err.message : err}`);
         return null;
       }
       const result = this.#turnOf(agent, requested, answer, facts, perJob);
       if (result.ok) return result.value;
-      console.warn(`[council] ${agent} (${requested}) answer rejected, try ${attempt} of 2: ${result.error}`);
+      const said = result.said === null ? "" : ` in ${JSON.stringify(result.said.slice(0, 300))}`;
+      console.warn(`${who} answer rejected, try ${attempt} of 2: ${result.error}${said}`);
       asked = [
         prompt,
-        `Your last answer was rejected: ${result.error}. Answer again. Cite every number as {ID}; the only digits you`,
-        "may write are Tier names and the time window in the label of a fact you cite.",
+        `Your last answer was rejected: ${result.error}${said}. Answer again. Cite every number as {ID}; the only`,
+        "digits you may write are Tier names and the time window in the label of a fact you cite.",
       ].join("\n\n");
     }
     return null;
@@ -1046,25 +1058,25 @@ export class Council {
     perJob?: (answer: unknown) => Map<Job, string> | null,
   ):
     | { ok: true; value: { answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } }
-    | { ok: false; error: string } {
+    | { ok: false; error: string; said: string | null } {
     const model = this.#o.model.answeredBy(requested);
     if (perJob) {
       const statements = perJob(answer);
-      if (!statements) return { ok: false, error: "the answer has no statement for each job" };
+      if (!statements) return { ok: false, error: "the answer has no statement for each job", said: null };
       const jobTurns = new Map<Job, AgentTurn>();
       for (const [job, template] of statements) {
         const filled = fillStatement(template, facts);
-        if (!filled.ok) return { ok: false, error: `${job}: ${filled.error}` };
+        if (!filled.ok) return { ok: false, error: `${job}: ${filled.error}`, said: template };
         jobTurns.set(job, { agent, job, text: filled.text, template, model });
       }
       const first = [...jobTurns.values()][0];
-      if (!first) return { ok: false, error: "the answer has no statement" };
+      if (!first) return { ok: false, error: "the answer has no statement", said: null };
       return { ok: true, value: { answer, turn: first, jobTurns } };
     }
     const template = (answer as { statement?: unknown } | null)?.statement;
-    if (typeof template !== "string") return { ok: false, error: "the answer has no statement" };
+    if (typeof template !== "string") return { ok: false, error: "the answer has no statement", said: null };
     const filled = fillStatement(template, facts);
-    if (!filled.ok) return { ok: false, error: filled.error };
+    if (!filled.ok) return { ok: false, error: filled.error, said: template };
     return { ok: true, value: { answer, turn: { agent, job: null, text: filled.text, template, model } } };
   }
 
