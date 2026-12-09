@@ -181,7 +181,7 @@ export type ProgramAction =
    * A new LP range in USDC per SOL. `swap: false` moves it without a swap: the new position takes what fits of the
    * tokens on hand at today's price and the rest stays idle (the agent picks a range its tokens fit).
    */
-  | { kind: "move_range"; lower: number; upper: number; swap?: boolean }
+  | { kind: "move_range"; lower: number; upper: number; swap?: false }
   | { kind: "swap"; side: "sell_sol" | "buy_sol"; amountUsd: number }
   | { kind: "stake"; sol: number }
   | { kind: "unstake"; sol: number }

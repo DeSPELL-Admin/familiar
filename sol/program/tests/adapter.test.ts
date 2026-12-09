@@ -500,7 +500,7 @@ test("owner's first range: one transaction from prepare(owner), with the tick ar
   );
   // Nor when another program calls that swap: the same transaction read back with the swap moved out of the top
   // level, once into the inner instructions under it and once gone.
-  const noSwap = { ...expected, action: { ...action, swap: false } };
+  const noSwap = { ...expected, action: { ...action, swap: false as const } };
   assert.equal(await (await swapCalledFromElsewhere(true)).confirmOwnerTx(signature, noSwap), "mismatch");
   assert.equal(await (await swapCalledFromElsewhere(true)).confirmOwnerTx(signature, expected), "confirmed");
   assert.equal(await (await swapCalledFromElsewhere(false)).confirmOwnerTx(signature, noSwap), "confirmed");
@@ -665,7 +665,10 @@ test("move without a swap: close and open only, landing after the price moved ha
     const expected = { vault: vaultAddress, owner: owner.publicKey.toBase58(), action: back };
     assert.equal(await adapter.confirmOwnerTx(ownerMove, expected), "confirmed");
     assert.equal(
-      await adapter.confirmOwnerTx(ownerMove, { ...expected, action: { ...back, swap: true } }),
+      await adapter.confirmOwnerTx(ownerMove, {
+        ...expected,
+        action: { kind: "move_range", lower: held.range.lower, upper: held.range.upper },
+      }),
       "confirmed",
     );
 
