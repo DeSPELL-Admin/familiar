@@ -7,7 +7,9 @@ on CoinGecko mainnet data against simply holding.**
 Built for the Superteam × CoinGecko "Long Tail" hackathon (Trading track).
 
 **Live:** <https://sol.familiar.despell.io> (devnet; the web app, the agent, the price-follow bot and the signals
-sampler on one VM, see [Deploy](#deploy)).
+sampler on one VM, see [Deploy](#deploy)). There the council talks through Claude (`SOL_AGENT_MODEL=claude`; Kit's line
+is written by rules when no job clears its bar), every vault meets at least every 60 minutes, the New vault pool cards
+show the mainnet pool's CoinGecko numbers (`GET /pools`), and the agent's records are kept across restarts.
 
 > **What is new.** Familiar started on 2026-12-04 as an Ethereum app (Uniswap v4 on Unichain and Hedera; the repository
 > root). This Solana version is a new, separate part built from **2026-12-08** in `sol/`: a new Anchor program, CoinGecko
@@ -36,15 +38,15 @@ ran on that setup on 2026-12-08 (see [the rehearsal](#devnet-rehearsal-2026-12-0
 | Part | Today | Not yet |
 |---|---|---|
 | Vault program | Deployed on devnet. The agent lists the vaults whose agent is its key, reads them, and builds, simulates and sends the program's instructions; the web app's New vault sends its two Phantom transactions to it | |
-| Our pool, bot, stake pool | On devnet; the bot keeps the pool on the CoinGecko price (running on the VM since 2026-12-08) | New vault does not call `set_stake_pool`, so a vault made there has no stake pool and its LST job holds |
+| Our pool, bot, stake pool | On devnet; the bot keeps the pool on the CoinGecko price (running on the VM since 2026-12-08). New vault sets the stake pool (`set_stake_pool`) when the LST tier is above 0 | |
 | Scoring on CoinGecko data | With `SOL_AGENT_DATA=coingecko` each meeting's move, rebalance, hedge and LST tables come from sol/data on mainnet data, and each action is scored against its baseline 24 h later | |
 | Outside signals | Checked every 5 minutes; a funding, open-interest or volatility signal wakes the council | The open-interest and funding-average signals need our own derivatives samples (the VM's sampler, every 5 minutes) to cover their window |
 | Memo log | Every meeting and tier change written on devnet by the agent key | |
 | Owner signature | An action over its tier becomes a request; the vault screen fetches a fresh transaction, the owner signs it in Phantom and the agent confirms it against the chain. Run end to end on a local validator (`pnpm -C sol/agent test:validator`) and once on devnet with a forced move (rehearsal below) | No move has cleared its bar on devnet, so the only devnet request so far was forced; that one was signed with a test key from a script, not Phantom |
-| Council | Scripted answers by default (no model calls); `SOL_AGENT_MODEL=claude` with `ANTHROPIC_API_KEY` uses Claude | |
-| Web app | Start, New vault, the vault screen (meetings, Memo links, signature requests) and Track record, read from the agent through the site's proxy | Track record's value path over time and the paper hedge's results |
+| Council | Scripted answers by default (no model calls); `SOL_AGENT_MODEL=claude` with `ANTHROPIC_API_KEY` uses Claude, as the live site does since 2026-12-08. Kit's line is written by rules when no job clears its bar. Each vault meets at least every 60 minutes (`SOL_AGENT_MEETING_EVERY_MINUTES`) | |
+| Web app | Start, New vault (pool cards with the mainnet pool's CoinGecko volume, TVL and trades from `GET /pools`), the vault screen (meetings, Memo links, signature requests) and Track record, read from the agent through the site's proxy | Track record's value path over time and the paper hedge's results |
 <!-- Sources: sol/agent/src/main.ts and config.ts (demo defaults, chain and coingecko modes), sol/web/components/
-     live-vault-screen.tsx and new-vault-flow (Phantom transactions; no set_stake_pool in lib/vault-tx.ts),
+     live-vault-screen.tsx and new-vault-flow (Phantom transactions; set_stake_pool in lib/devnet-vault-client.ts),
      record-screen.tsx ("come once the agent records the vault's value over time"), the 2026-12-08 devnet rehearsal
      (qa-evidence DES-974/rehearsal) and its local validator run (04-owner-signature-local-validator.txt, 2 of 2 pass). -->
 
@@ -202,8 +204,9 @@ Solana CLI and Anchor installed, sol/program's tests also start a local validato
 - **Our devnet pool charges 0.20%.** Orca's devnet config has no 0.30% tier, so the pool uses the 0.20% tier at tick
   spacing 64. Its volume is never scored; its depth is whatever we seeded.
 - **The hedge is paper.** No perp order is placed anywhere; its value is calculated from the price path and funding.
-- **The council's history is in memory.** Vaults, holdings and tiers are read from the chain, but meetings, signature
-  requests and scored results live in the agent: a restart starts them empty (the Memo log on devnet keeps the trail).
+- **The council's history is one file the agent keeps.** Vaults, holdings and tiers are read from the chain; meetings,
+  signature requests and scored results are in `state.json` (`SOL_AGENT_STATE_DIR`). On start each record is checked
+  against the hash in its devnet Memo, and a file that does not match is set aside and the agent starts empty.
 - **The reference price is off-chain** (CoinGecko, passed by the executor). The program checks its age and its distance
   from the pool price, but trusts it the way it trusts the agent key; an on-chain oracle would remove that trust.
 
@@ -270,8 +273,9 @@ The tick log is on the `sol_bot_logs` volume. `/health` turns 503 when no tick h
 last six all failed; past twice that the bot exits and `restart: unless-stopped` starts it again (compose does not
 restart a container only for being unhealthy).
 
-**The agent's state is in memory** (meetings, signature requests, tier history: the demo vault until the program
-client is wired to the deployed program). A redeploy or restart of `sol-agent` starts it empty, so an open signature request is gone after one.
+**The agent's state is kept on the `sol_agent_state` volume** (`SOL_AGENT_STATE_DIR=/data/state`: meetings,
+signature requests, tier history, scores). A redeploy or restart reads it back and checks it against the Memo hashes
+(log line `state: … meeting(s) read back, Memo hashes checked`); without `SOL_AGENT_STATE_DIR` it is memory only.
 
 ### Environment
 
