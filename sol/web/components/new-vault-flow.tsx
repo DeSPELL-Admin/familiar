@@ -111,7 +111,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<CreatedVault | null>(null);
   /** Saving the picked goal with the agent after the vault is made on devnet (DES-1000); null when there is none to save. */
-  const [goalSave, setGoalSave] = useState<"saving" | "saved" | "failed" | null>(null);
+  const [goalSave, setGoalSave] = useState<"waiting" | "saving" | "saved" | "failed" | null>(null);
   const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
   const talking = useRef(false);
   const started = useRef(false);
@@ -506,17 +506,47 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
 
   /** Saves the picked goal with the agent: one Phantom message, no transaction. Until it is saved the agent uses −3%. */
   const savingGoal = useRef(false);
+  // Stops a goal save still waiting on the agent when the page goes away, so no Phantom prompt follows the owner.
+  const leaving = useRef(new AbortController());
+  useEffect(() => {
+    const c = new AbortController();
+    leaving.current = c;
+    return () => c.abort();
+  }, []);
+  /**
+   * Saves the picked goal with the agent: one Phantom message, no transaction. Until it is saved the agent uses −3%.
+   * Signed by the account that created the vault: the owner check refuses any other.
+   */
   const saveGoal = async (vault: string) => {
-    if (!goalSet || !wallet.signMessage || !wallet.address || savingGoal.current) return;
+    if (!goalSet || savingGoal.current) return;
+    const creator = signer.current;
+    const say = (line: ReturnType<typeof goalSaveLine>) => run([{ kind: "agent", ...line }]);
+    if (!wallet.signMessage || !wallet.address || wallet.address !== creator) {
+      setGoalSave("failed");
+      await say({
+        agent: "kit",
+        text: `To save your goal, connect Phantom on ${creator ? shortAddress(creator) : "the account that created the vault"}, then press Save goal. Until it’s saved we use −3%.`,
+      });
+      return;
+    }
     savingGoal.current = true;
-    setGoalSave("saving");
+    setGoalSave("waiting");
+    let r: Awaited<ReturnType<typeof saveOwnerGoal>>;
     try {
-      const r = await saveOwnerGoal({ vault, goal: goalSet, owner: wallet.address, signMessage: wallet.signMessage });
-      setGoalSave(r.ok ? "saved" : "failed");
-      await run([{ kind: "agent", ...goalSaveLine(r, goalSet) }]);
+      r = await saveOwnerGoal({
+        vault,
+        goal: goalSet,
+        owner: wallet.address,
+        signMessage: wallet.signMessage,
+        signal: leaving.current.signal,
+        onSigning: () => setGoalSave("saving"),
+      });
     } finally {
       savingGoal.current = false;
     }
+    if (r.ok === false && r.why === "stopped") return;
+    setGoalSave(r.ok ? "saved" : "failed");
+    await say(goalSaveLine(r, goalSet));
   };
 
   /* ── cards ── */

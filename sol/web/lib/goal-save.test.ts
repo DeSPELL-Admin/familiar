@@ -94,6 +94,40 @@ describe("saving the owner's goal (DES-1000)", () => {
     assert.deepEqual(refused, { ok: false, why: "refused", detail: "Only the vault's owner can do this" });
   });
 
+  it("asks nothing once the page has gone, and calls a wallet failure a failure", async () => {
+    const c = new AbortController();
+    let asked = 0;
+    const s = site(1, { status: 200, body: {} });
+    const stopped = await saveOwnerGoal({
+      vault: VAULT,
+      goal: GOAL,
+      owner: OWNER,
+      signMessage: async () => {
+        asked++;
+        return sign();
+      },
+      ...s,
+      wait: async () => c.abort(),
+      signal: c.signal,
+    });
+    assert.deepEqual(stopped, { ok: false, why: "stopped" });
+    assert.equal(asked, 0);
+    let signing = 0;
+    const broken = await saveOwnerGoal({
+      vault: VAULT,
+      goal: GOAL,
+      owner: OWNER,
+      signMessage: async () => {
+        throw new Error("Wallet not connected");
+      },
+      ...site(0, { status: 200, body: {} }),
+      wait: noWait,
+      onSigning: () => signing++,
+    });
+    assert.deepEqual(broken, { ok: false, why: "failed", detail: "Wallet not connected" });
+    assert.equal(signing, 1);
+  });
+
   it("says what happened, and that −3% holds until it's saved", () => {
     assert.match(goalSaveLine({ ok: true, goal: { maxBehindHold: -0.05, vsHold: null } }, GOAL).text, /−5% behind/);
     assert.match(goalSaveLine({ ok: false, why: "rejected" }, GOAL).text, /No message signed.*−3%.*Save goal/);
