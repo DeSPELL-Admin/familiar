@@ -37,6 +37,8 @@ export interface ReplaySnapshot {
   pool: { address: string; feeRate: number; tickSpacing: number };
   /** Oldest first, `barSec` candles, USDC per SOL. */
   candles: Candle[];
+  /** The candle window asked of CoinGecko (ISO), as its first page was read. Older snapshots have none. */
+  requested?: { from: string; to: string };
   /** JitoSOL/SOL market ratio, oldest first. */
   lstRatio: RatioPoint[];
   /** The mainnet pool's active liquidity at `fetchedAt`, in sol/data's human units. */
@@ -96,6 +98,7 @@ export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptio
     barSec,
     pool: { address: pool.address, feeRate: whirlpool.feeRate, tickSpacing: whirlpool.tickSpacing },
     candles: completeCandles(ohlcv.data.candles, barSec, client.now()),
+    requested: { from: ohlcv.data.coverage.requestedFrom, to: ohlcv.data.coverage.requestedTo },
     lstRatio: lst.data.points,
     activeLiquidity: whirlpool.liquidity,
     sources: {

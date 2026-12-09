@@ -51,10 +51,14 @@ for (const r of runs) {
   // A thin pool may have had no trade in the window's first slots: up to 8 late, counted below as gaps.
   const snapshot = await fetchSnapshot(client, { pool, days: r.days, barSec: r.barSec, lateStartBars: 8 });
   await writeSnapshot(join(out, r.file), snapshot);
-  // The whole window, from the first slot asked for to the last closed one, so quiet edges count too.
-  const fetchedSec = Math.floor(Date.parse(snapshot.fetchedAt) / 1000);
-  const toSec = Math.floor(fetchedSec / r.barSec) * r.barSec - r.barSec;
-  const fromSec = Math.floor((fetchedSec - r.days * 86_400) / r.barSec) * r.barSec;
+  // The whole window CoinGecko was asked for, from its first slot to the last one closed at that time, so quiet
+  // edges count too; taken from the request, not the end of the fetch, which retries may push past a slot boundary.
+  const askedFrom = Date.parse(snapshot.requested?.from ?? "") / 1000;
+  const askedTo = Date.parse(snapshot.requested?.to ?? "") / 1000;
+  if (!(askedFrom > 0 && askedTo > askedFrom))
+    throw new Error(`${r.file}: the snapshot does not say which window was asked`);
+  const fromSec = Math.floor(askedFrom / r.barSec) * r.barSec;
+  const toSec = Math.floor(askedTo / r.barSec) * r.barSec - r.barSec;
   const gaps = candleGaps(snapshot.candles, snapshot.barSec, { fromSec, toSec });
   summary.push({ file: r.file, snapshot, gaps });
   const c = snapshot.candles;
