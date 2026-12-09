@@ -31,6 +31,7 @@ import type {
   HedgePaper,
   LstEconomics,
   MarketData,
+  MoveEconomicsOptions,
   OutsideSignals,
   PreparedTx,
   ProgramAction,
@@ -163,25 +164,16 @@ export class ReplayProgram extends FakeProgram {
       this.#apply("owner", action);
       if (action.kind !== "close_range") v.lastActionAt[jobOf(action)] = this.#clock.now();
     }
+    // The owner stepping in clears the agent's move budget, as the program does (DES-961).
+    this.book.moveBudgetUsd = 0;
     const signature = `replay-owner-${++this.#ownerSeq}`;
     this.ownerTxs.set(signature, { vault, owner: v.owner, action, at: this.#clock.now() });
     return signature;
   }
 
-  /** The share of idle the agent's move puts back while out of the pool: its budget plus the tier's share, at 99.5%. */
-  #agentReopen(): number {
-    const vault = this.vaults.get(REPLAY_VAULT);
-    const b = this.book;
-    if (!vault || !b.out) return 1;
-    const idleUsd = b.idleSol * b.price + Math.max(0, b.idleUsdc);
-    return (
-      scoring.reentryShare({ tiers: vault.tiers, moveBudgetUsd: b.moveBudgetUsd }, idleUsd) * scoring.NO_SWAP_REOPEN
-    );
-  }
-
   #apply(by: "agent" | "owner", action: Exclude<ProgramAction, { kind: "set_tier" }>): void {
     const before = this.book.idleSol;
-    this.book.apply(action, by === "owner" ? scoring.OWNER_REOPEN : this.#agentReopen());
+    this.book.apply(action, by, this.vaults.get(REPLAY_VAULT)?.tiers ?? null);
     this.log.push({
       at: this.#clock.now(),
       by,
@@ -272,8 +264,8 @@ export class ReplayData implements MarketData, StakePool {
     });
   }
 
-  async moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
-    const answer = await scoring.moveEconomics(this.#contexts, vault);
+  async moveEconomics(vault: VaultState, options?: MoveEconomicsOptions): Promise<Sourced<RangeCandidate[]>> {
+    const answer = await scoring.moveEconomics(this.#contexts, vault, options);
     const book = this.#shift;
     const hold = answer.data.find((c) => c.id === "hold");
     if (!book || !hold || !(vault.range.upper > vault.range.lower)) return answer;

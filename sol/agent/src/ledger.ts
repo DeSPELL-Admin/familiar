@@ -458,8 +458,8 @@ function rangeOf(points: Point[], requests: readonly SignedRequest[]): RangeHist
     const lp = m.decisions.find((d) => d.job === "lp");
     if (!lp) continue;
     const o = lp.outcome;
-    // Only a move that was on the table: a failed send, or one Nyx held.
-    if (o.status === "failed" && lp.choice.kind === "move_range") {
+    // Only a move (or a close, DES-991) that was on the table: a failed send, or one Nyx held.
+    if (o.status === "failed" && (lp.choice.kind === "move_range" || lp.choice.kind === "close_range")) {
       events.push({ h: h(ended), kind: "failed", memo: m.memo.seq, text: line(`Failed · ${o.reason}`) });
     } else if (o.status === "held" && lp.nyx === "oppose") {
       events.push({ h: h(ended), kind: "held", memo: m.memo.seq, text: line(`Held by Nyx · ${o.reason}`) });

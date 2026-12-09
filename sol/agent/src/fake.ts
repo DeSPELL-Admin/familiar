@@ -28,7 +28,7 @@ import type {
   VaultTokenSafety,
 } from "./ports.ts";
 import { hasRange, positionClosed } from "./ports.ts";
-import { NO_SWAP_REOPEN, positionOf, reentryShare, shiftWidths } from "./scoring.ts";
+import { positionOf, reopenFromIdle, shiftWidths } from "./scoring.ts";
 import type { Job, ScoredResult, Source } from "./types.ts";
 
 export const DEMO_VAULT = "FaMiLiAr1SoLUsDcVau1tPDA111111111111111111";
@@ -55,6 +55,7 @@ export function demoVault(): VaultState {
     depositUsd: 1000,
     feesUsd: 18.42,
     range: { lower: 136.2, upper: 149.1 },
+    positionOpen: true,
     holdings: { lpSol: 3.52, usdc: 439.38, jitoSol: 0, jitoSolInSol: 0, idleSol: 0.5706 },
     targetSolShare: 0.5,
     goal: { maxBehindHold: -0.03, vsHold: 0.004 },
@@ -256,13 +257,14 @@ export class FakeProgram implements VaultProgram {
     switch (a.kind) {
       case "move_range":
         if (positionClosed(vault)) {
-          // Reopening from idle (DES-961's adapter): the move budget plus the LP tier's share of idle, no swap.
+          // Reopening from idle as DES-961's adapter does: the move budget plus the LP tier's share of idle, no swap,
+          // at the liquidity the scarcer token allows (`reopenFromIdle`); the rest stays idle.
           const h = vault.holdings;
-          const idleUsd = h.idleSol * vault.price + h.usdc;
-          const part = reentryShare(vault, idleUsd) * NO_SWAP_REOPEN;
-          h.lpSol = h.idleSol * part;
-          h.idleSol -= h.lpSol;
-          h.lpUsdc = h.usdc * part;
+          const idle = { amountA: h.idleSol, amountB: h.usdc };
+          const lp = reopenFromIdle(vault, idle, vault.price, { lower: a.lower, upper: a.upper }, "agent");
+          h.lpSol = lp.amountA;
+          h.idleSol = Math.max(0, h.idleSol - lp.amountA);
+          h.lpUsdc = lp.amountB;
           vault.positionOpen = true;
           vault.moveBudgetUsd = 0;
         }

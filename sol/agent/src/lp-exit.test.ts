@@ -11,6 +11,7 @@ import {
   marketStats,
   overlap,
   poolShare,
+  positionAmounts,
   positionValue,
   priceToTick,
   type ScoringContext,
@@ -22,6 +23,7 @@ import { type ModelRequest, ScriptedModel } from "./model.ts";
 import type { RangeCandidate, VaultState } from "./ports.ts";
 import { scoreDecision } from "./results.ts";
 import {
+  agentReopenLiquidity,
   ENTER_LABEL,
   EXIT_LABEL,
   moveEconomics,
@@ -109,20 +111,64 @@ describe("move_economics: leaving and coming back", () => {
     const width = Math.round(priceToTick(enter.upper) - priceToTick(enter.lower));
     assert.equal(width, 1280, "the last range's width");
     assert.ok(enter.feeUsd > 0 && enter.lvrUsd > 0);
-    // What the agent may reopen alone: its budget plus the tier's share of idle (Tier 2: 25%, with 5% slack).
+    // What the agent may reopen alone (DES-961's adapter): its budget plus the tier's share of idle (Tier 2: 25%, with
+    // 5% slack), at the smaller liquidity those tokens make at the price ±0.1%, times 0.999.
     const idle = positionOf(v).idle;
     const idleUsd = idle.amountA * v.price + idle.amountB;
-    const part = Math.min(1, (100 + 0.25 * idleUsd * REENTER_SHARE_SLACK) / idleUsd) * NO_SWAP_REOPEN;
-    assert.ok(Math.abs((enter.movedUsd ?? 0) - part * idleUsd) < 1e-6);
+    const part = Math.min(1, (100 + 0.25 * idleUsd * REENTER_SHARE_SLACK) / idleUsd);
+    const put = { amountA: idle.amountA * part, amountB: idle.amountB * part };
+    const at = (p: number) => liquidityForAmounts(put, p, enter.lower, enter.upper);
+    const L = Math.min(at(v.price * 0.999), at(v.price * 1.001)) * 0.999;
+    const lp = positionAmounts(L, v.price, enter.lower, enter.upper);
+    assert.ok(Math.abs((enter.movedUsd ?? 0) - (lp.amountA * v.price + lp.amountB)) < 1e-6);
+    assert.ok((enter.movedUsd ?? 0) < part * idleUsd * 0.999, "the band keeps some of the scarcer token back");
     assert.ok((enter.shiftWidths ?? 9) < 1);
   });
 
-  it("prices an owner's reopening (Tier 0, or past the shift limit) with all of idle", async () => {
+  it("prices an owner's reopening (Tier 0, or past the shift limit) with all of idle at 97% of its liquidity", async () => {
     const v0 = closed(aligned(140));
     const v = { ...v0, tiers: { ...v0.tiers, lp: { tier: 0 as const, cap: 2 as const } } };
     const enter = (await moveEconomics(contexts(context(140)), v)).data.find((c) => c.id === "enter");
+    assert.ok(enter);
     const idle = positionOf(v).idle;
-    assert.ok(Math.abs((enter?.movedUsd ?? 0) - OWNER_REOPEN * (idle.amountA * v.price + idle.amountB)) < 1e-6);
+    const L = liquidityForAmounts(idle, v.price, enter.lower, enter.upper) * OWNER_REOPEN;
+    const lp = positionAmounts(L, v.price, enter.lower, enter.upper);
+    assert.ok(Math.abs((enter.movedUsd ?? 0) - (lp.amountA * v.price + lp.amountB)) < 1e-6);
+  });
+
+  it("prices coming back as the owner's reopening when every move waits for the owner (the goal's limit)", async () => {
+    const v = closed(aligned(140), 100);
+    const alone = (await moveEconomics(contexts(context(140)), v)).data.find((c) => c.id === "enter");
+    const owner = (await moveEconomics(contexts(context(140)), v, { ownerSigns: true })).data.find(
+      (c) => c.id === "enter",
+    );
+    assert.ok(alone && owner);
+    const idle = positionOf(v).idle;
+    const L = liquidityForAmounts(idle, v.price, owner.lower, owner.upper) * OWNER_REOPEN;
+    const lp = positionAmounts(L, v.price, owner.lower, owner.upper);
+    assert.ok(Math.abs((owner.movedUsd ?? 0) - (lp.amountA * v.price + lp.amountB)) < 1e-6);
+    assert.notEqual(owner.movedUsd, alone.movedUsd);
+  });
+
+  it("offers no way out where the program does not say whether its position is open (no close_range there)", async () => {
+    const { positionOpen: _, ...v } = aligned(140);
+    const answer = await moveEconomics(contexts(context(140)), v);
+    assert.equal(
+      answer.data.some((c) => c.id === "exit"),
+      false,
+    );
+  });
+
+  it("the agent's reopening gives way to today's price less 0.5% where the band would halve it", () => {
+    // A range right above the price with all SOL: at +0.1% the price is inside and SOL alone fills far less.
+    const put = { amountA: 1, amountB: 0.0001 };
+    const atPrice = liquidityForAmounts(put, 100, 100.01, 110);
+    assert.equal(agentReopenLiquidity(put, 100, 100.01, 110), atPrice * NO_SWAP_REOPEN);
+    // Centered, the band costs little: the banded figure stands.
+    const mixed = { amountA: 1, amountB: 100 };
+    const banded = agentReopenLiquidity(mixed, 100, 95, 105);
+    assert.ok(banded < liquidityForAmounts(mixed, 100, 95, 105) * 0.999);
+    assert.ok(banded > liquidityForAmounts(mixed, 100, 95, 105) * 0.5);
   });
 
   it("puts back the move budget plus the tier's share of idle, at most all of it", () => {
@@ -250,7 +296,21 @@ describe("the council leaves the pool", () => {
       status: "held",
       reason: "No range earns more fees than its LVR, but leaving the pool does not yet gain more than its bar",
     });
-    assert.equal(t.vault().positionOpen, undefined);
+    assert.equal(t.vault().positionOpen, true);
+  });
+
+  it("leaving must clear twice the bar coming back clears: one margin out, one to return", async () => {
+    const t = setup({ model: lpModel(LEAVE) });
+    const bar = Math.max(2 * 0.003, 0.001 * t.vault().valueUsd);
+    // Keeping the range loses 1.5 bars a day: past one bar, short of two.
+    t.data.candidates = keepOrLeave({ feeUsd: 0.2, lvrUsd: 0.2 + 1.5 * bar + 0.003 });
+    const lp = lpOf(await t.meet());
+    assert.deepEqual(lp.options, ["hold"]);
+    assert.equal(lp.outcome.status, "held");
+    assert.equal(t.vault().positionOpen, true);
+    const m = await t.meet();
+    const exitBar = m.facts.find((f) => f.label === `${EXIT_LABEL}: bar to clear`);
+    assert.ok(exitBar && Math.abs(exitBar.value - 2 * bar) < 0.01, "the facts show the doubled bar");
   });
 
   it("still leaves with the agent key at the goal limit: it is the step that protects the vault", async () => {
@@ -260,9 +320,24 @@ describe("the council leaves the pool", () => {
     const m = await t.meet();
     assert.equal(lpOf(m).outcome.status, "executed");
     assert.ok(t.program.sent.some((s) => s.tx.action.kind === "close_range" && s.tx.signer === "agent"));
-    // The other on-chain jobs still go to the owner.
+    // The other on-chain jobs still go to the owner, and Nyx does not name the LP among them.
     const lst = m.decisions.find((d) => d.job === "lst");
     assert.ok(lst?.outcome.status !== "executed");
+    const said = m.turns.find((x) => x.agent === "nyx" && /every on-chain move waits for the owner/.test(x.text));
+    assert.ok(said && !/\blp\b/.test(said.text), said?.text);
+  });
+
+  it("does not stake the idle SOL while out of the pool: it is what going back in puts in", async () => {
+    const t = setup();
+    Object.assign(t.vault(), closed(t.vault()));
+    t.vault().holdings.idleSol += 5;
+    t.data.lst = { ...t.data.lst, idleSol: 5, expectedIdleDays: 400 };
+    const lst = (await t.meet()).decisions.find((d) => d.job === "lst");
+    assert.deepEqual(lst?.options, ["hold"]);
+    assert.deepEqual(lst?.outcome, {
+      status: "held",
+      reason: "Out of the pool: the idle SOL waits to go back in, not staked",
+    });
   });
 
   it("asks the owner to close at LP Tier 0", async () => {
@@ -272,7 +347,7 @@ describe("the council leaves the pool", () => {
     const lp = lpOf(await t.meet());
     assert.equal(lp.choice.kind, "close_range");
     assert.ok(lp.outcome.status === "needs-signature" && lp.outcome.reason === "OverTierLimit");
-    assert.equal(t.vault().positionOpen, undefined, "nothing sent");
+    assert.equal(t.vault().positionOpen, true, "nothing sent");
   });
 
   it("the program refuses to close a position that is not open", async () => {
@@ -284,6 +359,14 @@ describe("the council leaves the pool", () => {
     });
     const sim = await t.program.simulate(tx);
     assert.ok(!sim.ok && sim.programError === "NoOpenPosition");
+  });
+});
+
+describe("the vault view's position", () => {
+  it("is not open for a vault with no range yet", async () => {
+    const t = setup();
+    t.vault().range = { lower: 0, upper: 0 };
+    assert.equal((await t.agent.vaultView(DEMO_VAULT)).positionOpen, false);
   });
 });
 

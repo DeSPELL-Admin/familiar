@@ -15,6 +15,7 @@ import { pairOf } from "./pairs.ts";
 import type { PoolSource } from "./pools.ts";
 import {
   type Clock,
+  hasRange,
   type MarketData,
   type MemoWriter,
   positionClosed,
@@ -271,7 +272,8 @@ export class Agent {
       depositSource: deposit.source,
       feesUsd: vault.feesUsd,
       range: vault.range,
-      positionOpen: !positionClosed(vault),
+      // A vault with no range yet has no position either.
+      positionOpen: hasRange(vault.range) && !positionClosed(vault),
       holdings: vault.holdings,
       targetSolShare: vault.targetSolShare,
       tiers: this.scorer.tiers(vault),

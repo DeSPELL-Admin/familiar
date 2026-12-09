@@ -102,6 +102,14 @@ export interface OutsideSignals {
 }
 
 /** move_economics: one range candidate over the next 24 h, priced from 30 days of mainnet Orca trades. */
+/**
+ * move_economics' options. `ownerSigns`: every LP move this meeting waits for the owner (the goal's limit), so coming
+ * back from idle is priced as the owner's reopening.
+ */
+export interface MoveEconomicsOptions {
+  ownerSigns?: boolean;
+}
+
 export interface RangeCandidate {
   /** "exit": close the position and stay out; "enter": reopen from idle while the position is closed (DES-991). */
   id: "hold" | "twap" | "price" | "reference" | "recenter" | "exit" | "enter";
@@ -205,7 +213,7 @@ export interface MarketData {
    * returns the latest reading without checking, so a page load never uses up a wake.
    */
   outsideSignals(vault: VaultPair, options?: { view?: boolean }): Promise<Sourced<OutsideSignals>>;
-  moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>>;
+  moveEconomics(vault: VaultState, options?: MoveEconomicsOptions): Promise<Sourced<RangeCandidate[]>>;
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>>;
   hedgePaper(vault: VaultState, hedge: HedgeInput): Promise<Sourced<HedgePaper>>;
   lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>>;

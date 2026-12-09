@@ -187,6 +187,23 @@ describe("track record ledger", () => {
     );
   });
 
+  it("marks a failed close as a failed event too (DES-991)", () => {
+    const close = executed("lp", { kind: "close_range", candidate: "exit" }, 0);
+    const failed: JobDecision = { ...close, costUsd: 0, outcome: { status: "failed", reason: "send failed" } };
+    const l = trackLedger(
+      [
+        meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400, decisions: [failed], memo: 1 }),
+        meeting(1, { h: 2, price: 139, sol: 10, usdc: 1400, memo: 2 }),
+      ],
+      [],
+      null,
+    );
+    assert.deepEqual(
+      l.range?.data.events.map((e) => [e.kind, e.memo, e.text]),
+      [["failed", 1, "Failed · send failed"]],
+    );
+  });
+
   it("scores the paper short: price, funding and the swing and drawdown it took off", () => {
     const resize = executed("hedge", { kind: "hedge_resize", fromSol: 0, toSol: 5, trigger: "drift" }, 0);
     const l = trackLedger(

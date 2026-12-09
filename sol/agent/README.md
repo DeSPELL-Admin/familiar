@@ -101,22 +101,29 @@ When no range earns more fees than its LVR, a range that stays in the pool only 
 replay, DES-991: on JUP/USDC the first range kept losing to its LVR, about $498 behind holding over the window). So the
 LP job has one more candidate, leaving: `close_range` closes the position and its tokens stay idle in the vault. It
 earns no fees, pays no LVR and costs the network fee; its gain over keeping the range is the range's loss it avoids.
-It is only offered when no range (keeping it included) earns more fees than its LVR, and like any move it must gain
-more than its bar (twice its cost, at least 0.1% of the vault). Its facts carry the LP value it closes.
+It is only offered when no range (keeping it included) earns more fees than its LVR, and only where the program says
+whether its position is open (`positionOpen`; a program without `close_range` never reports it, so no exit is offered
+there). Leaving must gain more than twice the bar a move clears (twice its cost, at least 0.1% of the vault): it pays
+one margin to go out and another to come back. Its facts carry the LP value it closes.
 
 While out (`positionOpen: false`; the vault keeps its last range), the LP job weighs staying out (no fees, no LVR, no
 cost) against coming back: the same width centered on the price (sol/data's "Center on price" range), opened from
-idle without a swap. Coming back must gain more than the same bar over staying out, so leaving and coming back each
-clear one margin over the other and a vault does not go in and out on noise. The agent reopens alone within the
-program's shift limit from the last range (1/2/4 widths at LP Tier 1/2/3), with what the adapter puts in: the value it
-took out on the close plus the tier's share of idle (10/25/50%, less 5%), at 99.5% of the liquidity it makes. Past
-the limit, or at Tier 0, the owner signs and reopens from all of idle (97%).
+idle without a swap. Coming back must gain more than one bar over staying out, so the way out is wider than the way
+back and a vault does not go in and out on noise (in the SOL/USDC replay a single bar let the vault leave on a 24 h
+loss 8% past its bar and stay out for the rest of the month, $24.65 behind staying in; with two it stays in, and the
+JUP/USDC exits are unchanged). The agent reopens alone within the program's shift limit from the last range (1/2/4
+widths at LP Tier 1/2/3), as the adapter does: the value it took out on the close plus the tier's share of idle
+(10/25/50%, less 5%), at the smaller liquidity those tokens make at the price ±0.1%, times 0.999 (or, where that band
+would halve it, the liquidity at the price times 0.995). Past the limit, at Tier 0, or at the goal limit, the owner
+signs and reopens from all of idle (97%). An owner's action clears the move budget.
 
 The agent closes alone at LP Tier 1 and up, after the LP wait, with the reference price within 2%; closing does not
 restart the wait. At the goal limit (below) closing still goes ahead with the agent key, since it is the step that
-protects the vault; coming back goes to the owner like any move. The paper hedge follows the LP's SOL after a close as
-after a move. The result scorer scores a close against keeping the range (the tokens idle at the end price, less the
-fee) and coming back against staying out (the part of idle that reopened, the rest idle).
+protects the vault; coming back goes to the owner like any move. While out, the idle SOL is not staked: it is what
+coming back puts in. The paper hedge follows the LP's SOL after a close as after a move. A close collects the
+position's fees into the vault's fee total, as a move does. The result scorer scores a close against keeping the range
+(the tokens idle at the end price, less the fee) and coming back against staying out (the position that reopened, the
+rest idle).
 
 ## Goal against just holding
 

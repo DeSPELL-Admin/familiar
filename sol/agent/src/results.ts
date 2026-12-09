@@ -178,13 +178,11 @@ export function scoreDecision(
   }
 
   if (choice.kind === "move_range" && positionClosed(state)) {
-    // Back in from idle (DES-991) against staying out: the part of idle that reopened (its value, as the meeting
-    // recorded it), the liquidity it makes in the new range (the scarcer token limits it), the rest idle.
+    // Back in from idle (DES-991) against staying out: the position that reopened (its value, as the meeting priced
+    // it with the program's reopening rule, `reopenFromIdle`), the rest idle.
     const idle = positionOf(state).idle;
-    const idleUsd = idle.amountA * P0 + idle.amountB;
-    const part = idleUsd > 0 ? Math.min(1, (decision.movedUsd ?? 0) / idleUsd) : 0;
-    const put = { amountA: idle.amountA * part, amountB: idle.amountB * part };
-    const L1 = liquidityForAmounts(put, P0, choice.lower, choice.upper);
+    const perL = valuePerLiquidity(P0, choice.lower, choice.upper);
+    const L1 = perL > 0 ? Math.max(0, decision.movedUsd ?? 0) / perL : 0;
     const used = positionAmounts(L1, P0, choice.lower, choice.upper);
     const left = (P: number) => Math.max(0, idle.amountA - used.amountA) * P + Math.max(0, idle.amountB - used.amountB);
     const cost = labelCost(meeting, ENTER_LABEL);

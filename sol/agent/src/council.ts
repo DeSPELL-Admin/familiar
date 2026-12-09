@@ -333,7 +333,8 @@ export class Council {
     const stakeable = canStake(pair);
     const settled = await Promise.allSettled([
       data.outsideSignals(vault),
-      data.moveEconomics(vault),
+      // At the goal's limit every LP move waits for the owner: coming back is priced as the owner's reopening.
+      data.moveEconomics(vault, { ownerSigns: goal?.state === "over" }),
       data.rebalanceEconomics(vault),
       data.hedgePaper(vault, this.#hedgeInput(vault)),
       stakeable ? data.lstEconomics(vault) : Promise.resolve(noLst(vault)),
@@ -446,7 +447,7 @@ export class Council {
       this.#rebalancePlan(facts, rebalance, pair.base),
       this.#hedgePlan(facts, vault, hedge, risk),
       stakeable
-        ? this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null)
+        ? this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null, positionClosed(vault))
         : noLstPlan(`${pair.base} has no liquid staking token (only SOL stakes, into JitoSOL): nothing to stake`),
     ];
 
@@ -469,8 +470,13 @@ export class Council {
       // At the limit nothing on chain goes alone (an unstake back to SOL only makes the vault smaller and goes on).
       const limit = formatLimit(goal.maxBehindHold);
       const detail = `The vault is at its ${limit} limit against just holding (${goalDetail(goal)}): the owner signs every on-chain move`;
+      // Leaving the pool still goes alone (it only stops fees and LVR); a plan whose only move is that is not asked.
       const asked = plans.filter(
-        (p) => p.job !== "hedge" && p.options.some((o) => o !== "hold" && p.choices[o]?.kind !== "unstake"),
+        (p) =>
+          p.job !== "hedge" &&
+          p.options.some(
+            (o) => o !== "hold" && p.choices[o]?.kind !== "unstake" && p.choices[o]?.kind !== "close_range",
+          ),
       );
       for (const plan of asked) plan.goalOwner = { reason: "GoalLimit", detail };
       const jobs = asked.length > 0 ? ` (${asked.map((p) => p.job).join(", ")})` : "";
@@ -640,7 +646,8 @@ export class Council {
       if (!(out && c.id === "hold"))
         ids.push(facts.add(`${c.label}: cost`, c.costUsd, "usd", "move_economics", "mainnet-data"));
       const gain = net(c) - holdNet;
-      const threshold = Math.max(2 * c.costUsd, 0.001 * vault.valueUsd);
+      // Leaving pays for a way back too, so it must clear the bar twice (DES-991): one margin to leave, one to return.
+      const threshold = (exit ? 2 : 1) * Math.max(2 * c.costUsd, 0.001 * vault.valueUsd);
       if (c.id !== "hold") {
         const over = out ? "staying out" : "holding";
         ids.push(facts.add(`${c.label}: gain over ${over}`, gain, "usd", "move_economics", "mainnet-data"));
@@ -882,7 +889,7 @@ export class Council {
   }
 
   /** `stakePoolSet`: the owner has picked the vault's stake pool (the program refuses stake and unstake without one). */
-  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null, stakePoolSet: boolean): JobPlan {
+  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null, stakePoolSet: boolean, out: boolean): JobPlan {
     const poolRatio = pool ?? 0;
     // The APY compounds; the daily rate that earns it is ln(1 + apy) / 365.
     const daily = lst.apy > 0 ? Math.log1p(lst.apy) / 365 : 0;
@@ -945,6 +952,11 @@ export class Council {
       });
     }
     if (needSol > 0) return unstakeNeed();
+    // Out of the pool (DES-991) the idle SOL is what going back in puts in: staked, it would not be there, and getting
+    // it back pays the unstake cost. How long the vault stays out is not what the idle days measure (the last range).
+    if (out) {
+      return plan(["hold"], {}, "Out of the pool: the idle SOL waits to go back in, not staked");
+    }
     if (lst.idleSol >= MIN_SOL && lst.expectedIdleDays > breakeven) {
       return plan(["stake"], { stake: { kind: "stake", sol: floor4(lst.idleSol) } }, "Kit kept the idle SOL as SOL");
     }

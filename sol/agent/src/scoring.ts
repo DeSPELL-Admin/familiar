@@ -7,8 +7,10 @@
  * what its SOL implies at the current price and range, and the rest is idle.
  */
 import {
+  type Amounts,
   type Sourced as DataSourced,
   hedgePaperOf,
+  liquidityForAmounts,
   lstEconomicsOf,
   moveEconomicsOf,
   type PerpSummary,
@@ -27,6 +29,7 @@ import {
   type HedgePaper,
   hasRange,
   type LstEconomics,
+  type MoveEconomicsOptions,
   positionClosed,
   type RangeCandidate,
   type RebalanceEconomics,
@@ -154,14 +157,19 @@ export const NO_SWAP_LABEL = "Next to the price, with the LP's own tokens (no sw
  * liquidity the tokens make there times NO_SWAP_REOPEN. Its cost is the network fee only; its swap is 0, so the LP tier
  * share never blocks it (the program's limit for it is how far it shifts: `shiftWidths`).
  */
-export async function moveEconomics(contexts: ScoringContexts, vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
+export async function moveEconomics(
+  contexts: ScoringContexts,
+  vault: VaultState,
+  options: MoveEconomicsOptions = {},
+): Promise<Sourced<RangeCandidate[]>> {
   const ctx = await contexts.get(vault.pool);
   const position = positionOf(vault);
   const table = moveEconomicsOf(ctx, position);
   const rows = candidatesFrom(table.data);
   const hold = rows.find((c) => c.id === "hold");
   if (!hold) return envelope(table, []);
-  if (positionClosed(vault)) return envelope(table, reentry(ctx, vault, position, rows, hold));
+  if (positionClosed(vault))
+    return envelope(table, reentry(ctx, vault, position, rows, hold, options.ownerSigns === true));
   const exit = exitOf(vault, position, ctx.params.networkCostUsd);
   // A rehearsal's forced move (SOL_AGENT_FORCE_ACTION) is the old one: re-centered on the price with a swap, sized by
   // the swap against the LP tier, so the rehearsal still reaches the owner's signature. Never the council's own choice.
@@ -205,7 +213,9 @@ export const ENTER_LABEL = "Back in, centered on price, from idle (no swap)";
  */
 function exitOf(vault: VaultState, position: RebalanceVault, networkCostUsd: number): RangeCandidate[] {
   const lpUsd = position.lp.amountA * vault.price + position.lp.amountB;
-  if (!hasRange(vault.range) || !(lpUsd > 0)) return [];
+  // A program that does not say whether its position is open cannot close one (the chain adapter before DES-961's
+  // close_range): no way out is offered there, rather than one that fails to build at every meeting.
+  if (vault.positionOpen === undefined || !hasRange(vault.range) || !(lpUsd > 0)) return [];
   return [
     {
       id: "exit",
@@ -231,6 +241,17 @@ function exitOf(vault: VaultState, position: RebalanceVault, networkCostUsd: num
 export const REENTER_SHARE_SLACK = 0.95;
 /** Liquidity the owner's reopening from idle keeps (the adapter's margin when a person signs late). */
 export const OWNER_REOPEN = 0.97;
+/**
+ * The agent's reopening from idle (DES-961's adapter, `reopenLiquidity`): the liquidity its tokens make at the price
+ * moved REOPEN_BAND either way, the smaller of the two, times REOPEN_KEEP, so a price that moves that much before it
+ * lands still fits; what that liquidity does not take stays idle. Where the band would cut it below REOPEN_FLOOR of
+ * what the tokens make at the price (a range beside the price, or a very narrow one), it is that times NO_SWAP_REOPEN
+ * instead. (A move that closes and reopens in one transaction keeps NO_SWAP_REOPEN: its close returns tokens that
+ * follow the price.)
+ */
+export const REOPEN_BAND = 0.001;
+export const REOPEN_KEEP = 0.999;
+export const REOPEN_FLOOR = 0.5;
 
 export function reentryShare(vault: Pick<VaultState, "moveBudgetUsd" | "tiers">, idleUsd: number): number {
   if (!(idleUsd > 0)) return 0;
@@ -239,12 +260,45 @@ export function reentryShare(vault: Pick<VaultState, "moveBudgetUsd" | "tiers">,
   return put / idleUsd;
 }
 
+/** Liquidity the agent's reopening from idle makes with `put` on [lower, upper] at `price` (REOPEN_BAND). */
+export function agentReopenLiquidity(put: Amounts, price: number, lower: number, upper: number): number {
+  const atPrice = liquidityForAmounts(put, price, lower, upper);
+  const low = liquidityForAmounts(put, price * (1 - REOPEN_BAND), lower, upper);
+  const high = liquidityForAmounts(put, price * (1 + REOPEN_BAND), lower, upper);
+  const banded = Math.min(low, high) * REOPEN_KEEP;
+  return banded >= atPrice * REOPEN_FLOOR ? banded : atPrice * NO_SWAP_REOPEN;
+}
+
+/**
+ * The position a reopening from idle makes on [lower, upper] (DES-961's adapter): the agent's puts in its share of
+ * each idle token (`reentryShare`) at `agentReopenLiquidity`; the owner's puts in all of idle at OWNER_REOPEN of the
+ * liquidity it makes. The scarcer token limits the liquidity; the rest stays idle.
+ */
+export function reopenFromIdle(
+  vault: Pick<VaultState, "moveBudgetUsd" | "tiers">,
+  idle: Amounts,
+  price: number,
+  range: { lower: number; upper: number },
+  signer: "agent" | "owner",
+): Amounts {
+  const usdc = Math.max(0, idle.amountB);
+  const idleUsd = idle.amountA * price + usdc;
+  if (!(idleUsd > 0)) return { amountA: 0, amountB: 0 };
+  const owner = signer === "owner";
+  const part = owner ? 1 : reentryShare(vault, idleUsd);
+  const put = { amountA: idle.amountA * part, amountB: usdc * part };
+  const L = owner
+    ? liquidityForAmounts(put, price, range.lower, range.upper) * OWNER_REOPEN
+    : agentReopenLiquidity(put, price, range.lower, range.upper);
+  if (!(L > 0)) return { amountA: 0, amountB: 0 };
+  return positionAmounts(L, price, range.lower, range.upper);
+}
+
 /**
  * Back into the pool from idle (DES-991), while the position is closed: keeping out (no fees, no LVR) against a range
  * of the last range's width centered on the price (the program keeps the width; the idle tokens hold both sides, so
- * the centered range takes the most of them without a swap). Priced as the range that opens: the idle part the agent
- * may put in alone times NO_SWAP_REOPEN, or, past the tier's shift limit (the owner signs), all of idle times
- * OWNER_REOPEN; the scarcer token limits the liquidity, as the adapter's does.
+ * the centered range takes the most of them without a swap). Priced as the range that opens (`reopenFromIdle`): the
+ * agent's alone, or the owner's past the tier's shift limit or when every move waits for the owner (`ownerSigns`).
  */
 function reentry(
   ctx: ScoringContext,
@@ -252,6 +306,7 @@ function reentry(
   position: RebalanceVault,
   rows: RangeCandidate[],
   hold: RangeCandidate,
+  ownerSigns: boolean,
 ): RangeCandidate[] {
   const out: RangeCandidate = { ...hold, label: OUT_LABEL };
   const centered = rows.find((c) => c.id === "price");
@@ -259,13 +314,11 @@ function reentry(
   const range = { lower: centered.lower, upper: centered.upper };
   const shift = shiftWidths(vault.range, range);
   const tier = vault.tiers.lp.tier;
-  const alone = tier > 0 && shift <= LP_SHIFT_WIDTHS[tier] + 1e-6;
+  const alone = !ownerSigns && tier > 0 && shift <= LP_SHIFT_WIDTHS[tier] + 1e-6;
   const idle = position.idle;
-  const idleUsd = idle.amountA * vault.price + idle.amountB;
-  const part = alone ? reentryShare(vault, idleUsd) * NO_SWAP_REOPEN : OWNER_REOPEN;
-  const lp = { amountA: idle.amountA * part, amountB: idle.amountB * part };
+  const lp = reopenFromIdle(vault, idle, vault.price, range, alone ? "agent" : "owner");
   if (!(lp.amountA * vault.price + lp.amountB > 0)) return [out];
-  const rest = { amountA: idle.amountA - lp.amountA, amountB: idle.amountB - lp.amountB };
+  const rest = { amountA: Math.max(0, idle.amountA - lp.amountA), amountB: idle.amountB - lp.amountB };
   const row = moveEconomicsOf(ctx, { ...position, lp, idle: rest, range }).data.rows.find((r) => r.id === "hold");
   if (!row) return [out];
   return [

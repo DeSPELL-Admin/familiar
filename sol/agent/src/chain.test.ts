@@ -33,6 +33,26 @@ describe("vault program on chain", () => {
     assert.equal((await program.read(DEMO_VAULT)).feesUsd, 4.6);
   });
 
+  it("a close collects the position's fees too, though it keeps the last range (DES-991)", async () => {
+    const clock = fixedClock("2026-12-08T13:00:00.000Z");
+    const fake = new FakeProgram(clock, [demoVault()]);
+    const vault = fake.vaults.get(DEMO_VAULT);
+    assert.ok(vault);
+    const program = new FeeTotals(fake);
+    vault.feesUsd = 12;
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 12);
+    // close_range: the same range, the position gone, its 12 collected into idle.
+    vault.positionOpen = false;
+    vault.feesUsd = 0;
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 12);
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 12, "staying out collects nothing more");
+    // Back in on a new range: nothing left to collect from the closed one.
+    vault.positionOpen = true;
+    vault.range = { lower: vault.range.lower * 1.03, upper: vault.range.upper * 1.03 };
+    vault.feesUsd = 0.5;
+    assert.equal((await program.read(DEMO_VAULT)).feesUsd, 12.5);
+  });
+
   it("an older state (a view's last good read) is no move back: the fee total stays", async () => {
     const clock = fixedClock("2026-12-08T13:00:00.000Z");
     const fake = new FakeProgram(clock, [demoVault()]);

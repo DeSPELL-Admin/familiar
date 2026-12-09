@@ -42,8 +42,8 @@ import {
   valuePerLiquidity,
 } from "@familiar/sol-data";
 import { UNSTAKE_COST } from "../coingecko.ts";
-import type { ProgramAction } from "../ports.ts";
-import { NO_SWAP_REOPEN } from "../scoring.ts";
+import type { ProgramAction, VaultState } from "../ports.ts";
+import { NO_SWAP_REOPEN, reopenFromIdle } from "../scoring.ts";
 
 /** The taker fee a real SOL perp short pays on each change of size, as a share of the notional (an assumption). */
 export const HEDGE_TAKER_FEE = 0.0005;
@@ -213,17 +213,17 @@ export class Book {
   }
 
   /**
-   * `reopen`: when the vault is out of the pool, the share of idle a move puts back (the program's, from who signs);
-   * default all of it.
+   * `by`: who signs (DES-991): only the agent's close leaves a move budget, and coming back from idle puts in what the
+   * program lets that signer put in (`reopenFromIdle`, with `tiers` for the agent's share).
    */
-  apply(action: ProgramAction, reopen = 1): void {
+  apply(action: ProgramAction, by: "agent" | "owner" = "agent", tiers: VaultState["tiers"] | null = null): void {
     switch (action.kind) {
       case "close_range":
-        this.#leave();
+        this.#leave(by);
         return;
       case "move_range":
         if (this.out) {
-          this.#reenter(action.lower, action.upper, reopen);
+          this.#reenter(action.lower, action.upper, by, tiers);
           return;
         }
         // The council's moves carry `swap: false` (DES-965): the adapter reopens 99.5% of what the tokens make.
@@ -288,26 +288,31 @@ export class Book {
     this.counts.moves += 1;
   }
 
-  /** DES-991: close the position, its tokens and fees idle, and remember its value as the move budget. */
-  #leave(): void {
+  /**
+   * DES-991: close the position, its tokens and fees idle. The agent's close leaves its value as the move budget (what
+   * its reopening may put back alone); the owner's leaves none.
+   */
+  #leave(by: "agent" | "owner"): void {
     if (this.out || !(this.L > 0)) throw new BookError("no open position to close");
     const P = this.price;
     const lp = this.#close();
     this.idleSol += lp.amountA;
     this.idleUsdc += lp.amountB;
-    this.moveBudgetUsd = lp.amountA * P + lp.amountB;
+    this.moveBudgetUsd = by === "agent" ? lp.amountA * P + lp.amountB : 0;
     this.totals.networkUsd += this.#network();
     this.out = true;
     this.counts.exits += 1;
   }
 
-  /** DES-991: back in from idle, no swap: `part` of each idle token, at the liquidity it makes; the rest stays idle. */
-  #reenter(lower: number, upper: number, part: number): void {
+  /** DES-991: back in from idle, no swap, as the program reopens for that signer (`reopenFromIdle`); the rest idle. */
+  #reenter(lower: number, upper: number, by: "agent" | "owner", tiers: VaultState["tiers"] | null): void {
     const P = this.price;
-    const put = { amountA: this.idleSol * part, amountB: Math.max(0, this.idleUsdc) * part };
-    const L = liquidityForAmounts(put, P, lower, upper);
+    const idle = { amountA: this.idleSol, amountB: Math.max(0, this.idleUsdc) };
+    if (by === "agent" && !tiers) throw new BookError("the agent's reopening needs the vault's tiers");
+    const vault = { moveBudgetUsd: this.moveBudgetUsd, tiers: tiers as VaultState["tiers"] };
+    const used = reopenFromIdle(vault, idle, P, { lower, upper }, by);
+    const L = liquidityForAmounts(used, P, lower, upper);
     if (!(L > 0)) throw new BookError("nothing to put into the new range");
-    const used = positionAmounts(L, P, lower, upper);
     this.idleSol = Math.max(0, this.idleSol - used.amountA);
     this.idleUsdc -= used.amountB;
     this.L = L;

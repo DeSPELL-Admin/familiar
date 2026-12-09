@@ -4,11 +4,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { MOVE_NETWORK_FEE_SOL, ORCA_JUP_USDC, overlap, positionAmounts, positionValue } from "@familiar/sol-data";
+import {
+  liquidityForAmounts,
+  MOVE_NETWORK_FEE_SOL,
+  ORCA_JUP_USDC,
+  overlap,
+  positionAmounts,
+  positionValue,
+} from "@familiar/sol-data";
 import { UNSTAKE_COST } from "../coingecko.ts";
 import type { ModelRequest } from "../model.ts";
 import { canStake, pairOf } from "../pairs.ts";
+import type { VaultState } from "../ports.ts";
 import { kitSchema } from "../prompts.ts";
+import { agentReopenLiquidity, OWNER_REOPEN, REENTER_SHARE_SLACK } from "../scoring.ts";
 import { Book, BookError, HEDGE_TAKER_FEE, highLowLvr, shiftedRange } from "./book.ts";
 import { type FineCandles, fineLvrOf, lvrOnCandles, realizedVariance } from "./fine.ts";
 import { fundingCoin, readFunding, samplerFileCoin, weightedFunding } from "./funding.ts";
@@ -158,22 +167,42 @@ describe("replay book", () => {
     assert.throws(() => book.apply({ kind: "close_range" }), BookError);
   });
 
-  it("comes back from idle with the share the program puts back, no swap, the rest idle", () => {
+  it("comes back from idle as the program reopens: the agent's share at the price ±0.1%, ×0.999, the rest idle", () => {
     const book = new Book(0.0004, 1e5, start);
     book.open(95, 105);
-    book.apply({ kind: "close_range" });
-    const idle = { sol: book.idleSol, usdc: book.idleUsdc };
+    // The owner's close leaves no move budget (DES-961): the agent may put back only the LP tier's share.
+    book.apply({ kind: "close_range" }, "owner");
+    assert.equal(book.moveBudgetUsd, 0);
+    const idle = { amountA: book.idleSol, amountB: book.idleUsdc };
     const before = book.value();
-    book.apply({ kind: "move_range", lower: 96, upper: 104, swap: false }, 0.5);
+    const tiers = demoTiers(1);
+    assert.throws(() => book.apply({ kind: "move_range", lower: 96, upper: 104, swap: false }), BookError);
+    book.apply({ kind: "move_range", lower: 96, upper: 104, swap: false }, "agent", tiers);
     assert.equal(book.out, false);
     assert.equal(book.moveBudgetUsd, 0);
     assert.equal(book.counts.moves, 1);
     assert.equal(book.totals.swapFeeUsd + book.totals.slippageUsd, 0);
+    // Tier 1: 10% of idle with 5% slack, at the smaller liquidity of the price ±0.1%, times 0.999.
+    const part = 0.1 * REENTER_SHARE_SLACK;
+    const put = { amountA: idle.amountA * part, amountB: idle.amountB * part };
+    const want = agentReopenLiquidity(put, 100, 96, 104);
+    assert.ok(Math.abs(book.L - want) / want < 1e-12);
+    assert.ok(want < liquidityForAmounts(put, 100, 96, 104) * 0.999);
     const lp = book.lp();
-    // The scarcer token limits it: at most half of each idle token goes in.
-    assert.ok(lp.sol <= idle.sol * 0.5 + 1e-9 && lp.usdc <= idle.usdc * 0.5 + 1e-9);
-    assert.ok(Math.abs(lp.sol - idle.sol * 0.5) < 1e-9 || Math.abs(lp.usdc - idle.usdc * 0.5) < 1e-9);
+    assert.ok(lp.sol <= put.amountA + 1e-9 && lp.usdc <= put.amountB + 1e-9);
     assert.ok(Math.abs(book.value() - (before - MOVE_NETWORK_FEE_SOL * 100)) < 1e-6);
+  });
+
+  it("the agent's close leaves its value as the budget, and the owner's reopening puts in all of idle at 97%", () => {
+    const book = new Book(0.0004, 1e5, start);
+    book.open(95, 105);
+    book.apply({ kind: "close_range" }, "agent");
+    assert.ok(book.moveBudgetUsd > 0);
+    const idle = { amountA: book.idleSol, amountB: book.idleUsdc };
+    book.apply({ kind: "move_range", lower: 96, upper: 104, swap: false }, "owner");
+    const want = liquidityForAmounts(idle, 100, 96, 104) * OWNER_REOPEN;
+    assert.ok(Math.abs(book.L - want) / want < 1e-12);
+    assert.equal(book.moveBudgetUsd, 0);
   });
 
   it("prices LVR from the candle's high and low, and keeps each candle's larger LVR as the conservative one", () => {
@@ -260,6 +289,15 @@ describe("replay funding", () => {
   });
 });
 
+function here(clock: ReplayClock) {
+  return { price: 100, at: clock.now() };
+}
+
+function demoTiers(lp: number): VaultState["tiers"] {
+  const at = (tier: number) => ({ tier, cap: 3 }) as VaultState["tiers"]["lp"];
+  return { lp: at(lp), rebalance: at(1), hedge: at(1), lst: at(1) };
+}
+
 describe("replay program", () => {
   it("reads the vault out of the pool after a close, and does not start the LP wait (DES-991)", async () => {
     const clock = new ReplayClock(1_800_000_000);
@@ -269,29 +307,38 @@ describe("replay program", () => {
     const open = await program.read(REPLAY_VAULT);
     assert.equal(open.positionOpen, true);
     const lastLp = open.lastActionAt.lp;
-    program.ownerSigns(REPLAY_VAULT, { kind: "close_range" });
+    await program.send(await program.prepare(REPLAY_VAULT, { kind: "close_range" }, "agent", here(clock)));
     const out = await program.read(REPLAY_VAULT);
     assert.equal(out.positionOpen, false);
     assert.equal(out.holdings.lpSol, 0);
-    assert.ok((out.moveBudgetUsd ?? 0) > 900);
+    assert.ok((out.moveBudgetUsd ?? 0) > 900, "the agent's close leaves its value as the move budget");
     assert.deepEqual(out.range, { lower: 95, upper: 105 });
     assert.equal(out.lastActionAt.lp, lastLp);
-    // The agent comes back with its budget plus the top tier's half of idle: all of it here, at 99.5%.
-    const tx = await program.prepare(
-      REPLAY_VAULT,
-      { kind: "move_range", lower: 96, upper: 104, swap: false },
-      "agent",
-      {
-        price: 100,
-        at: clock.now(),
-      },
+    // The agent comes back with its budget plus the top tier's half of idle: all of it here.
+    await program.send(
+      await program.prepare(
+        REPLAY_VAULT,
+        { kind: "move_range", lower: 96, upper: 104, swap: false },
+        "agent",
+        here(clock),
+      ),
     );
-    await program.send(tx);
     const back = await program.read(REPLAY_VAULT);
     assert.equal(back.positionOpen, true);
     assert.equal(back.moveBudgetUsd, 0);
     assert.ok(back.holdings.lpSol > 0);
     assert.equal(back.lastActionAt.lp, clock.now());
+  });
+
+  it("an owner's action clears the agent's move budget, as the program does (DES-961)", async () => {
+    const clock = new ReplayClock(1_800_000_000);
+    const book = new Book(0.0004, 1e9, { price: 100, ratio: 1.25, sol: 5, usdc: 500 });
+    book.open(95, 105);
+    const program = new ReplayProgram(clock, book, TOP_TIER);
+    await program.send(await program.prepare(REPLAY_VAULT, { kind: "close_range" }, "agent", here(clock)));
+    assert.ok(book.moveBudgetUsd > 900);
+    program.ownerSigns(REPLAY_VAULT, { kind: "swap", side: "sell_sol", amountUsd: 10 });
+    assert.equal((await program.read(REPLAY_VAULT)).moveBudgetUsd, 0);
   });
 
   it("④ starts every job at the top tier", async () => {
