@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import type { VaultView } from "../lib/api-types.ts";
 import { pct } from "../lib/format.ts";
+import { goalSourceNote } from "../lib/goal.ts";
 import { type PoolOption, pairOf, shortKey } from "../lib/pools.ts";
 import { Icon } from "./icons.tsx";
 import { PairIcon, SolanaLogo } from "./tokens.tsx";
@@ -98,7 +99,9 @@ export function VaultTop({
         </button>
         {menu && (
           <div className="menu">
-            <div className="mi">Goal · {pct(Math.abs(view.goal.maxBehindHold))} behind holding at most</div>
+            <div className="mi" data-testid="goal-menu" data-source={view.goal.source ?? ""}>
+              Goal · {pct(Math.abs(view.goal.maxBehindHold))} behind holding at most{goalSourceNote(view.goal)}
+            </div>
             <div className="mi" title={view.program}>
               Vault program<small>{shortKey(view.program)}</small>
             </div>

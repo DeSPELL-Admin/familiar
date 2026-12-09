@@ -3,7 +3,7 @@
 import type { Job as JobKey, SignalsView, Tier, VaultView } from "../lib/api-types.ts";
 import { gainBasis } from "../lib/deposit.ts";
 import { fmt, pct, signedPct, usd } from "../lib/format.ts";
-import { VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
+import { goalSourceNote, VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, pairOf, shortKey, type TokenSymbol } from "../lib/pools.ts";
 import { outOfPool, tokenRows } from "../lib/position.ts";
@@ -271,7 +271,15 @@ export function VaultPanel(p: PanelProps) {
             >
               {vsHold.text}
             </b>
-            <span style={{ color: "var(--dim)", fontWeight: 500 }}>· limit {signedPct(view.goal.maxBehindHold)}</span>
+            <span
+              style={{ color: "var(--dim)", fontWeight: 500 }}
+              data-testid="goal-limit"
+              data-source={view.goal.source ?? ""}
+              title={view.goal.source === "default" ? "No goal saved for this vault, so the agents use −3%" : undefined}
+            >
+              · limit {signedPct(view.goal.maxBehindHold)}
+              {goalSourceNote(view.goal)}
+            </span>
           </span>
         </div>
         <div className={`kv${hedgeOn && fundingDay !== null ? " nob" : ""}`} style={{ whiteSpace: "nowrap" }}>

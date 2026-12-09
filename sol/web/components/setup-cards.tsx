@@ -815,11 +815,14 @@ export function LiveCard({
   created,
   simulated,
   simReason,
+  goal,
 }: {
   pool: PoolOption;
   created: CreatedVault;
   simulated: boolean;
   simReason?: string | null;
+  /** The goal the owner picked, being saved with the agent (DES-1000); absent when none was picked or nothing is sent. */
+  goal?: { text: string; state: "saving" | "saved" | "failed"; onSave: () => void } | undefined;
 }) {
   return (
     <div data-card="live">
@@ -879,6 +882,21 @@ export function LiveCard({
           </span>
           <span className="v">fee payer only · can’t withdraw</span>
         </div>
+        {goal && (
+          <div className="kv" data-testid="goal-save" data-state={goal.state}>
+            <span className="k">Goal</span>
+            <span className="v" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span>{goal.text}</span>
+              {goal.state === "saving" && <span className="pill">Saving · sign the message in Phantom</span>}
+              {goal.state === "saved" && <span className="pill mint">Saved with the agents</span>}
+              {goal.state === "failed" && (
+                <button type="button" className="btn sm" onClick={goal.onSave}>
+                  Save goal
+                </button>
+              )}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );
