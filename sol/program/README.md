@@ -167,10 +167,11 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
   tokens without a swap (after a `close_range`) has no such offset: a price move against the scarcer token before it
   lands fails it, and the agent tries again at its next meeting. So it opens what the tokens fill at the worse end
   of a 0.1% price band, riding out that move whatever the range's width. What it keeps back grows as the range
-  narrows: about 0.8% of the scarcer token for a range 13% either side of the price, 5% for 2%. Once one has fallen
+  narrows: about 0.9% of the scarcer token for a range 13% either side of the price, 5% for 2%. Once one has fallen
   short of tokens (refused in simulation or when sent by another program than the vault, or failed on chain so)
-  that vault's next rides out 0.5% (about 4% and 25% kept back), until one lands or an hour passes; the vault's own
-  refusals and a transaction that does not settle in time do not count. The adapter keeps this in memory, so a
+  that vault's next rides out 0.5% (about 4% and 20% kept back), until one lands or an hour passes; the vault's own
+  refusals, a preflight that fails before any program runs and a transaction that does not settle in time do not
+  count. A range too narrow for the wider band keeps the 0.1% one. The adapter keeps this in memory, so a
   restart starts at 0.1% again. Where the band would cut the opening below half of what the tokens fill at today's
   price (a range beside the price with next to none of the other token), it opens that less 0.5% instead, and a step
   into the range fails it rather than opening next to nothing; `reopenLiquidity` is exported for the executor's

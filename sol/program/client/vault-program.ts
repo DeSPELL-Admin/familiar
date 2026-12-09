@@ -320,8 +320,8 @@ const REOPEN_HAIRCUT = 0.995;
  * The agent's opening from idle without a swap rides out a price move of this much before it lands, whatever the
  * range's width: it opens what the tokens fill at the worse end of the band (a fixed share kept back would ride out
  * 0.06% for a range 13% either side of the price and 0.01% for 2%). What it keeps back grows as the range narrows:
- * about 0.8% of the scarcer token for 13% either side, 5% for 2%. Once one for a vault has not landed for want of
- * tokens, that vault's next rides out OPEN_PRICE_BAND (about 4% and 25% kept back), until one lands or MISS_MEMORY_MS
+ * about 0.9% of the scarcer token for 13% either side, 5% for 2%. Once one for a vault has not landed for want of
+ * tokens, that vault's next rides out OPEN_PRICE_BAND (about 4% and 20% kept back), until one lands or MISS_MEMORY_MS
  * passes: paid only after a miss, as keeping more back every time would cost that share's fees for the position's
  * whole life.
  */
@@ -350,8 +350,12 @@ export const OPEN_PRICE_BAND = 0.005;
 export function reopenLiquidity(a: number, b: number, sp: number, sl: number, su: number, move = REOPEN_MOVE): number {
   const fits = (sqrt: number) => liquidityForAmounts(Math.max(0, a), Math.max(0, b), sqrt, sl, su);
   const atPrice = fits(sp);
-  const banded = Math.min(fits(sp * Math.sqrt(1 - move)), fits(sp * Math.sqrt(1 + move))) * ROUNDING_HAIRCUT;
-  return banded >= atPrice * REOPEN_FLOOR ? banded : atPrice * REOPEN_HAIRCUT;
+  // A wider band (after a miss) too wide for a very narrow range falls back to the first one before giving way.
+  for (const m of move > REOPEN_MOVE ? [move, REOPEN_MOVE] : [move]) {
+    const banded = Math.min(fits(sp * Math.sqrt(1 - m)), fits(sp * Math.sqrt(1 + m))) * ROUNDING_HAIRCUT;
+    if (banded >= atPrice * REOPEN_FLOOR) return banded;
+  }
+  return atPrice * REOPEN_HAIRCUT;
 }
 
 /** A transaction that landed and failed, with its logs (which program refused it). */
@@ -364,8 +368,9 @@ class TransactionFailed extends Error {
 }
 
 /**
- * Whether a failed send says the tokens fell short (a price move), rather than the vault's own checks refusing it or
- * the transaction not settling (a timeout, an expired blockhash), which say nothing about the price.
+ * Whether a failed send says the tokens fell short (a price move): a program other than the vault failed it. The
+ * vault's own checks refusing it, a preflight that failed before any program ran (an expired blockhash) and a
+ * transaction that did not settle in time say nothing about the price. Logs the node does not give count as short.
  */
 function shortOfTokens(error: unknown): boolean {
   let logs: readonly string[] | null;
@@ -373,7 +378,8 @@ function shortOfTokens(error: unknown): boolean {
     logs = error.context.logs ?? null;
   } else if (error instanceof TransactionFailed) logs = error.logs;
   else return false;
-  return logs === null || errorFromLogs(logs) === null;
+  if (logs === null) return true;
+  return logs.some((line) => / failed: /.test(line)) && errorFromLogs(logs) === null;
 }
 
 /** Kit's names: the base58 encoder turns text into bytes, the decoder bytes into text. */

@@ -583,6 +583,11 @@ test("an opening from idle rides out its price band, wider ranges keeping less b
   assert.ok(narrow() > 0.94 && narrow() < 0.96, `2% either side: ${narrow()}`);
   assert.ok(narrow(OPEN_PRICE_BAND) > 0.7 && narrow(OPEN_PRICE_BAND) < 0.8, `after a miss: ${narrow(OPEN_PRICE_BAND)}`);
 
+  // One tick spacing (0.32% either side): 0.5% is wider than the range, so after a miss it keeps the 0.1% band.
+  const spacing = centred(0.0032);
+  assert.equal(spacing(OPEN_PRICE_BAND), spacing());
+  assert.ok(spacing() > 0.5 && spacing() < 0.9, `one spacing: ${spacing()}`);
+
   // A range just above the price, SOL only: a step up into it would need USDC there is none of. Rather than open next
   // to nothing, it opens what the SOL fills at today's price less 0.5%.
   const sl = sp * Math.sqrt(1.0005);
