@@ -18,8 +18,8 @@ export type PairId = "sol" | "jup";
 export interface PoolPair {
   id: PairId;
   cluster: ClusterName;
-  /** Token A's symbol in logs ("SOL", "JUP"). Token B is always our test USDC. */
-  symbolA: string;
+  /** Token A's symbol in logs. Token B is always our test USDC. */
+  symbolA: "SOL" | "JUP";
   /** CoinGecko coin id of token A, for the reference price (USD per token A). */
   coinId: string;
   pool: string;

@@ -91,13 +91,17 @@ node sol/devnet/src/report.ts --cluster localnet --pair jup
 - **Test JUP**: classic SPL Token (the vault program takes no Token-2022), 6 decimals like mainnet JUP, one billion
   minted to the setup key, then no mint and no freeze authority, like the test USDC. The mint key is drawn until it
   sorts before the test USDC, so JUP is token A and prices read USDC per JUP, as in Orca's mainnet pool.
-- **Same depth as the SOL pool**: `--usd 120` of JUP (the SOL pool's 2 SOL at its $60 start) from price ÷ 1.5 to
-  × 1.5, so a bot swap moves both pools alike. Both tokens are ours, so the position costs no SOL; setup costs rent and
+- **Same depth as the SOL pool**: `--usd 120` of JUP on devnet (the SOL pool's 2 SOL at its $60 start; localnet
+  6000, its 100 SOL) from price ÷ 1.5 to × 1.5, so a bot swap moves both pools alike. Both tokens are ours, so the position costs no SOL; setup costs rent and
   fees only (0.0114 SOL on devnet, three transactions).
 - **The bot's swaps** are capped at `--max-usd` (devnet 30, the size of a 0.5 SOL swap at $60) of JUP, and 1.5× that
   in USDC. Its log is `logs/follow-devnet-jup.log`.
-- `--jup-mint <address>` reuses a test JUP mint an earlier run made (checked on chain first), for a run cut off after
-  the mint landed.
+- `--jup-mint <address>` reuses a test JUP mint an earlier run made (checked on chain first, including that the key
+  holds its supply), for a run cut off after the mint landed. If that run also made the pool, setup reuses the pool
+  and only opens the position. A recorded JUP pool quoted in another test USDC than the SOL pool's (after
+  `setup.ts --force`) stops setup; `--force` makes a new one.
+- **On the VM** the `sol-bot-jup` service (sol/deploy/compose.yaml) runs it with the same key file as `sol-bot`.
+  Without `COINGECKO_API_KEY` it asks CoinGecko every 60 s instead of 30, so both bots keep to the old keyless rate.
 
 On devnet (created 2026-12-09; record in `deployments/jup-devnet.json`):
 

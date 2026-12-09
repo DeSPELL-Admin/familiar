@@ -63,6 +63,8 @@ async function main(): Promise<void> {
 
   const intervalMs = Number(flags.get("interval") ?? 10) * 1000;
   // Largest swap of token A, in whole tokens. The SOL pool keeps its old --max-sol; the JUP pool sizes it in dollars.
+  const otherSizeFlag = deployment.id === "sol" ? "max-usd" : "max-sol";
+  if (flags.has(otherSizeFlag)) throw new Error(`--${otherSizeFlag} is not for the ${deployment.symbolA} pool`);
   const maxA =
     deployment.id === "sol"
       ? Number(flags.get("max-sol") ?? (cluster.name === "localnet" ? 10 : 0.5))
@@ -77,8 +79,9 @@ async function main(): Promise<void> {
       pool: deployment.pool,
       deadbandPct: Number(flags.get("deadband") ?? 0.15),
       maxReferenceAgeMs: 180_000,
-      // The keyless public API allows a few calls a minute; 30 s leaves room for sol/data on the same IP.
-      referenceRefreshMs: 30_000,
+      // The keyless public API allows a few calls a minute; 30 s leaves room for sol/data on the same IP. A second
+      // (JUP) bot on the same IP without a key asks every 60 s, so the two together stay at the SOL bot's old rate.
+      referenceRefreshMs: deployment.id === "sol" || process.env.COINGECKO_API_KEY ? 30_000 : 60_000,
       symbolA: deployment.symbolA,
       maxInputA: BigInt(Math.round(maxA * 10 ** deployment.decimalsA)),
       maxInputB: BigInt(Math.round(maxA * deployment.initialPrice * 1.5 * 10 ** deployment.decimalsB)),

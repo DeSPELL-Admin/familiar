@@ -6,18 +6,24 @@
  *   node sol/devnet/src/jup-setup.ts --cluster localnet            # after setup.ts (it needs the test USDC)
  *   node --env-file=<team key file> sol/devnet/src/jup-setup.ts --cluster devnet
  *
- * Flags: --usd <n> dollars of JUP in the background position (120: the SOL pool's 2 SOL at its $60 start, so both
- * pools have about the same depth) · --range <k> position from price/k to price*k (1.5) · --price <usd> initial price
+ * Flags: --usd <n> dollars of JUP in the background position (devnet 120: the SOL pool's 2 SOL at its $60 start;
+ * localnet 6000: its 100 SOL; so both pools have about the same depth) · --range <k> position from price/k to price*k (1.5) · --price <usd> initial price
  * instead of CoinGecko · --force make a new pool even if one is recorded · --jup-mint <address> use a test JUP mint
  * an earlier run already made (it must be ours: classic SPL Token, 6 decimals, no mint or freeze authority, sorting
- * before the test USDC), for a run cut off after the mint landed.
+ * before the test USDC, its supply held by the setup key), for a run cut off after the mint landed. A run cut off
+ * after the pool landed resumes too: an existing JUP/USDC pool for that mint is reused and only the position is opened.
  * Both tokens are ours, so the liquidity costs no SOL: only rent and fees (balance check: 0.06 SOL).
  */
 
 import { createConcentratedLiquidityPoolInstructions, openPositionInstructions, orderMints } from "@orca-so/whirlpools";
-import { fetchMaybeFeeTier, fetchMaybeWhirlpool, getFeeTierAddress } from "@orca-so/whirlpools-client";
+import {
+  fetchMaybeFeeTier,
+  fetchMaybeWhirlpool,
+  getFeeTierAddress,
+  getWhirlpoolAddress,
+} from "@orca-so/whirlpools-client";
 import { type Address, address, generateKeyPairSigner, type KeyPairSigner } from "@solana/kit";
-import { fetchMaybeMint, TOKEN_PROGRAM_ADDRESS } from "@solana-program/token";
+import { fetchMaybeMint, fetchMaybeToken, findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from "@solana-program/token";
 import type { Chain } from "./chain.ts";
 import { connect, describeError, explorerLink, loadSigner, sendInstructions } from "./chain.ts";
 import { ORCA_DEVNET, parseClusterName, readFlags, resolveCluster, safeUrl } from "./cluster.ts";
@@ -29,6 +35,7 @@ import {
   writeJupDeployment,
 } from "./deployment.ts";
 import { JUP_COIN_ID } from "./pair.ts";
+import { sqrtPriceX64ToPrice } from "./pool-math.ts";
 import { coinGeckoOptionsFromEnv, fetchUsdPrice } from "./reference.ts";
 import { createFixedSupplyMint, ensureLocalBalance, TICK_SPACING } from "./setup.ts";
 
@@ -66,6 +73,13 @@ async function checkExistingJupMint(chain: Chain, mint: Address, usdcMint: strin
   if (problems.length > 0) throw new Error(`--jup-mint ${mint}: ${problems.join(", ")}`);
 }
 
+/** The key's balance of a classic SPL token, raw units (0 without a token account). */
+async function tokenBalance(chain: Chain, owner: Address, mint: Address): Promise<bigint> {
+  const [ata] = await findAssociatedTokenPda({ owner, mint, tokenProgram: TOKEN_PROGRAM_ADDRESS });
+  const account = await fetchMaybeToken(chain.rpc, ata);
+  return account.exists ? account.data.amount : 0n;
+}
+
 async function main(): Promise<void> {
   const flags = readFlags(process.argv.slice(2));
   const cluster = resolveCluster(parseClusterName(flags.get("cluster")));
@@ -73,6 +87,13 @@ async function main(): Promise<void> {
   const existing = readJupDeployment(cluster.name);
   if (existing && flags.get("force") !== "true") {
     const pool = await fetchMaybeWhirlpool(chain.rpc, address(existing.pool));
+    // setup.ts --force makes new test USDC; a JUP pool quoted in the old one no longer pairs with the SOL pool.
+    const usdcNow = requireDeployment(cluster.name).usdcMint;
+    if (pool.exists && existing.usdcMint !== usdcNow) {
+      throw new Error(
+        `The recorded JUP pool ${existing.pool} is quoted in ${existing.usdcMint}, not the SOL pool's test USDC ${usdcNow}; run again with --force`,
+      );
+    }
     if (pool.exists) {
       log("pool already set up", `${existing.pool}  (${jupDeploymentPath(cluster.name)}; --force makes a new one)`);
       console.log(`JUP_POOL=${existing.pool}`);
@@ -86,7 +107,7 @@ async function main(): Promise<void> {
   if (authority.address !== solPool.authority) {
     throw new Error(`The key ${authority.address} is not ${solPool.authority}, which holds the test USDC`);
   }
-  const usd = Number(flags.get("usd") ?? 120);
+  const usd = Number(flags.get("usd") ?? (cluster.name === "localnet" ? 6000 : 120));
   const rangeFactor = Number(flags.get("range") ?? 1.5);
   if (!(usd > 0) || !(rangeFactor > 1)) throw new Error("--usd must be > 0 and --range > 1");
   log("cluster", `${cluster.name} ${safeUrl(cluster.rpcUrl)} · authority ${authority.address}`);
@@ -113,6 +134,7 @@ async function main(): Promise<void> {
   if (!(initialPrice > 0)) throw new Error("No initial price");
   log("initial price", `${initialPrice} USD per JUP (${priceFlag ? "--price" : `CoinGecko ${JUP_COIN_ID}`})`);
 
+  // On devnet the same key also runs the SOL pool's bot, so this difference can include its swaps' fees.
   const balanceBefore = (await chain.rpc.getBalance(authority.address).send()).value;
 
   let jupMint: Address;
@@ -128,24 +150,45 @@ async function main(): Promise<void> {
     log("test JUP", `${jupMint}  supply 1,000,000,000 · mint and freeze authority none · ${mintSignature}`);
   }
 
-  const created = await createConcentratedLiquidityPoolInstructions(
-    chain.rpc,
-    jupMint,
-    address(solPool.usdcMint),
-    TICK_SPACING,
-    { initialPrice, funder: authority, whirlpoolDeployment: ORCA_DEVNET },
-  );
-  const poolSignature = await sendInstructions(chain, authority, created.instructions);
-  log("pool", `${created.poolAddress}  JUP/USDC at ${initialPrice} · ${poolSignature}`);
+  const usdcMint = address(solPool.usdcMint);
+  // A run cut off after the pool landed: reuse that pool (at its own price) and only open the position.
+  const [poolAddress] = await getWhirlpoolAddress(jupMint, usdcMint, TICK_SPACING, ORCA_DEVNET);
+  const earlier = await fetchMaybeWhirlpool(chain.rpc, poolAddress);
+  let poolPrice = initialPrice;
+  if (earlier.exists) {
+    poolPrice = sqrtPriceX64ToPrice(earlier.data.sqrtPrice, JUP_DECIMALS, solPool.usdcDecimals);
+    log("pool", `${poolAddress}  made by an earlier run, at ${poolPrice}; opening the position only`);
+  }
 
-  const lower = initialPrice / rangeFactor;
-  const upper = initialPrice * rangeFactor;
-  const jupRaw = BigInt(Math.round((usd / initialPrice) * 10 ** JUP_DECIMALS));
+  const lower = poolPrice / rangeFactor;
+  const upper = poolPrice * rangeFactor;
+  const jupRaw = BigInt(Math.round((usd / poolPrice) * 10 ** JUP_DECIMALS));
   // Upper bound for the USDC side; the SDK takes the liquidity both maxima allow, which the JUP side limits.
   const usdcRaw = BigInt(Math.round(usd * 1.1 * 10 ** solPool.usdcDecimals));
+  // Check both tokens before sending anything, so a wrong key or mint never leaves a pool without its position.
+  const [jupHeld, usdcHeld] = await Promise.all([
+    tokenBalance(chain, authority.address, jupMint),
+    tokenBalance(chain, authority.address, usdcMint),
+  ]);
+  if (jupHeld < jupRaw || usdcHeld < usdcRaw) {
+    throw new Error(
+      `${authority.address} holds ${jupHeld} raw JUP and ${usdcHeld} raw USDC; the position needs ${jupRaw} and up to ${usdcRaw}`,
+    );
+  }
+
+  if (!earlier.exists) {
+    const created = await createConcentratedLiquidityPoolInstructions(chain.rpc, jupMint, usdcMint, TICK_SPACING, {
+      initialPrice,
+      funder: authority,
+      whirlpoolDeployment: ORCA_DEVNET,
+    });
+    const poolSignature = await sendInstructions(chain, authority, created.instructions);
+    log("pool", `${poolAddress}  JUP/USDC at ${initialPrice} · ${poolSignature}`);
+  }
+
   const opened = await openPositionInstructions(
     chain.rpc,
-    created.poolAddress,
+    poolAddress,
     { tokenMaxA: jupRaw, tokenMaxB: usdcRaw },
     lower,
     upper,
@@ -157,7 +200,7 @@ async function main(): Promise<void> {
     `position ${opened.positionMint}  ${lower.toFixed(4)} – ${upper.toFixed(4)} · ${positionSignature}`,
   );
 
-  const pool = await fetchMaybeWhirlpool(chain.rpc, created.poolAddress);
+  const pool = await fetchMaybeWhirlpool(chain.rpc, poolAddress);
   if (!pool.exists) throw new Error("The pool account is missing after creation");
   const balanceAfter = (await chain.rpc.getBalance(authority.address).send()).value;
   log("SOL spent", `${(Number(balanceBefore - balanceAfter) / 1e9).toFixed(6)} (rent + fees)`);
@@ -175,12 +218,16 @@ async function main(): Promise<void> {
     jupSupply: JUP_SUPPLY.toString(),
     usdcMint: solPool.usdcMint,
     usdcDecimals: solPool.usdcDecimals,
-    pool: created.poolAddress,
+    pool: poolAddress,
     positionMint: opened.positionMint,
     positionRange: { lower, upper },
     authority: authority.address,
-    initialPrice,
-    priceSource: priceFlag ? "--price" : `coingecko ${JUP_COIN_ID}`,
+    initialPrice: poolPrice,
+    priceSource: earlier.exists
+      ? "the pool's price (made by an earlier run)"
+      : priceFlag
+        ? "--price"
+        : `coingecko ${JUP_COIN_ID}`,
   };
   writeJupDeployment(deployment);
   log("record", jupDeploymentPath(cluster.name));

@@ -6,6 +6,9 @@
 import { driftPct, type FollowPoolState, type FollowSwap, planFollowSwap, sqrtPriceX64ToPrice } from "./pool-math.ts";
 import type { ReferencePrice } from "./reference.ts";
 
+/** Token A of our pools ("SOL", "JUP"), or the test USDC they are quoted in. */
+export type SwapSymbol = "SOL" | "JUP" | "USDC";
+
 /** One line of the bot's JSON-lines log. */
 export interface FollowRecord {
   /** Tick time, ISO-8601. */
@@ -21,8 +24,8 @@ export interface FollowRecord {
   driftBeforePct: number | null;
   /** dry-run: a swap was due but the bot only reads (`swap` holds the plan, with no signature). */
   action: "hold" | "swap" | "dry-run" | "stale-reference" | "error";
-  /** `input`: token A's symbol ("SOL", "JUP") or "USDC". */
-  swap?: { input: string; amount: number; capped: boolean; signature: string };
+  /** `input`: token A's symbol or "USDC". */
+  swap?: { input: SwapSymbol; amount: number; capped: boolean; signature: string };
   poolPriceAfter?: number;
   driftAfterPct?: number;
   error?: string;
@@ -37,7 +40,7 @@ export interface FollowSettings {
   /** Fetch the reference again when the cached one was fetched longer ago than this. */
   referenceRefreshMs: number;
   /** Token A's symbol in the log (default "SOL"). */
-  symbolA?: string;
+  symbolA?: "SOL" | "JUP";
   /** Largest single swap, raw units of token A (lamports for SOL) and USDC base units. */
   maxInputA: bigint;
   maxInputB: bigint;
