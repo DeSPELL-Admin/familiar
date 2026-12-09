@@ -19,6 +19,7 @@ import {
   jobsFor,
 } from "../lib/jobs.ts";
 import { LST_DEMO } from "../lib/lst.ts";
+import { setPendingGoal } from "../lib/pending-goal.ts";
 import { hasSol, POOLS, type PoolId, poolById, START_VALUE_USD, withPrice, withStats } from "../lib/pools.ts";
 import { sampleHistorySource } from "../lib/price-history.ts";
 import {
@@ -488,6 +489,17 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       simulated,
       createdAt: new Date().toISOString(),
     });
+    // The goal starts saving now, next to the closing lines; its outcome is said after them. It is also kept in this
+    // browser, so the vault screen can still save it if the owner opens the vault or closes the tab first.
+    let closed = () => {};
+    const closing = new Promise<void>((r) => {
+      closed = r;
+    });
+    let goalSaving: Promise<void> | null = null;
+    if (made.address && !simulated && goalSet) {
+      setPendingGoal(made.address, goalSet);
+      goalSaving = saveGoal(made.address, closing);
+    }
     await run([
       {
         kind: "agent",
@@ -501,7 +513,8 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       },
       { kind: "agent", agent: "nyx", text: "I’ll bring the limits." },
     ]);
-    if (made.address && !simulated && goalSet) await saveGoal(made.address);
+    closed();
+    await goalSaving;
   };
 
   /** Saves the picked goal with the agent: one Phantom message, no transaction. Until it is saved the agent uses −3%. */
@@ -517,10 +530,13 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
    * Saves the picked goal with the agent: one Phantom message, no transaction. Until it is saved the agent uses −3%.
    * Signed by the account that created the vault: the owner check refuses any other.
    */
-  const saveGoal = async (vault: string) => {
+  const saveGoal = async (vault: string, after: Promise<void> = Promise.resolve()) => {
     if (!goalSet || savingGoal.current) return;
     const creator = signer.current;
-    const say = (line: ReturnType<typeof goalSaveLine>) => run([{ kind: "agent", ...line }]);
+    const say = async (line: ReturnType<typeof goalSaveLine>) => {
+      await after; // the closing lines first, when it started with them
+      await run([{ kind: "agent", ...line }]);
+    };
     if (!wallet.signMessage || !wallet.address || wallet.address !== creator) {
       setGoalSave("failed");
       await say({
@@ -545,6 +561,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       savingGoal.current = false;
     }
     if (r.ok === false && r.why === "stopped") return;
+    if (r.ok) setPendingGoal(vault, null);
     setGoalSave(r.ok ? "saved" : "failed");
     await say(goalSaveLine(r, goalSet));
   };

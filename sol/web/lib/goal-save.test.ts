@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { GOAL_ENDS, GOAL_LIMITS, GOAL_MOVES } from "@familiar/sol-agent/types";
 import { agentWritePath } from "./agent-proxy.ts";
 import { DEFAULT_GOAL, goalBody, goalSourceNote } from "./goal.ts";
 import { goalSaveLine, KNOWN_TRIES, saveOwnerGoal } from "./goal-save.ts";
 import { agentLookups } from "./owner-check.ts";
 import { OWNER_HEADER, SIGNATURE_HEADER } from "./owner-message.ts";
+import { parsePendingGoals, pendingGoal, setPendingGoal } from "./pending-goal.ts";
 
 const VAULT = "Vau1t11111111111111111111111111111111111111";
 const OWNER = "Owner1111111111111111111111111111111111111";
@@ -150,5 +152,52 @@ describe("saving the owner's goal (DES-1000)", () => {
     assert.equal(goalSourceNote({ source: "default" }), " (default)");
     assert.equal(goalSourceNote({ source: "owner" }), "");
     assert.equal(goalSourceNote({}), "");
+  });
+});
+
+describe("the goal kept until the agent has it", () => {
+  const memory = () => {
+    const m = new Map<string, string>();
+    return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), m };
+  };
+
+  it("keeps a goal per vault and forgets it once saved", () => {
+    const s = memory();
+    assert.equal(pendingGoal(VAULT, s), null);
+    setPendingGoal(VAULT, GOAL, s);
+    setPendingGoal("Other", DEFAULT_GOAL, s);
+    assert.deepEqual(pendingGoal(VAULT, s), GOAL);
+    setPendingGoal(VAULT, null, s);
+    assert.equal(pendingGoal(VAULT, s), null);
+    assert.deepEqual(pendingGoal("Other", s), DEFAULT_GOAL);
+  });
+
+  it("drops what isn't a goal", () => {
+    assert.deepEqual(parsePendingGoals("not json"), {});
+    assert.deepEqual(parsePendingGoals(JSON.stringify({ a: { loss: 3, move: 0, end: 0 }, b: GOAL, c: null })), {
+      b: GOAL,
+    });
+  });
+});
+
+describe("the web's goal values are the agent's", () => {
+  it("sends only values the agent's list takes", () => {
+    for (let loss = 0; loss < 3; loss++)
+      for (let move = 0; move < 2; move++)
+        for (let end = 0; end < 3; end++) {
+          const b = goalBody({ loss, move, end });
+          assert.ok((GOAL_LIMITS as readonly number[]).includes(b.maxBehindHold));
+          assert.ok((GOAL_MOVES as readonly string[]).includes(b.move));
+          assert.ok((GOAL_ENDS as readonly string[]).includes(b.end));
+        }
+    assert.deepEqual(
+      [0, 1, 2].map((loss) => goalBody({ loss, move: 0, end: 0 }).maxBehindHold),
+      [...GOAL_LIMITS],
+    );
+  });
+
+  it("explains a refused write as an old, reused or other-account signature", () => {
+    const line = goalSaveLine({ ok: false, why: "refused", detail: "not_owner" }, GOAL);
+    assert.match(line.text, /too old.*already used.*account that owns the vault/);
   });
 });

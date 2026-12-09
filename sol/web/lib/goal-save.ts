@@ -12,6 +12,8 @@ export type GoalSave =
    * agent turned the write down (stale or reused signature, not the owner, a value off the list). `failed`: no answer
    * or the wallet failed. `stopped`: the page went away first; nothing was asked. */
   | { ok: false; why: "unknown" | "rejected" | "refused" | "failed" | "stopped"; detail?: string };
+// `refused` is the web's owner check (403): the signature was over two minutes old when it arrived (Phantom left open),
+// already used, or not the vault owner's. A value off the list (400) or an unknown vault (404) is `failed`.
 
 /**
  * Saves the goal the owner picked on /new with the agent (DES-1000): the chain keeps none. Waits until the agent knows
@@ -68,7 +70,7 @@ export async function saveOwnerGoal(o: {
   const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
   if (res.ok && json && typeof json.maxBehindHold === "number") return { ok: true, goal: json as VaultView["goal"] };
   const detail = typeof json?.error === "string" ? json.error : `HTTP ${res.status}`;
-  return { ok: false, why: res.status >= 400 && res.status < 500 ? "refused" : "failed", detail };
+  return { ok: false, why: res.status === 403 ? "refused" : "failed", detail };
 }
 
 /** Phantom (and the adapter) report a user's "Cancel" this way (as lib/devnet-vault-client.ts reads it). */
@@ -89,5 +91,11 @@ export function goalSaveLine(r: GoalSave, goal: Goal): { agent: "nyx" | "kit"; m
   if (r.why === "rejected") return { agent: "kit", text: `No message signed, so your goal isn’t saved yet. ${retry}` };
   if (r.why === "unknown")
     return { agent: "kit", text: `We haven’t picked up your new vault yet, so your goal isn’t saved. ${retry}` };
+  if (r.why === "refused")
+    return {
+      agent: "kit",
+      mood: "alert",
+      text: `Your goal didn’t save: the signature was too old by the time it arrived, already used, or not from the account that owns the vault. ${retry}`,
+    };
   return { agent: "kit", mood: "alert", text: `Your goal didn’t save (${r.detail ?? "no answer"}). ${retry}` };
 }
