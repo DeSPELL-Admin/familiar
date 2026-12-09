@@ -22,11 +22,13 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
 } from "@solana/kit";
 import {
+  amountsForLiquidity,
   decodeLookupTable,
   decodePosition,
   decodeStakePool,
   decodeTickArrayFees,
   decodeWhirlpool,
+  liquidityForAmounts,
   positionFees,
   SYSTEM_PROGRAM_ID,
   stakePoolRatio,
@@ -48,8 +50,10 @@ import {
   checkAgentTransaction,
   DEFAULT_USD_MINTS,
   landedInstructions,
+  OPEN_PRICE_BAND,
   pairSides,
   rangeTicks,
+  reopenLiquidity,
 } from "./vault-program.ts";
 
 const { BN, BorshInstructionCoder } = anchor;
@@ -561,4 +565,31 @@ test("ranges for a 6/6-decimal pair with the base as token B: aligned ticks come
   // Widened out for the owner: the ticks hold the asked prices.
   const owner = rangeTicks(pair, 0.4, 0.6, "owner");
   assert.ok(usd(owner.tickUpper) <= 0.4 && usd(owner.tickLower) >= 0.6);
+});
+
+test("an opening from idle rides out its price band, wider ranges keeping less back, and gives way beside the price", () => {
+  const sp = Math.sqrt(150);
+  // Tokens that exactly fill a range at today's price: the band then costs the steeper side's slope times the move.
+  const centred = (half: number) => {
+    const sl = sp / Math.sqrt(1 + half);
+    const su = sp * Math.sqrt(1 + half);
+    const { a, b } = amountsForLiquidity(1_000_000, sp, sl, su);
+    return (move?: number) => reopenLiquidity(a, b, sp, sl, su, move) / 1_000_000;
+  };
+  const wide = centred(0.13);
+  const narrow = centred(0.02);
+  assert.ok(wide() > 0.985 && wide() < 0.995, `13% either side: ${wide()}`);
+  assert.ok(wide(OPEN_PRICE_BAND) > 0.95 && wide(OPEN_PRICE_BAND) < 0.97, `after a miss: ${wide(OPEN_PRICE_BAND)}`);
+  assert.ok(narrow() > 0.94 && narrow() < 0.96, `2% either side: ${narrow()}`);
+  assert.ok(narrow(OPEN_PRICE_BAND) > 0.7 && narrow(OPEN_PRICE_BAND) < 0.8, `after a miss: ${narrow(OPEN_PRICE_BAND)}`);
+
+  // A range just above the price, SOL only: a step up into it would need USDC there is none of. Rather than open next
+  // to nothing, it opens what the SOL fills at today's price less 0.5%.
+  const sl = sp * Math.sqrt(1.0005);
+  const su = sp * Math.sqrt(1.27);
+  const filled = liquidityForAmounts(5_000, 0, sp, sl, su);
+  assert.equal(reopenLiquidity(5_000, 0, sp, sl, su), filled * 0.995);
+  // Well clear of the price the band changes nothing but rounding.
+  const clear = sp * Math.sqrt(1.02);
+  assert.equal(reopenLiquidity(5_000, 0, sp, clear, su), liquidityForAmounts(5_000, 0, sp, clear, su) * 0.999);
 });

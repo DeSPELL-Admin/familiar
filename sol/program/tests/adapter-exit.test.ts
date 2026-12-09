@@ -365,6 +365,16 @@ test("a reopen the price moves against before it lands fails, and the vault's ne
     `price ${move > 0 ? "up" : "down"} 0.25% twice; scarcer token idle after the second: ${(scarce * 100).toFixed(2)}%`,
   );
   assert.ok(scarce > 0.005 && scarce < 0.05, `scarcer token idle ${scarce}`);
+
+  // It landed: the vault's next rides out 0.1% again (with no trade in between, under 1.5% of the scarcer token idle).
+  await waitForChain(back.readyAt.lp);
+  await agentDoes({ kind: "close_range" });
+  await agentDoes((await centredRange()).action);
+  const again = await adapter.read(vaultAddress);
+  const againSol = again.holdings.idleSol / (again.holdings.idleSol + again.holdings.lpSol);
+  const againUsdc = (again.holdings.usdc - (again.holdings.lpUsdc ?? 0)) / again.holdings.usdc;
+  t.diagnostic(`the reopen after: ${(Math.min(againSol, againUsdc) * 100).toFixed(2)}% of the scarcer token idle`);
+  assert.ok(Math.min(againSol, againUsdc) < 0.015, `scarcer token idle ${Math.min(againSol, againUsdc)}`);
 });
 
 test("the owner stepping in between the close and the reopen leaves the agent only its LP share", async () => {

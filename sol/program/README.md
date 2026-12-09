@@ -135,7 +135,7 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
 | Port action | Program instructions |
 |---|---|
 | `move_range` | `close_position` → `swap` (job `lp`) → `open_position`, one transaction, compute limit 350k (303k measured); with `swap: false`, `close_position` → `open_position` |
-| `close_range` | `close_position` only, compute limit 150k (81–88k measured): out of the pool, the position's tokens and fees left idle |
+| `close_range` | `close_position` only, compute limit 150k (about 80–90k measured): out of the pool, the position's tokens and fees left idle |
 | `swap` | `swap` (job `rebalance`); `amountUsd` in token units at the reference price (the pool price for the owner) |
 | `stake`, `unstake` | `stake` (lamports of idle wSOL), `unstake` (pool tokens worth that SOL at the stake pool's ratio) |
 | `set_tier` | `set_tier` |
@@ -166,11 +166,15 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
   changes what the close gives back the same way it changes what the new range takes. The agent's opening from idle
   tokens without a swap (after a `close_range`) has no such offset: a price move against the scarcer token before it
   lands fails it, and the agent tries again at its next meeting. So it opens what the tokens fill at the worse end
-  of a 0.1% price band, riding out that move whatever the range's width (what it keeps back grows as the range
-  narrows: about 0.8% of the scarcer token for a range 13% either side of the price). Once one has not landed
-  (refused in simulation other than by the vault's checks, or failed when sent) that vault's next rides out 0.5%,
-  until one lands; the adapter keeps this in memory, so a restart starts at 0.1% again. Other openings from idle
-  tokens (with a swap, or the owner's) keep 3% back. A move the tokens on hand fill nothing of (SOL only and a range
+  of a 0.1% price band, riding out that move whatever the range's width. What it keeps back grows as the range
+  narrows: about 0.8% of the scarcer token for a range 13% either side of the price, 5% for 2%. Once one has fallen
+  short of tokens (refused in simulation or when sent by another program than the vault, or failed on chain so)
+  that vault's next rides out 0.5% (about 4% and 25% kept back), until one lands or an hour passes; the vault's own
+  refusals and a transaction that does not settle in time do not count. The adapter keeps this in memory, so a
+  restart starts at 0.1% again. Where the band would cut the opening below half of what the tokens fill at today's
+  price (a range beside the price with next to none of the other token), it opens that less 0.5% instead, and a step
+  into the range fails it rather than opening next to nothing; `reopenLiquidity` is exported for the executor's
+  scoring. Other openings from idle tokens (with a swap, or the owner's) keep 3% back. A move the tokens on hand fill nothing of (SOL only and a range
   below or across the price, without a swap) is refused in `prepare` rather than closing the position into an empty
   one.
 - Out of the pool and back (DES-991): `close_range` closes the position alone and leaves its tokens and fees idle.
