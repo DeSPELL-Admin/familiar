@@ -25,9 +25,11 @@ import {
   ledgerFromRecord,
   logCsv,
   lstTotalSol,
+  priceAxis,
   type RangeHistory,
   type RowKind,
   scoredCounts,
+  scoredJobs,
   scoreText,
   spanText,
   tierSteps,
@@ -130,6 +132,7 @@ export function LiveRecordScreen({ id }: { id: string }) {
       ledger={{
         ...ledgerFromRecord(record.data, v, meetings.state === "ok" ? meetings.data : []),
         base: pairOf(v, pool).base,
+        priceDecimals: pool.priceDecimals,
       }}
     />
   );
@@ -171,7 +174,12 @@ export function TrackRecordBody({ ledger }: { ledger: LedgerView }) {
         <ClimbTable ledger={ledger} />
       </div>
       <JobCards ledger={ledger} />
-      <RangeCard range={ledger.range} stamp={ledger.tags.range?.stamp ?? stamp} base={ledger.base} />
+      <RangeCard
+        range={ledger.range}
+        stamp={ledger.tags.range?.stamp ?? stamp}
+        base={ledger.base}
+        dp={ledger.priceDecimals}
+      />
       <div className="grid2 even">
         <LvrCard ledger={ledger} />
         <HedgeCard ledger={ledger} />
@@ -251,7 +259,7 @@ function noHedgeYet(ledger: LedgerView): string {
 function Tiles({ ledger }: { ledger: LedgerView }) {
   const counts = scoredCounts(ledger.results);
   // Only a SOL vault has the LST job.
-  const jobs = JOB_ORDER.filter((j) => j !== "lst" || ledger.base === "SOL");
+  const jobs = scoredJobs(ledger.base);
   const scored = jobs.reduce((a, j) => a + counts[j].scored, 0);
   const beat = jobs.reduce((a, j) => a + counts[j].beat, 0);
   const gap = gapShare(ledger);
@@ -528,7 +536,7 @@ function TierChart({ ledger }: { ledger: LedgerView }) {
   const t0 = Date.parse(ledger.startedAt);
   const lpCap = ledger.tiers.lp.cap;
   // Only a SOL vault has the LST job (idle SOL to stake).
-  const jobs = JOB_ORDER.filter((j) => j !== "lst" || ledger.base === "SOL");
+  const jobs = scoredJobs(ledger.base);
   return (
     <div className="card sec" style={{ position: "relative" }} data-card="tiers">
       <h3>
@@ -866,7 +874,7 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
 
 // ---------------------------------------------------------------------------------------------------- range chart
 
-function RangeCard({ range, stamp, base }: { range: RangeHistory | null; stamp: Stamp; base: string }) {
+function RangeCard({ range, stamp, base, dp }: { range: RangeHistory | null; stamp: Stamp; base: string; dp: number }) {
   const title = (
     <>
       LP range and hedge{range ? ` · last ${spanText(range.hours / 24)}` : ""}{" "}
@@ -925,7 +933,7 @@ function RangeCard({ range, stamp, base }: { range: RangeHistory | null; stamp: 
         </span>
       </h3>
       <div className="chartx">
-        <RangeChart r={range} base={base} />
+        <RangeChart r={range} base={base} dp={dp} />
       </div>
       <div className="note">
         {moves.length > 0 ? `Each move is one Memo on devnet (${moves.join(", ")}). ` : ""}Holds and rejected moves
@@ -941,15 +949,16 @@ function RangeCard({ range, stamp, base }: { range: RangeHistory | null; stamp: 
   );
 }
 
-function RangeChart({ r, base }: { r: RangeHistory; base: string }) {
+function RangeChart({ r, base, dp }: { r: RangeHistory; base: string; dp: number }) {
   const W = 1100;
   const H1 = 230;
   const H2 = 70;
   const P = { l: 44, r: 70, t: 26, b: 6 };
   const HE = r.hours;
   const edges = r.ranges.flatMap((g) => [g.lower, g.upper]);
-  const lo = Math.floor(Math.min(...edges, ...r.price) - 2);
-  const hi = Math.ceil(Math.max(...edges, ...r.price) + 2);
+  const { lo, hi, grid, step } = priceAxis([...edges, ...r.price]);
+  // Grid labels need only the step's places (0.20, 0.21 · 56, 58); the edge labels keep the pool's.
+  const gridDp = Math.max(0, Math.min(dp, -Math.floor(Math.log10(step) + 1e-9)));
   const x = (h: number) => P.l + (h / HE) * (W - P.l - P.r);
   const y = (v: number) => P.t + (1 - (v - lo) / (hi - lo)) * (H1 - P.t - P.b);
   const priceAt = (h: number) => r.price[Math.round((h / HE) * (r.price.length - 1))] ?? 0;
@@ -959,8 +968,6 @@ function RangeChart({ r, base }: { r: RangeHistory; base: string }) {
     for (const g of r.ranges.slice(1)) d += ` H${x(g.h)} V${y(g[k])}`;
     return `${d} H${x(HE)}`;
   };
-  const grid: number[] = [];
-  for (let v = Math.ceil(lo / 5) * 5; v <= hi; v += 5) grid.push(v);
   const last = r.ranges.at(-1);
   const now = r.price.at(-1) ?? 0;
   const by = H1 + 10;
@@ -982,7 +989,7 @@ function RangeChart({ r, base }: { r: RangeHistory; base: string }) {
         <g key={v}>
           <line x1={P.l} x2={W - P.r} y1={y(v)} y2={y(v)} stroke="var(--line)" strokeDasharray="2 4" />
           <text x={P.l - 8} y={y(v) + 4} fill="var(--dim)" fontSize="11" textAnchor="end">
-            {v}
+            {v.toFixed(gridDp)}
           </text>
         </g>
       ))}
@@ -1049,15 +1056,15 @@ function RangeChart({ r, base }: { r: RangeHistory; base: string }) {
         );
       })}
       <text x={W - P.r + 8} y={y(now) + 4} fill="var(--text)" fontSize="11" fontWeight="700">
-        {now.toFixed(2)}
+        {now.toFixed(dp)}
       </text>
       {last && (
         <>
           <text x={W - P.r + 8} y={y(last.upper) + 4} fill="var(--mint)" fontSize="11">
-            {last.upper.toFixed(2)}
+            {last.upper.toFixed(dp)}
           </text>
           <text x={W - P.r + 8} y={y(last.lower) + 4} fill="var(--mint)" fontSize="11">
-            {last.lower.toFixed(2)}
+            {last.lower.toFixed(dp)}
           </text>
         </>
       )}

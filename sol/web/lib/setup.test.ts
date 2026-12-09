@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { gainBasis } from "./deposit.ts";
+import { exceedsBalance, fitToBalance, gainBasis, splitValue } from "./deposit.ts";
 import { compactCount, compactUsd } from "./format.ts";
 import { DEFAULT_GOAL, goalLine, requestLimitNote, requestReasonText, vsHoldView, wakeLabel } from "./goal.ts";
 import {
@@ -13,10 +13,22 @@ import {
   jobsFor,
   tierAmount,
 } from "./jobs.ts";
+import { priceAxis, scoredJobs } from "./ledger.ts";
 import { LST_DEMO, lstLine } from "./lst.ts";
-import { devnetPoolsLine, feeBasis, POOLS, pairOf, poolById, poolForVault, withStats } from "./pools.ts";
+import {
+  devnetPoolsLine,
+  feeBasis,
+  POOLS,
+  pairOf,
+  poolById,
+  poolForVault,
+  START_VALUE_USD,
+  withStats,
+} from "./pools.ts";
+import { tokenRows } from "./position.ts";
 import { DEVNET_JUP_MINT, DEVNET_USDC_MINT, tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
 import { createSimulatedVaultClient, runSteps, signSteps, type VaultDraft } from "./vault-client.ts";
+import { JUP_VAULT } from "./vault-demo.ts";
 import { parseVaults } from "./vault-store.ts";
 
 const sol = poolById("sol-usdc");
@@ -57,7 +69,7 @@ describe("pool numbers", () => {
     assert.equal(compactUsd(sol.mainnet.volume24hUsd ?? 0), "$79.0M");
     assert.equal(compactUsd(sol.mainnet.tvlUsd ?? 0), "$21.4M");
     assert.equal(compactCount(sol.mainnet.tradesPerDay ?? 0), "85k");
-    assert.equal(compactCount(jup.mainnet.tradesPerDay ?? 0), "9.4k");
+    assert.equal(compactCount(jup.mainnet.tradesPerDay ?? 0), "8.9k");
   });
 
   it("estimates fees at the mainnet pool's own fee, not our devnet pool's", () => {
@@ -357,5 +369,51 @@ describe("goal on a live vault", () => {
       requestLimitNote({ ...shift, shift: { widths: 1.04, allowed: 1 } }, usd),
       "Shifts the range 1 width · the tier allows 1 width alone",
     );
+  });
+});
+
+describe("a JUP vault's screens", () => {
+  const jup = poolById("jup-usdc");
+  const sol = poolById("sol-usdc");
+
+  it("names the position's tokens JUP and USDC, with no JitoSOL row", () => {
+    const holdings = { ...JUP_VAULT.holdings, lpSol: 480, idleSol: 25, jitoSol: 3, jitoSolInSol: 3.1, usdc: 90 };
+    const rows = tokenRows({ ...JUP_VAULT, holdings, price: 0.2057 }, jup);
+    assert.deepEqual(
+      rows.map((r) => r.sym),
+      ["JUP", "JUP", "USDC"],
+    );
+    assert.equal(rows[0]?.amount, "480.00");
+  });
+
+  it("scores LST only in a SOL vault", () => {
+    assert.deepEqual(scoredJobs("SOL"), ["lp", "hedge", "rebalance", "lst"]);
+    assert.deepEqual(scoredJobs("JUP"), ["lp", "hedge", "rebalance"]);
+  });
+
+  it("draws the range chart's axis for a price near 0.20 as well as one near 60", () => {
+    const j = priceAxis([0.1956, 0.218, 0.2057]);
+    assert.equal(j.step, 0.01);
+    assert.ok(j.lo <= 0.1956 && j.hi >= 0.218 && j.hi - j.lo < 0.06);
+    assert.deepEqual(j.grid, [0.19, 0.2, 0.21, 0.22, 0.23]);
+    const s = priceAxis([57.2, 63.1, 60.3]);
+    assert.equal(s.step, 2);
+    assert.deepEqual(s.grid, [56, 58, 60, 62, 64]);
+    // One flat price still gets a band.
+    const flat = priceAxis([0.2, 0.2]);
+    assert.ok(flat.hi > flat.lo && flat.grid.length >= 2);
+  });
+
+  it("starts the deposit inside the wallet's balance, keeping the range's ratio", () => {
+    const range = { lo: 0.18, hi: 0.23 };
+    const start = splitValue(START_VALUE_USD, 0.2008, range);
+    assert.ok(exceedsBalance(start, jup.sampleBalances), "the $1,000 start is more JUP than the sample balance");
+    const fit = fitToBalance(start, jup.sampleBalances);
+    assert.equal(exceedsBalance(fit, jup.sampleBalances), false);
+    assert.ok(Math.abs(fit[0] / fit[1] - start[0] / start[1]) < 1e-9);
+    const solStart = splitValue(START_VALUE_USD, 62.01, { lo: 55, hi: 70 });
+    assert.equal(exceedsBalance(fitToBalance(solStart, sol.sampleBalances), sol.sampleBalances), false);
+    const small: [number, number] = [1, 1];
+    assert.deepEqual(fitToBalance(small, jup.sampleBalances), small);
   });
 });

@@ -84,17 +84,17 @@ export const POOLS: readonly PoolOption[] = [
     token0: "JUP",
     token1: "USDC",
     fee: 0.002,
-    price: 0.8124,
+    price: 0.2067,
     priceDecimals: 4,
     amountDecimals: 2,
     // The mainnet Orca JUP/USDC 0.04% pool the agent scores with (4Ui9QdDNuUaAGqCPcDSp191QrixLzQiLxJ1Gnqvz3szP).
     mainnet: {
       pool: "4Ui9…3szP",
       poolFee: 0.0004,
-      feeAprEstimate: 0.227,
-      volume24hUsd: 2_900_000,
-      tvlUsd: 3_100_000,
-      tradesPerDay: 9_400,
+      feeAprEstimate: 0.242,
+      volume24hUsd: 57_000,
+      tvlUsd: 34_000,
+      tradesPerDay: 8_900,
       stamp: DEMO_STAMP,
     },
     // Our devnet JUP/USDC Whirlpool with test JUP (sol/devnet/deployments/jup-devnet.json): 0.20%, tick spacing 64.

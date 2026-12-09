@@ -6,7 +6,7 @@ import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import { VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, pairOf, shortKey, type TokenSymbol } from "../lib/pools.ts";
-import { amountsPerLiquidity } from "../lib/range.ts";
+import { tokenRows } from "../lib/position.ts";
 import type { VaultExtras } from "../lib/vault-demo.ts";
 import { Avatar } from "./characters.tsx";
 import { Icon, Pips } from "./icons.tsx";
@@ -55,37 +55,6 @@ export function tierLine(job: JobKey, tier: Tier, view: VaultView, pool?: PoolOp
 /** The jobs this vault has: LST only where there is SOL to stake. */
 export function vaultJobs(pool: PoolOption): JobKey[] {
   return JOB_ORDER.filter((j) => j !== "lst" || hasSol(pool));
-}
-
-interface TokenRow {
-  sym: TokenSymbol;
-  amount: string;
-  usd: number;
-  note?: string;
-}
-
-/**
- * The position's tokens: the vault's holdings when it reads them, else the LP split at this price. The holdings' "sol"
- * fields hold the pool's base token (SOL, or JUP in a JUP/USDC vault); only a SOL vault stakes into JitoSOL.
- */
-export function tokenRows(view: VaultView, pool: PoolOption): TokenRow[] {
-  const h = view.holdings;
-  const sym = pool.token0;
-  const dp = pool.amountDecimals;
-  if (h.lpSol + h.idleSol + h.jitoSol + h.usdc > 0) {
-    const rows: TokenRow[] = [{ sym, amount: fmt(h.lpSol, dp), usd: h.lpSol * view.price, note: "in LP" }];
-    if (sym === "SOL" && h.jitoSol > 0)
-      rows.push({ sym: "JitoSOL", amount: fmt(h.jitoSol, 4), usd: h.jitoSolInSol * view.price, note: "idle, staked" });
-    if (h.idleSol > 0) rows.push({ sym, amount: fmt(h.idleSol, dp), usd: h.idleSol * view.price, note: "idle" });
-    rows.push({ sym: "USDC", amount: fmt(h.usdc, 2), usd: h.usdc, note: "in LP" });
-    return rows;
-  }
-  const { x, y } = amountsPerLiquidity(view.price, { lo: view.range.lower, hi: view.range.upper });
-  const l = view.valueUsd / (x * view.price + y);
-  return [
-    { sym: pool.token0, amount: fmt(x * l, pool.amountDecimals), usd: x * l * view.price },
-    { sym: pool.token1, amount: fmt(y * l, 2), usd: y * l },
-  ];
 }
 
 function RangeDot({ lo, px, hi }: { lo: number; px: number; hi: number }) {
