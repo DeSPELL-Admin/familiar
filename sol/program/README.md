@@ -149,8 +149,9 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
   `{ -0.03, 0 }`.
 - Ranges: the owner's is the asked price range widened to tick spacings. The agent's keeps the vault's width around
   the asked centre; a width more than one spacing off is passed as asked, so the program answers `WidthNeedsOwner`.
-  A tick array the new range needs is created in the same transaction (Orca `initialize_tick_array`, rent paid by
-  the signer).
+  A bound within a millionth of a tick of a whole tick counts as that tick, so the price of an aligned tick comes back
+  as that tick for either signer, not one spacing wider. A tick array the new range needs is created in the same
+  transaction (Orca `initialize_tick_array`, rent paid by the signer).
 - Liquidity: a move swaps the tokens on hand to the new range's mix and opens 97% of what that would fit, leaving room
   for the price after its own swap. With `swap: false` it opens what the tokens on hand fit at the pool price and the
   rest stays idle. Closing and reopening in one transaction, it keeps back only 0.5%: a price move before it lands

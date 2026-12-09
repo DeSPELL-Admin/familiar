@@ -82,7 +82,6 @@ import {
   swapTickArrays,
   TOKEN_PROGRAM_ID,
   tickArrayStart,
-  tickAtRawPrice,
   tokenAmount,
   UNINITIALIZED_TICK,
   type WhirlpoolAccount,
@@ -1351,7 +1350,8 @@ export function checkAgentTransaction(transaction: Transaction, scope: AgentTran
 /**
  * A range in USDC per SOL as ticks. The owner's is the price range widened out to tick spacings. The agent keeps the
  * vault's width around the asked range's centre; a width more than one spacing off is passed as asked, so the
- * program answers WidthNeedsOwner (as it does for an agent's first range).
+ * program answers WidthNeedsOwner (as it does for an agent's first range). A bound within a millionth of a tick of a
+ * whole tick counts as that tick, so the price of an aligned tick comes back as that tick, not one spacing wider.
  */
 export function rangeTicks(
   s: {
@@ -1369,8 +1369,8 @@ export function rangeTicks(
   const scale = 10 ** (vault.decimalsB - vault.decimalsA);
   // Raw token B per token A, the pool's orientation. With SOL as token B, the USDC-per-SOL bounds swap places.
   const [rawLow, rawHigh] = s.solIsA ? [lower * scale, upper * scale] : [scale / upper, scale / lower];
-  const low = tickAtRawPrice(rawLow);
-  const high = tickAtRawPrice(rawHigh);
+  const low = fractionalTick(rawLow);
+  const high = fractionalTick(rawHigh);
   const minTick = Math.ceil(MIN_TICK / spacing) * spacing;
   const maxTick = Math.floor(MAX_TICK / spacing) * spacing;
   const clamp = (t: number) => Math.min(maxTick, Math.max(minTick, t));
@@ -1393,6 +1393,15 @@ export function rangeTicks(
   }
   return { tickLower, tickUpper };
 }
+
+/** The tick of a raw price as a fraction, snapped to the whole tick within TICK_SNAP (float round trips). */
+function fractionalTick(rawPrice: number): number {
+  const tick = Math.log(rawPrice) / Math.log(1.0001);
+  const whole = Math.round(tick);
+  return Math.abs(tick - whole) < TICK_SNAP ? whole : tick;
+}
+
+const TICK_SNAP = 1e-6;
 
 function asTier(value: number): Tier {
   if (value === 0 || value === 1 || value === 2 || value === 3) return value;
