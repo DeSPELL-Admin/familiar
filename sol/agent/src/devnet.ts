@@ -8,9 +8,9 @@
  * bot keeps it near CoinGecko's). Its holdings stay the demo's, scaled once to that price.
  */
 import {
-  COIN_IDS,
   DEVNET_TEST_JITOSOL_MINT,
   getWhirlpoolState,
+  ORCA_JUP_USDC,
   ORCA_SOL_USDC,
   type PoolRef,
   type RpcFetch,
@@ -19,7 +19,6 @@ import {
 } from "@familiar/sol-data";
 import { createStakePoolReader, readDeployment, readJupDeployment, resolveCluster } from "@familiar/sol-devnet";
 import { JUP_USDC, type PoolProfile, pairFromPool, SOL_USDC } from "./pairs.ts";
-import { ORCA_JUP_USDC } from "./pending-deps.ts";
 import type { StakePool, VaultState } from "./ports.ts";
 
 /** The devnet SOL/USDC pool from sol/devnet's record, as sol/data's Whirlpool reader takes it; null before setup ran. */

@@ -436,8 +436,11 @@ export interface VaultView {
   agent: string;
   program: string;
   pool: string;
-  /** The pool's pair: names the base token wherever a field says "sol". */
-  pair: Pair;
+  /**
+   * The pool's pair: names the base token wherever a field says "sol". The agent always sends it; optional so a page
+   * built before DES-991 (or its own demo vault) still type-checks, and absent reads as SOL/USDC.
+   */
+  pair?: Pair;
   feeBps: number;
   /** USDC per base token. */
   price: number;

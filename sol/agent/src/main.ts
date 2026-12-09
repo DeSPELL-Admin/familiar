@@ -17,6 +17,7 @@ import {
   loadScoringContext,
   ReadOnlySampleStore,
   SignalWatcher,
+  samplesFileFor,
 } from "@familiar/sol-data";
 import { resolveCluster } from "@familiar/sol-devnet";
 import { PROGRAM_ID } from "@familiar/sol-program";
@@ -39,7 +40,6 @@ import { GoalWatch } from "./goal-watch.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
 import { PairedProgram, PoolProfiles, pairName } from "./pairs.ts";
-import { samplesFileFor } from "./pending-deps.ts";
 import { CoinGeckoPools, DemoPools, type PoolSource } from "./pools.ts";
 import type { MarketData, StakePool, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
