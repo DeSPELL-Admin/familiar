@@ -5,14 +5,14 @@ import { gainBasis } from "../lib/deposit.ts";
 import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import { VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
-import { hasSol, type PoolOption, shortKey, type TokenSymbol } from "../lib/pools.ts";
+import { hasSol, type PoolOption, pairOf, shortKey, type TokenSymbol } from "../lib/pools.ts";
 import { amountsPerLiquidity } from "../lib/range.ts";
 import type { VaultExtras } from "../lib/vault-demo.ts";
 import { Avatar } from "./characters.tsx";
 import { Icon, Pips } from "./icons.tsx";
 import { CoinGeckoNote, SourceTag } from "./sources.tsx";
 import { LstIcon, TokenIcon } from "./tokens.tsx";
-import { HEDGE_TRIGGERS, TriggerList } from "./vault-cards.tsx";
+import { hedgeTriggers, TriggerList } from "./vault-cards.tsx";
 
 /**
  * The vault screen's right column, cut down to three parts (the owner's 12-08 ask): the position, one autonomy card
@@ -44,7 +44,7 @@ export function tierLine(job: JobKey, tier: Tier, view: VaultView): string {
   const def = JOBS.find((j) => j.key === job);
   if (job === "hedge") {
     const share = (def?.pctOfDelta?.[tier] ?? 0) / 100;
-    return `Paper short up to ${pct(share)} of LP delta · ${fmt(view.hedge.deltaSol * share)} SOL`;
+    return `Paper short up to ${pct(share)} of LP delta · ${fmt(view.hedge.deltaSol * share)} ${pairOf(view).base}`;
   }
   const alone = usd(view.valueUsd * (def?.share?.[tier] ?? 0), 0);
   if (job === "lp") return `Alone up to ${alone} · shift ${LP_SHIFT[tier]} · ${LP_WAIT[tier]}`;
@@ -64,14 +64,19 @@ interface TokenRow {
   note?: string;
 }
 
-/** The position's tokens: the vault's holdings when it reads them (SOL vaults), else the LP split at this price. */
+/**
+ * The position's tokens: the vault's holdings when it reads them, else the LP split at this price. The holdings' "sol"
+ * fields hold the pool's base token (SOL, or JUP in a JUP/USDC vault); only a SOL vault stakes into JitoSOL.
+ */
 export function tokenRows(view: VaultView, pool: PoolOption): TokenRow[] {
   const h = view.holdings;
-  if (pool.token0 === "SOL" && h.lpSol + h.jitoSol + h.usdc > 0) {
-    const rows: TokenRow[] = [{ sym: "SOL", amount: fmt(h.lpSol, 4), usd: h.lpSol * view.price, note: "in LP" }];
-    if (h.jitoSol > 0)
+  const sym = pool.token0;
+  const dp = pool.amountDecimals;
+  if (h.lpSol + h.idleSol + h.jitoSol + h.usdc > 0) {
+    const rows: TokenRow[] = [{ sym, amount: fmt(h.lpSol, dp), usd: h.lpSol * view.price, note: "in LP" }];
+    if (sym === "SOL" && h.jitoSol > 0)
       rows.push({ sym: "JitoSOL", amount: fmt(h.jitoSol, 4), usd: h.jitoSolInSol * view.price, note: "idle, staked" });
-    if (h.idleSol > 0) rows.push({ sym: "SOL", amount: fmt(h.idleSol, 4), usd: h.idleSol * view.price, note: "idle" });
+    if (h.idleSol > 0) rows.push({ sym, amount: fmt(h.idleSol, dp), usd: h.idleSol * view.price, note: "idle" });
     rows.push({ sym: "USDC", amount: fmt(h.usdc, 2), usd: h.usdc, note: "in LP" });
     return rows;
   }
@@ -284,7 +289,7 @@ export function VaultPanel(p: PanelProps) {
           <span className="v num" data-testid="hedge-row">
             {hedgeOn ? (
               <>
-                {fmt(view.hedge.paperShortSol)} SOL short ·{" "}
+                {fmt(view.hedge.paperShortSol)} {pairOf(view, pool).base} short ·{" "}
                 <span style={{ color: "var(--mint)" }}>
                   {extras.hedgeSwing === null ? DASH : signedPct(extras.hedgeSwing)}
                 </span>
@@ -446,7 +451,7 @@ export function TierSheet({
         ))}
         {job === "hedge" && (
           <>
-            <div className="rtitle">TARGET · SHARE OF THE SOL IN YOUR LP</div>
+            <div className="rtitle">TARGET · SHARE OF THE {pairOf(view, pool).base} IN YOUR LP</div>
             <div className="seg3 four">
               {[0, 0.25, 0.5, 0.75].map((x) => (
                 <button key={x} type="button" className={hedgeTarget === x ? "on" : ""} onClick={() => onTarget(x)}>
@@ -455,8 +460,8 @@ export function TierSheet({
                 </button>
               ))}
             </div>
-            <div className="rtitle">RE-HEDGES ON ITS OWN WHEN ({HEDGE_TRIGGERS.length})</div>
-            <TriggerList />
+            <div className="rtitle">RE-HEDGES ON ITS OWN WHEN ({hedgeTriggers(pairOf(view, pool).base).length})</div>
+            <TriggerList base={pairOf(view, pool).base} />
             <div className="note">
               <SourceTag source="paper" />
               <span>

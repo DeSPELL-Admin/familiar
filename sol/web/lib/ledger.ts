@@ -70,6 +70,8 @@ export type LedgerTags = Partial<Record<LedgerSection, { source: Source; stamp: 
 
 export interface LedgerView {
   stamp: Stamp;
+  /** The pool's base token the "sol" figures count in: SOL, or JUP in a JUP/USDC vault (the agent's `pair`). */
+  base: string;
   /** Per-section tags from the agent; empty for the demo (the screen's defaults are the design's). */
   tags: LedgerTags;
   startedAt: string;
@@ -343,6 +345,7 @@ export function ledgerFromRecord(
   };
   return {
     stamp: demo ? DEMO_STAMP : { provider: "solana", fetchedAt: new Date().toISOString() },
+    base: view.pair?.base ?? "SOL",
     startedAt,
     results,
     tierChanges: changes,
@@ -679,6 +682,7 @@ const DEMO_HEDGE: HedgeDay[] = [
 export function demoLedger(): LedgerView {
   return {
     stamp: DEMO_STAMP,
+    base: "SOL",
     tags: {},
     startedAt: D0,
     results: demoResults(),

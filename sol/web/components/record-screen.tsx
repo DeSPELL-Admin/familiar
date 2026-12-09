@@ -168,7 +168,7 @@ export function TrackRecordBody({ ledger }: { ledger: LedgerView }) {
         <ClimbTable ledger={ledger} />
       </div>
       <JobCards ledger={ledger} />
-      <RangeCard range={ledger.range} stamp={ledger.tags.range?.stamp ?? stamp} />
+      <RangeCard range={ledger.range} stamp={ledger.tags.range?.stamp ?? stamp} base={ledger.base} />
       <div className="grid2 even">
         <LvrCard ledger={ledger} />
         <HedgeCard ledger={ledger} />
@@ -259,8 +259,8 @@ function Tiles({ ledger }: { ledger: LedgerView }) {
           {scored}
         </div>
         <div className="s">
-          LP {counts.lp.scored} · Rebalance {counts.rebalance.scored} · Hedge {counts.hedge.scored} · LST{" "}
-          {counts.lst.scored}
+          LP {counts.lp.scored} · Rebalance {counts.rebalance.scored} · Hedge {counts.hedge.scored}
+          {ledger.base === "SOL" && ` · LST ${counts.lst.scored}`}
         </div>
       </div>
       <div className="card tile">
@@ -307,7 +307,12 @@ const BASES: { k: BaseKey; name: string; color: string }[] = [
   { k: "usdc", name: "All USDC", color: "#3e73c4" },
 ];
 
-/** Each baseline's value against the start at point i, in the chosen unit. */
+/** A baseline's name; "All SOL" names the vault's base token ("All JUP"). */
+function baseName(x: (typeof BASES)[number], base: string): string {
+  return x.k === "sol" ? `All ${base}` : x.name;
+}
+
+/** Each baseline's value against the start at point i, in the chosen unit ("SOL" = the pool's base token). */
 function baseValue(s: ValueSeries, i: number, k: BaseKey, unit: "USD" | "SOL"): number {
   const v = baselineAt(s, i)[k];
   return unit === "SOL" ? inSol(s, i, v) : v;
@@ -340,7 +345,8 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
     ["Fees", b.fees, "devnet"],
     ["LVR · price drift", b.lvr, "mainnet-data"],
     ["Rebalance", b.rebalance, "devnet"],
-    ["JitoSOL yield", b.lstYield, "devnet"],
+    // Only a SOL vault stakes into JitoSOL; a JUP vault's breakdown has no LST part.
+    ...(ledger.base === "SOL" ? [["JitoSOL yield", b.lstYield, "devnet"] as [string, number, Source]] : []),
     ["Swap and tx costs", b.costs, "devnet"],
     // The left-over when it came out as a gain (short-stretch price noise, a deposit): shown only when it isn't zero.
     ...(Math.round((b.other ?? 0) * 100) !== 0 ? [["Other", b.other ?? 0, "devnet"] as [string, number, Source]] : []),
@@ -361,14 +367,14 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
               onClick={() => setOn((o) => ({ ...o, [x.k]: !o[x.k] }))}
             >
               <i>{on[x.k] ? "✓" : ""}</i>
-              {x.name}
+              {baseName(x, ledger.base)}
             </button>
           ))}
         </span>
         <span className="seg" style={{ marginLeft: "auto" }}>
           {(["USD", "SOL"] as const).map((u) => (
             <button key={u} type="button" className={unit === u ? "on" : ""} onClick={() => setUnit(u)}>
-              {u}
+              {u === "SOL" ? ledger.base : u}
             </button>
           ))}
         </span>
@@ -386,7 +392,7 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
               </b>
               <span>
                 <i style={{ background: x.color }} />
-                {x.name}
+                {baseName(x, ledger.base)}
               </span>
             </div>
           );
@@ -418,8 +424,8 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
       </div>
       <div className="note">
         {unit === "USD"
-          ? `In dollars. SOL ${Math.round(solMove * 1000) === 0 ? "barely moved," : solMove < 0 ? "fell" : "rose"} ${Math.abs(solMove * 100).toFixed(1)}% over ${spanText(s.days)}, so the lines follow it; the vault’s gap to just holding is ${signedPct(gap)}.`
-          : "In SOL. All SOL is the flat line here; above it means the vault holds more SOL-worth than if you had kept only SOL."}{" "}
+          ? `In dollars. ${ledger.base} ${Math.round(solMove * 1000) === 0 ? "barely moved," : solMove < 0 ? "fell" : "rose"} ${Math.abs(solMove * 100).toFixed(1)}% over ${spanText(s.days)}, so the lines follow it; the vault’s gap to just holding is ${signedPct(gap)}.`
+          : `In ${ledger.base}. All ${ledger.base} is the flat line here; above it means the vault holds more ${ledger.base}-worth than if you had kept only ${ledger.base}.`}{" "}
         The breakdown adds up to the {signedUsd(total)} gap to just holding. The paper hedge is shown but not added: it
         never traded.{" "}
         {ledger.tags.breakdown?.source === "devnet" ? (
@@ -513,12 +519,14 @@ function TierChart({ ledger }: { ledger: LedgerView }) {
   const off: Record<Job, number> = { lp: 0, rebalance: 4, hedge: -4, lst: 8 };
   const t0 = Date.parse(ledger.startedAt);
   const lpCap = ledger.tiers.lp.cap;
+  // Only a SOL vault has the LST job (idle SOL to stake).
+  const jobs = JOB_ORDER.filter((j) => j !== "lst" || ledger.base === "SOL");
   return (
     <div className="card sec" style={{ position: "relative" }} data-card="tiers">
       <h3>
         Tier per job · {D} days
         <span className="legend">
-          {JOB_ORDER.map((j) => (
+          {jobs.map((j) => (
             <span key={j}>
               <svg width="18" height="10" aria-hidden="true">
                 <line
@@ -582,7 +590,7 @@ function TierChart({ ledger }: { ledger: LedgerView }) {
             {md(new Date(t0 + d * 86_400_000).toISOString())}
           </text>
         ))}
-        {JOB_ORDER.map((j) => {
+        {jobs.map((j) => {
           const S = steps[j];
           const o = off[j];
           let d = `M${x(0)},${y(S[0]?.tier ?? 0) + o}`;
@@ -600,7 +608,7 @@ function TierChart({ ledger }: { ledger: LedgerView }) {
             />
           );
         })}
-        {JOB_ORDER.flatMap((j) =>
+        {jobs.flatMap((j) =>
           steps[j].slice(1).map((st) => {
             const cx = x(st.d);
             const cy = y(st.tier) + off[j];
@@ -664,7 +672,7 @@ function ClimbTable({ ledger }: { ledger: LedgerView }) {
               <th>LP · per move</th>
               <th>└ LP hedge</th>
               <th>Rebalance</th>
-              <th>LST</th>
+              {ledger.base === "SOL" && <th>LST</th>}
             </tr>
           </thead>
           <tbody>
@@ -679,7 +687,7 @@ function ClimbTable({ ledger }: { ledger: LedgerView }) {
                 <td className="num">{t ? `${p(share("lp", t))} · ${LP_COOLDOWN[t]} min` : DASH}</td>
                 <td className="num">{t ? `${delta(t)}% of delta` : "off"}</td>
                 <td className="num">{p(share("rebalance", t))}</td>
-                <td className="num">{p(share("lst", t))}</td>
+                {ledger.base === "SOL" && <td className="num">{p(share("lst", t))}</td>}
               </tr>
             ))}
           </tbody>
@@ -697,8 +705,12 @@ function ClimbTable({ ledger }: { ledger: LedgerView }) {
         <b>vs. unhedged LP · paper</b>
         <span>Rebalance</span>
         <b>vs. not rebalancing</b>
-        <span>LST</span>
-        <b>vs. just holding SOL</b>
+        {ledger.base === "SOL" && (
+          <>
+            <span>LST</span>
+            <b>vs. just holding SOL</b>
+          </>
+        )}
       </div>
       <div className="note">
         Sizes are % of the vault; the LP hedge is % of LP delta. Each job has its own tier and baseline. A bad hedge
@@ -785,7 +797,7 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
           line={`${c.lp.scored} scored · ${c.lp.beat} beat holding`}
           extra={
             <>
-              Fees and LVR scored from 30 days of mainnet Orca SOL/USDC prices
+              Fees and LVR scored from 30 days of mainnet Orca {ledger.base}/USDC prices
               <Tool name="coingecko.pool_trades" />. Our devnet pool’s own volume never counts.
             </>
           }
@@ -798,8 +810,8 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
           line={hedge === null ? `${c.hedge.scored} scored` : `swing cut · net ${signedUsd(hedge)} after funding`}
           extra={
             <>
-              Covers the SOL inside the LP, not the JitoSOL. Removes price direction, not LVR. Scored as swing and
-              drawdown cut minus funding and cost
+              Covers the {ledger.base} inside the LP{ledger.base === "SOL" ? ", not the JitoSOL" : ""}. Removes price
+              direction, not LVR. Scored as swing and drawdown cut minus funding and cost
               <Tool name="hedge_paper" />. No order is ever placed.
             </>
           }
@@ -821,22 +833,24 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
             </>
           }
         />
-        <JobCard
-          job="lst"
-          ledger={ledger}
-          big={{
-            text: !c.lst.scored ? DASH : lstInSol ? `${signed(lst, 4)} SOL` : signedPct(lst, 2),
-            color: tone(c.lst.scored ? lst : null, 0.0001),
-          }}
-          line={`${c.lst.scored} scored · ${c.lst.beat} beat holding SOL`}
-          extra={
-            <>
-              Idle SOL left after LP moves goes into our devnet stake pool
-              <Tool name="stake_pool" />. {ledger.lst ? `${lstLine(ledger.lst)}.` : `JitoSOL yield ${DASH}.`}
-              <Tool name="lst_economics" />
-            </>
-          }
-        />
+        {ledger.base === "SOL" && (
+          <JobCard
+            job="lst"
+            ledger={ledger}
+            big={{
+              text: !c.lst.scored ? DASH : lstInSol ? `${signed(lst, 4)} SOL` : signedPct(lst, 2),
+              color: tone(c.lst.scored ? lst : null, 0.0001),
+            }}
+            line={`${c.lst.scored} scored · ${c.lst.beat} beat holding SOL`}
+            extra={
+              <>
+                Idle SOL left after LP moves goes into our devnet stake pool
+                <Tool name="stake_pool" />. {ledger.lst ? `${lstLine(ledger.lst)}.` : `JitoSOL yield ${DASH}.`}
+                <Tool name="lst_economics" />
+              </>
+            }
+          />
+        )}
       </div>
     </div>
   );
@@ -844,7 +858,7 @@ function JobCards({ ledger }: { ledger: LedgerView }) {
 
 // ---------------------------------------------------------------------------------------------------- range chart
 
-function RangeCard({ range, stamp }: { range: RangeHistory | null; stamp: Stamp }) {
+function RangeCard({ range, stamp, base }: { range: RangeHistory | null; stamp: Stamp; base: string }) {
   const title = (
     <>
       LP range and hedge{range ? ` · last ${spanText(range.hours / 24)}` : ""}{" "}
@@ -868,7 +882,7 @@ function RangeCard({ range, stamp }: { range: RangeHistory | null; stamp: Stamp 
             <svg width="18" height="10" aria-hidden="true">
               <line x1="0" x2="18" y1="5" y2="5" stroke="#c9c9d6" strokeWidth="2" />
             </svg>
-            SOL price · our pool
+            {base} price · our pool
           </span>
           <span>
             <svg width="18" height="10" aria-hidden="true">
@@ -903,7 +917,7 @@ function RangeCard({ range, stamp }: { range: RangeHistory | null; stamp: Stamp 
         </span>
       </h3>
       <div className="chartx">
-        <RangeChart r={range} />
+        <RangeChart r={range} base={base} />
       </div>
       <div className="note">
         {moves.length > 0 ? `Each move is one Memo on devnet (${moves.join(", ")}). ` : ""}Holds and rejected moves
@@ -912,14 +926,14 @@ function RangeCard({ range, stamp }: { range: RangeHistory | null; stamp: Stamp 
           ? " A move marked forced was a rehearsal’s, not the formula’s: the tier and your signature still applied, and it is not scored."
           : ""}
         {first && lastShort
-          ? ` After the last move more SOL sat in the LP, and the paper short followed from ${first.sol.toFixed(2)} to ${lastShort.sol.toFixed(2)} SOL.`
+          ? ` After the last move more ${base} sat in the LP, and the paper short followed from ${first.sol.toFixed(2)} to ${lastShort.sol.toFixed(2)} ${base}.`
           : ""}
       </div>
     </div>
   );
 }
 
-function RangeChart({ r }: { r: RangeHistory }) {
+function RangeChart({ r, base }: { r: RangeHistory; base: string }) {
   const W = 1100;
   const H1 = 230;
   const H2 = 70;
@@ -1070,12 +1084,12 @@ function RangeChart({ r }: { r: RangeHistory }) {
           fontSize="11"
           textAnchor="middle"
         >
-          shadow {shadow.sol.toFixed(2)} SOL · Hedge Tier 0, scored only
+          shadow {shadow.sol.toFixed(2)} {base} · Hedge Tier 0, scored only
         </text>
       )}
       {lastShort && (
         <text x={W - P.r + 8} y={sy(lastShort.sol) + 10} fill="var(--amber)" fontSize="11" fontWeight="700">
-          {lastShort.sol.toFixed(2)} SOL
+          {lastShort.sol.toFixed(2)} {base}
         </text>
       )}
       {[0, 6, 12, 18, 24, 30, 36]
@@ -1230,7 +1244,9 @@ function HedgeCard({ ledger }: { ledger: LedgerView }) {
                 <td className="num" style={{ color: "var(--muted)" }}>
                   {d.day}
                 </td>
-                <td className="num">{d.shortSol.toFixed(2)} SOL</td>
+                <td className="num">
+                  {d.shortSol.toFixed(2)} {ledger.base}
+                </td>
                 <td className="num r">{signedUsd(d.price)}</td>
                 <td className="num r">{signedUsd(d.funding)}</td>
                 <td className="num r">{signedUsd(d.cost)}</td>
@@ -1360,7 +1376,7 @@ function LogCard({ ledger }: { ledger: LedgerView }) {
       <div className="filters">
         <h3 style={{ margin: 0 }}>Log</h3>
         <div className="seg">
-          {FILTERS.map(([k, t]) => (
+          {FILTERS.filter(([k]) => k !== "lst" || ledger.base === "SOL").map(([k, t]) => (
             <button key={k} type="button" className={f === k ? "on" : ""} onClick={() => setF(k)}>
               {t}
             </button>

@@ -5,6 +5,9 @@ import { hasSol, type PoolOption, shortKey, type TokenSymbol } from "./pools.ts"
 /** The test JitoSOL mint on devnet (DES-968). */
 export const DEVNET_JITOSOL_MINT = "8yFYe3uBqTUYQzaVQ9zEkqguYGgr9Th9rXVCPg27ND6c";
 
+/** The test JUP mint on devnet (DES-991, sol/devnet/deployments/jup-devnet.json): fixed supply, no mint authority. */
+export const DEVNET_JUP_MINT = "4VkoTajARVFVcRVUP1iZbfhGieyuk5WxL65XmodVuLCb";
+
 /**
  * The token safety check (token_safety): a token anyone can still mint or freeze could be printed away or locked
  * inside the vault, so the vault won't hold it. Run when the vault is made and again before every council.
@@ -43,8 +46,8 @@ const ROWS: Record<TokenSymbol, TokenCheckRow> = {
   },
   JUP: {
     symbol: "JUP",
-    detail: "JUPyiw…vCN",
-    mint: { state: "none", label: "None", note: "revoked" },
+    detail: `Devnet test mint ${shortKey(DEVNET_JUP_MINT)}`,
+    mint: { state: "none", label: "None", note: "fixed supply" },
     freeze: NONE,
     gtScore: 84,
     stamp: DEMO_STAMP,

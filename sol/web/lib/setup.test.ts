@@ -14,8 +14,8 @@ import {
   tierAmount,
 } from "./jobs.ts";
 import { LST_DEMO, lstLine } from "./lst.ts";
-import { devnetPoolsLine, feeBasis, POOLS, poolById, withStats } from "./pools.ts";
-import { tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
+import { devnetPoolsLine, feeBasis, POOLS, pairOf, poolById, withStats } from "./pools.ts";
+import { DEVNET_JUP_MINT, tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
 import { createSimulatedVaultClient, runSteps, signSteps, type VaultDraft } from "./vault-client.ts";
 import { parseVaults } from "./vault-store.ts";
 
@@ -62,7 +62,7 @@ describe("pool numbers", () => {
 
   it("estimates fees at the mainnet pool's own fee, not our devnet pool's", () => {
     assert.equal(feeBasis(sol), "Fees as if this position sat in Orca's main SOL/USDC pool (0.04%)");
-    assert.equal(feeBasis(jup), "Fees as if this position sat in Orca's main JUP/USDC pool");
+    assert.equal(feeBasis(jup), "Fees as if this position sat in Orca's main JUP/USDC pool (0.04%)");
   });
 });
 
@@ -75,12 +75,44 @@ describe("devnet pools", () => {
     assert.equal(sol.fee, deployment.feeRate / 1_000_000);
   });
 
+  it("uses the JUP/USDC pool DES-991 recorded for devnet", () => {
+    const url = new URL("../../devnet/deployments/jup-devnet.json", import.meta.url);
+    const deployment = JSON.parse(readFileSync(url, "utf8")) as { pool: string; feeRate: number; jupMint: string };
+    assert.equal(jup.devnetPool, deployment.pool);
+    assert.equal(jup.fee, deployment.feeRate / 1_000_000);
+    assert.equal(DEVNET_JUP_MINT, deployment.jupMint);
+  });
+
   it("says which pairs are open on devnet", () => {
-    assert.equal(devnetPoolsLine(), "SOL / USDC is open on devnet; JUP / USDC comes next.");
+    assert.equal(devnetPoolsLine(), "Pools open on devnet: SOL / USDC and JUP / USDC.");
     assert.equal(
-      devnetPoolsLine(POOLS.map((p) => ({ ...p, devnetPool: "x" }))),
-      "Pools open on devnet: SOL / USDC and JUP / USDC.",
+      devnetPoolsLine(POOLS.map((p) => (p.id === "jup-usdc" ? { ...p, devnetPool: null } : p))),
+      "SOL / USDC is open on devnet; JUP / USDC comes next.",
     );
+  });
+});
+
+describe("a vault's pair", () => {
+  it("names the base token from the agent's pair, else the pool, else SOL", () => {
+    const pair = {
+      id: "jup-usdc",
+      base: "JUP",
+      quote: "USDC",
+      coinId: "jupiter-exchange-solana",
+      decimals: { base: 6, quote: 6 },
+    };
+    assert.deepEqual(pairOf({ pair }, sol), { base: "JUP", quote: "USDC" });
+    assert.deepEqual(pairOf({}, jup), { base: "JUP", quote: "USDC" });
+    assert.deepEqual(pairOf({}), { base: "SOL", quote: "USDC" });
+  });
+
+  it("checks the devnet test JUP, not mainnet JUP", () => {
+    const rows = tokenCheckRows(jup, true);
+    assert.deepEqual(
+      rows.map((r) => r.symbol),
+      ["JUP", "USDC"],
+    );
+    assert.match(rows[0]?.detail ?? "", /4Vko…uLCb/);
   });
 });
 
