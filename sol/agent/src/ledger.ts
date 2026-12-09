@@ -130,14 +130,30 @@ export function trackLedger(
 /**
  * The vault against just holding its start mix, as a share of the start value: the end of the Track record's value
  * series (vault change − start SOL share × price change), so the vault page and the Track record read the same.
- * Null until there are two points (a first meeting and a later read or meeting).
+ * Deposits and withdrawals (`flows`, USD at their time) are no gain or loss: the vault's change is chained from one
+ * point to the next with each flow taken out of the point after it (a time-weighted return), which is the plain
+ * change when there are none. Null until there are two points (a first meeting and a later read or meeting).
  */
-export function vsHoldOf(meetings: readonly MeetingRecord[], last: VaultState | null): number | null {
+export function vsHoldOf(
+  meetings: readonly MeetingRecord[],
+  last: VaultState | null,
+  flows: readonly { at: string; usd: number }[] = [],
+): number | null {
   const points = pointsOf(meetings, last);
   const first = points[0];
   const end = points.at(-1);
   if (!first || !end || points.length < 2) return null;
-  return end.valueUsd / first.valueUsd - 1 - first.solShare * (end.price / first.price - 1);
+  let growth = 1;
+  for (let i = 1; i < points.length; i++) {
+    const before = points[i - 1] as Point;
+    const after = points[i] as Point;
+    const flowUsd = flows.reduce((sum, f) => {
+      const at = Date.parse(f.at);
+      return at > before.at && at <= after.at ? sum + f.usd : sum;
+    }, 0);
+    growth *= (after.valueUsd - flowUsd) / before.valueUsd;
+  }
+  return growth - 1 - first.solShare * (end.price / first.price - 1);
 }
 
 // ------------------------------------------------------------------------------------------------------ points

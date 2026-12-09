@@ -14,7 +14,7 @@
 import { checkLimits } from "./jobs.ts";
 import type { Clock, PreparedTx, ProgramAction, ReferenceQuote, VaultProgram, VaultState } from "./ports.ts";
 import type { AgentStore } from "./store.ts";
-import type { Job, JobChoice, Outcome, ProgramErrorName, SignatureRequest, Source } from "./types.ts";
+import type { Job, JobChoice, Outcome, OwnerOnlyReason, ProgramErrorName, SignatureRequest, Source } from "./types.ts";
 
 export interface ActInput {
   vault: string;
@@ -32,7 +32,7 @@ export interface ActInput {
   /** The CoinGecko quote the meeting checked; the program needs it on every agent instruction. */
   reference?: ReferenceQuote | null;
   /** Always ask the owner (a depeg), whatever the tier says. */
-  ownerOnly?: { reason: "Depeg"; detail: string };
+  ownerOnly?: { reason: OwnerOnlyReason; detail: string };
   /** A rehearsal's forced choice (`SOL_AGENT_FORCE_ACTION`): an owner's request says so. */
   forced?: true;
 }

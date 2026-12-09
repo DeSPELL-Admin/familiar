@@ -4,8 +4,9 @@
  */
 
 import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
-import { type DepositReader, depositValueOf } from "./deposits.ts";
+import { type DepositReader, depositValueOf, flowValuesOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
+import { type GoalStatus, goalStatusOf } from "./goal.ts";
 import { shareAt } from "./jobs.ts";
 import { trackLedger, vsHoldOf } from "./ledger.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
@@ -103,8 +104,41 @@ export class Agent {
       scorer: this.scorer,
       clock: options.clock,
       force: this.force,
+      goalOf: (vault) => this.goalOf(vault),
       afterMeeting: () => this.changed(),
     });
+  }
+
+  /**
+   * The vault against just holding and its limit: the Track record's figure, with the chain's deposits and withdrawals
+   * taken out. Null while it is not known: fewer than two points, the flows not read yet or one it cannot value. A demo
+   * vault keeps its scripted figure, as it keeps its deposit.
+   */
+  goalOf(vault: VaultState): GoalStatus | null {
+    if (vault.provider === "demo") return goalStatusOf(vault.goal.vsHold, vault.goal.maxBehindHold);
+    const meetings = this.store.meetingsOf(vault.address);
+    let flows: { at: string; usd: number }[] = [];
+    if (this.#o.deposits) {
+      const read = this.#o.deposits.flows(vault.address);
+      const valued =
+        read &&
+        flowValuesOf(
+          vault,
+          read,
+          (mint) => this.#o.deposits?.decimals(mint) ?? null,
+          meetings.map((m) => m.state),
+        );
+      if (!valued) return null;
+      flows = valued;
+    }
+    const vsHold = vsHoldOf(meetings, vault, flows);
+    return vsHold === null ? null : goalStatusOf(vsHold, vault.goal.maxBehindHold);
+  }
+
+  /** The goal now, from the vault page's read (the goal watch). */
+  async goalStatus(address: string): Promise<GoalStatus | null> {
+    void this.#o.deposits?.refresh(address);
+    return this.goalOf(await this.#o.program.read(address, { view: true }));
   }
 
   /** The records changed outside a meeting (a signature answer, a fresh owner transaction). */
@@ -206,7 +240,7 @@ export class Agent {
         on: hedge.on,
       },
       // The chain keeps no goal, so the adapter's vsHold is a fixed 0: the Track record's figure replaces it.
-      goal: { ...vault.goal, vsHold: vsHoldOf(meetings, vault) ?? vault.goal.vsHold },
+      goal: { ...vault.goal, vsHold: this.goalOf(vault)?.vsHold ?? vault.goal.vsHold },
       paused: vault.paused,
       lastMoveAt: this.store.lastMoveAt.get(address) ?? null,
       pendingSignatures: this.store.signaturesOf(address).filter((s) => s.status === "pending").length,

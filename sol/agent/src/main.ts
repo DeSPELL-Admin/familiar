@@ -28,6 +28,7 @@ import { hostOf, loadConfig } from "./config.ts";
 import { ChainDeposits, type DepositReader } from "./deposits.ts";
 import { devnetMints, devnetPoolRef, devnetStakePool, poolPriceReader, vaultAtPrice } from "./devnet.ts";
 import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } from "./fake.ts";
+import { GoalWatch } from "./goal.ts";
 import { createHttpServer } from "./http.ts";
 import { ClaudeModel } from "./model.ts";
 import { CoinGeckoPools, DemoPools, type PoolSource } from "./pools.ts";
@@ -194,6 +195,14 @@ const schedule = new MeetingSchedule({
   log: (line) => console.log(`[schedule] ${line}`),
 });
 
+// The goal against just holding: a vault crossing 80% of its limit, or the limit, meets at once (checked each minute).
+const goalWatch = new GoalWatch({
+  vaults: () => agent.vaults,
+  status: (vault) => agent.goalStatus(vault),
+  meet: (vault, wake) => agent.council.meet(vault, wake),
+  log: (line) => console.log(`[goal] ${line}`),
+});
+
 const server = createHttpServer({ agent, adminToken: config.adminToken });
 server.listen(config.port, config.host, () => {
   // The pool cards' first read, once start-up checks have passed, so the first page load has numbers.
@@ -223,6 +232,7 @@ server.listen(config.port, config.host, () => {
   console.log(
     `  regular meetings: ${config.meetingEveryMinutes > 0 ? `every ${config.meetingEveryMinutes} min per vault` : "off"}`,
   );
+  console.log("  goal: checked every minute; near the limit Nyx warns, at it every on-chain move waits for the owner");
   console.log(`  state: ${stateLine}`);
   console.log(`  writes: ${config.adminToken ? "on (SOL_AGENT_ADMIN_TOKEN)" : "off (no SOL_AGENT_ADMIN_TOKEN)"}`);
   if (config.forceAction) {
@@ -249,6 +259,7 @@ if (listVaults) {
     console.log(`[vaults] ${agent.vaults.length} vault(s) on chain for this agent key`);
     watch?.start();
     schedule.start();
+    goalWatch.start();
     watching = watch !== null && config.watchMinutes > 0;
   });
   listTimer = setInterval(() => void refreshVaults(), 60_000);
@@ -256,12 +267,14 @@ if (listVaults) {
 } else {
   watch?.start();
   schedule.start();
+  goalWatch.start();
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     watch?.stop();
     schedule.stop();
+    goalWatch.stop();
     state?.trySave();
     if (listTimer) clearInterval(listTimer);
     server.close(() => process.exit(0));

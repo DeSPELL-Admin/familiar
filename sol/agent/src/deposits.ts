@@ -338,6 +338,22 @@ export function depositValueOf(
   return { usd: vault.valueUsd, source: "current-value" };
 }
 
+/** Each flow in USD at its time (+ in, − out); null when one cannot be valued (the agent does not know the vault's net). */
+export function flowValuesOf(
+  vault: VaultState,
+  flows: readonly Flow[],
+  decimals: (mint: string) => number | null,
+  snapshots: readonly PriceSnapshot[],
+): { at: string; usd: number }[] | null {
+  const values: { at: string; usd: number }[] = [];
+  for (const flow of flows) {
+    const usd = flowUsd(flow, vault, decimals, snapshotNear(flow.at, snapshots));
+    if (usd === null) return null;
+    values.push({ at: flow.at, usd });
+  }
+  return values;
+}
+
 function flowUsd(
   flow: Flow,
   vault: VaultState,
