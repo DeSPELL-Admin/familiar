@@ -15,8 +15,6 @@ import { LstIcon, TokenIcon } from "./tokens.tsx";
 
 const DASH = "—";
 
-/** A signed percent: "+24%", "−0.4%". */
-
 /** Why the council met, next to the divider. */
 export function Wake({ kind, text }: { kind: "price" | "out" | "chat"; text: string }) {
   return (

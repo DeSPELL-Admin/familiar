@@ -290,6 +290,7 @@ describe("goal on a live vault", () => {
       "Size $5 · the tier allows $1 alone",
     );
     // A paper hedge at the limit is approved, not signed; a depeg also goes to the owner whatever the tier.
+    assert.equal(requestReasonText("Depeg"), "JitoSOL is off its pool ratio — needs your signature");
     assert.equal(requestReasonText("GoalLimit", true), "At your goal limit — needs your approval");
     assert.equal(
       requestLimitNote({ reason: "GoalLimit", sizeUsd: 5, limitUsd: 9 }, usd, true),
