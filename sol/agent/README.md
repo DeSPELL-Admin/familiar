@@ -137,8 +137,22 @@ read yet, and leaves out a read within a minute of a flow. It is not known, and 
 rather than the adapter's fixed 0, before a second point, before the flows are read (or past the reader's cap), or with a flow it cannot value or place;
 a meeting says so when it is not for lack of history. A demo vault keeps its scripted figure.
 
-The limit (`goal.maxBehindHold`) is the adapter's −3%: the program keeps no goal, and the goal picked in the new-vault
-flow is not stored yet. As on the ETH version, the goal only makes the council more careful (`src/goal.ts`):
+The limit (`goal.maxBehindHold`) is the owner's (DES-1000). The program keeps no goal, and storing one there would
+mean deploying it again, so the goal picked in the new-vault flow is saved with the agent, in the state file
+(`store.goals`): `POST /vaults/:v/goal` with `{ maxBehindHold: -0.01 | -0.03 | -0.05, move: "normal" | "calm",
+end: "any" | "base" | "usd" }`, the flow's choices and nothing else. Like the agent's other writes it takes the admin
+token; the owner's check is the web's: its proxy passes a write only when the vault's owner signed it in their wallet
+(sol/web `lib/owner-check.ts`), no transaction, no fee. The proxy does not take this path yet: the new-vault flow's
+call and the proxy's path list are the web's part of DES-1000. Every read of the vault (the council's, the goal
+watch's, the page's) then carries the owner's limit (`OwnerGoals`); a vault with none keeps the adapter's −3%.
+`GET /vaults/:v` says which in `goal.source` (`owner` or `default`) and gives the saved choice in `goal.chosen`. The
+owner's signature is good once, so a save waits on nothing that can fail: a meeting reads the limit once, at its
+start, so a goal saved while one runs (a new vault's first meeting starts within a minute of it) holds from the next
+meeting; a failed chain read only leaves the answer's `vsHold` null. Goals are the owners' settings, not records: a
+state file rejected for its records or its format still gives them back on the same chain and program
+(`StatePart.keep`), and an entry that is not one of the flow's choices is left out. Only the limit changes what the
+council does: `move` and `end` are kept and shown back, not used yet. As on the ETH
+version, the goal only makes the council more careful (`src/goal.ts`):
 
 - From 80% of the limit Nyx warns, and the meeting's facts carry the figure and the limit.
 - At the limit every on-chain move (range move, rebalancing swap, staking) goes to the owner as a signature request
@@ -182,7 +196,8 @@ reuses its number), within a minute of anything else and on shutdown; through a 
 
 At start it is read back only if every meeting and tier change still hashes to the hash in its Memo and it is for the
 same cluster and vault program (demo or chain). Otherwise it is moved aside (`state.json.rejected-<time>`) and the
-agent starts empty, keeping only the Memo log's next number so no memo repeats a number already on chain. A file that
+agent starts empty, keeping only the Memo log's next number so no memo repeats a number already on chain, and, when
+the file is for the same cluster and program, the owners' goals. A file that
 checks out but cannot be read into the agent (a hand edit) is moved aside and the start fails once; the next start is
 empty. Unset, the agent keeps everything in memory and a restart starts empty. The compose file sets `/data/state` on
 the `sol_agent_state` volume. The file keeps every record; at hourly meetings it grows by about 2 MB a week per vault.

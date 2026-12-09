@@ -470,11 +470,33 @@ export interface VaultView {
   targetSolShare: number;
   tiers: JobTiers;
   hedge: { deltaSol: number; paperShortSol: number; targetRatio: number; on: boolean };
-  /** vsHold: over just holding, minus 1 (−0.008 = 0.8% behind); null while it cannot be measured yet. */
-  goal: { maxBehindHold: number; vsHold: number | null };
+  /**
+   * vsHold: over just holding, minus 1 (−0.008 = 0.8% behind); null while it cannot be measured yet. `source`: the
+   * owner's saved goal or the default −3% (DES-1000); `chosen` is the owner's saved goal, null when none. Both optional
+   * only so the web's demo views compile without them; the agent always sends them.
+   */
+  goal: { maxBehindHold: number; vsHold: number | null; source?: "owner" | "default"; chosen?: OwnerGoal | null };
   paused: boolean;
   lastMoveAt: string | null;
   pendingSignatures: number;
+}
+
+/** The loss limits the new-vault flow offers, as `maxBehindHold` (−0.03 = 3% behind just holding). */
+export const GOAL_LIMITS = [-0.01, -0.03, -0.05] as const;
+export const GOAL_MOVES = ["normal", "calm"] as const;
+/** Which token to end with: no preference, more of the base token (SOL, JUP), or more dollars. */
+export const GOAL_ENDS = ["any", "base", "usd"] as const;
+
+/**
+ * The goal the owner picked, saved with the agent (DES-1000): the chain keeps none. Only the loss limit changes what
+ * the council does; `move` and `end` are kept and shown back, not used yet.
+ */
+export interface OwnerGoal {
+  maxBehindHold: (typeof GOAL_LIMITS)[number];
+  move: (typeof GOAL_MOVES)[number];
+  end: (typeof GOAL_ENDS)[number];
+  /** When the agent saved it. */
+  setAt: string;
 }
 
 export interface VaultSummary {

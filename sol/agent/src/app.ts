@@ -6,7 +6,7 @@
 import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
 import { type DepositReader, depositValueOf, flowValuesOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
-import { type GoalReading, type GoalStatus, goalStatusOf } from "./goal.ts";
+import { type GoalReading, type GoalStatus, goalStatusOf, OwnerGoals, parseOwnerGoal } from "./goal.ts";
 import { shareAt } from "./jobs.ts";
 import { trackLedger, type VsHold, vsHoldOf } from "./ledger.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
@@ -91,6 +91,8 @@ export class Agent {
   #listing: Promise<void> | null = null;
 
   constructor(options: AgentOptions) {
+    // Every read, the council's and the page's, sees the owner's saved goal (DES-1000).
+    options = { ...options, program: new OwnerGoals(options.program, this.store.goals) };
     this.#o = options;
     this.#vaults = [...options.vaults];
     this.force = new ForceOnce(options.forceAction ?? null, options.forceVault ?? null);
@@ -175,6 +177,49 @@ export class Agent {
       reads.filter(seen).at(-1) ?? null,
       valued,
     );
+  }
+
+  /**
+   * Saves the owner's goal for a vault (DES-1000). The caller checked that the owner asked: the web's proxy takes
+   * only a write the vault's owner signed (sol/web lib/owner-check.ts), and that signature is good once, so the save
+   * depends on nothing that can fail: not on a meeting running (a meeting reads the limit once, at its start, and
+   * the next one meets at the new limit), nor on the chain read for the figure it answers with (null when that fails).
+   * Returns the vault page's goal, or why the body is not a goal.
+   */
+  async setGoal(
+    address: string,
+    body: Record<string, unknown>,
+  ): Promise<{ goal: VaultView["goal"]; error: null } | { goal: null; error: string }> {
+    const parsed = parseOwnerGoal(body, this.#o.clock.now());
+    if (!parsed.goal) return { goal: null, error: parsed.error };
+    this.store.goals.set(address, parsed.goal);
+    this.changed();
+    try {
+      return { goal: this.#goalView(await this.#o.program.read(address, { view: true })), error: null };
+    } catch (error) {
+      console.warn(
+        `[goal] ${address}: saved, but the vault read failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return {
+        goal: { maxBehindHold: parsed.goal.maxBehindHold, vsHold: null, source: "owner", chosen: parsed.goal },
+        error: null,
+      };
+    }
+  }
+
+  /**
+   * The page's goal. The chain keeps no goal, so the adapter's vsHold is a fixed 0: the measured figure replaces it,
+   * and until it is known (fewer than two points, the deposits not read yet) the page gets null, not a 0 that reads as
+   * "even".
+   */
+  #goalView(vault: VaultState): VaultView["goal"] {
+    const chosen = this.store.goals.get(vault.address) ?? null;
+    return {
+      maxBehindHold: vault.goal.maxBehindHold,
+      vsHold: this.measureVsHold(vault).value,
+      source: chosen ? "owner" : "default",
+      chosen,
+    };
   }
 
   /** The goal now, from a fresh view read (the goal watch). */
@@ -283,9 +328,7 @@ export class Agent {
         targetRatio: hedge.targetRatio,
         on: hedge.on,
       },
-      // The chain keeps no goal, so the adapter's vsHold is a fixed 0: the measured figure replaces it, and until it is
-      // known (fewer than two points, the deposits not read yet) the page gets null, not a 0 that reads as "even".
-      goal: { maxBehindHold: vault.goal.maxBehindHold, vsHold: this.measureVsHold(vault).value },
+      goal: this.#goalView(vault),
       paused: vault.paused,
       lastMoveAt: this.store.lastMoveAt.get(address) ?? null,
       pendingSignatures: this.store.signaturesOf(address).filter((s) => s.status === "pending").length,

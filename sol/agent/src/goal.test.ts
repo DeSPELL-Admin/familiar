@@ -4,10 +4,11 @@ import { Agent } from "./app.ts";
 import { MeetingBusyError } from "./council.ts";
 import type { DepositReader, Flow } from "./deposits.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
-import { type GoalReading, goalStatusOf } from "./goal.ts";
+import { type GoalReading, goalStatusOf, parseOwnerGoal } from "./goal.ts";
 import { GoalWatch } from "./goal-watch.ts";
 import { NOT_TWO_POINTS, vsHoldOf } from "./ledger.ts";
 import type { VaultState } from "./ports.ts";
+import { AgentStore } from "./store.ts";
 import { START, setup } from "./test-helpers.ts";
 import type { Job, JobDecision, MeetingRecord, ScoredResult } from "./types.ts";
 
@@ -349,5 +350,126 @@ describe("goal watch", () => {
     assert.deepEqual(await watch.check(), ["A"]);
     assert.deepEqual(await watch.check(), []);
     assert.equal(calls, 4);
+  });
+});
+
+describe("the owner's goal (DES-1000)", () => {
+  const AT = "2026-12-09T17:00:00.000Z";
+
+  it("takes only the new-vault flow's choices", () => {
+    assert.deepEqual(parseOwnerGoal({ maxBehindHold: -0.05, move: "calm", end: "usd" }, AT), {
+      goal: { maxBehindHold: -0.05, move: "calm", end: "usd", setAt: AT },
+      error: null,
+    });
+    for (const body of [
+      { maxBehindHold: -0.02, move: "normal", end: "any" },
+      { maxBehindHold: 0.03, move: "normal", end: "any" },
+      { maxBehindHold: "-0.03", move: "normal", end: "any" },
+      { maxBehindHold: -0.03, move: "fast", end: "any" },
+      { maxBehindHold: -0.03, move: "normal" },
+    ]) {
+      const parsed = parseOwnerGoal(body, AT);
+      assert.equal(parsed.goal, null, JSON.stringify(body));
+      assert.match(parsed.error ?? "", /must be one of/);
+    }
+  });
+
+  it("meets at the owner's limit: −1% asks the owner where the default −3% goes alone", async () => {
+    const t = setup();
+    t.vault().goal.vsHold = -0.012; // 40% of −3%, past −1%
+    const before = await t.agent.vaultView(DEMO_VAULT);
+    assert.deepEqual([before.goal.maxBehindHold, before.goal.source, before.goal.chosen], [-0.03, "default", null]);
+    const alone = await t.meet();
+    assert.equal(decision(alone, "lp").outcome.status, "executed");
+
+    const saved = await t.agent.setGoal(DEMO_VAULT, { maxBehindHold: -0.01, move: "normal", end: "base" });
+    assert.equal(saved.error, null);
+    assert.deepEqual(
+      [saved.goal?.maxBehindHold, saved.goal?.source, saved.goal?.chosen?.end],
+      [-0.01, "owner", "base"],
+    );
+    t.clock.advance(20 * 60);
+    const m = await t.meet();
+    const lp = decision(m, "lp");
+    assert.ok(lp.outcome.status === "needs-signature" && lp.outcome.reason === "GoalLimit", JSON.stringify(lp.outcome));
+    assert.ok(m.facts.some((f) => f.label === "Goal limit behind holding" && f.value === -0.01));
+    assert.ok(m.turns.some((x) => x.agent === "nyx" && /At the −1% limit against just holding/.test(x.text)));
+    assert.equal((await t.agent.goalStatus(DEMO_VAULT))?.state, "over");
+  });
+
+  it("meets at the owner's limit: −5% goes alone where the default −3% would ask the owner", async () => {
+    const t = setup();
+    t.vault().goal.vsHold = -0.035;
+    assert.equal((await t.agent.goalStatus(DEMO_VAULT))?.state, "over");
+    await t.agent.setGoal(DEMO_VAULT, { maxBehindHold: -0.05, move: "calm", end: "any" });
+    assert.equal((await t.agent.goalStatus(DEMO_VAULT))?.state, "ok"); // 70% of −5%
+    const m = await t.meet();
+    assert.equal(decision(m, "lp").outcome.status, "executed");
+    assert.ok(m.facts.some((f) => f.label === "Goal limit behind holding" && f.value === -0.05));
+  });
+
+  it("does not take a body that is not a goal, and keeps the one saved", async () => {
+    const t = setup();
+    await t.agent.setGoal(DEMO_VAULT, { maxBehindHold: -0.01, move: "normal", end: "any" });
+    const bad = await t.agent.setGoal(DEMO_VAULT, { maxBehindHold: -0.5, move: "normal", end: "any" });
+    assert.equal(bad.goal, null);
+    assert.equal(t.agent.store.goals.get(DEMO_VAULT)?.maxBehindHold, -0.01);
+  });
+
+  it("saves a goal during a meeting (it meets at the limit it started with) and when the vault read fails", async () => {
+    const t = setup();
+    t.vault().goal.vsHold = -0.012;
+    // Saved the moment the meeting has read its limit.
+    const goalOf = t.agent.goalOf.bind(t.agent);
+    let saving: ReturnType<typeof t.agent.setGoal> | null = null;
+    t.agent.goalOf = (vault) => {
+      const reading = goalOf(vault);
+      saving ??= t.agent.setGoal(DEMO_VAULT, { maxBehindHold: -0.01, move: "normal", end: "any" });
+      return reading;
+    };
+    const during = await t.meet();
+    assert.equal((await (saving as ReturnType<typeof t.agent.setGoal> | null))?.goal?.maxBehindHold, -0.01);
+    t.agent.goalOf = goalOf;
+    assert.ok(during.facts.some((f) => f.label === "Goal limit behind holding" && f.value === -0.03));
+    t.clock.advance(20 * 60);
+    const next = await t.meet();
+    assert.ok(next.facts.some((f) => f.label === "Goal limit behind holding" && f.value === -0.01));
+
+    t.program.read = async () => {
+      throw new Error("RPC down");
+    };
+    const blind = await t.agent.setGoal(DEMO_VAULT, { maxBehindHold: -0.05, move: "calm", end: "usd" });
+    assert.deepEqual(
+      [blind.goal?.maxBehindHold, blind.goal?.vsHold, blind.goal?.source, blind.goal?.chosen?.end],
+      [-0.05, null, "owner", "usd"],
+    );
+    assert.equal(t.agent.store.goals.get(DEMO_VAULT)?.maxBehindHold, -0.05);
+  });
+
+  it("leaves out a saved goal that is not one of the flow's choices", () => {
+    const store = new AgentStore();
+    const saved = JSON.parse(JSON.stringify(store.dump()));
+    saved.goals = [
+      ["Bad", { maxBehindHold: 0, move: "normal", end: "any", setAt: AT }],
+      ["Null", null],
+      null,
+      ["Good", { maxBehindHold: -0.01, move: "normal", end: "any", setAt: AT }],
+    ];
+    const back = new AgentStore();
+    back.restore(saved);
+    assert.deepEqual([...back.goals.keys()], ["Good"]);
+  });
+
+  it("keeps the goal across a restart, and reads a state file from before it", () => {
+    const store = new AgentStore();
+    store.goals.set(DEMO_VAULT, { maxBehindHold: -0.05, move: "calm", end: "usd", setAt: AT });
+    const saved = JSON.parse(JSON.stringify(store.dump()));
+    const back = new AgentStore();
+    back.restore(saved);
+    assert.deepEqual(back.goals.get(DEMO_VAULT), { maxBehindHold: -0.05, move: "calm", end: "usd", setAt: AT });
+    const { goals: _, ...older } = saved;
+    const old = new AgentStore();
+    old.restore(older);
+    assert.equal(old.goals.size, 0);
   });
 });
