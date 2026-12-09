@@ -139,6 +139,30 @@ on. An owner's deposit or withdrawal shows as a jump that lands in `lvr` or `oth
 unless `SOL_AGENT_STATE_DIR` keeps it, and a
 hedge re-size the owner signs between meetings shows from the next meeting on.
 
+## Mainnet replay
+
+`pnpm -C sol/agent replay` (`scripts/replay.ts`, `src/replay/`) runs the council on the mainnet Orca SOL/USDC pool's
+last 30 days and compares it with holding and with a fixed-range LP. Same start for all: $1,000 at 50% SOL, the demo
+vault's range around the start price (−4.3%/+4.7%). Nothing is sent to any chain.
+
+- Data: 60 days of the pool's 15-minute candles (the first 30 are the tools' lookback, the last 30 are replayed),
+  CoinGecko's JitoSOL/SOL ratio over the same days, and the pool's active liquidity read once now. Keyless works:
+  GeckoTerminal serves the last 180 days without a key. The data is saved to `snapshot.json`;
+  `pnpm -C sol/agent replay --data <snapshot.json>` reruns offline with the same numbers. `--out <dir>` (default
+  `~/.familiar/sol-replay`) and `--days <n>` (default 30).
+- The council is `Council.meet` with the real executor, tier limits and scorer, every hour, on rules without a model:
+  Lumen and Nyx do not answer (every candidate is scored, Nyx opposes) and Kit takes the first option each formula
+  leaves. Its tools are `scoring.ts` over sol/data, fed only the candles that closed before the meeting.
+- ③a leaves every signature request unsigned (the demo tiers: LP 2, rebalance 1, hedge 1, LST 2); ③b has the owner sign
+  each one right after the meeting, at the meeting's price.
+- Fees: each 15-minute bar's volume inside the range × the fee rate × L / (active L + L), paid as USDC. A range move
+  swaps the LP's tokens in our pool (fee, price impact, network fee); a rebalancing swap uses idle tokens and adds them
+  to the range. LVR is summed bar by bar.
+- Two fee tiers: 0.04%, the mainnet pool's own rate (the headline), and 0.20% (our devnet pool's rate), an upper bound
+  on income since the 0.20% pools trade far less than the 0.04% one.
+- Not replayed: outside signals (no open-interest or funding history), the active liquidity's changes, funding for the
+  paper hedge (and the hedge is not in the value), token safety and depegs (passed), scored results (tiers stay put).
+
 ## Ports
 
 `src/ports.ts` is what this package needs from the others. `src/fake.ts` stands in for the demo:
