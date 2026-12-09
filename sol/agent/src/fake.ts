@@ -27,6 +27,7 @@ import type {
   VaultState,
   VaultTokenSafety,
 } from "./ports.ts";
+import { shiftWidths } from "./scoring.ts";
 import type { Job, ScoredResult, Source } from "./types.ts";
 
 export const DEMO_VAULT = "FaMiLiAr1SoLUsDcVau1tPDA111111111111111111";
@@ -223,6 +224,8 @@ export class FakeProgram implements VaultProgram {
       base: vault.valueUsd,
       size,
       reducesOnly: a.kind === "unstake",
+      // Like the program's check_range: an agent move shifts the range at most 1/2/4 widths by LP tier.
+      ...(a.kind === "move_range" ? { shiftWidths: shiftWidths(vault.range, a) } : {}),
       readyAt: vault.readyAt[job],
       now: this.#clock.now(),
     });

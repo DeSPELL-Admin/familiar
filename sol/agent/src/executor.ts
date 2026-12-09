@@ -11,8 +11,9 @@
  * so a retried meeting never sends twice. A newer request or an executed action for a job expires that job's older
  * pending requests: the owner only ever signs the latest need.
  */
-import { checkLimits } from "./jobs.ts";
+import { checkLimits, LP_SHIFT_WIDTHS } from "./jobs.ts";
 import type { Clock, PreparedTx, ProgramAction, ReferenceQuote, VaultProgram, VaultState } from "./ports.ts";
+import { shiftWidths } from "./scoring.ts";
 import type { AgentStore } from "./store.ts";
 import type { Job, JobChoice, Outcome, OwnerOnlyReason, ProgramErrorName, SignatureRequest, Source } from "./types.ts";
 
@@ -133,6 +134,11 @@ export class Executor {
     const tier = vault.tiers[input.job].tier;
     // The share applies to the vault's value now, like the program's check, not the value the meeting started with.
     const base = vault.valueUsd;
+    // A move without a swap is held by how far it shifts the range the vault has now, as the program checks it.
+    const shift =
+      action.kind === "move_range" && action.swap === false && input.job === "lp"
+        ? { widths: shiftWidths(vault.range, action), allowed: LP_SHIFT_WIDTHS[tier] }
+        : undefined;
     const check = checkLimits({
       job: input.job,
       tier,
@@ -140,6 +146,7 @@ export class Executor {
       base,
       size: input.size,
       narrowsWidth: input.narrowsWidth ?? false,
+      ...(shift ? { shiftWidths: shift.widths } : {}),
       referenceStale: input.referenceStale ?? false,
       reducesOnly: input.reducesOnly ?? false,
       readyAt: vault.readyAt[input.job],
@@ -154,7 +161,7 @@ export class Executor {
           limit: check.limit,
         };
       }
-      return { outcome: this.#request(input, vault, reason, detail, check.limit, owner), limit: check.limit };
+      return { outcome: this.#request(input, vault, reason, detail, check.limit, owner, shift), limit: check.limit };
     };
     if (input.ownerOnly) {
       // At the goal limit a running wait is still a waiting card: the owner is asked only for what could go now.
@@ -168,7 +175,15 @@ export class Executor {
       return askOwner(check.error, check.detail);
     }
 
-    const tx = await this.#program.prepare(input.vault, action, "agent", input.reference ?? null);
+    let tx: PreparedTx;
+    try {
+      tx = await this.#program.prepare(input.vault, action, "agent", input.reference ?? null);
+    } catch (error) {
+      // Nothing was built, so nothing was sent: held, and the next meeting looks again. The adapter refuses, for one,
+      // a move without a swap whose tokens put nothing into the new range (DES-961), rather than close into nothing.
+      const reason = `The transaction could not be built: ${message(error)}`;
+      return { outcome: { status: "blocked", reason }, limit: check.limit };
+    }
     const simulation = await this.#program.simulate(tx);
     if (!simulation.ok) {
       const error = simulation.programError;
@@ -238,6 +253,7 @@ export class Executor {
     detail: string,
     limit: number,
     tx: PreparedTx | null,
+    shift?: { widths: number; allowed: number },
   ): Outcome {
     const request: SignatureRequest = {
       id: `sig-${vault.address.slice(0, 6)}-${++this.#requestSeq}-${input.job}`,
@@ -249,6 +265,7 @@ export class Executor {
       detail,
       sizeUsd: input.job === "hedge" ? input.size * vault.price : input.size,
       limitUsd: input.job === "hedge" ? limit * vault.price : limit,
+      ...(shift ? { shift } : {}),
       transaction: tx?.base64 ?? null,
       transactionExpiresAt: tx?.expiresAt ?? null,
       status: "pending",
@@ -325,7 +342,12 @@ export class ResolveError extends Error {
 export function toAction(choice: Exclude<JobChoice, { kind: "hold" }>): ProgramAction {
   switch (choice.kind) {
     case "move_range":
-      return { kind: "move_range", lower: choice.lower, upper: choice.upper };
+      return {
+        kind: "move_range",
+        lower: choice.lower,
+        upper: choice.upper,
+        ...(choice.swap === false ? { swap: false as const } : {}),
+      };
     case "swap":
       return { kind: "swap", side: choice.side, amountUsd: choice.amountUsd };
     case "stake":

@@ -6,6 +6,8 @@
  *
  *   LP move      the moved position against keeping the old range: value at the end of the window plus fees earned
  *                in range (mainnet volume in range x the pool's own fee x our share of its liquidity), minus the cost.
+ *                A move without a swap reopens the position's own tokens (what does not fit stays idle, marked at the
+ *                end price).
  *   Rebalance    the swap against not swapping: what was sold or bought, marked at the end price, minus the swap fee.
  *   LST stake    JitoSOL against plain SOL: the market ratio's change over the window.
  *
@@ -22,12 +24,13 @@ import {
   liquidityForAmounts,
   overlap,
   poolShare,
+  positionAmounts,
   positionValue,
   type ScoringContext,
   valuePerLiquidity,
 } from "@familiar/sol-data";
 import type { Clock } from "./ports.ts";
-import { positionOf, type ScoringContexts } from "./scoring.ts";
+import { NO_SWAP_LABEL, NO_SWAP_REOPEN, positionOf, type ScoringContexts } from "./scoring.ts";
 import type { JobDecision, MeetingRecord, ScoredResult } from "./types.ts";
 
 export const SCORE_WINDOW_HOURS = 24;
@@ -145,9 +148,21 @@ export function scoreDecision(
     const { lower: a0, upper: b0 } = state.range;
     const L0 = liquidityForAmounts(position.lp, P0, a0, b0);
     const lpValue = positionValue(L0, P0, a0, b0);
-    const cost = moveCost(meeting, choice.candidate);
-    const per = valuePerLiquidity(P0, choice.lower, choice.upper);
-    const L1 = per > 0 ? Math.max(0, lpValue - cost) / per : 0;
+    const cost = moveCost(meeting, choice.candidate, choice.swap === false);
+    let L1: number;
+    // What a move without a swap leaves out of the new range stays idle, valued at the end price.
+    let idle = (_P: number) => 0;
+    if (choice.swap === false) {
+      // The position's own tokens, reopened as they are (the adapter's share of the liquidity they make there).
+      L1 = liquidityForAmounts(position.lp, P0, choice.lower, choice.upper) * NO_SWAP_REOPEN;
+      const used = positionAmounts(L1, P0, choice.lower, choice.upper);
+      const leftA = Math.max(0, position.lp.amountA - used.amountA);
+      const leftB = Math.max(0, position.lp.amountB - used.amountB) - cost;
+      idle = (P) => leftA * P + leftB;
+    } else {
+      const per = valuePerLiquidity(P0, choice.lower, choice.upper);
+      L1 = per > 0 ? Math.max(0, lpValue - cost) / per : 0;
+    }
     // The ranges on the mainnet path: the same distance from its price as from the vault's.
     const k = p0m / P0;
     const bars = ctx.market.bars.filter((b) => b.t >= t0 && b.t + b.seconds <= t1);
@@ -156,7 +171,7 @@ export function scoreDecision(
       ctx.params.feeRate *
       poolShare(L, ctx.params.activeLiquidity);
     const hold = positionValue(L0, P1, a0, b0) + fees(L0, a0, b0);
-    const moved = positionValue(L1, P1, choice.lower, choice.upper) + fees(L1, choice.lower, choice.upper);
+    const moved = positionValue(L1, P1, choice.lower, choice.upper) + fees(L1, choice.lower, choice.upper) + idle(P1);
     return result(moved - hold);
   }
   return null;
@@ -188,8 +203,8 @@ export function ratioAt(ctx: ScoringContext, t: number): number | null {
 }
 
 /** The chosen candidate's cost, as the meeting's facts table recorded it ("Center on price: cost"). */
-function moveCost(meeting: MeetingRecord, candidate: string): number {
-  const label = CANDIDATE_LABELS[candidate as CandidateId];
+function moveCost(meeting: MeetingRecord, candidate: string, noSwap: boolean): number {
+  const label = noSwap ? NO_SWAP_LABEL : CANDIDATE_LABELS[candidate as CandidateId];
   const fact = label ? meeting.facts.find((f) => f.label === `${label}: cost`) : undefined;
   return fact?.value ?? 0;
 }

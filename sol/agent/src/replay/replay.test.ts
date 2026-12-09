@@ -111,6 +111,24 @@ describe("replay book", () => {
     assert.ok(book.idleSol <= idleSol + 1e-9);
   });
 
+  it("moves the council's way without a swap (swap: false): 99.5% of the tokens' liquidity reopens, the rest idle", () => {
+    const book = new Book(0.0004, 1e5, start);
+    book.open(95, 105);
+    book.step({ t: 0, seconds: BAR_SEC, low: 90, high: 100, close: 90, volumeUsd: 0 }, 1.25);
+    // All SOL below the range: the same width just above the price.
+    const next = { lower: 90.5, upper: 90.5 * (105 / 95) };
+    const lpSol = book.lp().sol;
+    const idleSol = book.idleSol;
+    const before = book.value();
+    book.apply({ kind: "move_range", ...next, swap: false });
+    assert.equal(book.counts.moves, 1);
+    assert.equal(book.totals.swapFeeUsd + book.totals.slippageUsd, 0);
+    assert.ok(Math.abs(book.lp().sol - lpSol * 0.995) < 1e-9);
+    const networkSol = book.totals.networkUsd / 90;
+    assert.ok(Math.abs(book.idleSol - (idleSol + lpSol * 0.005 - networkSol)) < 1e-9);
+    assert.ok(Math.abs(book.value() - (before - book.totals.networkUsd)) < 1e-6);
+  });
+
   it("prices LVR from the candle's high and low, and keeps each candle's larger LVR as the conservative one", () => {
     const book = new Book(0.0004, 1e9, start);
     book.open(95, 105);
@@ -264,7 +282,8 @@ describe("runReplay", () => {
     assert.ok(md.indexOf("0.20%") >= appendix);
     assert.ok(md.indexOf("2 back-to-back 0.75-day windows") < appendix);
     assert.match(md, /Each council variant against ② the fixed-range LP/);
-    assert.match(md, /③c is a test variant/);
+    assert.match(md, /③a and ③b move the range without a swap/);
+    assert.match(md, /③c is DES-985's earlier test variant/);
     // Every table row has as many cells as its header.
     for (const table of md.split("\n\n").filter((b) => b.startsWith("|"))) {
       const [head, ...rest] = table.split("\n").filter((l) => l.startsWith("|"));

@@ -7,8 +7,10 @@
  *   council   Familiar's council (council.ts Council.meet with the real executor, tier limits and scorer) meeting every
  *             hour; what is over the demo vault's tiers stays a signature request nobody signs
  *   signed    the same, with the owner signing every request right after the meeting
- *   shift     a test variant of `council`: a range move swaps nothing and slides the range onto the LP's own tokens
- *             (book.ts `shift`); the rule code is unchanged, only the replay's program and move tool are
+ *   shift     DES-985's test variant before the council moved without a swap: the range slides onto the LP's own
+ *             tokens anywhere (book.ts `shift`, not on aligned ticks, with no shift limit). The council itself now
+ *             moves without a swap (DES-965: the range next to the price, held by the shift limit), so ③a and ③b
+ *             are that rule
  *
  * The council runs on rules, without a model: Lumen and Nyx do not answer (their fixed rules: every candidate range is
  * scored, Nyx opposes), and Kit takes the first option each job's formula leaves (the formula's best). The decisions

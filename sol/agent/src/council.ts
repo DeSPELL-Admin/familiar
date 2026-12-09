@@ -193,8 +193,10 @@ interface LpRow {
 interface LpFacts {
   rows: LpRow[];
   movable: RangeCandidate[];
-  /** Every candidate that is a move (not hold, not the range the vault has), bar or no bar: what a rehearsal may force. */
+  /** Every candidate that is a move (not hold, not the range the vault has), bar or no bar. */
   moves: LpRow[];
+  /** What a rehearsal forces: the re-centered move with a swap, or else the best move. */
+  rehearsal: RangeCandidate | null;
 }
 
 export class Council {
@@ -420,10 +422,10 @@ export class Council {
     // ---- formula gates per job
     // A rehearsal's forced range move takes the LP job's choosing, once, when there is a move to make.
     // Not while the pool is off CoinGecko: Nyx holds every on-chain job, so the move waits for the next meeting.
-    if (ranged && !drift && lp.moves.length > 0 && this.#o.force?.pendingFor(address) === "range_move") {
+    if (ranged && !drift && lp.rehearsal && this.#o.force?.pendingFor(address) === "range_move") {
       ticket.claimed = this.#o.force.claim();
     }
-    const lpPlan = ticket.claimed === "range_move" ? this.#forcedLpPlan(facts, lp) : this.#lpPlan(lp, proposed, ranged);
+    const lpPlan = ticket.claimed === "range_move" ? this.#forcedLpPlan(facts, lp) : this.#lpPlan(lp, proposed, vault);
     const plans: JobPlan[] = [
       lpPlan,
       this.#rebalancePlan(facts, rebalance),
@@ -522,9 +524,10 @@ export class Council {
     const decisions: JobDecision[] = [];
     for (const plan of plans) {
       let option = picks.get(plan.job) ?? "hold";
-      // A range move that went through re-centers the vault's ratio: no separate rebalancing swap in the same meeting.
-      // A move that waits for the owner or failed does not, so the swap still goes ahead.
-      if (plan.job === "rebalance" && option === "swap" && decisions.some((d) => d.job === "lp" && moved(d))) {
+      // A range move that swapped back to the target ratio re-centers the vault: no separate rebalancing swap in the
+      // same meeting. A move without a swap leaves the ratio as it was, and one that waits for the owner or failed
+      // changed nothing, so the swap still goes ahead.
+      if (plan.job === "rebalance" && option === "swap" && decisions.some((d) => d.job === "lp" && swapMoved(d))) {
         option = "hold";
         plan.holdReason = "The range move re-centered the ratio, so no separate swap";
       }
@@ -599,7 +602,8 @@ export class Council {
 
   // ------------------------------------------------------------------------------------------------ jobs
 
-  #lpFacts(facts: FactTable, vault: VaultState, candidates: RangeCandidate[]): LpFacts {
+  #lpFacts(facts: FactTable, vault: VaultState, all: RangeCandidate[]): LpFacts {
+    const candidates = all.filter((c) => !c.rehearsal);
     const net = (c: RangeCandidate) => c.feeUsd - c.lvrUsd - c.costUsd;
     const hold = candidates.find((c) => c.id === "hold");
     const holdNet = hold ? net(hold) : 0;
@@ -613,6 +617,13 @@ export class Council {
       if (c.id !== "hold") {
         ids.push(facts.add(`${c.label}: gain over holding`, gain, "usd", "move_economics", "mainnet-data"));
         ids.push(facts.add(`${c.label}: bar to clear`, threshold, "usd", "move_economics", "mainnet-data"));
+        // A move without a swap: what it reopens and how far, the program's limit on it (the vault's own numbers).
+        if (c.movedUsd !== undefined) {
+          ids.push(facts.add(`${c.label}: LP value moved`, c.movedUsd, "usd", "vault_state", "devnet"));
+        }
+        if (c.shiftWidths !== undefined) {
+          ids.push(facts.add(`${c.label}: shift, range widths`, c.shiftWidths, "multiple", "vault_state", "devnet"));
+        }
       }
       return { c, gain, threshold, ids };
     });
@@ -620,7 +631,8 @@ export class Council {
     const same = (c: RangeCandidate) => c.lower === vault.range.lower && c.upper === vault.range.upper;
     const moves = rows.filter((r) => r.c.id !== "hold" && !same(r.c)).sort((a, b) => b.gain - a.gain);
     const movable = moves.filter((r) => r.gain > r.threshold).map((r) => r.c);
-    return { rows, movable, moves };
+    const rehearsal = all.find((c) => c.rehearsal && !same(c)) ?? moves[0]?.c ?? null;
+    return { rows, movable, moves, rehearsal };
   }
 
   /**
@@ -629,11 +641,18 @@ export class Council {
    * usual.
    */
   #forcedLpPlan(facts: FactTable, lp: LpFacts): JobPlan {
-    const row = lp.moves[0] as LpRow;
-    const c = row.c;
+    const c = lp.rehearsal as RangeCandidate;
+    const net = (x: RangeCandidate) => x.feeUsd - x.lvrUsd - x.costUsd;
+    const hold = lp.rows.find((r) => r.c.id === "hold")?.c;
+    const extra = c.rehearsal
+      ? [
+          facts.add(`${c.label}: cost`, c.costUsd, "usd", "move_economics", "mainnet-data", { forced: true }),
+          facts.add(`${c.label}: swap`, c.swapUsd, "usd", "move_economics", "mainnet-data", { forced: true }),
+        ]
+      : [];
     const mark = facts.add(
       `${c.label}: ${FORCED_REASON}, gain over holding`,
-      row.gain,
+      net(c) - (hold ? net(hold) : 0),
       "usd",
       "move_economics",
       "mainnet-data",
@@ -644,30 +663,27 @@ export class Council {
       options: [c.id],
       choices: {
         hold: { kind: "hold" },
-        [c.id]: { kind: "move_range", candidate: c.id, lower: c.lower, upper: c.upper, widthChange: c.narrower },
+        [c.id]: moveChoice(c),
       },
       close: false,
       forced: true,
-      facts: [...lp.rows.flatMap((r) => r.ids), mark],
+      facts: [...lp.rows.flatMap((r) => r.ids), ...extra, mark],
       holdReason: "The forced (rehearsal) move could not be made",
       forcedBy: "range_move",
       forcedLine: `Forced (rehearsal): ${c.label} instead of the formula's choice. The tier, its limit and the owner's signature still apply.`,
     };
   }
 
-  #lpPlan(lp: LpFacts, proposed: readonly string[], ranged: boolean): JobPlan {
+  #lpPlan(lp: LpFacts, proposed: readonly string[], vault: VaultState): JobPlan {
+    const ranged = hasRange(vault.range);
+    const inside = vault.price >= vault.range.lower && vault.price < vault.range.upper;
+    // Lumen picks among re-centered ranges; a move without a swap is the one range the tokens fill, not a pick.
     const passing = lp.rows
-      .filter((r) => lp.movable.includes(r.c) && proposed.includes(r.c.id))
+      .filter((r) => lp.movable.includes(r.c) && (r.c.swap === false || proposed.includes(r.c.id)))
       .sort((a, b) => b.gain - a.gain);
     const choices: Record<string, JobChoice> = { hold: { kind: "hold" } };
     for (const r of passing) {
-      choices[r.c.id] = {
-        kind: "move_range",
-        candidate: r.c.id,
-        lower: r.c.lower,
-        upper: r.c.upper,
-        widthChange: r.c.narrower,
-      };
+      choices[r.c.id] = moveChoice(r.c);
     }
     const best = passing[0];
     return {
@@ -681,7 +697,11 @@ export class Council {
         ? "No range yet: the owner places the vault's first range"
         : passing.length > 0
           ? "Kit kept the range"
-          : "No candidate range gains more than its bar over keeping the range",
+          : inside && lp.moves.length === 0
+            ? "The price is inside the range: the LP's own tokens fill it as it is, so there is no move without a swap"
+            : lp.moves.length === 0
+              ? "The price is less than a tick spacing outside the range: the range next to it is this one, so there is no move"
+              : "No candidate range gains more than its bar over keeping the range",
     };
   }
 
@@ -902,10 +922,13 @@ export class Council {
     const job = plan.job;
     const tier = vault.tiers[job].tier;
     const base = POLICIES[job].base === "lp-delta" ? hp.deltaSol : vault.valueUsd;
-    const costUsd =
+    // The chosen range: one of the scored rows, or a rehearsal's forced re-centered move.
+    const moved =
       choice.kind === "move_range"
-        ? (lp.rows.find((r) => r.c.id === choice.candidate)?.c.costUsd ?? 0)
-        : (plan.costOf?.(choice, vault.price) ?? 0);
+        ? (lp.rows.find((r) => r.c.id === choice.candidate)?.c ??
+          (lp.rehearsal?.id === choice.candidate ? lp.rehearsal : undefined))
+        : undefined;
+    const costUsd = choice.kind === "move_range" ? (moved?.costUsd ?? 0) : (plan.costOf?.(choice, vault.price) ?? 0);
     const decision = (outcome: Outcome, sizeUsd: number, limitUsd: number): JobDecision => ({
       job,
       tier,
@@ -917,6 +940,8 @@ export class Council {
       outcome,
       facts: plan.facts,
       ...(choice.kind === "hold" ? {} : { costUsd }),
+      ...(moved?.movedUsd !== undefined ? { movedUsd: moved.movedUsd } : {}),
+      ...(moved?.shiftWidths !== undefined ? { shiftWidths: moved.shiftWidths } : {}),
       ...(plan.forcedBy && choice.kind !== "hold" ? { forced: true, forcedReason: FORCED_REASON } : {}),
     });
     if (choice.kind === "hold") {
@@ -933,8 +958,7 @@ export class Council {
     let ownerOnly: { reason: OwnerOnlyReason; detail: string } | undefined;
     switch (choice.kind) {
       case "move_range": {
-        const row = lp.rows.find((r) => r.c.id === choice.candidate);
-        size = row?.c.swapUsd ?? Number.NaN;
+        size = moved?.swapUsd ?? Number.NaN;
         narrowsWidth = choice.widthChange;
         break;
       }
@@ -1016,7 +1040,7 @@ export class Council {
       `Vault ${vault.name}. Woke on: ${(wake.details?.length ? wake.details : [wake.detail]).join("; ")}.`,
       `Range now ${vault.range.lower} to ${vault.range.upper}.`,
       facts.render(),
-      "Which re-centered ranges are worth scoring?",
+      "What do you read, and is the range move on the table (if any) worth making now?",
     ].join("\n\n");
   }
 
@@ -1141,6 +1165,18 @@ function blocked(job: Job, vault: VaultState, reason: string): JobDecision {
   };
 }
 
+/** A range candidate as Kit's choice: a move without a swap says so, so the adapter builds close -> open only. */
+function moveChoice(c: RangeCandidate): Extract<JobChoice, { kind: "move_range" }> {
+  return {
+    kind: "move_range",
+    candidate: c.id,
+    lower: c.lower,
+    upper: c.upper,
+    widthChange: c.narrower,
+    ...(c.swap === false ? { swap: false as const } : {}),
+  };
+}
+
 function parseProposed(answer: unknown): string[] | null {
   const proposed = (answer as { proposed?: unknown } | null)?.proposed;
   if (!Array.isArray(proposed)) return null;
@@ -1183,8 +1219,9 @@ function floor4(n: number): number {
   return Math.floor(n * 10_000 + 1e-6) / 10_000;
 }
 
-function moved(d: JobDecision): boolean {
-  return d.choice.kind === "move_range" && d.outcome.status === "executed";
+/** A range move that went through and swapped back to the target ratio (not a move without a swap). */
+function swapMoved(d: JobDecision): boolean {
+  return d.choice.kind === "move_range" && d.choice.swap !== false && d.outcome.status === "executed";
 }
 
 function message(error: unknown): string {

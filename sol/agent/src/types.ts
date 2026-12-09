@@ -201,7 +201,15 @@ export interface AgentTurn {
 /** The council's choice for one job. */
 export type JobChoice =
   | { kind: "hold" }
-  | { kind: "move_range"; candidate: string; lower: number; upper: number; widthChange: boolean }
+  | {
+      kind: "move_range";
+      candidate: string;
+      lower: number;
+      upper: number;
+      widthChange: boolean;
+      /** false: reopened with the position's own tokens, no swap. */
+      swap?: false;
+    }
   | { kind: "swap"; side: "sell_sol" | "buy_sol"; amountUsd: number }
   | { kind: "hedge_resize"; fromSol: number; toSol: number; trigger: HedgeTrigger }
   | { kind: "stake"; sol: number }
@@ -240,6 +248,13 @@ export interface JobDecision {
   facts: string[];
   /** The tools' cost estimate of the action, USD (swap fee and slippage, an unstake's exit cost); absent for a hold. */
   costUsd?: number;
+  /**
+   * A range move: the LP value it closes and reopens, USD, and how far it shifts the range in range widths. A move
+   * swaps nothing, so `sizeUsd` (what the tier share measures, as the program does) is 0; the program's limit on it is
+   * the shift, at most 1/2/4 widths at Tier 1/2/3.
+   */
+  movedUsd?: number;
+  shiftWidths?: number;
   /**
    * A rehearsal forced this choice instead of the formula (`SOL_AGENT_FORCE_ACTION`); the tier, limits and the owner's
    * signature still apply. Never scored, so it moves no tier.
@@ -344,6 +359,11 @@ export interface SignatureRequest {
   sizeUsd: number;
   limitUsd: number;
   /**
+   * An LP move without a swap: how far it shifts the range and how far the tier lets the agent shift it alone, in range
+   * widths. Its `sizeUsd` is the swap (0), so a request over the shift limit is read from this, not from size and limit.
+   */
+  shift?: { widths: number; allowed: number };
+  /**
    * The unsigned transaction for the owner's wallet (base64), when the program client could build one. Its blockhash
    * runs out after about a minute: the sign screen asks for a fresh one (POST /signatures/:id/tx) when it opens.
    */
@@ -370,6 +390,11 @@ export interface Holdings {
   lpSol: number;
   /** USDC in the LP position plus idle USDC. */
   usdc: number;
+  /**
+   * The LP position's own USDC, when the reader knows it (the chain adapter does). Without it the split is inferred from
+   * the position's SOL, which says nothing above the range (all USDC there).
+   */
+  lpUsdc?: number;
   /** JitoSOL held for idle SOL, and its value in SOL. */
   jitoSol: number;
   jitoSolInSol: number;
