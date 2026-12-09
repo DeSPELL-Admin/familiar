@@ -418,7 +418,14 @@ export class Council {
 
     // ---- Lumen
     const lp = this.#lpFacts(facts, vault, candidates);
-    const lumen = await this.#ask("lumen", SYSTEM.lumen, this.#lumenPrompt(vault, wake, facts), LUMEN_SCHEMA, facts);
+    const lumen = await this.#ask(
+      address,
+      "lumen",
+      SYSTEM.lumen,
+      this.#lumenPrompt(vault, wake, facts),
+      LUMEN_SCHEMA,
+      facts,
+    );
     const proposed = parseProposed(lumen?.answer) ?? lp.movable.map((c) => c.id);
     if (lumen) turns.push(lumen.turn);
     else say("lumen", null, "The model did not answer, so every candidate range is scored.");
@@ -474,6 +481,7 @@ export class Council {
     const active = plans.filter((p) => p.options.some((o) => o !== "hold"));
     if (active.length > 0) {
       const nyx = await this.#ask(
+        address,
         "nyx",
         SYSTEM.nyx,
         this.#nyxPrompt(vault, active, facts, checks, riskLines),
@@ -506,6 +514,7 @@ export class Council {
     if (active.length > 0) {
       const options = Object.fromEntries(toChoose.map((p) => [p.job, p.options]));
       const kit = await this.#ask(
+        address,
         "kit",
         SYSTEM.kit,
         this.#kitPrompt(plans, verdicts, lumen?.turn.text ?? null, facts),
@@ -1006,6 +1015,7 @@ export class Council {
   // ------------------------------------------------------------------------------------------------ models
 
   async #ask(
+    vault: string,
     agent: AgentName,
     system: string,
     prompt: string,
@@ -1014,31 +1024,62 @@ export class Council {
     perJob?: (answer: unknown) => Map<Job, string> | null,
   ): Promise<{ answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } | null> {
     const requested = this.#models[agent];
-    let answer: unknown;
-    try {
-      answer = await this.#o.model.complete({ agent, model: requested, system, prompt, schema });
-    } catch {
-      return null;
+    const who = `[council] ${vault.slice(0, 8)} ${agent} (${requested})`;
+    let asked = prompt;
+    // One more try when the model answered but the answer was rejected (a digit, an unknown id, a missing statement):
+    // shown its statement and told why, so a meeting does not fall back to the rules over one word (DES-991). A call
+    // that throws is not retried: the client already retries what is worth retrying.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      let answer: unknown;
+      try {
+        answer = await this.#o.model.complete({ agent, model: requested, system, prompt: asked, schema });
+      } catch (err) {
+        console.warn(`${who} did not answer: ${err instanceof Error ? err.message : err}`);
+        return null;
+      }
+      const result = this.#turnOf(agent, requested, answer, facts, perJob);
+      if (result.ok) return result.value;
+      console.warn(`${who} answer rejected, try ${attempt} of 2: ${result.error}`);
+      asked = [
+        prompt,
+        `Your last answer was rejected: ${result.error}. Answer again. Cite every number as {ID}; the only`,
+        "digits you may write are Tier names and the time window in the label of a fact you cite.",
+      ].join("\n\n");
     }
+    return null;
+  }
+
+  #turnOf(
+    agent: AgentName,
+    requested: string,
+    answer: unknown,
+    facts: FactTable,
+    perJob?: (answer: unknown) => Map<Job, string> | null,
+  ):
+    | { ok: true; value: { answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } }
+    | { ok: false; error: string } {
     const model = this.#o.model.answeredBy(requested);
     if (perJob) {
       const statements = perJob(answer);
-      if (!statements) return null;
+      if (!statements) return { ok: false, error: "the answer has no statement for each job" };
       const jobTurns = new Map<Job, AgentTurn>();
+      // Every rejected job at once, so one retry can fix them all.
+      const rejected: string[] = [];
       for (const [job, template] of statements) {
         const filled = fillStatement(template, facts);
-        if (!filled.ok) return null;
-        jobTurns.set(job, { agent, job, text: filled.text, template, model });
+        if (filled.ok) jobTurns.set(job, { agent, job, text: filled.text, template, model });
+        else rejected.push(`${job}: ${filled.error} in ${shown(template)}`);
       }
+      if (rejected.length > 0) return { ok: false, error: rejected.join("; ") };
       const first = [...jobTurns.values()][0];
-      if (!first) return null;
-      return { answer, turn: first, jobTurns };
+      if (!first) return { ok: false, error: "the answer has no statement" };
+      return { ok: true, value: { answer, turn: first, jobTurns } };
     }
     const template = (answer as { statement?: unknown } | null)?.statement;
-    if (typeof template !== "string") return null;
+    if (typeof template !== "string") return { ok: false, error: "the answer has no statement" };
     const filled = fillStatement(template, facts);
-    if (!filled.ok) return null;
-    return { answer, turn: { agent, job: null, text: filled.text, template, model } };
+    if (!filled.ok) return { ok: false, error: `${filled.error} in ${shown(template)}` };
+    return { ok: true, value: { answer, turn: { agent, job: null, text: filled.text, template, model } } };
   }
 
   #lumenPrompt(vault: VaultState, wake: Wake, facts: FactTable): string {
@@ -1281,4 +1322,9 @@ function tokenLabel(t: TokenCheck): string {
 /** "7-day" once the average covers a week, "26-hour" before (sol/data averages what it has, 24 h at least). */
 function averageWindow(hours: number): string {
   return hours >= 7 * 24 - 1 ? "7-day" : `${Math.round(hours)}-hour`;
+}
+
+/** A rejected statement as the log and the retry show it: whole up to the 600 characters a statement may have. */
+function shown(template: string): string {
+  return JSON.stringify(template.length > 600 ? `${template.slice(0, 600)}…` : template);
 }

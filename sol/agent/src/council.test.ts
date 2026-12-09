@@ -481,17 +481,87 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.equal((await t.agent.vaultView(DEMO_VAULT)).lastMoveAt, t.clock.now());
   });
 
-  it("rejects an answer that writes digits itself", async () => {
-    const t = setup({
-      model: new ScriptedModel((r) => {
-        if (r.agent === "lumen") return { read: "spike", proposed: ["price"], statement: "Price is up 5% today." };
-        return demoModel().complete(r);
-      }),
+  it("rejects an answer that writes digits itself, and falls back to the rules when the retry does too", async () => {
+    const model = new ScriptedModel((r) => {
+      if (r.agent === "lumen") return { read: "spike", proposed: ["price"], statement: "Price is up 5% today." };
+      return demoModel().complete(r);
     });
+    const t = setup({ model });
     const m = await t.meet();
     const lumen = m.turns.find((x) => x.agent === "lumen");
     assert.equal(lumen?.model, "rules");
     assert.doesNotMatch(lumen?.text ?? "", /5%/);
+    assert.equal(model.calls.filter((c) => c.agent === "lumen").length, 2);
+  });
+
+  it("asks once more, saying why, when only the statement was rejected (DES-991)", async () => {
+    let lumenCalls = 0;
+    const model = new ScriptedModel((r) => {
+      if (r.agent !== "lumen") return demoModel().complete(r);
+      lumenCalls += 1;
+      return lumenCalls === 1
+        ? { read: "range-bound", proposed: [], statement: "Price is up 5% today." }
+        : { read: "range-bound", proposed: [], statement: "The pool price sits at {F1}." };
+    });
+    const t = setup({ model });
+    const m = await t.meet();
+    const lumen = m.turns.find((x) => x.agent === "lumen");
+    assert.equal(lumen?.model, "scripted");
+    assert.match(lumen?.text ?? "", /^The pool price sits at /);
+    const asked = model.calls.filter((c) => c.agent === "lumen").map((c) => c.prompt);
+    assert.equal(asked.length, 2);
+    assert.match(asked[1] ?? "", /Your last answer was rejected: statement writes a digit itself/);
+    assert.ok(asked[1]?.startsWith(asked[0] ?? "-"), "the retry keeps the whole first prompt");
+  });
+
+  it("shows a rejected statement over 600 characters cut at 600 in the retry", async () => {
+    let lumenCalls = 0;
+    const long = `Price is up 5% today.${" And so on.".repeat(100)}`;
+    const model = new ScriptedModel((r) => {
+      if (r.agent !== "lumen") return demoModel().complete(r);
+      lumenCalls += 1;
+      return { read: "range-bound", proposed: [], statement: lumenCalls === 1 ? long : "The pool price sits at {F1}." };
+    });
+    const t = setup({ model });
+    await t.meet();
+    const retry = model.calls.filter((c) => c.agent === "lumen")[1]?.prompt ?? "";
+    assert.ok(retry.includes(`${JSON.stringify(`${long.slice(0, 600)}…`)}`));
+    assert.ok(!retry.includes(long));
+  });
+
+  it("does not ask again when the call itself fails", async () => {
+    const model = new ScriptedModel((r) => {
+      if (r.agent === "lumen") throw new Error("overloaded");
+      return demoModel().complete(r);
+    });
+    const t = setup({ model });
+    const m = await t.meet();
+    assert.equal(m.turns.find((x) => x.agent === "lumen")?.model, "rules");
+    assert.equal(model.calls.filter((c) => c.agent === "lumen").length, 1);
+  });
+
+  it("asks Nyx once more when its jobs' statements are rejected, showing every one, and keeps the answer", async () => {
+    let nyxCalls = 0;
+    const model = new ScriptedModel(async (r) => {
+      const answer = (await demoModel().complete(r)) as Record<string, { verdict: string; statement: string }>;
+      if (r.agent !== "nyx") return answer;
+      nyxCalls += 1;
+      if (nyxCalls === 1) {
+        for (const job of Object.keys(answer)) answer[job] = { verdict: "pass", statement: "Down 7% since yesterday." };
+      }
+      return answer;
+    });
+    const t = setup({ model });
+    const m = await t.meet();
+    const asked = model.calls.filter((c) => c.agent === "nyx").map((c) => c.prompt);
+    assert.equal(asked.length, 2);
+    assert.match(asked[1] ?? "", /statement writes a digit itself in "Down 7% since yesterday\."/);
+    // Every rejected job is shown at once, so one retry fixes them all.
+    const jobs = ["lp", "rebalance", "hedge", "lst"];
+    const shown = jobs.filter((job) => (asked[1] ?? "").includes(`${job}: statement writes a digit itself`));
+    assert.ok(shown.length >= 2, `rejected jobs shown: ${shown.join(", ")}`);
+    assert.ok(m.turns.some((x) => x.agent === "nyx" && x.model === "scripted"));
+    assert.ok(!m.turns.some((x) => x.agent === "nyx" && /did not answer/.test(x.text)));
   });
 
   it("only one meeting per vault at a time", async () => {
