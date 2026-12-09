@@ -10,6 +10,11 @@ import { associatedTokenAddress } from "./vault-tx.ts";
  * near the range don't exist yet costs about 0.07 SOL more each; the transaction's simulation catches that rarer case.
  */
 export const SOL_RESERVE = 0.05;
+/**
+ * SOL kept back when the vault already exists and only the deposit is left (after a rejected or failed deposit): rent
+ * for the position and its NFT accounts and the wrapped-SOL account, and the fee (about 0.01 SOL).
+ */
+export const DEPOSIT_SOL_RESERVE = 0.02;
 
 /** The devnet SPL mint each pool token is deposited from (SOL is the wallet's own lamports, wrapped by the deposit). */
 const DEVNET_MINTS: Partial<Record<TokenSymbol, string>> = { USDC: DEVNET_USDC_MINT, JUP: DEVNET_JUP_MINT };
@@ -29,14 +34,19 @@ export type WalletRead = { key: string; amounts: Amounts } | { key: string; fail
 type BalanceReader = Pick<Connection, "getBalance" | "getTokenAccountBalance" | "getAccountInfo">;
 
 /**
- * One token's devnet balance in `owner`'s wallet, as much as a deposit can take: SOL less `SOL_RESERVE`, a test token
+ * One token's devnet balance in `owner`'s wallet, as much as a deposit can take: SOL less `reserve`, a test token
  * from its associated token account (the one the deposit draws from; 0 when it doesn't exist). Throws when the RPC
  * can't be read, so the caller falls back to the sample.
  */
-export async function tokenBalance(connection: BalanceReader, owner: PublicKey, symbol: TokenSymbol): Promise<number> {
+export async function tokenBalance(
+  connection: BalanceReader,
+  owner: PublicKey,
+  symbol: TokenSymbol,
+  reserve = SOL_RESERVE,
+): Promise<number> {
   if (symbol === "SOL") {
     const lamports = await connection.getBalance(owner, "confirmed");
-    return Math.max(0, lamports / LAMPORTS_PER_SOL - SOL_RESERVE);
+    return Math.max(0, lamports / LAMPORTS_PER_SOL - reserve);
   }
   const mint = DEVNET_MINTS[symbol];
   if (!mint) throw new Error(`No devnet mint for ${symbol}`);
@@ -51,10 +61,11 @@ export async function walletBalances(
   connection: BalanceReader,
   owner: PublicKey,
   pool: Pick<PoolOption, "token0" | "token1">,
+  reserve = SOL_RESERVE,
 ): Promise<Amounts> {
   const [a, b] = await Promise.all([
-    tokenBalance(connection, owner, pool.token0),
-    tokenBalance(connection, owner, pool.token1),
+    tokenBalance(connection, owner, pool.token0, reserve),
+    tokenBalance(connection, owner, pool.token1, reserve),
   ]);
   return [a, b];
 }

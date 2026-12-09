@@ -42,7 +42,15 @@ import {
 } from "../lib/vault-client.ts";
 import { saveVault } from "../lib/vault-store.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
-import { balanceNote, depositBalances, shortTokens, type WalletRead, walletBalances } from "../lib/wallet-balances.ts";
+import {
+  balanceNote,
+  DEPOSIT_SOL_RESERVE,
+  depositBalances,
+  SOL_RESERVE,
+  shortTokens,
+  type WalletRead,
+  walletBalances,
+} from "../lib/wallet-balances.ts";
 import { BrandMark } from "./brand-mark.tsx";
 import { type ChatItem, Thread, useThread } from "./chat.tsx";
 import { Composer } from "./composer.tsx";
@@ -148,7 +156,8 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       (a) => live && setWalletRead({ key, amounts: a }),
       (error: unknown) => {
         console.warn("Couldn't read the wallet's devnet balances", error);
-        if (live) setWalletRead({ key, failed: true });
+        // A failed re-read keeps the last balances read for this account and pool; only a first read failing shows.
+        if (live) setWalletRead((prev) => (prev?.key === key && !("failed" in prev) ? prev : { key, failed: true }));
       },
     );
     return () => {
@@ -266,6 +275,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     if (!pool || !range || step !== STEP.range || talking.current) return;
     amountsEdited.current = false;
     setAmounts(startAmounts(splitValue(START_VALUE_USD, pool.price, range), balances.amounts));
+    setBalanceTick((n) => n + 1); // read again now: the start fits the balances as they are when the card opens
     setStep(STEP.deposit);
     await run([
       { kind: "user", text: rangeLabel(range, pool) },
@@ -359,7 +369,19 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     ]);
   };
 
+  // Set from the first press until signing ends: the balance read before signing awaits, and a second press then would
+  // run the steps twice (two Phantom windows, two deposits).
+  const signing = useRef(false);
   const sign = async () => {
+    if (signing.current) return;
+    signing.current = true;
+    try {
+      await signOnce();
+    } finally {
+      signing.current = false;
+    }
+  };
+  const signOnce = async () => {
     if (!pool || !draft || busy || created || talking.current) return;
     if (wallet.status !== "connected" || !wallet.address) {
       wallet.connect();
@@ -371,10 +393,14 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     // checked here before anything is signed.
     const depositLeft = steps.slice(signDone).some((s) => s.kind === "deposit");
     if (!simulated && depositLeft && wallet.publicKey) {
-      const short = await walletBalances(wallet.connection, wallet.publicKey, pool).then(
+      // The vault already exists after a rejected or failed deposit: keep back only what the deposit costs.
+      const reserve = signDone > 0 ? DEPOSIT_SOL_RESERVE : SOL_RESERVE;
+      setBusy(true);
+      const short = await walletBalances(wallet.connection, wallet.publicKey, pool, reserve).then(
         (b) => shortTokens(amounts, b, pool),
         () => [],
       );
+      setBusy(false);
       if (short.length > 0) {
         await run([
           {

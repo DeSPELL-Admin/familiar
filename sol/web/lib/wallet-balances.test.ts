@@ -7,6 +7,7 @@ import { DEVNET_JUP_MINT, DEVNET_USDC_MINT } from "./token-check.ts";
 import { associatedTokenAddress } from "./vault-tx.ts";
 import {
   balanceNote,
+  DEPOSIT_SOL_RESERVE,
   depositBalances,
   SOL_RESERVE,
   shortTokens,
@@ -55,6 +56,9 @@ describe("the deposit card's wallet balances", () => {
   it("reads both of a pool's tokens", async () => {
     const c = rpc(3_050_000_000, { [ata(DEVNET_USDC_MINT)]: 250_000_000n });
     assert.deepEqual(await walletBalances(c, owner, poolById("sol-usdc")), [3, 250]);
+    // Only the deposit left (the vault exists): its smaller reserve.
+    const [sol] = await walletBalances(c, owner, poolById("sol-usdc"), DEPOSIT_SOL_RESERVE);
+    assert.ok(Math.abs(sol - (3 + SOL_RESERVE - DEPOSIT_SOL_RESERVE)) < 1e-9);
   });
 
   it("throws when the RPC can't be read, so the card keeps the sample", async () => {
