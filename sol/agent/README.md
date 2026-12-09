@@ -362,5 +362,7 @@ With the chain program:
 - Waits follow the vault's `readyAt` (the wait it stores for the current Tier, which the owner can change).
 - An owner's transaction expires about a minute after it is built. The sign screen asks for a fresh one with
   `POST /signatures/:id/tx` when it opens. When none can be built, the job holds instead of asking the owner.
+- A job's pending request expires when a later meeting acts on that job, files a newer request for it, or holds it
+  (the council no longer wants that move). A meeting that is blocked or waits out the job's clock leaves it.
 - A signature answer must be the requested instruction on this vault, signed by its owner, and not older than the
   request.

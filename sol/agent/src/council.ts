@@ -1200,6 +1200,17 @@ export class Council {
         });
       }
     }
+    // A meeting that holds a job no longer wants what an older request for that job asks: the request expires, so the
+    // owner is not left a move the council has dropped to sign (a later move it wants asks again). A meeting that
+    // could not decide (blocked) or is waiting out a job's clock leaves it.
+    for (const d of m.decisions) {
+      if (d.choice.kind !== "hold" || d.outcome.status !== "held") continue;
+      for (const s of this.#o.store.signatures) {
+        if (s.vault === m.vault.address && s.job === d.job && s.status === "pending" && s.meeting !== m.id) {
+          s.status = "expired";
+        }
+      }
+    }
     const record: MeetingRecord = {
       id: m.id,
       vault: m.vault.address,

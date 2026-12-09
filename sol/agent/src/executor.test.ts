@@ -78,6 +78,33 @@ describe("executor", () => {
     await assert.rejects(t.agent.executor.resolve(first?.id ?? "", { status: "rejected" }), /already expired/);
   });
 
+  it("expires a job's request when a later meeting holds that job, so the owner is not left a dropped move", async () => {
+    const t = setup();
+    t.vault().tiers.rebalance.tier = 0;
+    await t.agent.executor.act({
+      vault: DEMO_VAULT,
+      meeting: "m-old",
+      job: "rebalance",
+      choice: { kind: "swap", side: "buy_sol", amountUsd: 2 },
+      size: 2,
+      base: 1021.8,
+      reference: ref,
+    });
+    const [request] = t.agent.store.signatures;
+    assert.equal(request?.status, "pending");
+    // The next meeting finds no swap worth its cost: it holds the rebalance job.
+    t.data.rebalance = { ...t.data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+    const m = await t.meet();
+    const rebalance = m.decisions.find((d) => d.job === "rebalance");
+    assert.equal(rebalance?.choice.kind, "hold");
+    assert.equal(rebalance?.outcome.status, "held");
+    assert.equal(request.status, "expired");
+    await assert.rejects(
+      t.agent.executor.resolve(request.id, { status: "signed", signature: "Late" }),
+      /already expired/,
+    );
+  });
+
   it("keeps vaults apart: the same meeting id on two vaults is two actions", async () => {
     const t = setup();
     const input = {
