@@ -558,6 +558,12 @@
 .pos .chg.neg {
   color: var(--coral);
 }
+.pos .chg.zero {
+  color: var(--muted);
+}
+.pos .chg .srctag {
+  margin-left: 6px;
+}
 .posbtns {
   display: grid;
   grid-template-columns: 1fr 1fr;

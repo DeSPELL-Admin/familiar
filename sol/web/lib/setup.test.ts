@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import { gainBasis } from "./deposit.ts";
 import { compactCount, compactUsd } from "./format.ts";
 import { DEFAULT_GOAL, goalLine } from "./goal.ts";
 import {
@@ -244,5 +245,23 @@ describe("stored vaults", () => {
     );
     assert.deepEqual(parseVaults("not json"), []);
     assert.deepEqual(parseVaults(null), []);
+  });
+});
+
+describe("gainBasis", () => {
+  it("labels the position card's gain line from depositSource", () => {
+    assert.deepEqual(
+      [gainBasis({ depositSource: "chain" }), gainBasis({ depositSource: "first-meeting" })].map((b) => [
+        b?.label,
+        b?.devnet,
+      ]),
+      [
+        ["since deposit", true],
+        ["since first meeting", false],
+      ],
+    );
+    assert.equal(gainBasis({ depositSource: "current-value" }), null);
+    assert.equal(gainBasis({})?.label, "since deposit");
+    assert.equal(gainBasis({ depositSource: "demo" })?.devnet, false);
   });
 });
