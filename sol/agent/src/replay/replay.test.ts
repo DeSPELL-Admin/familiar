@@ -330,7 +330,7 @@ describe("replay program", () => {
     assert.equal(back.lastActionAt.lp, clock.now());
   });
 
-  it("an owner's action clears the agent's move budget, as the program does (DES-961)", async () => {
+  it("the owner's tier change clears the agent's move budget, and the owner's swap does not (DES-961)", async () => {
     const clock = new ReplayClock(1_800_000_000);
     const book = new Book(0.0004, 1e9, { price: 100, ratio: 1.25, sol: 5, usdc: 500 });
     book.open(95, 105);
@@ -338,6 +338,8 @@ describe("replay program", () => {
     await program.send(await program.prepare(REPLAY_VAULT, { kind: "close_range" }, "agent", here(clock)));
     assert.ok(book.moveBudgetUsd > 900);
     program.ownerSigns(REPLAY_VAULT, { kind: "swap", side: "sell_sol", amountUsd: 10 });
+    assert.ok(((await program.read(REPLAY_VAULT)).moveBudgetUsd ?? 0) > 900, "a swap leaves it");
+    program.ownerSigns(REPLAY_VAULT, { kind: "set_tier", job: "lp", tier: 2 });
     assert.equal((await program.read(REPLAY_VAULT)).moveBudgetUsd, 0);
   });
 

@@ -19,6 +19,7 @@ import {
 } from "@familiar/sol-data";
 import { cite, DEMO_VAULT, demoModel, demoVault } from "./fake.ts";
 import { type GoalReading, goalStatusOf } from "./goal.ts";
+import { checkLimits } from "./jobs.ts";
 import { type ModelRequest, ScriptedModel } from "./model.ts";
 import type { RangeCandidate, VaultState } from "./ports.ts";
 import { scoreDecision } from "./results.ts";
@@ -348,6 +349,20 @@ describe("the council leaves the pool", () => {
     assert.equal(lp.choice.kind, "close_range");
     assert.ok(lp.outcome.status === "needs-signature" && lp.outcome.reason === "OverTierLimit");
     assert.equal(t.vault().positionOpen, true, "nothing sent");
+    const at0 = checkLimits({
+      job: "lp",
+      tier: 0,
+      paused: false,
+      base: 1000,
+      size: 0,
+      closing: true,
+      readyAt: null,
+      now: "2026-12-01T00:00:00Z",
+    });
+    assert.ok(
+      !at0.ok && at0.detail === "lp Tier 0 never closes the position alone",
+      "a close's own reason, not a size",
+    );
   });
 
   it("the program refuses to close a position that is not open", async () => {

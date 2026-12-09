@@ -57,6 +57,8 @@ export interface LimitInput {
   referenceStale?: boolean;
   /** The action only reduces risk (smaller hedge, unstake back to SOL): allowed at any tier. */
   reducesOnly?: boolean;
+  /** A close of the LP position (DES-991): no size, only the tier (1 or more) and the wait. */
+  closing?: boolean;
 }
 
 export type LimitCheck =
@@ -87,6 +89,9 @@ export function checkLimits(input: LimitInput): LimitCheck {
       error: "OverTierLimit",
       detail: `lp Tier ${input.tier} shifts the range ${maxShift} width(s) alone; this is ${round(input.shiftWidths)}`,
     };
+  }
+  if (input.closing && input.tier === 0) {
+    return { ok: false, limit, error: "OverTierLimit", detail: "lp Tier 0 never closes the position alone" };
   }
   if (!(input.size <= limit) || input.tier === 0) {
     return {

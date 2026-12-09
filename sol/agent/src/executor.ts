@@ -149,6 +149,7 @@ export class Executor {
       ...(shift ? { shiftWidths: shift.widths } : {}),
       referenceStale: input.referenceStale ?? false,
       reducesOnly: input.reducesOnly ?? false,
+      closing: action.kind === "close_range",
       readyAt: vault.readyAt[input.job],
       now: this.#clock.now(),
     });

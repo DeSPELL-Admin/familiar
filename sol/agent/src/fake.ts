@@ -233,6 +233,7 @@ export class FakeProgram implements VaultProgram {
       base: vault.valueUsd,
       size,
       reducesOnly: a.kind === "unstake",
+      closing: a.kind === "close_range",
       // Like the program's check_range: an agent move shifts the range at most 1/2/4 widths by LP tier.
       ...(a.kind === "move_range" ? { shiftWidths: shiftWidths(vault.range, a) } : {}),
       readyAt: vault.readyAt[job],

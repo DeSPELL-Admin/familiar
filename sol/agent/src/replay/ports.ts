@@ -164,8 +164,11 @@ export class ReplayProgram extends FakeProgram {
       this.#apply("owner", action);
       if (action.kind !== "close_range") v.lastActionAt[jobOf(action)] = this.#clock.now();
     }
-    // The owner stepping in clears the agent's move budget, as the program does (DES-961).
-    this.book.moveBudgetUsd = 0;
+    // The owner stepping in on the range or the tiers clears the agent's move budget, as the program does (DES-961:
+    // the owner's close, open, withdrawal and settings; not a swap or a stake).
+    if (action.kind === "move_range" || action.kind === "close_range" || action.kind === "set_tier") {
+      this.book.moveBudgetUsd = 0;
+    }
     const signature = `replay-owner-${++this.#ownerSeq}`;
     this.ownerTxs.set(signature, { vault, owner: v.owner, action, at: this.#clock.now() });
     return signature;

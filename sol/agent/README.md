@@ -115,7 +115,8 @@ JUP/USDC exits are unchanged). The agent reopens alone within the program's shif
 widths at LP Tier 1/2/3), as the adapter does: the value it took out on the close plus the tier's share of idle
 (10/25/50%, less 5%), at the smaller liquidity those tokens make at the price ±0.1%, times 0.999 (or, where that band
 would halve it, the liquidity at the price times 0.995). Past the limit, at Tier 0, or at the goal limit, the owner
-signs and reopens from all of idle (97%). An owner's action clears the move budget.
+signs and reopens from all of idle (97%). The owner's close, open, withdrawal or settings change clears the move
+budget (a swap or a stake does not).
 
 The agent closes alone at LP Tier 1 and up, after the LP wait, with the reference price within 2%; closing does not
 restart the wait. At the goal limit (below) closing still goes ahead with the agent key, since it is the step that
