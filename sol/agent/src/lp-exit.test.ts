@@ -17,10 +17,10 @@ import {
   type ScoringContext,
   tickToPrice,
 } from "@familiar/sol-data";
-import { cite, DEMO_VAULT, demoModel, demoVault } from "./fake.ts";
+import { reopenLiquidity } from "@familiar/sol-program/vault-program";
+import { DEMO_VAULT, demoVault } from "./fake.ts";
 import { type GoalReading, goalStatusOf } from "./goal.ts";
 import { checkLimits } from "./jobs.ts";
-import { type ModelRequest, ScriptedModel } from "./model.ts";
 import type { RangeCandidate, VaultState } from "./ports.ts";
 import { scoreDecision } from "./results.ts";
 import {
@@ -36,7 +36,7 @@ import {
   reentryShare,
   ScoringContexts,
 } from "./scoring.ts";
-import { setup } from "./test-helpers.ts";
+import { lpModel, setup } from "./test-helpers.ts";
 import type { JobChoice, JobDecision, MeetingRecord } from "./types.ts";
 
 const SPACING = 64;
@@ -172,6 +172,21 @@ describe("move_economics: leaving and coming back", () => {
     assert.ok(banded > liquidityForAmounts(mixed, 100, 95, 105) * 0.5);
   });
 
+  it("prices the agent's reopening with the adapter's own reopenLiquidity (DES-961)", () => {
+    const cases: [{ amountA: number; amountB: number }, number, number, number][] = [
+      [{ amountA: 1, amountB: 100 }, 100, 95, 105], // centered
+      [{ amountA: 3, amountB: 20 }, 100, 87, 113], // wide, short of USDC
+      [{ amountA: 0.2, amountB: 500 }, 100, 98, 102], // narrow, short of SOL
+      [{ amountA: 1, amountB: 0.0001 }, 100, 100.01, 110], // beside the price: the floor
+      [{ amountA: 5, amountB: 0 }, 0.2, 0.21, 0.25], // above the price, base only (JUP-sized)
+    ];
+    for (const [put, p, lo, hi] of cases) {
+      const ours = agentReopenLiquidity(put, p, lo, hi);
+      const adapter = reopenLiquidity(put.amountA, put.amountB, Math.sqrt(p), Math.sqrt(lo), Math.sqrt(hi));
+      assert.ok(Math.abs(ours - adapter) <= 1e-9 * Math.max(1, adapter), `${p} on ${lo}..${hi}: ${ours} vs ${adapter}`);
+    }
+  });
+
   it("puts back the move budget plus the tier's share of idle, at most all of it", () => {
     const tiers = (tier: 0 | 1 | 2 | 3) => ({ ...demoVault().tiers, lp: { tier, cap: 3 as const } });
     assert.equal(reentryShare({ tiers: tiers(1), moveBudgetUsd: 0 }, 1000), 0.1 * REENTER_SHARE_SLACK);
@@ -182,31 +197,6 @@ describe("move_economics: leaving and coming back", () => {
   });
 });
 
-/** The demo script, citing the LP option on the table: leaving (over holding) or coming back (over staying out). */
-function lpModel(label: string) {
-  const demo = demoModel();
-  const kitChoices = (request: ModelRequest) => {
-    const properties = (request.schema as { properties: Record<string, unknown> }).properties;
-    const choiceProps = (properties.choices as { properties: Record<string, { enum: string[] }> }).properties;
-    return Object.fromEntries(Object.entries(choiceProps).map(([job, s]) => [job, s.enum[0] as string]));
-  };
-  return new ScriptedModel((request: ModelRequest) => {
-    const p = request.prompt;
-    if (request.agent === "lumen") {
-      return { read: "range", proposed: [], statement: `It gains ${cite(p, label)}.` };
-    }
-    if (request.agent === "nyx") {
-      const properties = (request.schema as { properties: Record<string, unknown> }).properties;
-      return Object.fromEntries(
-        Object.keys(properties).map((job) => [job, { verdict: "pass", statement: "Inside its tier." }]),
-      );
-    }
-    if (request.agent === "kit") {
-      return { choices: kitChoices(request), statement: `Taking it: it gains ${cite(p, label)}.` };
-    }
-    return demo.complete(request);
-  });
-}
 const LEAVE = `${EXIT_LABEL}: gain over holding`;
 const COME_BACK = `${ENTER_LABEL}: gain over staying out`;
 
