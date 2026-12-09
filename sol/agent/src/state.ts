@@ -24,6 +24,11 @@ export const STATE_VERSION = 1;
 export interface StatePart {
   dump(): unknown;
   restore(saved: never): void;
+  /**
+   * What the part keeps from a file that is not loaded but was written for this chain and program (its records do
+   * not check out, or its format is older): the owner's settings, which are no record and must not be lost with one.
+   */
+  keep?(saved: unknown): void;
 }
 
 export interface StateFileOptions {
@@ -87,6 +92,16 @@ export class StateFile {
     }
     // Rejected records are not served, but the Memo numbers they used stay used: the chain already has them.
     this.#keepMemoNumbers(file);
+    // So are the owners' settings (the goals, DES-1000), for this chain and program.
+    if (file.cluster === this.#o.cluster) {
+      for (const [name, part] of Object.entries(this.#o.parts)) {
+        try {
+          part.keep?.(file.parts[name]);
+        } catch {
+          // Settings that cannot be read are no worse than no file.
+        }
+      }
+    }
     if (file.version !== STATE_VERSION)
       return this.#reject(`format ${file.version}, this agent reads ${STATE_VERSION}`);
     if (file.cluster !== this.#o.cluster)

@@ -416,20 +416,34 @@ describe("the owner's goal (DES-1000)", () => {
     assert.equal(t.agent.store.goals.get(DEMO_VAULT)?.maxBehindHold, -0.01);
   });
 
-  it("saves no goal while a meeting runs, nor when the vault cannot be read", async () => {
+  it("saves a goal during a meeting (it meets at the limit it started with) and when the vault read fails", async () => {
     const t = setup();
-    const goal = { maxBehindHold: -0.01, move: "normal", end: "any" };
-    const running = t.meet();
-    await assert.rejects(t.agent.setGoal(DEMO_VAULT, goal), MeetingBusyError);
-    await running;
-    const read = t.program.read.bind(t.program);
+    t.vault().goal.vsHold = -0.012;
+    // Saved the moment the meeting has read its limit.
+    const goalOf = t.agent.goalOf.bind(t.agent);
+    let saving: ReturnType<typeof t.agent.setGoal> | null = null;
+    t.agent.goalOf = (vault) => {
+      const reading = goalOf(vault);
+      saving ??= t.agent.setGoal(DEMO_VAULT, { maxBehindHold: -0.01, move: "normal", end: "any" });
+      return reading;
+    };
+    const during = await t.meet();
+    assert.equal((await (saving as ReturnType<typeof t.agent.setGoal> | null))?.goal?.maxBehindHold, -0.01);
+    t.agent.goalOf = goalOf;
+    assert.ok(during.facts.some((f) => f.label === "Goal limit behind holding" && f.value === -0.03));
+    t.clock.advance(20 * 60);
+    const next = await t.meet();
+    assert.ok(next.facts.some((f) => f.label === "Goal limit behind holding" && f.value === -0.01));
+
     t.program.read = async () => {
       throw new Error("RPC down");
     };
-    await assert.rejects(t.agent.setGoal(DEMO_VAULT, goal), /RPC down/);
-    assert.equal(t.agent.store.goals.size, 0);
-    t.program.read = read;
-    assert.equal((await t.agent.setGoal(DEMO_VAULT, goal)).goal?.maxBehindHold, -0.01);
+    const blind = await t.agent.setGoal(DEMO_VAULT, { maxBehindHold: -0.05, move: "calm", end: "usd" });
+    assert.deepEqual(
+      [blind.goal?.maxBehindHold, blind.goal?.vsHold, blind.goal?.source, blind.goal?.chosen?.end],
+      [-0.05, null, "owner", "usd"],
+    );
+    assert.equal(t.agent.store.goals.get(DEMO_VAULT)?.maxBehindHold, -0.05);
   });
 
   it("leaves out a saved goal that is not one of the flow's choices", () => {
@@ -437,6 +451,8 @@ describe("the owner's goal (DES-1000)", () => {
     const saved = JSON.parse(JSON.stringify(store.dump()));
     saved.goals = [
       ["Bad", { maxBehindHold: 0, move: "normal", end: "any", setAt: AT }],
+      ["Null", null],
+      null,
       ["Good", { maxBehindHold: -0.01, move: "normal", end: "any", setAt: AT }],
     ];
     const back = new AgentStore();

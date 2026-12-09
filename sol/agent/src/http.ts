@@ -130,14 +130,9 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
     if (a === "vaults" && b && c === "goal" && parts.length === 3) {
       // The owner's goal (DES-1000): the web's proxy passes only a write the vault's owner signed.
       if (!(await agent.knows(b))) return send(res, 404, { error: "no such vault" });
-      try {
-        const saved = await agent.setGoal(b, body);
-        if (!saved.goal) return send(res, 400, { error: saved.error });
-        return send(res, 200, saved.goal);
-      } catch (error) {
-        if (error instanceof MeetingBusyError) return send(res, 409, { error: error.message });
-        throw error;
-      }
+      const saved = await agent.setGoal(b, body);
+      if (!saved.goal) return send(res, 400, { error: saved.error });
+      return send(res, 200, saved.goal);
     }
     if (a === "signatures" && b && c === "tx" && parts.length === 3) {
       // The owner's transaction runs out about a minute after it is built: the sign screen asks for a fresh one.

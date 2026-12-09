@@ -117,6 +117,29 @@ describe("state file (SOL_AGENT_STATE_DIR)", () => {
     assert.ok(readdirSync(at).some((f) => f.startsWith(`${STATE_FILE}.rejected-`)));
   });
 
+  it("keeps the owners' goals from a file whose records are rejected, on this chain only (DES-1000)", async () => {
+    const goal = { maxBehindHold: -0.01, move: "normal", end: "base" } as const;
+    for (const [cluster, kept] of [
+      ["devnet", true],
+      ["http://127.0.0.1:8899", false],
+    ] as const) {
+      const at = dir();
+      const t = setup();
+      await t.agent.setGoal(DEMO_VAULT, goal);
+      await t.meet();
+      fileFor(t, at, cluster).save();
+      const path = join(at, STATE_FILE);
+      const saved = JSON.parse(readFileSync(path, "utf8"));
+      delete saved.parts.store.meetings[0].memo;
+      writeFileSync(path, JSON.stringify(saved));
+      const after = setup();
+      const loaded = fileFor(after, at).load();
+      assert.equal(loaded.loaded, false);
+      assert.equal(after.agent.store.meetings.length, 0);
+      assert.equal(after.agent.store.goals.get(DEMO_VAULT)?.maxBehindHold, kept ? -0.01 : undefined, cluster);
+    }
+  });
+
   it("a meeting without its memo does not pass the check", async () => {
     const at = dir();
     const t = setup();
