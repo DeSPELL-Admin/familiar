@@ -409,7 +409,8 @@ export interface VaultView {
   targetSolShare: number;
   tiers: JobTiers;
   hedge: { deltaSol: number; paperShortSol: number; targetRatio: number; on: boolean };
-  goal: { maxBehindHold: number; vsHold: number };
+  /** vsHold: over just holding, minus 1 (−0.008 = 0.8% behind); null while it cannot be measured yet. */
+  goal: { maxBehindHold: number; vsHold: number | null };
   paused: boolean;
   lastMoveAt: string | null;
   pendingSignatures: number;
