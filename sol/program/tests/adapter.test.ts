@@ -12,6 +12,7 @@ import {
   createKeyPairSignerFromBytes,
   createSolanaRpcFromTransport,
   getBase58Decoder,
+  getBase58Encoder,
   getBase64Encoder,
   getTransactionDecoder,
   getTransactionEncoder,
@@ -20,11 +21,19 @@ import {
 } from "@solana/kit";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountIdempotentInstruction,
   getAssociatedTokenAddressSync,
   NATIVE_MINT,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
-import { type Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
+import {
+  type Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+  SystemProgram,
+  TransactionInstruction,
+} from "@solana/web3.js";
 import { decodeVault, type FamiliarVault, idl, type Job, PROGRAM_ID, type Tier } from "../client/index.ts";
 import { instructionNameOf } from "../client/instructions.ts";
 import {
@@ -40,10 +49,15 @@ import {
   createStakePool,
   fund,
   type Market,
+  oracleAddress,
+  readPool,
   type StakePoolAccounts,
   send,
+  swapTickArrays,
+  TICK_SPACING,
   tickArrayAddress,
   tickArrayStart,
+  WHIRLPOOL_PROGRAM,
   wrapSolInstructions,
 } from "./support.ts";
 
@@ -76,6 +90,9 @@ let adapter: SolanaVaultProgram;
 // ------------------------------------------------------------------------------------------------------ helpers
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** USD per SOL at a tick of this market: 1.0001^tick raw USDC per raw SOL, times 10^(9 - 6). */
+const usdAtTick = (tick: number) => 1000 * 1.0001 ** tick;
 
 /** Waits until the cluster clock (the program's `now`) reaches an ISO time. */
 async function waitForChain(iso: string | null): Promise<void> {
@@ -261,6 +278,123 @@ async function deposit(sol: bigint, usdc: bigint): Promise<void> {
   ]);
 }
 
+/** The owner takes `amount` of a vault token account's tokens out to the owner's own account. */
+async function withdraw(from: PublicKey, mint: PublicKey, amount: bigint): Promise<void> {
+  await send(connection, owner, [
+    await program.methods
+      .withdraw(new BN(amount.toString()))
+      .accountsPartial({
+        owner: owner.publicKey,
+        vault,
+        solVault: PublicKey.findProgramAddressSync(
+          [Buffer.from("sol"), vault.toBuffer()],
+          new PublicKey(PROGRAM_ID),
+        )[0],
+        from,
+        to: getAssociatedTokenAddressSync(mint, owner.publicKey),
+        tokenProgram: TOKEN_PROGRAM_ID,
+        systemProgram: SystemProgram.programId,
+      })
+      .instruction(),
+  ]);
+}
+
+const tokens = async (account: PublicKey) =>
+  BigInt((await connection.getTokenAccountBalance(account, "confirmed")).value.amount);
+
+/**
+ * Someone else trades on the pool and moves its price by `move`: 0.005 buys SOL with USDC (half a percent up), -0.005
+ * sells SOL for USDC (half a percent down).
+ */
+async function someoneTrades(move: number): Promise<void> {
+  const pool = await readPool(connection, market.whirlpool);
+  const sp = Number(pool.sqrtPrice) / 2 ** 64;
+  const liquidity = Number(pool.liquidity);
+  const buy = move > 0;
+  // In raw units, before the pool's fee: USDC in raises the sqrt price by in / liquidity, SOL in raises its inverse.
+  const exact = buy ? (Math.sqrt(1 + move) - 1) * sp * liquidity : (1 / Math.sqrt(1 + move) - 1) * (liquidity / sp);
+  const amount = BigInt(Math.floor(exact / 0.99));
+  const payerSol = getAssociatedTokenAddressSync(NATIVE_MINT, payer.publicKey);
+  const data = Buffer.alloc(42);
+  Buffer.from([248, 198, 158, 145, 225, 117, 135, 200]).copy(data, 0); // sha256("global:swap")[0..8]
+  data.writeBigUInt64LE(amount, 8);
+  data.writeBigUInt64LE(0n, 16); // no minimum out
+  const limit = buy ? 79226673515401279992447579055n : 4295048016n; // Orca's max and min sqrt price
+  data.writeBigUInt64LE(limit & 0xffff_ffff_ffff_ffffn, 24);
+  data.writeBigUInt64LE(limit >> 64n, 32);
+  data[40] = 1; // the amount is the input
+  data[41] = buy ? 0 : 1; // USDC (B) to SOL (A), or SOL to USDC
+  const writable = (pubkey: PublicKey) => ({ pubkey, isSigner: false, isWritable: true });
+  await send(connection, payer, [
+    ...(buy
+      ? [createAssociatedTokenAccountIdempotentInstruction(payer.publicKey, payerSol, payer.publicKey, NATIVE_MINT)]
+      : wrapSolInstructions(payer.publicKey, amount)),
+    new TransactionInstruction({
+      programId: WHIRLPOOL_PROGRAM,
+      keys: [
+        { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+        { pubkey: payer.publicKey, isSigner: true, isWritable: false },
+        writable(market.whirlpool),
+        writable(payerSol),
+        writable(pool.vaultA),
+        writable(getAssociatedTokenAddressSync(market.usdc, payer.publicKey)),
+        writable(pool.vaultB),
+        ...swapTickArrays(market.whirlpool, pool.tickCurrent, !buy).map(writable),
+        writable(oracleAddress(market.whirlpool)),
+      ],
+      data,
+    }),
+  ]);
+}
+
+interface JsonInstruction {
+  programIdIndex: number | bigint;
+  accounts: (number | bigint)[];
+  data: string;
+  stackHeight?: number | bigint | null;
+}
+
+/**
+ * An adapter whose RPC returns landed transactions with the vault's swap turned into another program's instruction
+ * at the top level, and with `inner`, that swap put back as an inner instruction under it, as if that program had
+ * called the vault.
+ */
+async function swapCalledFromElsewhere(inner: boolean): Promise<SolanaVaultProgram> {
+  const real = createDefaultRpcTransport({ url });
+  const transport = (async (config: Parameters<typeof real>[0]) => {
+    const response = (await real(config)) as {
+      result?: {
+        transaction: { message: { accountKeys: string[]; instructions: JsonInstruction[] } };
+        meta: { innerInstructions?: { index: number | bigint; instructions: JsonInstruction[] }[] | null };
+      } | null;
+    };
+    if ((config.payload as { method?: string }).method !== "getTransaction" || !response.result) return response;
+    const { message } = response.result.transaction;
+    const programOf = (ix: JsonInstruction) => message.accountKeys[Number(ix.programIdIndex)];
+    const at = message.instructions.findIndex(
+      (ix) =>
+        programOf(ix) === PROGRAM_ID && instructionNameOf(Buffer.from(getBase58Encoder().encode(ix.data))) === "swap",
+    );
+    const other = message.instructions.find((ix) => programOf(ix) !== PROGRAM_ID);
+    assert.ok(at >= 0 && other, "a vault swap and another program's instruction in the transaction");
+    const swap = message.instructions[at] as JsonInstruction;
+    message.instructions[at] = { ...swap, programIdIndex: other.programIdIndex };
+    if (inner) {
+      const groups = response.result.meta.innerInstructions ?? [];
+      const group = groups.find((g) => Number(g.index) === at);
+      const called = { ...swap, stackHeight: 2 };
+      if (group) group.instructions.unshift(called);
+      else groups.push({ index: at, instructions: [called] });
+      response.result.meta.innerInstructions = groups;
+    }
+    return response;
+  }) as typeof real;
+  return new SolanaVaultProgram({
+    rpc: createSolanaRpcFromTransport(transport),
+    agent: await createKeyPairSignerFromBytes(agent.secretKey),
+  });
+}
+
 async function setPaused(paused: boolean): Promise<void> {
   await send(connection, owner, [
     await program.methods.setPaused(paused).accountsPartial({ authority: owner.publicKey, vault }).instruction(),
@@ -297,7 +431,7 @@ test("read(): a new vault holds idle tokens, no range, every tier 0, and names i
   assert.ok(state.feeBps > 0);
   close(state.price, 150, 0.01, "price");
   assert.deepEqual(state.range, { lower: 0, upper: 0 });
-  assert.deepEqual(state.holdings, { lpSol: 0, usdc: 1_500, jitoSol: 0, jitoSolInSol: 0, idleSol: 12 });
+  assert.deepEqual(state.holdings, { lpSol: 0, usdc: 1_500, lpUsdc: 0, jitoSol: 0, jitoSolInSol: 0, idleSol: 12 });
   close(state.valueUsd, 12 * 150 + 1_500, 1, "valueUsd");
   assert.equal(state.feesUsd, 0);
   for (const job of ["lp", "rebalance", "hedge", "lst"] as Job[]) {
@@ -359,6 +493,17 @@ test("owner's first range: one transaction from prepare(owner), with the tick ar
   const lpSwap = await ownerSwapIn(signature);
   assert.equal(lpSwap.job, "lp");
   assert.equal(await adapter.confirmOwnerTx(signature, { ...expected, action: lpSwap.asked }), "mismatch");
+  // Nor a request to move without a swap.
+  assert.equal(
+    await adapter.confirmOwnerTx(signature, { ...expected, action: { ...action, swap: false } }),
+    "mismatch",
+  );
+  // Nor when another program calls that swap: the same transaction read back with the swap moved out of the top
+  // level, once into the inner instructions under it and once gone.
+  const noSwap = { ...expected, action: { ...action, swap: false as const } };
+  assert.equal(await (await swapCalledFromElsewhere(true)).confirmOwnerTx(signature, noSwap), "mismatch");
+  assert.equal(await (await swapCalledFromElsewhere(true)).confirmOwnerTx(signature, expected), "confirmed");
+  assert.equal(await (await swapCalledFromElsewhere(false)).confirmOwnerTx(signature, noSwap), "confirmed");
 
   const state = await adapter.read(vaultAddress);
   assert.ok(state.range.lower <= 120 && state.range.lower > 118, `lower ${state.range.lower}`);
@@ -444,6 +589,128 @@ test("WidthNeedsOwner: the agent asks for a narrower range", async () => {
     { kind: "move_range", lower: state.range.lower * 1.2, upper: state.range.upper * 0.8 },
     "WidthNeedsOwner",
   );
+});
+
+test("move without a swap: close and open only, landing after the price moved half a percent", async () => {
+  const state = await adapter.read(vaultAddress);
+  await waitForChain(state.readyAt.lp);
+  // Take the idle tokens out, so the new position can only use what the close gives back.
+  const idle = { sol: await tokens(vaultTokenA), usdc: await tokens(vaultTokenB) };
+  assert.ok(idle.sol > 0n && idle.usdc > 0n, "idle tokens to set aside");
+  const setAside = async () => {
+    const sol = await tokens(vaultTokenA);
+    const usdc = await tokens(vaultTokenB);
+    if (sol > 0n) await withdraw(vaultTokenA, NATIVE_MINT, sol);
+    if (usdc > 0n) await withdraw(vaultTokenB, market.usdc, usdc);
+    return { sol, usdc };
+  };
+  const aside = await setAside();
+  try {
+    const before = await vaultAccount();
+    const held = await adapter.read(vaultAddress);
+    // Two percent down, the same width: the tokens on hand do not quite fit it, so some stay idle.
+    const action: ProgramAction = {
+      kind: "move_range",
+      lower: held.range.lower * 0.98,
+      upper: held.range.upper * 0.98,
+      swap: false,
+    };
+    const tx = await adapter.prepare(vaultAddress, action, "agent", await quote());
+    assert.ok((await adapter.simulate(tx)).ok);
+
+    // The price moves before the move lands: the close gives back more USDC, the new range wants more of it too.
+    await someoneTrades(0.005);
+    const moved = await adapter.read(vaultAddress);
+    console.log(
+      `move without a swap: the price moved ${((moved.price / held.price - 1) * 100).toFixed(3)}% before it landed`,
+    );
+    assert.ok(moved.price > held.price * 1.003, `price ${held.price} -> ${moved.price}`);
+
+    const { signature } = await adapter.send(tx);
+    const landed = await connection.getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    // The vault program's instructions in the transaction (program ids are never behind a lookup table).
+    assert.ok(landed);
+    const message = landed.transaction.message;
+    const keys = message.staticAccountKeys.map((k) => k.toBase58());
+    const vaultSteps = message.compiledInstructions
+      .filter((ix) => keys[ix.programIdIndex] === PROGRAM_ID)
+      .map((ix) => instructionNameOf(Buffer.from(ix.data)));
+    assert.deepEqual(vaultSteps, ["close_position", "open_position"]);
+
+    const after = await vaultAccount();
+    assert.notEqual(after.position, before.position);
+    assert.equal(after.tickUpper - after.tickLower, before.tickUpper - before.tickLower);
+    assert.ok(after.tickLower < before.tickLower);
+    const read = await adapter.read(vaultAddress);
+    // What did not fit stays in the vault's token accounts (holdings.usdc counts the position's USDC too).
+    const leftSol = Number(await tokens(vaultTokenA)) / 1e9;
+    const leftUsdc = Number(await tokens(vaultTokenB)) / 1e6;
+    const lpUsd = read.holdings.lpSol * read.price + (read.holdings.usdc - leftUsdc);
+    // The position's own USDC, apart from idle.
+    close(read.holdings.lpUsdc ?? -1, read.holdings.usdc - leftUsdc, 1e-6, "lpUsdc");
+    console.log(
+      `move without a swap: left idle ${leftSol.toFixed(4)} SOL (${((leftSol * read.price * 100) / lpUsd).toFixed(2)}% ` +
+        `of the position's value), ${leftUsdc.toFixed(2)} USDC (${((leftUsdc * 100) / lpUsd).toFixed(2)}%)`,
+    );
+    // One token fits all but the 0.5% kept back (and what the price move shifted); the other keeps the rest.
+    assert.ok(Math.min(leftSol * read.price, leftUsdc) < 0.01 * lpUsd, "one token goes in nearly whole");
+    close(read.valueUsd, moved.valueUsd, 0.002 * moved.valueUsd, "no value lost to a swap");
+
+    // The owner may move without a swap too, and a request for that is answered only by such a transaction.
+    const back: ProgramAction = { kind: "move_range", lower: held.range.lower, upper: held.range.upper, swap: false };
+    const ownerMove = await ownerDoes(back);
+    const expected = { vault: vaultAddress, owner: owner.publicKey.toBase58(), action: back };
+    assert.equal(await adapter.confirmOwnerTx(ownerMove, expected), "confirmed");
+    assert.equal(
+      await adapter.confirmOwnerTx(ownerMove, {
+        ...expected,
+        action: { kind: "move_range", lower: held.range.lower, upper: held.range.upper },
+      }),
+      "confirmed",
+    );
+
+    // The other way: two percent down again with nothing idle, and the price falls half a percent before it lands, so
+    // the close gives back less of the USDC the new range is short of. The half percent kept back covers it.
+    const more = await setAside();
+    aside.sol += more.sol;
+    aside.usdc += more.usdc;
+    const placed = await vaultAccount();
+    const held2 = await adapter.read(vaultAddress);
+    // Three spacings (about 2%) lower, at ticks the owner's widening to spacings leaves as they are, so the width holds.
+    const shift = 3 * TICK_SPACING;
+    const down: ProgramAction = {
+      kind: "move_range",
+      lower: usdAtTick(placed.tickLower - shift + 0.5),
+      upper: usdAtTick(placed.tickUpper - shift - 0.5),
+      swap: false,
+    };
+    const ownerTx = await adapter.prepare(vaultAddress, down, "owner", null);
+    await someoneTrades(-0.005);
+    const fell = await adapter.read(vaultAddress);
+    console.log(
+      `move without a swap, the price falling: ${((fell.price / held2.price - 1) * 100).toFixed(3)}% before it landed`,
+    );
+    assert.ok(fell.price < held2.price * 0.997, `price ${held2.price} -> ${fell.price}`);
+    await ownerSends(ownerTx);
+    const lowered = await vaultAccount();
+    assert.equal(lowered.tickLower, placed.tickLower - shift);
+    assert.equal(lowered.tickUpper - lowered.tickLower, placed.tickUpper - placed.tickLower);
+    const fellRead = await adapter.read(vaultAddress);
+    const fellUsdc = Number(await tokens(vaultTokenB)) / 1e6;
+    const fellSol = Number(await tokens(vaultTokenA)) / 1e9;
+    const fellLp = fellRead.holdings.lpSol * fellRead.price + (fellRead.holdings.lpUsdc ?? 0);
+    console.log(
+      `move without a swap, the price falling: left idle ${fellSol.toFixed(4)} SOL ` +
+        `(${((fellSol * fellRead.price * 100) / fellLp).toFixed(2)}%), ${fellUsdc.toFixed(2)} USDC ` +
+        `(${((fellUsdc * 100) / fellLp).toFixed(2)}%)`,
+    );
+    assert.ok(fellUsdc < 0.01 * fellLp, "the USDC the range is short of goes in nearly whole");
+  } finally {
+    await deposit(aside.sol, aside.usdc);
+  }
 });
 
 test("rebalance swap: over the tier is OverTierLimit, an old reference StaleReference, a far one ReferenceMismatch", async () => {
@@ -534,24 +801,7 @@ test("AgentPaused: the owner paused the agent", async () => {
 
 test("owner moves the range wholly above the price: every USDC the close takes out is swapped, no more", async () => {
   // Withdraw the idle USDC first, so the swap can only spend what the close takes out of the position.
-  const idleUsdc = BigInt((await connection.getTokenAccountBalance(vaultTokenB, "confirmed")).value.amount);
-  await send(connection, owner, [
-    await program.methods
-      .withdraw(new BN(idleUsdc.toString()))
-      .accountsPartial({
-        owner: owner.publicKey,
-        vault,
-        solVault: PublicKey.findProgramAddressSync(
-          [Buffer.from("sol"), vault.toBuffer()],
-          new PublicKey(PROGRAM_ID),
-        )[0],
-        from: vaultTokenB,
-        to: getAssociatedTokenAddressSync(market.usdc, owner.publicKey),
-        tokenProgram: TOKEN_PROGRAM_ID,
-        systemProgram: SystemProgram.programId,
-      })
-      .instruction(),
-  ]);
+  await withdraw(vaultTokenB, market.usdc, await tokens(vaultTokenB));
   const state = await adapter.read(vaultAddress);
   assert.ok(state.holdings.usdc > 10, `the position holds USDC: ${state.holdings.usdc}`);
 
@@ -563,7 +813,18 @@ test("owner moves the range wholly above the price: every USDC the close takes o
   // Above the price a position holds SOL only; what is left in USDC is the close's rounding.
   assert.ok(after.range.lower >= state.price * 1.19, `lower ${after.range.lower}`);
   assert.ok(after.holdings.usdc < 0.01 * state.holdings.usdc + 0.01, `USDC left ${after.holdings.usdc}`);
+  assert.equal(after.holdings.lpUsdc, 0);
   close(after.valueUsd, state.valueUsd, 0.02 * state.valueUsd, "valueUsd after the move");
+
+  // Without a swap, SOL alone fills no range below the price or across it: prepare refuses rather than closing the
+  // position into an empty one.
+  for (const [lower, upper] of [
+    [after.price * 0.6, after.price * 0.8],
+    [after.price * 0.95, after.price * 1.05],
+  ] as const) {
+    const action: ProgramAction = { kind: "move_range", lower, upper, swap: false };
+    await assert.rejects(adapter.prepare(vaultAddress, action, "owner", null), /nothing to put into ticks/);
+  }
 });
 
 test("a failed lookup table search stops the move: no second table on an RPC error", async () => {
@@ -585,6 +846,56 @@ test("a failed lookup table search stops the move: no second table on an RPC err
   };
   await assert.rejects(noSearch.prepare(vaultAddress, action, "agent", await quote()), /search refused/);
   assert.equal(await lookupTablesOf(agent.publicKey), tables);
+});
+
+test("a range right beside the price, without a swap, still opens when the price steps into it first", async () => {
+  // What the agent does once the price has left the range: the same width on the aligned ticks right next to the
+  // price. The position holds SOL only (the last move put it above the price); USDC waits idle.
+  await deposit(0n, 200n * USDC);
+  let pool = await readPool(connection, market.whirlpool);
+  const nextAbove = () => (Math.floor(pool.tickCurrent / TICK_SPACING) + 1) * TICK_SPACING;
+  // Bring the price within 15 ticks of that tick, so stepping 10 ticks into the range stays inside the price band.
+  if (nextAbove() - pool.tickCurrent > 15) {
+    await someoneTrades(1.0001 ** (nextAbove() - pool.tickCurrent - 15) - 1);
+    pool = await readPool(connection, market.whirlpool);
+  }
+  const tickLower = nextAbove();
+  const placed = await vaultAccount();
+  const width = placed.tickUpper - placed.tickLower;
+  assert.ok(placed.tickLower > tickLower, "the position sits above the new range");
+  const state = await adapter.read(vaultAddress);
+  await waitForChain(state.readyAt.lp);
+  const action: ProgramAction = {
+    kind: "move_range",
+    lower: usdAtTick(tickLower + 0.5),
+    upper: usdAtTick(tickLower + width - 0.5),
+    swap: false,
+  };
+  const usdcBefore = await tokens(vaultTokenB);
+  const tx = await adapter.prepare(vaultAddress, action, "agent", await quote());
+  assert.ok((await adapter.simulate(tx)).ok);
+
+  // The price steps 10 ticks into the new range before the move lands: the range now wants USDC too.
+  await someoneTrades(1.0001 ** (tickLower + 10 - pool.tickCurrent) - 1);
+  const stepped = await readPool(connection, market.whirlpool);
+  console.log(
+    `range beside the price: the price moved ${(((Number(stepped.sqrtPrice) / Number(pool.sqrtPrice)) ** 2 - 1) * 100).toFixed(3)}% ` +
+      `before it landed, ${stepped.tickCurrent - tickLower} ticks into the range`,
+  );
+  assert.ok(stepped.tickCurrent >= tickLower, `tick ${stepped.tickCurrent} not in the range from ${tickLower}`);
+
+  await adapter.send(tx);
+  const after = await vaultAccount();
+  assert.equal(after.tickLower, tickLower);
+  assert.equal(after.tickUpper - after.tickLower, width);
+  const read = await adapter.read(vaultAddress);
+  const usdcAfter = await tokens(vaultTokenB);
+  console.log(
+    `range beside the price: the position took ${((Number(usdcBefore) - Number(usdcAfter)) / 1e6).toFixed(4)} USDC ` +
+      `from idle; lpUsdc ${(read.holdings.lpUsdc ?? 0).toFixed(4)}`,
+  );
+  assert.ok((read.holdings.lpUsdc ?? 0) > 0, "the position holds USDC");
+  assert.ok(usdcAfter < usdcBefore, "its USDC came from idle");
 });
 
 test("read({ view: true }) keeps the last good state while the RPC is down; read() throws", async () => {

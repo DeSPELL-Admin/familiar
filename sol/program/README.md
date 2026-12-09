@@ -134,7 +134,7 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
 
 | Port action | Program instructions |
 |---|---|
-| `move_range` | `close_position` → `swap` (job `lp`) → `open_position`, one transaction, compute limit 350k (303k measured) |
+| `move_range` | `close_position` → `swap` (job `lp`) → `open_position`, one transaction, compute limit 350k (303k measured); with `swap: false`, `close_position` → `open_position` |
 | `swap` | `swap` (job `rebalance`); `amountUsd` in token units at the reference price (the pool price for the owner) |
 | `stake`, `unstake` | `stake` (lamports of idle wSOL), `unstake` (pool tokens worth that SOL at the stake pool's ratio) |
 | `set_tier` | `set_tier` |
@@ -143,12 +143,23 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
   LST. `price` is USDC per SOL at the pool price; `valueUsd` counts what the program counts (no fees). `range` is
   `{ 0, 0 }` before the owner's first range. `lastActionAt[job]` is the program's cooldown clock (an agent raise
   restarts it) and `readyAt[job]` that plus the cooldown the vault stores for the current tier. `mints.jitoSol` is
-  null while no stake pool is set. Name, deposit, target share and goal come from the `extras` option (the agent's
-  store); without it they default to "SOL/USDC", the current value, 0.5 and `{ -0.03, 0 }`.
+  null while no stake pool is set. `holdings.usdc` is the position's USDC plus idle USDC, and `holdings.lpUsdc` the
+  position's own (no fees), so the idle part is the difference. Name, deposit, target share and goal come from the
+  `extras` option (the agent's store); without it they default to "SOL/USDC", the current value, 0.5 and
+  `{ -0.03, 0 }`.
 - Ranges: the owner's is the asked price range widened to tick spacings. The agent's keeps the vault's width around
   the asked centre; a width more than one spacing off is passed as asked, so the program answers `WidthNeedsOwner`.
   A tick array the new range needs is created in the same transaction (Orca `initialize_tick_array`, rent paid by
   the signer).
+- Liquidity: a move swaps the tokens on hand to the new range's mix and opens 97% of what that would fit, leaving room
+  for the price after its own swap. With `swap: false` it opens what the tokens on hand fit at the pool price and the
+  rest stays idle. Closing and reopening in one transaction, it keeps back only 0.5%: a price move before it lands
+  changes what the close gives back the same way it changes what the new range takes. Opening from idle tokens has
+  no such offset and keeps 3% back. A move the tokens on hand fill nothing of (SOL only and a range below or across
+  the price, without a swap) is refused in `prepare` rather than closing the position into an empty one.
+- Token maxima: Orca's most of each token for the new position cover what the range takes anywhere within 0.5% of the
+  pool price (and 10% over), so a range right beside the price still opens if the price steps into it before it
+  lands; the token it then also takes comes from idle. The program bounds the value the agent puts in.
 - The adapter serves the vaults its agent key runs; `prepare` refuses any other vault, for the owner's transactions too.
 - A move's three steps rarely fit 1,232 bytes. When they do not, the agent key makes the vault's address lookup table
   once (0.0016 SOL of rent on devnet, returned when closed) and later moves, after a restart too, find it again by
@@ -166,9 +177,11 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
   authority, and matching what was asked: `set_tier` the same job and tier; `swap` a rebalance swap (not a move's LP
   swap) on the same side, buying SOL with exactly the USDC asked, selling SOL within half to double the asked USD at
   the pool price; `stake` exactly the lamports asked; `unstake` pool tokens worth half to double the SOL asked;
-  `move_range` a new position at the asked ticks with liquidity, not closed again in the same transaction. Prices are
-  not pinned because a rebuilt transaction prices them again. With `after` (the request's time), a transaction from
-  more than a minute before it is a mismatch, so an old transaction cannot answer a new request.
+  `move_range` a new position at the asked ticks with liquidity, not closed again in the same transaction, and with
+  `swap: false` no vault swap in that transaction, counting vault instructions other programs call (the inner
+  instructions) as well as the top-level ones. Prices are not pinned because a rebuilt transaction prices them again.
+  With `after` (the request's time), a transaction from more than a minute before it is a mismatch, so an old
+  transaction cannot answer a new request.
 
 ## Known limits
 
