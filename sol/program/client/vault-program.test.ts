@@ -43,7 +43,7 @@ import {
   setComputeUnitPrice,
   vaultInstruction,
 } from "./instructions.ts";
-import { type AgentTransactionScope, checkAgentTransaction, rangeTicks } from "./vault-program.ts";
+import { type AgentTransactionScope, checkAgentTransaction, landedInstructions, rangeTicks } from "./vault-program.ts";
 
 const { BN, BorshInstructionCoder } = anchor;
 const coder = new BorshInstructionCoder(idl as never);
@@ -454,4 +454,28 @@ test("the agent signs only its own actions on its vault", async () => {
   checkAgentTransaction(compressed, { ...scope, lookups: { [table]: [vault] } });
   refused(compressed, /was not read/);
   refused(compressed, /not for vault/, { ...scope, lookups: { [table]: [otherVault] } });
+});
+
+test("landedInstructions: program ids resolved, inner instructions kept under their parent", () => {
+  const keys = ["owner", "vaultProgram", "otherProgram"];
+  const { instructions, inner } = landedInstructions(
+    keys,
+    [
+      { programIdIndex: 2, accounts: [0], data: "2" },
+      { programIdIndex: 1, accounts: [0], data: "3" },
+    ],
+    [{ index: 0, instructions: [{ programIdIndex: 1, accounts: [0, 2], data: "4" }] }],
+  );
+  assert.deepEqual(
+    instructions.map((ix) => [ix.program, ix.parent, [...ix.data]]),
+    [
+      ["otherProgram", 0, [1]],
+      ["vaultProgram", 1, [2]],
+    ],
+  );
+  assert.deepEqual(
+    inner.map((ix) => [ix.program, ix.parent, [...ix.accounts], [...ix.data]]),
+    [["vaultProgram", 0, [0, 2], [3]]],
+  );
+  assert.deepEqual(landedInstructions(keys, [], null).inner, []);
 });

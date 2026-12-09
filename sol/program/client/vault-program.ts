@@ -128,6 +128,8 @@ export interface Holdings {
   lpSol: number;
   /** USDC in the LP position plus idle USDC. */
   usdc: number;
+  /** The LP position's own USDC (uncollected fees not counted), the position's share of `usdc`. */
+  lpUsdc?: number;
   /** JitoSOL held for idle SOL, and its value in SOL. */
   jitoSol: number;
   jitoSolInSol: number;
@@ -269,6 +271,12 @@ const LIQUIDITY_HAIRCUT = 0.97;
  * Opening from idle tokens has no such offset and keeps LIQUIDITY_HAIRCUT.
  */
 const REOPEN_HAIRCUT = 0.995;
+/**
+ * How far the price may move before a new range opens: Orca's token maxima cover what the range takes anywhere in
+ * this band, so a range placed right beside the price still opens if the price steps into it (the other token then
+ * comes from idle). The program bounds the value the agent puts in.
+ */
+const OPEN_PRICE_BAND = 0.005;
 
 /** Kit's names: the base58 encoder turns text into bytes, the decoder bytes into text. */
 const base58 = getBase58Encoder();
@@ -444,6 +452,7 @@ export class SolanaVaultProgram {
     const holdings: Holdings = {
       lpSol: sol(lp.sol),
       usdc: usdc(lp.usdc + idle.usdc),
+      lpUsdc: usdc(lp.usdc),
       jitoSol: Number(s.lst) / 1e9,
       jitoSolInSol: (Number(s.lst) * ratio) / 1e9,
       idleSol: sol(idle.sol),
@@ -808,22 +817,26 @@ export class SolanaVaultProgram {
     }
 
     const haircut = swaps || !s.position ? LIQUIDITY_HAIRCUT : REOPEN_HAIRCUT;
-    const liquidity = liquidityForAmounts(Math.max(0, afterA), Math.max(0, afterB), afterSqrt, sl, su) * haircut;
-    const need = amountsForLiquidity(liquidity, afterSqrt, sl, su);
-    // Orca's token maxima: room for the post-swap price landing off the estimate (the program bounds the value).
+    const liquidity = Math.floor(
+      liquidityForAmounts(Math.max(0, afterA), Math.max(0, afterB), afterSqrt, sl, su) * haircut,
+    );
+    // An empty position would close the old one for nothing (Orca opens it with zero liquidity).
+    if (!(liquidity > 0)) {
+      throw new Error(
+        `nothing to put into ticks ${tickLower}..${tickUpper}: the tokens on hand do not fill that range` +
+          (swaps ? "" : " without a swap"),
+      );
+    }
+    // Orca's token maxima: what the range takes anywhere in the price band, with room for the post-swap price
+    // landing off the estimate (the program bounds the value).
+    const band = [Math.sqrt(1 - OPEN_PRICE_BAND), 1, Math.sqrt(1 + OPEN_PRICE_BAND)].map((f) =>
+      amountsForLiquidity(liquidity, afterSqrt * f, sl, su),
+    );
+    const need = { a: Math.max(...band.map((n) => n.a)), b: Math.max(...band.map((n) => n.b)) };
     const max = (v: number) => BigInt(Math.ceil(v * 1.1)) + 1n;
     instructions.push(
       ...(await this.#tickArraysFor(s, [tickLower, tickUpper], authority)),
-      await this.#open(
-        s,
-        authority,
-        tickLower,
-        tickUpper,
-        BigInt(Math.floor(liquidity)),
-        max(need.a),
-        max(need.b),
-        ref,
-      ),
+      await this.#open(s, authority, tickLower, tickUpper, BigInt(liquidity), max(need.a), max(need.b), ref),
     );
     return instructions;
   }
@@ -1144,11 +1157,12 @@ export class SolanaVaultProgram {
     const within = (actual: bigint, asked: number) =>
       asked > 0 && Number(actual) >= asked / 2 && Number(actual) <= asked * 2;
 
-    const instructions = message.instructions.map((ix) => ({
-      program: keys[ix.programIdIndex],
-      accounts: ix.accounts,
-      data: new Uint8Array(base58.encode(ix.data)),
-    }));
+    const { instructions, inner } = landedInstructions(keys, message.instructions, tx.meta.innerInstructions);
+    // A vault instruction on this vault, at the top level or called from another program.
+    const onVault = (ix: LandedInstruction, name: VaultInstructionName) =>
+      ix.program === PROGRAM_ID &&
+      instructionNameOf(ix.data) === name &&
+      keys[ix.accounts[accountIndex(name, "vault")] ?? -1] === expected.vault;
     for (const [at, ix] of instructions.entries()) {
       if (ix.program !== PROGRAM_ID) continue;
       const data = ix.data;
@@ -1182,21 +1196,9 @@ export class SolanaVaultProgram {
         if (view.getInt32(8, true) !== ticks.tickLower || view.getInt32(12, true) !== ticks.tickUpper) continue;
         const liquidity = view.getBigUint64(16, true) | (view.getBigUint64(24, true) << 64n);
         if (liquidity === 0n) continue;
-        const closedAgain = instructions
-          .slice(at + 1)
-          .some(
-            (later) =>
-              later.program === PROGRAM_ID &&
-              instructionNameOf(later.data) === "close_position" &&
-              keys[later.accounts[accountIndex("close_position", "vault")] ?? -1] === expected.vault,
-          );
-        if (closedAgain) continue;
-        const swapped = instructions.some(
-          (other) =>
-            other.program === PROGRAM_ID &&
-            instructionNameOf(other.data) === "swap" &&
-            keys[other.accounts[accountIndex("swap", "vault")] ?? -1] === expected.vault,
-        );
+        const later = [...instructions.slice(at + 1), ...inner.filter((ix) => ix.parent > at)];
+        if (later.some((ix) => onVault(ix, "close_position"))) continue;
+        const swapped = [...instructions, ...inner].some((ix) => onVault(ix, "swap"));
         if (action.swap === false && swapped) continue;
       } else {
         continue;
@@ -1205,6 +1207,41 @@ export class SolanaVaultProgram {
     }
     return "mismatch";
   }
+}
+
+export interface LandedInstruction {
+  program: string | undefined;
+  accounts: readonly number[];
+  data: Uint8Array;
+  /** For an instruction another program called: the top-level instruction it ran under. */
+  parent: number;
+}
+
+/**
+ * A landed transaction's instructions (RPC "json" encoding) with their program ids resolved against `keys`: the
+ * top-level ones in order, and the ones called from them (the RPC's inner instructions), each under its parent.
+ */
+export function landedInstructions(
+  keys: readonly string[],
+  top: readonly { programIdIndex: number; accounts: readonly number[]; data: string }[],
+  innerGroups:
+    | readonly {
+        index: number;
+        instructions: readonly { programIdIndex: number; accounts: readonly number[]; data: string }[];
+      }[]
+    | null
+    | undefined,
+): { instructions: LandedInstruction[]; inner: LandedInstruction[] } {
+  const read = (ix: { programIdIndex: number; accounts: readonly number[]; data: string }, parent: number) => ({
+    program: keys[ix.programIdIndex],
+    accounts: ix.accounts,
+    data: new Uint8Array(base58.encode(ix.data)),
+    parent,
+  });
+  return {
+    instructions: top.map((ix, at) => read(ix, at)),
+    inner: (innerGroups ?? []).flatMap((group) => group.instructions.map((ix) => read(ix, group.index))),
+  };
 }
 
 const OWNER_INSTRUCTION: Record<ProgramAction["kind"], VaultInstructionName> = {
