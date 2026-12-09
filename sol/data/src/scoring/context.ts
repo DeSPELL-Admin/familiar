@@ -1,8 +1,9 @@
 import type { CoinGeckoClient } from "../client.ts";
+import { CoinGeckoShapeError } from "../client.ts";
 import { getLstRatio, type LstRatio } from "../lst.ts";
 import { getPoolOhlcv, type PoolOhlcv } from "../ohlcv.ts";
-import { COIN_IDS, ORCA_SOL_USDC, type PoolRef } from "../pools.ts";
-import { getSimplePrice, type SimplePrice } from "../price.ts";
+import { COIN_IDS, ORCA_SOL_USDC, type PoolRef, poolDecimals } from "../pools.ts";
+import { getSimplePrices, type SimplePrice } from "../price.ts";
 import type { RpcFetch } from "../solana-rpc.ts";
 import type { ScoringTool, Sourced } from "../sourced.ts";
 import { getWhirlpoolState, type WhirlpoolState } from "../whirlpool.ts";
@@ -14,7 +15,8 @@ import { type RebalanceEconomics, type RebalanceVault, rebalanceEconomics } from
 
 /**
  * One meeting's scoring inputs, loaded once (DES-964): 30 days of 15-minute candles from the mainnet pool, CoinGecko's
- * SOL price (the reference), the JitoSOL/SOL ratio and the mainnet pool's active liquidity. The score functions are
+ * price of the pool's coin (the reference: SOL, or JUP for a JUP/USDC vault, DES-991), the JitoSOL/SOL ratio and the
+ * mainnet pool's active liquidity. Network fees are always paid in SOL, so SOL's price comes in the same price call. The score functions are
  * pure; these wrappers put each result in the same `Sourced` envelope as the data, stamped with the oldest input.
  */
 
@@ -37,9 +39,12 @@ export interface ScoringContext {
   lst: Sourced<LstRatio>;
   whirlpool: WhirlpoolState;
   params: ScoringParams;
+  /** CoinGecko's SOL/USD at load (the reference itself for a SOL pool): what prices network fees. */
+  solPriceUsd: number;
 }
 
 export interface ContextOptions {
+  /** The mainnet pool to score with; its coin (`pool.base.coinId`) is the reference. Default ORCA_SOL_USDC. */
   pool?: PoolRef;
   days?: number;
   horizonHours?: number;
@@ -58,10 +63,17 @@ export async function loadScoringContext(
 ): Promise<ScoringContext> {
   const pool = options.pool ?? ORCA_SOL_USDC;
   const ohlcv = await getPoolOhlcv(client, { pool, timeframe: "minute", aggregate: 15, days: options.days ?? 30 });
-  const price = await getSimplePrice(client, COIN_IDS.sol, "usd");
+  const coinId = pool.base.coinId;
+  // One call for both: the pool's coin is the reference, SOL prices the network fees.
+  const prices = await getSimplePrices(client, { ids: coinId === COIN_IDS.sol ? [coinId] : [coinId, COIN_IDS.sol] });
+  const coin = prices.data[coinId];
+  if (coin === undefined) throw new CoinGeckoShapeError(`simple_price: no price for ${coinId}`);
+  const price: Sourced<SimplePrice> = { ...prices, data: coin };
   const lst = await getLstRatio(client);
+  const decimals = poolDecimals(pool);
   const whirlpool = await getWhirlpoolState({
     pool,
+    decimals,
     now: client.now,
     ...(options.rpcUrl === undefined ? {} : { rpcUrl: options.rpcUrl }),
     ...(options.rpcFetch === undefined ? {} : { fetch: options.rpcFetch }),
@@ -69,7 +81,10 @@ export async function loadScoringContext(
   const bars = barsFromCandles(ohlcv.data.candles, 15 * 60);
   const stats = marketStats(bars);
   const reference = price.data.price > 0 ? price.data.price : null;
-  const solPrice = reference ?? stats.lastPrice;
+  const sol = prices.data[COIN_IDS.sol]?.price ?? 0;
+  // Without a SOL price, a SOL pool falls back to its own last price; another pool cannot, so it fails loudly.
+  const solPrice = sol > 0 ? sol : coinId === COIN_IDS.sol ? stats.lastPrice : Number.NaN;
+  if (!(solPrice > 0)) throw new CoinGeckoShapeError("simple_price: no SOL price for the network fees");
   return {
     pool,
     market: { bars, stats, reference },
@@ -77,6 +92,7 @@ export async function loadScoringContext(
     reference: price,
     lst,
     whirlpool,
+    solPriceUsd: solPrice,
     params: {
       // Fee income at the mainnet pool's own rate (as if the position sat there); our rate prices our own swaps.
       feeRate: whirlpool.feeRate > 0 ? whirlpool.feeRate : pool.feeRate,
@@ -85,6 +101,8 @@ export async function loadScoringContext(
       activeLiquidity: whirlpool.liquidity,
       networkCostUsd: (options.networkFeeSol ?? MOVE_NETWORK_FEE_SOL) * solPrice,
       horizonHours: options.horizonHours ?? DEFAULT_HORIZON_HOURS,
+      decimals,
+      pair: `${pool.base.symbol}/${pool.quote.symbol}`,
       ...(options.thresholdMultiple === undefined ? {} : { thresholdMultiple: options.thresholdMultiple }),
     },
   };
@@ -126,6 +144,10 @@ export function lstEconomicsOf(
   poolRatio: number | null,
   expectedIdleDays?: number,
 ): Sourced<LstEconomics> {
+  // Only SOL is staked: a JUP vault's idle token A is JUP, and JitoSOL's yield is not its yield.
+  if (ctx.pool.base.coinId !== COIN_IDS.sol) {
+    throw new RangeError(`lst_economics is for SOL pools: ${ctx.pool.name} holds ${ctx.pool.base.symbol}`);
+  }
   const idleDays = expectedIdleDays ?? idleDaysFromRange(ctx, vault);
   const input: LstInput = {
     idleSol: vault.idle.amountA,
@@ -135,7 +157,7 @@ export function lstEconomicsOf(
     marketRatio: ctx.lst.data.last.ratio,
     poolRatio,
     expectedIdleDays: idleDays,
-    solPriceUsd: ctx.market.reference ?? ctx.market.stats.lastPrice,
+    solPriceUsd: ctx.solPriceUsd,
   };
   return scored("lst_economics", [ctx.lst, ctx.ohlcv, ctx.reference], lstEconomics(input));
 }

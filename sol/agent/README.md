@@ -218,7 +218,10 @@ around the start price (−4.3%/+4.7%). Nothing is sent to any chain.
   `snapshot-hourly.json`, `fine-60.json`, `fine-300.json`, `funding.json`); the fresh fetch takes about 20 minutes at
   the keyless rate. `pnpm -C sol/agent replay --data <snapshot.json> --hourly <snapshot-hourly.json> --minute
   <fine-60.json> --five <fine-300.json> --funding <funding.json>` reruns offline with the same numbers. `--out <dir>` (default `~/.familiar/sol-replay`) and
-  `--days <n>` (default 30).
+  `--days <n>` (default 30). The replay runs SOL/USDC only (its world prices SOL and JitoSOL) and refuses another
+  pool's snapshot. `pnpm -C sol/agent replay-data -- --pool jup-usdc [--out <dir>]` fetches and saves the JUP/USDC
+  pool's data in the same format (61 days of 15-minute and 180 days of hourly candles) with `gaps.json`: how many
+  candle slots have no candle (DES-991).
 - The council is `Council.meet` with the real executor, tier limits and scorer, every hour, on rules without a model:
   Lumen and Nyx do not answer (every candidate is scored, Nyx opposes) and Kit takes the first option each formula
   leaves. Its tools are `scoring.ts` over sol/data, fed only the candles that closed before the meeting.
@@ -268,15 +271,15 @@ around the start price (−4.3%/+4.7%). Nothing is sent to any chain.
 
 See the header of `src/http.ts`. Types for the web are exported from `@familiar/sol-agent/types`.
 
-`GET /pools` gives the pool cards (`PoolStats`): the mainnet Orca SOL/USDC pool whose data drives the scores
-(Czfq…44zE, 0.04% fee), with its last 24 h volume, liquidity (`reserve_in_usd`) and trades (buys + sells) from
+`GET /pools` gives the pool cards (`PoolStats`), one per pool id: the mainnet Orca pool whose data drives the scores
+(`sol-usdc`: SOL/USDC Czfq…44zE, `jup-usdc`: JUP/USDC 4Ui9…3szP, both 0.04% fee), with its last 24 h volume, liquidity (`reserve_in_usd`) and trades (buys + sells) from
 CoinGecko's onchain pool endpoint (GeckoTerminal when there is no key).
 `feeAprEstimate` is volume × fee × 365 / liquidity: the whole pool's yield, not one position's. The endpoint answers at
 once with the last good numbers (null before the first read, which starts with the agent) and refreshes in the
 background at most every 5 minutes, failed or not, so a page load never waits behind a meeting's CoinGecko reads and an
 outage costs one read per 5 minutes. A failed read, or an answer without the numbers, keeps the last ones and is
 logged; `fetchedAt` says how old they are. In demo
-data mode the numbers are fixed and marked `provider: "demo"`. JUP/USDC is not listed until a mainnet pool is chosen.
+data mode the numbers are fixed near each pool's real size and marked `provider: "demo"`.
 
 `GET /vaults/:v` gives `depositUsd` (what the owner put in, net of withdrawals) and `depositSource`, for the vault
 page's "since deposit". The program keeps no deposit total, so with the chain program the agent reads the vault's

@@ -1,6 +1,6 @@
 import { CoinGeckoShapeError } from "./client.ts";
 import { solanaAddress } from "./parse.ts";
-import { ORCA_SOL_USDC, type PoolRef } from "./pools.ts";
+import { ORCA_SOL_USDC, type PoolRef, poolDecimals } from "./pools.ts";
 import { humanLiquidity, SOL_USDC_DECIMALS, type TokenDecimals } from "./scoring/math.ts";
 import { base58, getAccount, type RpcFetch, readAccount, requireAccount } from "./solana-rpc.ts";
 
@@ -30,7 +30,7 @@ export interface WhirlpoolState {
   liquidityRaw: string;
   /** The same in the human units the scorer uses. */
   liquidity: number;
-  /** USDC per SOL from sqrt_price. */
+  /** Token B per token A from sqrt_price, after decimals: USDC per SOL (or per JUP). */
   price: number;
   tickCurrent: number;
   mintA: string;
@@ -42,6 +42,7 @@ export interface WhirlpoolOptions {
   rpcUrl?: string;
   fetch?: RpcFetch;
   now?: () => number;
+  /** Defaults to the pool's own (`poolDecimals`). */
   decimals?: TokenDecimals;
 }
 
@@ -53,7 +54,7 @@ export async function getWhirlpoolState(options: WhirlpoolOptions = {}): Promise
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     ...(options.now === undefined ? {} : { now: options.now }),
   });
-  const state = whirlpoolFrom(read, options.decimals);
+  const state = whirlpoolFrom(read, options.decimals ?? poolDecimals(pool));
   // Price and liquidity are read as base per quote with the base's decimals first: a pool the other way round would
   // come out inverted and mis-scaled.
   if (state.mintA !== pool.base.mint || state.mintB !== pool.quote.mint) {

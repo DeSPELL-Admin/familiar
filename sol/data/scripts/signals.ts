@@ -1,30 +1,40 @@
 /**
  * One outside-signals check against live mainnet data (DES-970): CoinGecko derivatives now, the samples the sampler
- * has collected (read only), and the last day of 1-minute candles from the mainnet Orca SOL/USDC pool.
+ * has collected (read only), and the last day of 1-minute candles from the mainnet Orca pool.
  *
- *   pnpm -C sol/data signals                         # the sampler's default file
- *   pnpm -C sol/data signals -- --file /path/to/samples.jsonl
+ *   pnpm -C sol/data signals                         # SOL/USDC, the sampler's default file
+ *   pnpm -C sol/data signals -- --pool jup-usdc      # JUP perps and the JUP/USDC pool (DES-991)
+ *   pnpm -C sol/data signals -- --file /path/to/samples.jsonl   # SOL's file; another coin's sits beside it
  */
 import { CoinGeckoClient } from "../src/client.ts";
+import { SCORING_POOLS } from "../src/pools.ts";
+import { DEFAULT_SAMPLES_FILE, samplesFileFor } from "../src/signals/files.ts";
 import { FileSampleStore, ReadOnlySampleStore } from "../src/signals/history.ts";
 import { SignalWatcher } from "../src/signals/watch.ts";
 import { COINGECKO_ATTRIBUTION } from "../src/sourced.ts";
-import { DEFAULT_SAMPLES_FILE } from "./sample-derivatives-file.ts";
 
 const args = process.argv.slice(2).filter((a) => a !== "--");
 const i = args.indexOf("--file");
-const file = (i >= 0 ? args[i + 1] : undefined) ?? process.env.SOL_SIGNALS_SAMPLES ?? DEFAULT_SAMPLES_FILE;
+const solFile = (i >= 0 ? args[i + 1] : undefined) ?? process.env.SOL_SIGNALS_SAMPLES ?? DEFAULT_SAMPLES_FILE;
+const p = args.indexOf("--pool");
+const poolId = p < 0 ? "sol-usdc" : args[p + 1];
+if (poolId !== "sol-usdc" && poolId !== "jup-usdc") {
+  console.error(`--pool must be one of ${Object.keys(SCORING_POOLS).join(", ")} (got ${poolId})`);
+  process.exit(2);
+}
+const pool = SCORING_POOLS[poolId];
+const file = samplesFileFor(pool.base.coinId, solFile);
 
 const client = new CoinGeckoClient();
 const started = Date.now();
-const out = await new SignalWatcher(client, new ReadOnlySampleStore(new FileSampleStore(file))).check();
+const out = await new SignalWatcher(client, new ReadOnlySampleStore(new FileSampleStore(file)), { pool }).check();
 const d = out.data;
 const pct = (r: number | null, dp = 1) =>
   r === null ? "—" : `${r >= 0 ? "+" : "−"}${(Math.abs(r) * 100).toFixed(dp)}%`;
 
-console.log(`Outside signals · ${out.fetchedAt} · samples ${file} (${d.historyHours.toFixed(1)} h)`);
+console.log(`Outside signals · ${pool.name} · ${out.fetchedAt} · samples ${file} (${d.historyHours.toFixed(1)} h)`);
 console.log(
-  `  SOL perp open interest   $${(d.openInterestUsd / 1e6).toFixed(1)}M · ${pct(d.openInterestChange1h)} in 1h`,
+  `  ${pool.base.symbol.padEnd(3)} perp open interest   $${(d.openInterestUsd / 1e6).toFixed(1)}M · ${pct(d.openInterestChange1h)} in 1h`,
 );
 console.log(
   `  Funding                  ${pct(d.fundingHourly, 4)} / h · ${

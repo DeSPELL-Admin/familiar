@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { SAFETY_EXAMPLES } from "../scripts/safety-examples.ts";
 import { type MintRead, readMint, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from "./mint.ts";
-import { DEVNET_TEST_JITOSOL_MINT, JITOSOL_MINT, JUP_MINT, USDC_MINT, WSOL_MINT } from "./pools.ts";
+import {
+  DEVNET_TEST_JITOSOL_MINT,
+  DEVNET_TEST_JUP_MINT,
+  JITOSOL_MINT,
+  JUP_MINT,
+  USDC_MINT,
+  WSOL_MINT,
+} from "./pools.ts";
 import { base58, type RpcFetch, SOLANA_DEVNET_RPC, SOLANA_MAINNET_RPC } from "./solana-rpc.ts";
 import { recording, routeFor, testClient } from "./test-helpers.ts";
 import type { TokenInfo } from "./token-info.ts";
@@ -47,7 +54,9 @@ function rpc(overrides: Record<string, unknown> = {}): { fetch: RpcFetch; urls: 
           ? "mint-devnet-usdc.json"
           : address === DEVNET_TEST_JITOSOL_MINT
             ? "mint-devnet-jitosol.json"
-            : mintFiles[address];
+            : address === DEVNET_TEST_JUP_MINT
+              ? "mint-devnet-jup.json"
+              : mintFiles[address];
       body = file === undefined ? noAccount() : recording(file).body;
     }
     if (body === undefined) {
@@ -234,6 +243,34 @@ describe("token safety: the vault's tokens pass", () => {
       jito.data.mintAuthority?.text,
       "Jito's stake pool can mint more JitoSOL — expected (it mints JitoSOL only against staked SOL).",
     );
+  });
+
+  it("the devnet JUP/USDC vault (DES-991): our test JUP stands for mainnet JUP, both without authorities", async () => {
+    const { client: c } = client();
+    const r = rpc();
+    const v = await checkVaultTokens(
+      c,
+      [
+        { mint: DEVNET_TEST_JUP_MINT, standsFor: JUP_MINT },
+        { mint: SAFETY_EXAMPLES.devnetUsdc, standsFor: USDC_MINT },
+      ],
+      { rpcFetch: r.fetch },
+    );
+    assert.equal(v.data.ok, true);
+    assert.deepEqual(
+      v.data.tokens.map((t) => [t.cluster, t.symbol, t.tag, t.blocks.length]),
+      [
+        ["devnet", "JUP", "devnet test token", 0],
+        ["mainnet", "JUP", null, 0],
+        ["devnet", "USDC", "devnet test token", 0],
+        ["mainnet", "USDC", null, 0],
+      ],
+    );
+    const devJup = read(DEVNET_TEST_JUP_MINT, recording("mint-devnet-jup.json").body);
+    assert.ok(devJup.kind === "mint");
+    assert.equal(devJup.mint.decimals, 6);
+    assert.equal(devJup.mint.mintAuthority, null);
+    assert.equal(devJup.mint.freezeAuthority, null);
   });
 
   it("the devnet vault: test USDC on devnet and the mainnet USDC it stands for", async () => {

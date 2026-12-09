@@ -12,8 +12,10 @@ import { CoinGeckoClient, keylessConfig } from "../src/index.ts";
 import {
   COIN_IDS,
   DEVNET_TEST_JITOSOL_MINT,
+  DEVNET_TEST_JUP_MINT,
   JITOSOL_MINT,
   JUP_MINT,
+  ORCA_JUP_USDC,
   ORCA_SOL_USDC,
   SOLANA_PERP_EXCHANGES,
   USDC_MINT,
@@ -26,6 +28,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, "..", "src", "fixtures");
 const client = new CoinGeckoClient({ config: keylessConfig(), minIntervalMs: 3_000 });
 const pool = `/networks/solana/pools/${ORCA_SOL_USDC.address}`;
+const jupPool = `/networks/solana/pools/${ORCA_JUP_USDC.address}`;
 
 const recordings: Array<{
   file: string;
@@ -57,6 +60,41 @@ const recordings: Array<{
       exchange_ids: SOLANA_PERP_EXCHANGES.join(","),
       contract_type: "perpetual",
       per_page: 250,
+    },
+  },
+  // JUP/USDC (DES-991): the JUP pool's candles, JUP and SOL perps in one answer, JUP and SOL prices in one answer.
+  {
+    file: "pool-ohlcv-15m-jup.json",
+    kind: "onchain",
+    path: `${jupPool}/ohlcv/minute`,
+    query: { aggregate: 15, currency: "usd", limit: 1000, token: JUP_MINT },
+  },
+  {
+    file: "pool-ohlcv-1m-jup.json",
+    kind: "onchain",
+    path: `${jupPool}/ohlcv/minute`,
+    query: { aggregate: 1, currency: "usd", limit: 1000, token: JUP_MINT },
+  },
+  {
+    file: "derivatives-sol-jup.json",
+    kind: "core",
+    path: "/derivatives",
+    query: {
+      coin_ids: `${COIN_IDS.sol},${COIN_IDS.jup}`,
+      exchange_ids: SOLANA_PERP_EXCHANGES.join(","),
+      contract_type: "perpetual",
+      per_page: 250,
+    },
+  },
+  {
+    file: "simple-price-jup.json",
+    kind: "core",
+    path: "/simple/price",
+    query: {
+      ids: `${COIN_IDS.jup},${COIN_IDS.sol}`,
+      vs_currencies: "usd",
+      include_last_updated_at: true,
+      precision: "full",
     },
   },
   { file: "token-info-sol.json", kind: "onchain", path: `/networks/solana/tokens/${WSOL_MINT}/info`, query: {} },
@@ -96,7 +134,7 @@ const recordings: Array<{
   },
 ];
 
-/** Mint accounts, one getAccountInfo each (read only). */
+/** Mint accounts (and the JUP Whirlpool), one getAccountInfo each (read only). */
 const mints: Array<{ file: string; rpc: string; address: string }> = [
   { file: "mint-sol.json", rpc: SOLANA_MAINNET_RPC, address: WSOL_MINT },
   { file: "mint-usdc.json", rpc: SOLANA_MAINNET_RPC, address: USDC_MINT },
@@ -106,6 +144,9 @@ const mints: Array<{ file: string; rpc: string; address: string }> = [
   { file: "mint-usdc-lookalike.json", rpc: SOLANA_MAINNET_RPC, address: SAFETY_EXAMPLES.usdcLookalike },
   { file: "mint-devnet-usdc.json", rpc: SOLANA_DEVNET_RPC, address: SAFETY_EXAMPLES.devnetUsdc },
   { file: "mint-devnet-jitosol.json", rpc: SOLANA_DEVNET_RPC, address: DEVNET_TEST_JITOSOL_MINT },
+  { file: "mint-devnet-jup.json", rpc: SOLANA_DEVNET_RPC, address: DEVNET_TEST_JUP_MINT },
+  // Not a mint: the JUP/USDC Whirlpool account (DES-991), read the same way.
+  { file: "whirlpool-4ui9.json", rpc: SOLANA_MAINNET_RPC, address: ORCA_JUP_USDC.address },
 ];
 
 const only = new Set(process.argv.slice(2));

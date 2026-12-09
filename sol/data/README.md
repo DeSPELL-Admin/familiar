@@ -33,13 +33,21 @@ tick-spacing-64 pools charge 0.30% and are thin (`ORCA_SOL_USDC_TS64`, about $55
 pool's flow and price path, and the scorer (DES-964) prices that flow at the pool's own 0.04%: fees as if our
 position sat in Orca's main SOL/USDC pool.
 
+JUP/USDC vaults (DES-991) are scored on Orca Whirlpool JUP/USDC `4Ui9QdDNuUaAGqCPcDSp191QrixLzQiLxJ1Gnqvz3szP`
+(`ORCA_JUP_USDC`, 0.04%, tick spacing 4): of the four mainnet Orca JUP/USDC pools it has nearly all the trading
+(about $52k a day and $34k of liquidity on 2026-12-09; the others under $350 a day). It is thin on purpose: a long-tail
+vault, where the council holds and says so when the data runs short. `SCORING_POOLS` maps the vault's pool id
+(`sol-usdc`, `jup-usdc`) to its pool. Each `PoolRef` carries both tokens' decimals (SOL 9, JUP 6, USDC 6) and the base
+coin's CoinGecko id: everything below takes the pool and reads its coin and decimals from it.
+
 ## Scoring (DES-964)
 
 `src/scoring` turns the data above into the numbers a meeting decides on. The LLM only reads and picks; every number
 comes from here, with the same `Sourced` envelope (tool tag, source `mainnet-data`, the oldest input's fetch time).
 
-`loadScoringContext(client)` reads one meeting's inputs: 30 days of 15-minute candles from the mainnet pool (3 calls),
-CoinGecko's SOL price (the reference), the 30-day JitoSOL/SOL ratio, and the mainnet Whirlpool account (one read-only
+`loadScoringContext(client, { pool })` reads one meeting's inputs: 30 days of 15-minute candles from the mainnet pool
+(3 calls), CoinGecko's price of the pool's coin (the reference) and SOL's (network fees, always paid in SOL) in one
+call, the 30-day JitoSOL/SOL ratio, and the mainnet Whirlpool account (one read-only
 `getAccountInfo` on a public mainnet RPC; nothing is sent). Then:
 
 | Function | Tool tag | What it returns |
@@ -119,8 +127,8 @@ plain sentence per reason for the screen.
 - **When the chain cannot be read** (the RPC fails after two retries, or the account does not parse), the token
   blocks with "Could not read …: checking again before trusting it." An empty token list blocks too.
 - **Devnet vaults** hold our test tokens, listed apart in `DEVNET_TOKENS` with the tag "devnet test token" so their
-  sentences never borrow the mainnet issuer's name ("No one can mint more devnet test USDC"). Our test USDC has no
-  authorities; our test JitoSOL's mint authority is our devnet stake pool's withdraw authority. Each is checked on
+  sentences never borrow the mainnet issuer's name ("No one can mint more devnet test USDC"). Our test USDC and test
+  JUP (`4Vko…uLCb`, DES-991, standing for mainnet JUP) have no authorities; our test JitoSOL's mint authority is our devnet stake pool's withdraw authority. Each is checked on
   devnet, and the mainnet token it stands for is checked too, with CoinGecko's info. Any other devnet mint blocks:
   devnet tokens have no CoinGecko record to check them by.
 - **Sentences say why, not who.** For an unknown token: "Not on our token list, and someone can still freeze it: it
@@ -128,7 +136,9 @@ plain sentence per reason for the screen.
 
 ## Outside signals (DES-970)
 
-Between scheduled meetings the agent calls `new SignalWatcher(client, store).check()` (every 5 minutes suits it). It
+Between scheduled meetings the agent calls `new SignalWatcher(client, store, { pool }).check()` (every 5 minutes suits
+it); the perps are the pool's coin's (SOL, or JUP on hyperliquid, lighter and pacifica), the store that coin's samples
+(`samplesFileFor(coinId)`). It
 returns `{ signals, risk, wake: { on, reason: "outside", detail, details } }` in a `Sourced` envelope tagged
 `outside_signals`; `detail` is the chip's words, the first waking signal ("open interest +24% in 1h"), and `details`
 lists every waking one for the meeting record. Signals only wake the council and make it more careful:
@@ -136,16 +146,18 @@ nothing here raises a limit, and a signal without enough history behind it is nu
 
 | Signal | Wakes when | From |
 |---|---|---|
-| Open interest | it moves 20% either way within an hour (a drop is longs being liquidated) | CoinGecko derivatives, SOL perps, sampled by us |
+| Open interest | it moves 20% either way within an hour (a drop is longs being liquidated) | CoinGecko derivatives, the coin's perps, sampled by us |
 | Funding | it is 3× its average in size, at least 0.001%/h, with the average at least 0.0002%/h | the same samples, open-interest weighted |
 | Volatility | the last hour is 2× the day's | the mainnet pool's 1-minute candles |
 
 A signal that stays on wakes again after an hour; one that goes off and comes back wakes at once.
 
 - **CoinGecko keeps no derivatives history.** `/derivatives` answers with right now only, so the open interest change
-  and the funding average exist only once we have sampled them. `pnpm -C sol/data sample` collects on its own
-  (keyless, one call every 5 minutes) into `~/.familiar/sol-data/derivatives-samples.jsonl`, outside the repo; copy
-  the file to carry the history to another machine. One writer per file: `ReadOnlySampleStore` reads someone else's.
+  and the funding average exist only once we have sampled them. `pnpm -C sol/data sample` collects SOL and JUP on its
+  own (keyless, one call for both every 5 minutes), each coin into its own file outside the repo, so one coin's open
+  interest never reads as another's jump: SOL into `~/.familiar/sol-data/derivatives-samples.jsonl` (as before), JUP
+  beside it in `derivatives-samples-jupiter-exchange-solana.jsonl`; copy the files to carry the history to another
+  machine. One writer per file: `ReadOnlySampleStore` reads someone else's.
 - **Every market is kept apart** by venue and symbol (GMX lists three SOL markets), and the hour-ago comparison uses
   only the markets both samples have, so a venue missing from one answer does not look like open interest vanishing.
   The hour-ago sample must be within 10 minutes of the hour mark.
@@ -192,9 +204,9 @@ some Orca SOL/USDC pools. Trades CoinGecko flags as anomalous, and trades with a
 pnpm -C sol/data test     # offline: recorded responses in src/fixtures, no network
 pnpm -C sol/data live     # one real call per function, printed as a summary
 pnpm -C sol/data record   # re-record src/fixtures from the live keyless API and RPC (pass file names to pick)
-pnpm -C sol/data score    # one live scoring run on 30 days of mainnet data, for a demo vault around today's price
-pnpm -C sol/data sample   # collect derivatives samples every 5 minutes, forever (-- --every N, -- --file PATH, -- --once)
-pnpm -C sol/data signals  # one outside-signals check on live data and the collected samples
+pnpm -C sol/data score    # one live scoring run on 30 days of mainnet data, for a demo vault around today's price (-- --pool jup-usdc)
+pnpm -C sol/data sample   # collect SOL and JUP derivatives samples every 5 minutes, forever (-- --coin sol, -- --every N, -- --file PATH, -- --once)
+pnpm -C sol/data signals  # one outside-signals check on live data and the collected samples (-- --pool jup-usdc)
 pnpm -C sol/data safety   # one live token safety run: the vault's tokens pass, USDT and a USDC look-alike block
 ```
 

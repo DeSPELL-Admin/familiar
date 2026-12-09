@@ -11,7 +11,9 @@ import {
   priceToTick,
   type RebalanceSwap,
   rebalanceSwap,
+  SOL_USDC_DECIMALS,
   slippageUsd,
+  type TokenDecimals,
   tickToPrice,
   valuePerLiquidity,
   widthInTicks,
@@ -66,6 +68,10 @@ export interface ScoringParams {
   horizonHours: number;
   /** A move must gain this many times its cost over holding. Default 2. */
   thresholdMultiple?: number;
+  /** The scored pool's token decimals, for prices to ticks. Default SOL/USDC (9/6); JUP/USDC is 6/6. */
+  decimals?: TokenDecimals;
+  /** The scored pool's pair for the fee note ("JUP/USDC"). Default "SOL/USDC". */
+  pair?: string;
 }
 
 export interface Market {
@@ -139,15 +145,16 @@ export interface RangeTable {
 
 const TIE_ORDER: Readonly<Record<CandidateId, number>> = { price: 0, twap: 1, reference: 2, hold: 3 };
 
-/** The screen's line under fee numbers. */
-export function feeNote(feeRate: number): string {
-  return `Fees as if this position sat in Orca's main SOL/USDC pool (${+(feeRate * 100).toFixed(4)}%) · Mainnet data`;
+/** The screen's line under fee numbers, naming the scored pool's pair ("SOL/USDC", "JUP/USDC"). */
+export function feeNote(feeRate: number, pair = "SOL/USDC"): string {
+  return `Fees as if this position sat in Orca's main ${pair} pool (${+(feeRate * 100).toFixed(4)}%) · Mainnet data`;
 }
 
 export function scoreRanges(vault: VaultPosition, market: Market, params: ScoringParams): RangeTable {
   const P = vault.price;
   const { lower: Pa, upper: Pb } = vault.range;
-  const width = widthInTicks(Pa, Pb, params.tickSpacing);
+  const d = params.decimals ?? SOL_USDC_DECIMALS;
+  const width = widthInTicks(Pa, Pb, params.tickSpacing, d);
   const currentL = liquidityForAmounts(vault.lp, P, Pa, Pb);
   // Every row works with the LP's tokens only, so a move's gain over hold is the better range and nothing else. Idle
   // tokens are the rebalance job's (rebalance.ts prices putting them to work).
@@ -161,12 +168,12 @@ export function scoreRanges(vault: VaultPosition, market: Market, params: Scorin
   ];
   if (market.reference !== null && market.reference > 0) centers.push(["reference", market.reference]);
 
-  const hold = row("hold", Pa, Pb, priceToTickRounded(Pa), priceToTickRounded(Pb), true);
+  const hold = row("hold", Pa, Pb, Math.round(priceToTick(Pa, d)), Math.round(priceToTick(Pb, d)), true);
   const rows = [hold];
   for (const [id, center] of centers) {
     if (!(center > 0)) continue;
-    const { tickLower, tickUpper } = centeredRange(priceToTick(center), width, params.tickSpacing);
-    rows.push(row(id, tickToPrice(tickLower), tickToPrice(tickUpper), tickLower, tickUpper, false));
+    const { tickLower, tickUpper } = centeredRange(priceToTick(center, d), width, params.tickSpacing);
+    rows.push(row(id, tickToPrice(tickLower, d), tickToPrice(tickUpper, d), tickLower, tickUpper, false));
   }
   for (const r of rows) {
     if (r.id === "hold") continue;
@@ -197,7 +204,7 @@ export function scoreRanges(vault: VaultPosition, market: Market, params: Scorin
       historyHours: market.stats.hours,
     },
     estimate: true,
-    note: feeNote(params.feeRate),
+    note: feeNote(params.feeRate, params.pair),
   };
 
   function row(
@@ -257,8 +264,4 @@ export function scoreRanges(vault: VaultPosition, market: Market, params: Scorin
       narrower: !isHold && tickUpper - tickLower < width,
     };
   }
-}
-
-function priceToTickRounded(price: number): number {
-  return Math.round(priceToTick(price));
 }

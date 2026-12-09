@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
-import { CoinGeckoClient, keylessConfig, ORCA_SOL_USDC } from "@familiar/sol-data";
+import { CoinGeckoClient, keylessConfig, ORCA_JUP_USDC, ORCA_SOL_USDC } from "@familiar/sol-data";
 import { Agent } from "./app.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
@@ -40,12 +40,42 @@ function setup(answer: () => { status: number; body: unknown }, refs?: { id: str
   const warnings: string[] = [];
   const pools = new CoinGeckoPools(client, clock, {
     warn: (line) => warnings.push(line),
-    ...(refs ? { pools: refs } : {}),
+    // The SOL card alone unless a test names its pools (CARD_POOLS has two since DES-991).
+    pools: refs ?? [{ id: "sol-usdc", ref: ORCA_SOL_USDC }],
   });
   return { clock, urls, warnings, pools };
 }
 
 describe("pool cards (GET /pools)", () => {
+  it("lists SOL/USDC and JUP/USDC, each read from its own mainnet Orca pool (DES-991)", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    const urls: string[] = [];
+    const client = new CoinGeckoClient({
+      config: keylessConfig(),
+      fetch: async (url) => {
+        urls.push(url);
+        return { status: 200, headers: { get: () => null }, text: async () => JSON.stringify(POOL_BODY) };
+      },
+      now: () => Date.parse(clock.now()),
+      sleep: async () => {},
+      maxRetries: 0,
+    });
+    const pools = new CoinGeckoPools(client, clock);
+    await pools.refresh();
+    const cards = await pools.pools();
+    assert.deepEqual(
+      cards.map((c) => [c.id, c.name, c.pool, c.poolFee, c.provider]),
+      [
+        ["sol-usdc", "SOL / USDC", ORCA_SOL_USDC.address, 0.0004, "coingecko"],
+        ["jup-usdc", "JUP / USDC", "4Ui9QdDNuUaAGqCPcDSp191QrixLzQiLxJ1Gnqvz3szP", 0.0004, "coingecko"],
+      ],
+    );
+    assert.deepEqual(
+      urls.map((u) => u.split("/pools/")[1]).sort(),
+      [ORCA_JUP_USDC.address, ORCA_SOL_USDC.address].sort(),
+    );
+  });
+
   it("reads the mainnet pool's 24 h volume, liquidity and trades, and works out the pool's fee yield", async () => {
     const { clock, urls, pools } = setup(() => ({ status: 200, body: POOL_BODY }));
     await pools.refresh();
@@ -191,7 +221,10 @@ describe("pool cards (GET /pools)", () => {
       sleep: async () => {},
       maxRetries: 0,
     });
-    const pools = new CoinGeckoPools(client, clock, { warn: () => {} });
+    const pools = new CoinGeckoPools(client, clock, {
+      warn: () => {},
+      pools: [{ id: "sol-usdc", ref: ORCA_SOL_USDC }],
+    });
     const reading = pools.refresh();
     // Let the read reach the fetch, which now hangs until released.
     for (let i = 0; i < 20 && calls === 0; i += 1) await new Promise((resolve) => setImmediate(resolve));
@@ -220,7 +253,10 @@ describe("pool cards (GET /pools)", () => {
       sleep: async () => {},
       maxRetries: 0,
     });
-    const pools = new CoinGeckoPools(client, clock, { warn: () => {} });
+    const pools = new CoinGeckoPools(client, clock, {
+      warn: () => {},
+      pools: [{ id: "sol-usdc", ref: ORCA_SOL_USDC }],
+    });
     await pools.refresh();
     assert.equal(calls, 1);
     // Five minutes after the first read started, four after its answer: due, and not answered from a cache.
@@ -254,7 +290,10 @@ describe("pool cards (GET /pools)", () => {
       const cards = (await res.json()) as { id: string; provider: string; pool: string }[];
       assert.deepEqual(
         cards.map((c) => [c.id, c.provider, c.pool]),
-        [["sol-usdc", "demo", ORCA_SOL_USDC.address]],
+        [
+          ["sol-usdc", "demo", ORCA_SOL_USDC.address],
+          ["jup-usdc", "demo", ORCA_JUP_USDC.address],
+        ],
       );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
