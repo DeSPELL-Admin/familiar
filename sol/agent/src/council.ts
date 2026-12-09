@@ -524,9 +524,10 @@ export class Council {
     const decisions: JobDecision[] = [];
     for (const plan of plans) {
       let option = picks.get(plan.job) ?? "hold";
-      // A range move that went through re-centers the vault's ratio: no separate rebalancing swap in the same meeting.
-      // A move that waits for the owner or failed does not, so the swap still goes ahead.
-      if (plan.job === "rebalance" && option === "swap" && decisions.some((d) => d.job === "lp" && moved(d))) {
+      // A range move that swapped back to the target ratio re-centers the vault: no separate rebalancing swap in the
+      // same meeting. A move without a swap leaves the ratio as it was, and one that waits for the owner or failed
+      // changed nothing, so the swap still goes ahead.
+      if (plan.job === "rebalance" && option === "swap" && decisions.some((d) => d.job === "lp" && swapMoved(d))) {
         option = "hold";
         plan.holdReason = "The range move re-centered the ratio, so no separate swap";
       }
@@ -698,7 +699,9 @@ export class Council {
           ? "Kit kept the range"
           : inside && lp.moves.length === 0
             ? "The price is inside the range: the LP's own tokens fill it as it is, so there is no move without a swap"
-            : "No candidate range gains more than its bar over keeping the range",
+            : lp.moves.length === 0
+              ? "The price is less than a tick spacing outside the range: the range next to it is this one, so there is no move"
+              : "No candidate range gains more than its bar over keeping the range",
     };
   }
 
@@ -1216,8 +1219,9 @@ function floor4(n: number): number {
   return Math.floor(n * 10_000 + 1e-6) / 10_000;
 }
 
-function moved(d: JobDecision): boolean {
-  return d.choice.kind === "move_range" && d.outcome.status === "executed";
+/** A range move that went through and swapped back to the target ratio (not a move without a swap). */
+function swapMoved(d: JobDecision): boolean {
+  return d.choice.kind === "move_range" && d.choice.swap !== false && d.outcome.status === "executed";
 }
 
 function message(error: unknown): string {

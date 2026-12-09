@@ -57,6 +57,11 @@ one-spacing gap would avoid that, but a range opened away from the price earns l
 after the price has run past the shift limit: in the replay's windows it left 229 moves waiting for the owner in one
 window and cut the council's total by about $230.
 
+Less than a tick spacing outside the range, the range next to the price is the range itself, so there is no move
+until the price is a spacing out. A move the adapter cannot build (its tokens would put nothing into the new range)
+is held, with nothing sent, and the next meeting looks again. A move without a swap leaves the vault's ratio as it was,
+so the rebalancing job's swap still goes ahead in the same meeting; only a move that swapped re-centers it.
+
 Above the range the position is all USDC, and its share of the vault's USDC is read from `holdings.lpUsdc` when the
 reader gives it (the chain adapter); otherwise all the USDC counts as the position's.
 

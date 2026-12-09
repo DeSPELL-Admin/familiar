@@ -175,7 +175,15 @@ export class Executor {
       return askOwner(check.error, check.detail);
     }
 
-    const tx = await this.#program.prepare(input.vault, action, "agent", input.reference ?? null);
+    let tx: PreparedTx;
+    try {
+      tx = await this.#program.prepare(input.vault, action, "agent", input.reference ?? null);
+    } catch (error) {
+      // Nothing was built, so nothing was sent: held, and the next meeting looks again. The adapter refuses, for one,
+      // a move without a swap whose tokens put nothing into the new range (DES-961), rather than close into nothing.
+      const reason = `The transaction could not be built: ${message(error)}`;
+      return { outcome: { status: "blocked", reason }, limit: check.limit };
+    }
     const simulation = await this.#program.simulate(tx);
     if (!simulation.ok) {
       const error = simulation.programError;

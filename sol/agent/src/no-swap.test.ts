@@ -77,10 +77,22 @@ describe("the range a move opens without a swap", () => {
     assert.equal(nextToPrice({ ...v, range: { lower: 0, upper: 0 } }, SPACING), null);
   });
 
+  it("is none less than a tick spacing outside the range: the range next to the price is the range itself", () => {
+    const v = aligned(140);
+    const lo = Math.round(priceToTick(v.range.lower));
+    const hi = Math.round(priceToTick(v.range.upper));
+    assert.equal(nextToPrice({ ...v, price: tickToPrice(lo - 1) }, SPACING), null);
+    assert.equal(nextToPrice({ ...v, price: tickToPrice(lo - SPACING + 1) }, SPACING), null);
+    assert.equal(nextToPrice({ ...v, price: tickToPrice(hi + 1) }, SPACING), null);
+    assert.equal(nextToPrice({ ...v, price: tickToPrice(hi + SPACING - 1) }, SPACING), null);
+    assert.ok(nextToPrice({ ...v, price: tickToPrice(lo - SPACING - 1) }, SPACING));
+    assert.ok(nextToPrice({ ...v, price: tickToPrice(hi + SPACING + 1) }, SPACING));
+  });
+
   it("below the range (all SOL) opens just above the price; above it (all USDC) just below, same width", () => {
     const v = aligned(140);
     const width = Math.round(priceToTick(v.range.upper) - priceToTick(v.range.lower));
-    for (const price of [118.3, 125, 129.9]) {
+    for (const price of [118.3, 125, 129]) {
       const next = nextToPrice({ ...v, price }, SPACING);
       assert.ok(next, `${price}`);
       const lo = Math.round(priceToTick(next.lower));
@@ -282,6 +294,33 @@ describe("a council move without a swap", () => {
     out.vault().range = { lower: 150, upper: 160 };
     const held = lpDecision(await out.meet());
     assert.ok(held.outcome.status === "held" && !/inside the range/.test(held.outcome.reason));
+  });
+
+  it("holds when the adapter cannot build it (nothing to put into the new range), and sends nothing", async () => {
+    const t = setup();
+    t.vault().tiers.lp.tier = 1;
+    t.data.candidates = noSwapCandidates(0.8);
+    const prepare = t.program.prepare.bind(t.program);
+    t.program.prepare = async (vault, action, signer, reference) => {
+      if (action.kind === "move_range") throw new Error("nothing to put into ticks 4800..5440");
+      return prepare(vault, action, signer, reference);
+    };
+    const lp = lpDecision(await t.meet());
+    assert.ok(lp.outcome.status === "blocked" && /could not be built: nothing to put/.test(lp.outcome.reason));
+    assert.ok(!t.program.sent.some((s) => s.tx.action.kind === "move_range"));
+    assert.equal(t.agent.store.signatures.length, 0);
+  });
+
+  it("leaves the rebalancing swap to go ahead: a move without a swap does not re-center the ratio", async () => {
+    const t = setup();
+    t.vault().tiers.lp.tier = 1;
+    t.data.candidates = noSwapCandidates(0.8);
+    t.data.rebalance = { ...t.data.rebalance, gainUsd: 3 };
+    const m = await t.meet();
+    assert.equal(lpDecision(m).outcome.status, "executed");
+    const rb = m.decisions.find((d) => d.job === "rebalance") as JobDecision;
+    assert.deepEqual(rb.choice, { kind: "swap", side: "sell_sol", amountUsd: 71.5 });
+    assert.equal(rb.outcome.status, "executed");
   });
 
   it("is not dropped when Lumen proposes only re-centered ranges: it is the one range the tokens fill", async () => {
