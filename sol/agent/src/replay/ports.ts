@@ -8,11 +8,11 @@
  *
  * What the replay cannot replay, and says so:
  *   - outside signals: CoinGecko keeps no open-interest or funding history, so no signal is ever on;
- *   - funding for the paper hedge: 0 (the hedge is paper and is not part of the vault's value anyway);
+ *   - funding for the hedge: 0 (paper for ③; the ④ variants count a real short in the value, without funding);
  *   - the reference price: the pool's own price at the meeting, so it is fresh and never off the pool;
  *   - token safety: passes (the tokens are mainnet SOL, USDC and JitoSOL, checked live by DES-969);
  *   - the stake pool's ratio: the market ratio, so there is no depeg;
- *   - scored results: none, so the tiers stay where the demo vault starts.
+ *   - scored results: none, so the tiers stay where they start (the demo vault's, or every job at the top tier for ④).
  */
 import { type Sourced as DataSourced, moveEconomicsOf, type PerpSummary } from "@familiar/sol-data";
 import { DEMO_VAULT, demoVault, FakeProgram } from "../fake.ts";
@@ -36,7 +36,7 @@ import type {
 } from "../ports.ts";
 import * as scoring from "../scoring.ts";
 import { ScoringContexts } from "../scoring.ts";
-import { JOBS, type Job, type ScoredResult } from "../types.ts";
+import { JOBS, type Job, type ScoredResult, type Tier } from "../types.ts";
 import type { Book } from "./book.ts";
 import { type FeeTier, iso, type ReplayWorld } from "./world.ts";
 
@@ -72,10 +72,14 @@ export class ReplayProgram extends FakeProgram {
   readonly #depositUsd: number;
   #ownerSeq = 0;
 
-  constructor(clock: ReplayClock, book: Book) {
+  /** `tier`: every job starts at this tier, its cap too (④: the top tier); default the demo vault's tiers. */
+  constructor(clock: ReplayClock, book: Book, tier: Tier | null = null) {
     const vault = demoVault();
     vault.feeBps = Math.round(book.feeRate * 10_000);
     vault.provider = "demo";
+    if (tier !== null) {
+      for (const job of JOBS) vault.tiers[job] = { tier, cap: tier };
+    }
     super(clock, [vault]);
     this.book = book;
     this.#clock = clock;
@@ -97,7 +101,8 @@ export class ReplayProgram extends FakeProgram {
       jitoSolInSol: b.jitoSol * b.ratio,
       idleSol: b.idleSol,
     };
-    vault.valueUsd = b.value();
+    // The vault's own tokens: a real hedge (④) sits on a perp venue, outside the vault and its tier base.
+    vault.valueUsd = b.value() - b.hedgeUsd;
     vault.depositUsd = this.#depositUsd;
     vault.feesUsd = b.totals.feesUsd;
     for (const job of JOBS) {

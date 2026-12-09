@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { overlap, positionValue } from "@familiar/sol-data";
+import { overlap, positionAmounts, positionValue } from "@familiar/sol-data";
 import { UNSTAKE_COST } from "../coingecko.ts";
 import type { ModelRequest } from "../model.ts";
 import { kitSchema } from "../prompts.ts";
-import { Book, BookError, highLowLvr, shiftedRange } from "./book.ts";
+import { Book, BookError, HEDGE_TAKER_FEE, highLowLvr, shiftedRange } from "./book.ts";
+import { type FineCandles, fineLvrOf, lvrOnCandles, realizedVariance } from "./fine.ts";
+import { readFunding, weightedFunding } from "./funding.ts";
+import { REPLAY_VAULT, ReplayClock, ReplayProgram } from "./ports.ts";
 import { chartSvg, councilVsFixed, markdownReport, niceTicks } from "./report.ts";
-import { rulesModel, runReplay, runWindows, START_SOL_SHARE, START_USD } from "./run.ts";
+import { rulesModel, runReplay, runWindows, START_SOL_SHARE, START_USD, TOP_TIER } from "./run.ts";
 import { BAR_SEC, completeCandles, readSnapshot } from "./snapshot.ts";
 import { ReplayWorld } from "./world.ts";
 
@@ -166,6 +169,109 @@ describe("replay book", () => {
     assert.ok(Math.abs(book.idleSol - (1 + (1 - UNSTAKE_COST) - networkSol)) < 1e-9);
     assert.ok(Math.abs(book.totals.unstakeCostUsd - UNSTAKE_COST * 100) < 1e-9);
   });
+
+  it("④ marks a real hedge to every close and pays the taker fee on each change of size", () => {
+    const book = new Book(0.0004, 1e9, { ...start, sol: 1, usdc: 100 });
+    const before = book.value();
+    book.setHedge(2);
+    assert.ok(Math.abs(book.totals.hedgeFeeUsd - 2 * 100 * HEDGE_TAKER_FEE) < 1e-12);
+    book.step({ t: 0, seconds: BAR_SEC, low: 90, high: 100, close: 90, volumeUsd: 0 }, 1.25);
+    // The short gains 2 SOL x $10; the idle SOL loses $10.
+    assert.ok(Math.abs(book.totals.hedgePnlUsd - 20) < 1e-9);
+    assert.ok(Math.abs(book.value() - (before - 10 + 20 - 2 * 100 * HEDGE_TAKER_FEE)) < 1e-9);
+    // $100 then $90 for a quarter hour: 2 SOL × $95 × 0.25 h.
+    assert.ok(Math.abs(book.totals.hedgeNotionalHours - 2 * 95 * (BAR_SEC / 3600)) < 1e-9);
+    book.setHedge(2);
+    assert.equal(book.counts.hedges, 1);
+    book.setHedge(0);
+    assert.ok(Math.abs(book.totals.hedgeFeeUsd - (200 + 180) * HEDGE_TAKER_FEE) < 1e-12);
+  });
+});
+
+describe("replay funding", () => {
+  it("weights each sample by open interest and averages the samples, skipping a cut line", async () => {
+    assert.equal(
+      weightedFunding({
+        at: "x",
+        markets: {
+          a: { openInterestUsd: 300, fundingHourly: 0.00002 },
+          b: { openInterestUsd: 100, fundingHourly: -0.00002 },
+          c: { openInterestUsd: 50, fundingHourly: null },
+          d: { openInterestUsd: 50 } as never,
+        },
+      }),
+      0.00001,
+    );
+    const { mkdtemp, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = await mkdtemp(join(tmpdir(), "funding-"));
+    const file = join(dir, "samples.jsonl");
+    const line = (at: string, f: number) =>
+      JSON.stringify({ at, markets: { a: { openInterestUsd: 1, fundingHourly: f } } });
+    await writeFile(file, `${line("t1", 0.00001)}\n{"at":"t2","mar\n${line("t3", 0.00003)}\n`);
+    const f = await readFunding(file);
+    assert.ok(Math.abs(f.fundingHourly - 0.00002) < 1e-15);
+    assert.match(f.label, /mean of 2 sampled/);
+  });
+});
+
+describe("replay program", () => {
+  it("④ starts every job at the top tier", async () => {
+    const clock = new ReplayClock(1_800_000_000);
+    const book = new Book(0.0004, 1e9, { price: 100, ratio: 1.25, sol: 1, usdc: 100 });
+    const top = await new ReplayProgram(clock, book, TOP_TIER).read(REPLAY_VAULT);
+    for (const job of ["lp", "rebalance", "hedge", "lst"] as const)
+      assert.deepEqual(top.tiers[job], { tier: 3, cap: 3 });
+    const demo = await new ReplayProgram(clock, book).read(REPLAY_VAULT);
+    assert.equal(demo.tiers.lp.tier, 2);
+  });
+});
+
+describe("LVR on finer candles", () => {
+  it("matches the replay's own close LVR when measured on the replay's candles", async () => {
+    const w = await world();
+    const r = await runReplay(w, { days: 2, tiers: [{ id: "0.04", rate: 0.0004, label: "" }] });
+    const fine: FineCandles = {
+      version: 1,
+      fetchedAt: w.snapshot.fetchedAt,
+      barSec: w.snapshot.barSec,
+      pool: w.snapshot.pool.address,
+      candles: w.snapshot.candles,
+      source: "the fixture",
+    };
+    const f = fineLvrOf("fixture", [r], fine, w.snapshot.candles);
+    assert.equal(f.rows.length, 6);
+    // The same candles: the same variance, no correction.
+    assert.equal(f.noiseFactor, 1);
+    for (const row of f.rows) {
+      assert.ok(Math.abs(row.fine - row.close) < 1e-6, `${row.id}: ${row.fine} vs ${row.close}`);
+      assert.equal(row.corrected, row.fine);
+    }
+  });
+
+  it("measures a bounce as a negative lag-1 autocorrelation", () => {
+    const c = (t: number, close: number) => ({ t, open: close, high: close, low: close, close, volumeUsd: 0 });
+    const bounce = [100, 101, 100, 101, 100, 101].map((p, i) => c(i * 60, p));
+    const v = realizedVariance(bounce, 0, 360);
+    assert.equal(v.returns, 5);
+    assert.ok(v.lag1 < -0.7, String(v.lag1));
+    assert.ok(Math.abs(v.variance - 5 * Math.log(1.01) ** 2) < 1e-12);
+  });
+
+  it("uses the position in effect when each candle opened", () => {
+    const path = [
+      { t: 0, L: 0, lower: 0, upper: 0 },
+      { t: 120, L: 1000, lower: 95, upper: 105 },
+    ];
+    const c = (t: number, close: number) => ({ t, open: close, high: close, low: close, close, volumeUsd: 0 });
+    // Before t = 120 there is no position, so the first move costs nothing.
+    const lvr = lvrOnCandles(path, [c(0, 100), c(60, 101), c(120, 102), c(180, 100)], 0, 240, 60);
+    const V = (P: number) => positionValue(1000, P, 95, 105);
+    const one = (P: number, Q: number) => positionAmounts(1000, P, 95, 105).amountA * (Q - P) - (V(Q) - V(P));
+    assert.ok(lvr > 0);
+    assert.ok(Math.abs(lvr - (one(101, 102) + one(102, 100))) < 1e-9);
+  });
 });
 
 describe("replay snapshot", () => {
@@ -212,7 +318,7 @@ describe("rules model", () => {
 });
 
 describe("runReplay", () => {
-  it("runs the five strategies at both fee tiers, the same on every run", async () => {
+  it("runs the seven strategies at both fee tiers, the same on every run", async () => {
     const w = await world();
     const a = await runReplay(w, { days: 2 });
     const b = await runReplay(await world(), { days: 2 });
@@ -220,12 +326,16 @@ describe("runReplay", () => {
     assert.equal(a.tiers.length, 2);
     const hours = a.hours.length;
     for (const tier of a.tiers) {
-      const [hold, fixed, council, signed, shift] = tier.strategies;
+      const [hold, fixed, council, signed, shift, max, maxShift] = tier.strategies;
       assert.deepEqual(
         tier.strategies.map((s) => s.id),
-        ["hold", "fixed", "council", "signed", "shift"],
+        ["hold", "fixed", "council", "signed", "shift", "max", "maxShift"],
       );
-      assert.ok(hold && fixed && council && signed && shift);
+      assert.ok(hold && fixed && council && signed && shift && max && maxShift);
+      assert.equal(max.council?.meetings, hours - 1);
+      assert.equal(maxShift.council?.meetings, hours - 1);
+      // Only ④ counts a real hedge.
+      for (const s of [hold, fixed, council, signed, shift]) assert.equal(s.hedgeUsd, 0);
       // Hold is the start mix at the end price.
       const sol = (START_USD * START_SOL_SHARE) / a.startPrice;
       assert.ok(Math.abs(hold.finalUsd - (sol * a.endPrice + START_USD * (1 - START_SOL_SHARE))) < 1e-9);
@@ -238,10 +348,11 @@ describe("runReplay", () => {
       assert.equal(shift.council?.requests.lp, 0);
       for (const s of tier.strategies) {
         assert.equal(s.series.length, hours);
-        // vs hold splits into fees, LVR, costs, staking and SOL exposure.
+        // vs hold splits into fees, LVR, costs, staking, the real hedge and SOL exposure.
         const t = s.totals;
         assert.ok(
-          Math.abs(s.vsHoldUsd - (t.feesUsd - t.lvrUsd - s.costsUsd + t.stakingYieldUsd + s.exposureUsd)) < 1e-6,
+          Math.abs(s.vsHoldUsd - (t.feesUsd - t.lvrUsd - s.costsUsd + t.stakingYieldUsd + s.hedgeUsd + s.exposureUsd)) <
+            1e-6,
         );
         assert.ok(Math.abs(s.halves[0] + s.halves[1] - s.vsHoldUsd) < 1e-6);
       }
@@ -293,11 +404,26 @@ describe("runReplay", () => {
     assert.match(md, /With the conservative LVR, ③c (beats|trails) hold by/);
     assert.match(md, /active liquidity is held at one value/);
     assert.match(md, /No outside signals/);
-    assert.match(md, /paper hedge is not in the value/);
+    assert.match(md, /③'s hedge is paper and not in the value/);
+    assert.match(md, /## ④ The top tier: does it gain\?/);
+    assert.match(md, /The replay's Lumen is not Claude/);
+    assert.match(md, /Total vs \$1,000/);
+    // ④a by source, with a funding sensitivity line; its rows add up as the identity says.
+    const withFunding = markdownReport(r, windows, null, [], [{ fundingHourly: 0.00001, label: "a test rate" }]);
+    assert.match(withFunding, /## ④a by source/);
+    assert.match(withFunding, /- At 0\.00100% an hour \(a test rate\): ④a /);
+    assert.match(withFunding, /The largest moves ④a's 2 windows by \$/);
+    // Without finer candles the table says it is the close LVR.
+    assert.match(withFunding, /\| LVR \(close\) \|/);
+    assert.match(markdownReport(r, windows), /## ④a by source/);
+    for (const table of withFunding.split("\n\n").filter((b) => b.startsWith("|"))) {
+      const [head, ...rest] = table.split("\n").filter((l) => l.startsWith("|"));
+      for (const l of rest) assert.equal(l.split("|").length, (head ?? "").split("|").length, l);
+    }
     const svg = chartSvg(r);
     assert.match(svg, /^<svg /);
     // The price and one line per strategy but hold.
-    assert.equal((svg.match(/<path /g) ?? []).length, 5);
+    assert.equal((svg.match(/<path /g) ?? []).length, 7);
   });
 });
 
