@@ -17,6 +17,8 @@ interface Snap {
   fees?: number;
   jito?: number;
   range?: [number, number];
+  /** Out of the pool (the position closed). */
+  out?: boolean;
   decisions?: JobDecision[];
   facts?: [string, number][];
   memo?: number | null;
@@ -52,6 +54,7 @@ function meeting(i: number, s: Snap): MeetingRecord {
       price: s.price,
       valueUsd: (s.sol + jito) * s.price + s.usdc,
       range: { lower: s.range?.[0] ?? 130, upper: s.range?.[1] ?? 150 },
+      ...(s.out ? { positionOpen: false } : {}),
       holdings: { lpSol: s.sol, usdc: s.usdc, jitoSol: jito, jitoSolInSol: jito, idleSol: 0 },
       targetSolShare: 0.5,
       readAt: iso(s.h),
@@ -366,6 +369,34 @@ describe("track record ledger", () => {
     assert.deepEqual(
       opened.range?.data.ranges.map((x) => [x.h, x.lower, x.upper]),
       [[2, 130, 150]],
+    );
+  });
+
+  it("marks the hours out of the pool, with the Memo of the meeting that left and of the one that came back", () => {
+    const exit = executed("lp", { kind: "close_range", candidate: "exit" }, 0);
+    const enter = executed(
+      "lp",
+      { kind: "move_range", candidate: "enter", lower: 132, upper: 152, widthChange: false },
+      0,
+    );
+    const l = trackLedger(
+      [
+        meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400 }),
+        meeting(1, { h: 2, price: 141, sol: 10, usdc: 1400, decisions: [exit] }),
+        meeting(2, { h: 4, price: 142, sol: 10, usdc: 1400, out: true }),
+        meeting(3, { h: 6, price: 142, sol: 10, usdc: 1400, out: true, decisions: [enter] }),
+        meeting(4, { h: 8, price: 142, sol: 10, usdc: 1400, range: [132, 152] }),
+      ],
+      [],
+      null,
+    );
+    assert.deepEqual(
+      l.range?.data.ranges.map((x) => [Math.round(x.h * 100) / 100, x.lower, x.upper, x.memo, x.out ?? false]),
+      [
+        [0, 130, 150, null, false],
+        [2.01, 130, 150, 101, true],
+        [6.01, 132, 152, 103, false],
+      ],
     );
   });
 

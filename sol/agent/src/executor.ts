@@ -203,7 +203,10 @@ export class Executor {
     }
     try {
       const { signature } = await this.#program.send(tx);
-      if (action.kind === "move_range") this.#store.lastMoveAt.set(input.vault, this.#clock.now());
+      // Leaving the pool moves the LP's delta too (to none): the hedge follows it like a move.
+      if (action.kind === "move_range" || action.kind === "close_range") {
+        this.#store.lastMoveAt.set(input.vault, this.#clock.now());
+      }
       return { outcome: executed("devnet", signature, this.#explorer(signature)), limit: check.limit };
     } catch (error) {
       // The answer was lost, not necessarily the transaction. The key stays claimed, so it is never sent again.
@@ -325,7 +328,9 @@ export class Executor {
     request.status = "signed";
     request.signature = signature;
     request.signedAt = this.#clock.now();
-    if (request.choice.kind === "move_range") this.#store.lastMoveAt.set(request.vault, this.#clock.now());
+    if (request.choice.kind === "move_range" || request.choice.kind === "close_range") {
+      this.#store.lastMoveAt.set(request.vault, this.#clock.now());
+    }
     return request;
   }
 }
@@ -348,6 +353,8 @@ export function toAction(choice: Exclude<JobChoice, { kind: "hold" }>): ProgramA
         upper: choice.upper,
         ...(choice.swap === false ? { swap: false as const } : {}),
       };
+    case "close_range":
+      return { kind: "close_range" };
     case "swap":
       return { kind: "swap", side: choice.side, amountUsd: choice.amountUsd };
     case "stake":

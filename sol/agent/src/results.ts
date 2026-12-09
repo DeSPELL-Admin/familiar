@@ -29,8 +29,8 @@ import {
   type ScoringContext,
   valuePerLiquidity,
 } from "@familiar/sol-data";
-import type { Clock } from "./ports.ts";
-import { NO_SWAP_LABEL, NO_SWAP_REOPEN, positionOf, type ScoringContexts } from "./scoring.ts";
+import { type Clock, positionClosed } from "./ports.ts";
+import { ENTER_LABEL, EXIT_LABEL, NO_SWAP_LABEL, NO_SWAP_REOPEN, positionOf, type ScoringContexts } from "./scoring.ts";
 import type { JobDecision, MeetingRecord, ScoredResult } from "./types.ts";
 
 export const SCORE_WINDOW_HOURS = 24;
@@ -97,13 +97,18 @@ export class ResultBook {
   }
 }
 
-/** An executed LP move, swap or stake from a meeting whose vault had a value and a price. */
+/** An executed LP move (leaving the pool included), swap or stake from a meeting whose vault had a value and a price. */
 function scorable(meeting: MeetingRecord, d: JobDecision): boolean {
   if (d.outcome.status !== "executed") return false;
   // A rehearsal's forced choice is not the agent's judgment: it is never scored, so it moves no tier.
   if (d.forced) return false;
   if (!(meeting.state.valueUsd > 0) || !(meeting.state.price > 0)) return false;
-  return d.choice.kind === "move_range" || d.choice.kind === "swap" || d.choice.kind === "stake";
+  return (
+    d.choice.kind === "move_range" ||
+    d.choice.kind === "close_range" ||
+    d.choice.kind === "swap" ||
+    d.choice.kind === "stake"
+  );
 }
 
 /** One action's result, or null while the data does not reach the end of its window. */
@@ -153,6 +158,40 @@ export function scoreDecision(
     return result(gain);
   }
 
+  // The ranges on the mainnet path: the same distance from its price as from the vault's.
+  const k = p0m / P0;
+  const bars = ctx.market.bars.filter((b) => b.t >= t0 && b.t + b.seconds <= t1);
+  const fees = (L: number, lo: number, hi: number) =>
+    bars.reduce((sum, b) => sum + b.volumeUsd * overlap(b, lo * k, hi * k), 0) *
+    ctx.params.feeRate *
+    poolShare(L, ctx.params.activeLiquidity);
+
+  if (choice.kind === "close_range") {
+    // Leaving the pool (DES-991) against keeping the range: the position's tokens held idle at the end price, less
+    // the close's network fee, against the position and its fees.
+    const position = positionOf(state);
+    const { lower: a0, upper: b0 } = state.range;
+    const L0 = liquidityForAmounts(position.lp, P0, a0, b0);
+    const cost = labelCost(meeting, EXIT_LABEL);
+    const out = position.lp.amountA * P1 + position.lp.amountB - cost;
+    return result(out - (positionValue(L0, P1, a0, b0) + fees(L0, a0, b0)));
+  }
+
+  if (choice.kind === "move_range" && positionClosed(state)) {
+    // Back in from idle (DES-991) against staying out: the part of idle that reopened (its value, as the meeting
+    // recorded it), the liquidity it makes in the new range (the scarcer token limits it), the rest idle.
+    const idle = positionOf(state).idle;
+    const idleUsd = idle.amountA * P0 + idle.amountB;
+    const part = idleUsd > 0 ? Math.min(1, (decision.movedUsd ?? 0) / idleUsd) : 0;
+    const put = { amountA: idle.amountA * part, amountB: idle.amountB * part };
+    const L1 = liquidityForAmounts(put, P0, choice.lower, choice.upper);
+    const used = positionAmounts(L1, P0, choice.lower, choice.upper);
+    const left = (P: number) => Math.max(0, idle.amountA - used.amountA) * P + Math.max(0, idle.amountB - used.amountB);
+    const cost = labelCost(meeting, ENTER_LABEL);
+    const back = positionValue(L1, P1, choice.lower, choice.upper) + fees(L1, choice.lower, choice.upper) + left(P1);
+    return result(back - cost - (idle.amountA * P1 + idle.amountB));
+  }
+
   if (choice.kind === "move_range") {
     const position = positionOf(state);
     const { lower: a0, upper: b0 } = state.range;
@@ -173,13 +212,6 @@ export function scoreDecision(
       const per = valuePerLiquidity(P0, choice.lower, choice.upper);
       L1 = per > 0 ? Math.max(0, lpValue - cost) / per : 0;
     }
-    // The ranges on the mainnet path: the same distance from its price as from the vault's.
-    const k = p0m / P0;
-    const bars = ctx.market.bars.filter((b) => b.t >= t0 && b.t + b.seconds <= t1);
-    const fees = (L: number, lo: number, hi: number) =>
-      bars.reduce((sum, b) => sum + b.volumeUsd * overlap(b, lo * k, hi * k), 0) *
-      ctx.params.feeRate *
-      poolShare(L, ctx.params.activeLiquidity);
     const hold = positionValue(L0, P1, a0, b0) + fees(L0, a0, b0);
     const moved = positionValue(L1, P1, choice.lower, choice.upper) + fees(L1, choice.lower, choice.upper) + idle(P1);
     return result(moved - hold);
@@ -215,6 +247,9 @@ export function ratioAt(ctx: ScoringContext, t: number): number | null {
 /** The chosen candidate's cost, as the meeting's facts table recorded it ("Center on price: cost"). */
 function moveCost(meeting: MeetingRecord, candidate: string, noSwap: boolean): number {
   const label = noSwap ? NO_SWAP_LABEL : CANDIDATE_LABELS[candidate as CandidateId];
-  const fact = label ? meeting.facts.find((f) => f.label === `${label}: cost`) : undefined;
-  return fact?.value ?? 0;
+  return label ? labelCost(meeting, label) : 0;
+}
+
+function labelCost(meeting: MeetingRecord, label: string): number {
+  return meeting.facts.find((f) => f.label === `${label}: cost`)?.value ?? 0;
 }

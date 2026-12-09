@@ -192,9 +192,9 @@ describe("move_economics without a swap", () => {
     const answer = await moveEconomics(contexts(context(140)), aligned(140));
     assert.deepEqual(
       answer.data.map((c) => c.id),
-      ["hold", "recenter"],
+      ["hold", "exit", "recenter"],
     );
-    const recenter = answer.data[1];
+    const recenter = answer.data.find((c) => c.id === "recenter");
     assert.equal(recenter?.rehearsal, true);
     assert.equal(recenter?.swap, undefined);
     assert.ok((recenter?.swapUsd ?? 0) >= 0);

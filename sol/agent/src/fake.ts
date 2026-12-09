@@ -27,7 +27,8 @@ import type {
   VaultState,
   VaultTokenSafety,
 } from "./ports.ts";
-import { shiftWidths } from "./scoring.ts";
+import { hasRange, positionClosed } from "./ports.ts";
+import { NO_SWAP_REOPEN, positionOf, reentryShare, shiftWidths } from "./scoring.ts";
 import type { Job, ScoredResult, Source } from "./types.ts";
 
 export const DEMO_VAULT = "FaMiLiAr1SoLUsDcVau1tPDA111111111111111111";
@@ -215,6 +216,11 @@ export class FakeProgram implements VaultProgram {
     if (Math.abs(vault.price / reference.price - 1) > this.maxReferenceDeviation) {
       return { ok: false, programError: "ReferenceMismatch", message: "pool price off the reference", logs: [] };
     }
+    // Like the program: closing needs an open position; reopening from idle keeps the last range's width.
+    const closed = positionClosed(vault);
+    if (a.kind === "close_range" && (closed || !hasRange(vault.range))) {
+      return { ok: false, programError: "NoOpenPosition", message: "no position to close", logs: [] };
+    }
     const job: Job =
       a.kind === "move_range" || a.kind === "close_range" ? "lp" : a.kind === "swap" ? "rebalance" : "lst";
     const size =
@@ -249,9 +255,31 @@ export class FakeProgram implements VaultProgram {
     const now = this.#clock.now();
     switch (a.kind) {
       case "move_range":
+        if (positionClosed(vault)) {
+          // Reopening from idle (DES-961's adapter): the move budget plus the LP tier's share of idle, no swap.
+          const h = vault.holdings;
+          const idleUsd = h.idleSol * vault.price + h.usdc;
+          const part = reentryShare(vault, idleUsd) * NO_SWAP_REOPEN;
+          h.lpSol = h.idleSol * part;
+          h.idleSol -= h.lpSol;
+          h.lpUsdc = h.usdc * part;
+          vault.positionOpen = true;
+          vault.moveBudgetUsd = 0;
+        }
         vault.range = { lower: a.lower, upper: a.upper };
         vault.lastActionAt.lp = now;
         break;
+      case "close_range": {
+        // Every token of the position to idle; the range stays as the last one, and the wait is not restarted.
+        const lp = positionOf(vault).lp;
+        const h = vault.holdings;
+        vault.moveBudgetUsd = lp.amountA * vault.price + lp.amountB;
+        h.idleSol += h.lpSol;
+        h.lpSol = 0;
+        h.lpUsdc = 0;
+        vault.positionOpen = false;
+        break;
+      }
       case "swap":
         vault.lastActionAt.rebalance = now;
         break;

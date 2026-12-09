@@ -103,7 +103,8 @@ export interface OutsideSignals {
 
 /** move_economics: one range candidate over the next 24 h, priced from 30 days of mainnet Orca trades. */
 export interface RangeCandidate {
-  id: "hold" | "twap" | "price" | "reference" | "recenter";
+  /** "exit": close the position and stay out; "enter": reopen from idle while the position is closed (DES-991). */
+  id: "hold" | "twap" | "price" | "reference" | "recenter" | "exit" | "enter";
   label: string;
   lower: number;
   upper: number;
@@ -236,6 +237,11 @@ export interface StakePool {
 /** Whether the vault has a range: a new vault has none ({0, 0}) until the owner places the first one. */
 export function hasRange(range: { lower: number; upper: number }): boolean {
   return range.lower > 0 && range.upper > range.lower;
+}
+
+/** The vault had a range and its position was closed (DES-991): every token idle, the last range kept. */
+export function positionClosed(vault: Pick<VaultState, "range" | "positionOpen">): boolean {
+  return hasRange(vault.range) && vault.positionOpen === false;
 }
 
 /** What the market data needs to know of a vault to pick its pair's data. */
