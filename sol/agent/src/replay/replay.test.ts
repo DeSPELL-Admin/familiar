@@ -136,6 +136,46 @@ describe("replay book", () => {
     assert.ok(Math.abs(book.value() - (before - book.totals.networkUsd)) < 1e-6);
   });
 
+  it("leaves the pool (DES-991): the position's tokens and fees go idle, only the network fee is paid", () => {
+    const book = new Book(0.0004, 1e5, start);
+    book.open(95, 105);
+    book.step({ t: 0, seconds: BAR_SEC, low: 99, high: 101, close: 100, volumeUsd: 1e6 }, 1.25);
+    const before = book.value();
+    const lp = book.lp();
+    const fees = book.unclaimedUsdc;
+    assert.ok(fees > 0);
+    book.apply({ kind: "close_range" });
+    assert.equal(book.out, true);
+    assert.equal(book.L, 0);
+    assert.deepEqual([book.lower, book.upper], [95, 105], "the last range is kept");
+    assert.equal(book.counts.exits, 1);
+    assert.ok(Math.abs(book.moveBudgetUsd - (lp.sol * 100 + lp.usdc + fees)) < 1e-9);
+    assert.ok(Math.abs(book.value() - (before - book.totals.networkUsd)) < 1e-6);
+    // Out of the pool, a bar earns nothing and loses nothing to LVR.
+    const lvr = book.totals.lvrUsd;
+    book.step({ t: BAR_SEC, seconds: BAR_SEC, low: 98, high: 101, close: 98, volumeUsd: 1e6 }, 1.25);
+    assert.equal(book.totals.lvrUsd, lvr);
+    assert.throws(() => book.apply({ kind: "close_range" }), BookError);
+  });
+
+  it("comes back from idle with the share the program puts back, no swap, the rest idle", () => {
+    const book = new Book(0.0004, 1e5, start);
+    book.open(95, 105);
+    book.apply({ kind: "close_range" });
+    const idle = { sol: book.idleSol, usdc: book.idleUsdc };
+    const before = book.value();
+    book.apply({ kind: "move_range", lower: 96, upper: 104, swap: false }, 0.5);
+    assert.equal(book.out, false);
+    assert.equal(book.moveBudgetUsd, 0);
+    assert.equal(book.counts.moves, 1);
+    assert.equal(book.totals.swapFeeUsd + book.totals.slippageUsd, 0);
+    const lp = book.lp();
+    // The scarcer token limits it: at most half of each idle token goes in.
+    assert.ok(lp.sol <= idle.sol * 0.5 + 1e-9 && lp.usdc <= idle.usdc * 0.5 + 1e-9);
+    assert.ok(Math.abs(lp.sol - idle.sol * 0.5) < 1e-9 || Math.abs(lp.usdc - idle.usdc * 0.5) < 1e-9);
+    assert.ok(Math.abs(book.value() - (before - MOVE_NETWORK_FEE_SOL * 100)) < 1e-6);
+  });
+
   it("prices LVR from the candle's high and low, and keeps each candle's larger LVR as the conservative one", () => {
     const book = new Book(0.0004, 1e9, start);
     book.open(95, 105);
@@ -221,6 +261,39 @@ describe("replay funding", () => {
 });
 
 describe("replay program", () => {
+  it("reads the vault out of the pool after a close, and does not start the LP wait (DES-991)", async () => {
+    const clock = new ReplayClock(1_800_000_000);
+    const book = new Book(0.0004, 1e9, { price: 100, ratio: 1.25, sol: 5, usdc: 500 });
+    book.open(95, 105);
+    const program = new ReplayProgram(clock, book, TOP_TIER);
+    const open = await program.read(REPLAY_VAULT);
+    assert.equal(open.positionOpen, true);
+    const lastLp = open.lastActionAt.lp;
+    program.ownerSigns(REPLAY_VAULT, { kind: "close_range" });
+    const out = await program.read(REPLAY_VAULT);
+    assert.equal(out.positionOpen, false);
+    assert.equal(out.holdings.lpSol, 0);
+    assert.ok((out.moveBudgetUsd ?? 0) > 900);
+    assert.deepEqual(out.range, { lower: 95, upper: 105 });
+    assert.equal(out.lastActionAt.lp, lastLp);
+    // The agent comes back with its budget plus the top tier's half of idle: all of it here, at 99.5%.
+    const tx = await program.prepare(
+      REPLAY_VAULT,
+      { kind: "move_range", lower: 96, upper: 104, swap: false },
+      "agent",
+      {
+        price: 100,
+        at: clock.now(),
+      },
+    );
+    await program.send(tx);
+    const back = await program.read(REPLAY_VAULT);
+    assert.equal(back.positionOpen, true);
+    assert.equal(back.moveBudgetUsd, 0);
+    assert.ok(back.holdings.lpSol > 0);
+    assert.equal(back.lastActionAt.lp, clock.now());
+  });
+
   it("④ starts every job at the top tier", async () => {
     const clock = new ReplayClock(1_800_000_000);
     const book = new Book(0.0004, 1e9, { price: 100, ratio: 1.25, sol: 1, usdc: 100 });

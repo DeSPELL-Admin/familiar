@@ -88,7 +88,7 @@ function row(s: StrategyResult): string {
     usd(s.totals.stakingYieldUsd),
     isTop(s) ? signedUsd(s.hedgeUsd) : "—",
     s.id === "hold" ? "—" : signedUsd(s.exposureUsd),
-    String(s.counts.moves),
+    s.counts.exits > 0 ? `${s.counts.moves} (+${s.counts.exits} out)` : String(s.counts.moves),
     String(s.counts.swaps),
     `${s.counts.stakes}/${s.counts.unstakes}`,
     requestCell,

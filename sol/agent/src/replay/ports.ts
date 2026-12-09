@@ -111,6 +111,9 @@ export class ReplayProgram extends FakeProgram {
     const lp = b.lp();
     vault.price = b.price;
     vault.range = { lower: b.lower, upper: b.upper };
+    // DES-991: out of the pool, as the chain adapter reads it.
+    vault.positionOpen = !b.out;
+    vault.moveBudgetUsd = b.moveBudgetUsd;
     vault.holdings = {
       lpSol: lp.sol,
       // As the program reads it: the position's USDC and the idle USDC, not the uncollected fees.
@@ -141,7 +144,8 @@ export class ReplayProgram extends FakeProgram {
     if (a.kind === "set_tier") {
       if (a.tier > vault.tiers[a.job].tier) vault.lastActionAt[a.job] = this.#clock.now();
       vault.tiers[a.job].tier = a.tier;
-    } else {
+    } else if (a.kind !== "close_range") {
+      // Closing does not start the LP wait (DES-991).
       vault.lastActionAt[jobOf(a)] = this.#clock.now();
     }
     return { signature };
@@ -157,16 +161,27 @@ export class ReplayProgram extends FakeProgram {
     if (!v) throw new Error(`no vault ${vault}`);
     if (action.kind !== "set_tier") {
       this.#apply("owner", action);
-      v.lastActionAt[jobOf(action)] = this.#clock.now();
+      if (action.kind !== "close_range") v.lastActionAt[jobOf(action)] = this.#clock.now();
     }
     const signature = `replay-owner-${++this.#ownerSeq}`;
     this.ownerTxs.set(signature, { vault, owner: v.owner, action, at: this.#clock.now() });
     return signature;
   }
 
+  /** The share of idle the agent's move puts back while out of the pool: its budget plus the tier's share, at 99.5%. */
+  #agentReopen(): number {
+    const vault = this.vaults.get(REPLAY_VAULT);
+    const b = this.book;
+    if (!vault || !b.out) return 1;
+    const idleUsd = b.idleSol * b.price + Math.max(0, b.idleUsdc);
+    return (
+      scoring.reentryShare({ tiers: vault.tiers, moveBudgetUsd: b.moveBudgetUsd }, idleUsd) * scoring.NO_SWAP_REOPEN
+    );
+  }
+
   #apply(by: "agent" | "owner", action: Exclude<ProgramAction, { kind: "set_tier" }>): void {
     const before = this.book.idleSol;
-    this.book.apply(action);
+    this.book.apply(action, by === "owner" ? scoring.OWNER_REOPEN : this.#agentReopen());
     this.log.push({
       at: this.#clock.now(),
       by,
@@ -178,7 +193,7 @@ export class ReplayProgram extends FakeProgram {
 }
 
 function jobOf(a: Exclude<ProgramAction, { kind: "set_tier" }>): Job {
-  return a.kind === "move_range" ? "lp" : a.kind === "swap" ? "rebalance" : "lst";
+  return a.kind === "move_range" || a.kind === "close_range" ? "lp" : a.kind === "swap" ? "rebalance" : "lst";
 }
 
 export class ReplayData implements MarketData, StakePool {

@@ -215,6 +215,7 @@ describe("the council leaves the pool", () => {
     assert.ok(!labels.includes(`${EXIT_LABEL}: fees, 24 h`));
     // The record keeps the vault out, and the kept LVR is leaving's (none).
     assert.equal(m.state.lvr24hUsd, 0);
+    assert.equal((await t.agent.vaultView(DEMO_VAULT)).positionOpen, false);
     // The hedge follows the LP's delta, like after a move.
     assert.ok(t.agent.store.lastMoveAt.get(DEMO_VAULT));
   });
@@ -321,6 +322,7 @@ describe("the council comes back", () => {
     assert.equal(v.positionOpen, true);
     assert.ok(v.holdings.lpSol > 0);
     assert.equal(v.moveBudgetUsd, 0);
+    assert.equal((await t.agent.vaultView(DEMO_VAULT)).positionOpen, true);
     assert.ok(m.facts.some((f) => f.label === `${ENTER_LABEL}: gain over staying out`));
     assert.ok(m.facts.some((f) => f.label === `${ENTER_LABEL}: LP value reopened`));
     assert.equal(m.state.positionOpen, false, "the record says the meeting began out of the pool");

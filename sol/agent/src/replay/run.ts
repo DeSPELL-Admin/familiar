@@ -315,7 +315,7 @@ function holdStrategy(s: Span, sol: number, usdc: number): StrategyResult {
       hedgeNotionalHours: 0,
     },
     costsUsd: 0,
-    counts: { moves: 0, swaps: 0, stakes: 0, unstakes: 0, hedges: 0 },
+    counts: { moves: 0, exits: 0, swaps: 0, stakes: 0, unstakes: 0, hedges: 0 },
     council: null,
     actions: [],
     halves: [0, 0],

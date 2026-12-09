@@ -458,7 +458,13 @@ export interface VaultView {
   /** Optional only so the web's demo views compile without it; the agent always sends it. */
   depositSource?: DepositBasis;
   feesUsd: number;
+  /** After the position was closed (`positionOpen: false`), the last range. */
   range: { lower: number; upper: number };
+  /**
+   * false: out of the pool (DES-991), the position closed and every token idle; true while a position is open.
+   * Optional only so the web's demo views compile without it; the agent always sends it.
+   */
+  positionOpen?: boolean;
   holdings: Holdings;
   /** Target SOL share of value (0.5 = 50/50). */
   targetSolShare: number;
