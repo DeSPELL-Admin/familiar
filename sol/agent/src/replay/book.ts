@@ -6,7 +6,8 @@
  *
  * The actions follow the vault program's instructions (program/client/vault-program.ts #instructions):
  *   move_range  close the position (its tokens and its fees), swap them to the new range's mix in our pool, reopen it;
- *               idle tokens stay idle
+ *               idle tokens stay idle. The council's moves (`swap: false`, DES-965) swap nothing: 99.5% of the
+ *               liquidity the tokens make in the new range reopens, as the adapter does, and the rest stays idle
  *   swap        idle tokens only, and what it buys stays idle (the program has no instruction that adds idle tokens to
  *               an open position)
  *   stake       idle SOL into JitoSOL at the market ratio
@@ -35,6 +36,7 @@ import {
 } from "@familiar/sol-data";
 import { UNSTAKE_COST } from "../coingecko.ts";
 import type { ProgramAction } from "../ports.ts";
+import { NO_SWAP_REOPEN } from "../scoring.ts";
 
 export interface BookTotals {
   feesUsd: number;
@@ -163,7 +165,9 @@ export class Book {
   apply(action: ProgramAction): void {
     switch (action.kind) {
       case "move_range":
-        if (this.moves === "shift") this.#shift(action.lower, action.upper);
+        // The council's moves carry `swap: false` (DES-965): the adapter reopens 99.5% of what the tokens make.
+        if (action.swap === false) this.#shift(action.lower, action.upper, NO_SWAP_REOPEN);
+        else if (this.moves === "shift") this.#shift(action.lower, action.upper);
         else this.#move(action.lower, action.upper);
         return;
       case "swap":
@@ -209,11 +213,11 @@ export class Book {
   }
 
   /** ③c: close the position and reopen it in [lower, upper] with its own tokens, no swap; what does not fit stays idle. */
-  #shift(lower: number, upper: number): void {
+  #shift(lower: number, upper: number, reopen = 1): void {
     const P = this.price;
     const lp = this.#close();
     const network = this.#network();
-    this.L = liquidityForAmounts(lp, P, lower, upper);
+    this.L = liquidityForAmounts(lp, P, lower, upper) * reopen;
     const used = positionAmounts(this.L, P, lower, upper);
     this.idleSol += Math.max(0, lp.amountA - used.amountA);
     this.idleUsdc += Math.max(0, lp.amountB - used.amountB);
