@@ -9,6 +9,7 @@ import {
   depositValueOf,
   type Flow,
   flowsOf,
+  MAX_LISTED,
   MAX_SIGNATURES,
   snapshotNear,
 } from "./deposits.ts";
@@ -264,6 +265,24 @@ describe("deposits (since deposit)", () => {
     clock.advance(31);
     await deposits.refresh(VAULT);
     assert.equal(calls.signatures.length, listings + 12);
+  });
+
+  it("stops listing past the hard cap even when every transaction failed", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    const txs = Array.from({ length: MAX_LISTED + 1 }, (_, i) => ({
+      signature: `fail${i}`,
+      blockTime: T0 + i,
+      logs: [],
+      err: { InstructionError: [0, "Custom"] },
+    }));
+    const { rpc, calls } = fakeRpc(txs);
+    const warnings: string[] = [];
+    const deposits = new ChainDeposits(rpc, PROGRAM, clock, (l) => warnings.push(l));
+    await deposits.refresh(VAULT);
+    assert.equal(deposits.flows(VAULT), null);
+    assert.equal(calls.signatures.length, Math.ceil((MAX_LISTED + 1) / 1000));
+    assert.equal(calls.transactions.length, 0);
+    assert.match(warnings[0] ?? "", /not read; again in an hour/);
   });
 
   it("keeps what a failed pass read, reads a transaction a node did not have yet again, and waits a minute", async () => {

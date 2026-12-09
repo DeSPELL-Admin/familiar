@@ -30,6 +30,8 @@ export const DEPOSITS_PER_PASS = 40;
  * meeting, and the listing is tried again after TOO_MANY_RETRY_MS. */
 export const MAX_SIGNATURES = 5000;
 export const TOO_MANY_RETRY_MS = 3_600_000;
+/** A hard cap on one listing, failed transactions included (they cost nothing to read, but listing them does). */
+export const MAX_LISTED = 20_000;
 /** After a pass that left transactions unread, the next one waits this long (not a minute, not at once). */
 export const DEPOSITS_NEXT_PASS_MS = 5_000;
 const PAGE = 1000;
@@ -204,6 +206,7 @@ export class ChainDeposits implements DepositReader {
   /** Every transaction after `cursor`, oldest first, paging back through the RPC's newest-first lists; null past the cap. */
   async #list(vault: string, cursor: string | null): Promise<VaultLog["pending"] | null> {
     const newestFirst: VaultLog["pending"] = [];
+    let toRead = 0;
     let before: string | undefined;
     for (;;) {
       const page = await this.#rpc
@@ -215,14 +218,15 @@ export class ChainDeposits implements DepositReader {
         })
         .send();
       for (const entry of page) {
+        if (entry.err === null) toRead += 1;
         newestFirst.push({
           signature: entry.signature,
           at: entry.blockTime === null ? this.#clock.now() : new Date(Number(entry.blockTime) * 1000).toISOString(),
           failed: entry.err !== null,
         });
       }
-      // Failed transactions are not read, so they do not count toward the cap.
-      if (newestFirst.filter((e) => !e.failed).length > MAX_SIGNATURES) return null;
+      // Failed transactions are not read, so they count only toward the listing's own, higher cap.
+      if (toRead > MAX_SIGNATURES || newestFirst.length > MAX_LISTED) return null;
       if (page.length < PAGE) break;
       before = page.at(-1)?.signature;
     }
