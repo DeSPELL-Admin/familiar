@@ -37,6 +37,7 @@ import {
 } from "../lib/ledger.ts";
 import { lstLine } from "../lib/lst.ts";
 import { type PoolOption, pairOf, poolById, poolForVault, withPrice } from "../lib/pools.ts";
+import { segmentOut } from "../lib/position.ts";
 import { SOL_VAULT } from "../lib/vault-demo.ts";
 import { shortAddress } from "../lib/wallet.tsx";
 import { Avatar } from "./characters.tsx";
@@ -887,6 +888,9 @@ function RangeCard({ range, stamp, base, dp }: { range: RangeHistory | null; sta
     return <NotYet title={title}>Range history comes once the agent keeps the vault’s moves over time.</NotYet>;
   const moves = range.ranges.filter((r) => r.memo !== null).map((r) => `#${r.memo}`);
   const forced = range.ranges.some((r) => r.forced);
+  const anyOut = range.ranges.some(segmentOut);
+  // Out of the pool at the end: no LP left for the paper short to follow.
+  const endsOut = range.ranges.length > 0 && segmentOut(range.ranges[range.ranges.length - 1] ?? { h: 0 });
   const first = range.shorts.find((s) => !s.shadow);
   const lastShort = range.shorts.at(-1);
   return (
@@ -906,6 +910,14 @@ function RangeCard({ range, stamp, base, dp }: { range: RangeHistory | null; sta
             </svg>
             Range
           </span>
+          {anyOut && (
+            <span>
+              <svg width="18" height="10" aria-hidden="true">
+                <line x1="0" x2="18" y1="5" y2="5" stroke="var(--dim)" strokeWidth="1.5" strokeDasharray="4 3" />
+              </svg>
+              Out of the pool
+            </span>
+          )}
           <span>
             <svg width="12" height="12" aria-hidden="true">
               <circle cx="6" cy="6" r="5" fill="var(--ember)" />
@@ -936,12 +948,14 @@ function RangeCard({ range, stamp, base, dp }: { range: RangeHistory | null; sta
         <RangeChart r={range} base={base} dp={dp} />
       </div>
       <div className="note">
-        {moves.length > 0 ? `Each move is one Memo on devnet (${moves.join(", ")}). ` : ""}Holds and rejected moves
-        moved nothing and are logged, not scored.
+        {moves.length > 0
+          ? `Each ${anyOut ? "move or exit" : "move"} is one Memo on devnet (${moves.join(", ")}). `
+          : ""}
+        Holds and rejected moves moved nothing and are logged, not scored.
         {forced
           ? " A move marked forced was a rehearsal’s, not the formula’s: the tier and your signature still applied, and it is not scored."
           : ""}
-        {first && lastShort
+        {first && lastShort && !endsOut
           ? ` After the last move more ${base} sat in the LP, and the paper short followed from ${first.sol.toFixed(2)} to ${lastShort.sol.toFixed(2)} ${base}.`
           : ""}
       </div>
@@ -963,11 +977,18 @@ function RangeChart({ r, base, dp }: { r: RangeHistory; base: string; dp: number
   const y = (v: number) => P.t + (1 - (v - lo) / (hi - lo)) * (H1 - P.t - P.b);
   const priceAt = (h: number) => r.price[Math.round((h / HE) * (r.price.length - 1))] ?? 0;
   const segEnd = (i: number) => r.ranges[i + 1]?.h ?? HE;
-  const edge = (k: "lower" | "upper") => {
-    let d = `M${x(0)},${y(r.ranges[0]?.[k] ?? 0)}`;
-    for (const g of r.ranges.slice(1)) d += ` H${x(g.h)} V${y(g[k])}`;
-    return `${d} H${x(HE)}`;
+  // One edge path for the hours in the pool and one (dashed) for the hours out of it, where the bounds are the last range.
+  const edge = (k: "lower" | "upper", out: boolean) => {
+    let d = "";
+    r.ranges.forEach((g, i) => {
+      if (segmentOut(g) !== out) return;
+      const prev = r.ranges[i - 1];
+      const end = x(segEnd(i));
+      d += prev && segmentOut(prev) === out ? ` V${y(g[k])} H${end}` : ` M${i ? x(g.h) : x(0)},${y(g[k])} H${end}`;
+    });
+    return d.trim();
   };
+  const anyOut = r.ranges.some(segmentOut);
   const last = r.ranges.at(-1);
   const now = r.price.at(-1) ?? 0;
   const by = H1 + 10;
@@ -1000,12 +1021,19 @@ function RangeChart({ r, base, dp }: { r: RangeHistory; base: string; dp: number
           y={y(g.upper)}
           width={x(segEnd(i)) - x(g.h)}
           height={y(g.lower) - y(g.upper)}
-          fill="var(--mint)"
-          fillOpacity=".07"
+          fill={segmentOut(g) ? "var(--dim)" : "var(--mint)"}
+          fillOpacity={segmentOut(g) ? ".04" : ".07"}
+          data-out={segmentOut(g) ? "true" : undefined}
         />
       ))}
-      <path d={edge("upper")} fill="none" stroke="var(--mint)" strokeWidth="1.6" />
-      <path d={edge("lower")} fill="none" stroke="var(--mint)" strokeWidth="1.6" />
+      <path d={edge("upper", false)} fill="none" stroke="var(--mint)" strokeWidth="1.6" />
+      <path d={edge("lower", false)} fill="none" stroke="var(--mint)" strokeWidth="1.6" />
+      {anyOut && (
+        <>
+          <path d={edge("upper", true)} fill="none" stroke="var(--dim)" strokeWidth="1.2" strokeDasharray="4 4" />
+          <path d={edge("lower", true)} fill="none" stroke="var(--dim)" strokeWidth="1.2" strokeDasharray="4 4" />
+        </>
+      )}
       <path
         d={r.price
           .map((p, i) => `${i ? "L" : "M"}${x((i / (r.price.length - 1)) * HE).toFixed(1)},${y(p).toFixed(1)}`)
@@ -1060,10 +1088,20 @@ function RangeChart({ r, base, dp }: { r: RangeHistory; base: string; dp: number
       </text>
       {last && (
         <>
-          <text x={W - P.r + 8} y={y(last.upper) + 4} fill="var(--mint)" fontSize="11">
+          <text
+            x={W - P.r + 8}
+            y={y(last.upper) + 4}
+            fill={segmentOut(last) ? "var(--dim)" : "var(--mint)"}
+            fontSize="11"
+          >
             {last.upper.toFixed(dp)}
           </text>
-          <text x={W - P.r + 8} y={y(last.lower) + 4} fill="var(--mint)" fontSize="11">
+          <text
+            x={W - P.r + 8}
+            y={y(last.lower) + 4}
+            fill={segmentOut(last) ? "var(--dim)" : "var(--mint)"}
+            fontSize="11"
+          >
             {last.lower.toFixed(dp)}
           </text>
         </>

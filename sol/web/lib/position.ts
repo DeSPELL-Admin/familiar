@@ -18,6 +18,16 @@ export function tokenRows(view: VaultView, pool: PoolOption): TokenRow[] {
   const h = view.holdings;
   const sym = pool.token0;
   const dp = pool.amountDecimals;
+  if (h.lpSol + h.idleSol + h.jitoSol + h.usdc > 0 && outOfPool(view)) {
+    // Out of the pool every token is idle: no "in LP" row. The agent moves lpSol into idleSol on a close (lpSol 0),
+    // so the sum is idleSol there; it only keeps the total whole for a reader that has not moved it yet.
+    const base = h.lpSol + h.idleSol;
+    const rows: TokenRow[] = [{ sym, amount: fmt(base, dp), usd: base * view.price, note: "idle" }];
+    if (sym === "SOL" && h.jitoSol > 0)
+      rows.push({ sym: "JitoSOL", amount: fmt(h.jitoSol, 4), usd: h.jitoSolInSol * view.price, note: "idle, staked" });
+    rows.push({ sym: "USDC", amount: fmt(h.usdc, 2), usd: h.usdc, note: "idle" });
+    return rows;
+  }
   if (h.lpSol + h.idleSol + h.jitoSol + h.usdc > 0) {
     const rows: TokenRow[] = [{ sym, amount: fmt(h.lpSol, dp), usd: h.lpSol * view.price, note: "in LP" }];
     if (sym === "SOL" && h.jitoSol > 0)
@@ -32,4 +42,26 @@ export function tokenRows(view: VaultView, pool: PoolOption): TokenRow[] {
     { sym: pool.token0, amount: fmt(x * l, pool.amountDecimals), usd: x * l * view.price },
     { sym: pool.token1, amount: fmt(y * l, 2), usd: y * l },
   ];
+}
+
+/**
+ * The vault closed its LP position (DES-991): every token sits idle and `range` is the last one. Demo views and agents
+ * from before the exit send no `positionOpen`, which reads as in the pool. (`range` is in the parameter only so a VaultView
+ * type without `positionOpen` still passes TypeScript's all-optional "weak type" check.)
+ */
+export function outOfPool(view: { range: { lower: number; upper: number }; positionOpen?: boolean }): boolean {
+  return view.positionOpen === false;
+}
+
+/** A range-history segment spent out of the pool (its bounds are the last range's). `h` is there for the weak-type check. */
+export function segmentOut(segment: { h: number; out?: true }): boolean {
+  return segment.out === true;
+}
+
+/**
+ * A meeting line's choice in words, named like the rest ("move range"): the exit (`close_range`) reads "leave the pool".
+ * Not past tense: the line can still wait for a signature, or end blocked or failed with the vault still in the pool.
+ */
+export function choiceWords(kind: string): string {
+  return kind === "close_range" ? "leave the pool" : kind.replace(/_/g, " ");
 }

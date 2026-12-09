@@ -25,7 +25,7 @@ import {
   START_VALUE_USD,
   withStats,
 } from "./pools.ts";
-import { tokenRows } from "./position.ts";
+import { choiceWords, outOfPool, segmentOut, tokenRows } from "./position.ts";
 import { DEVNET_JUP_MINT, DEVNET_USDC_MINT, tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
 import { createSimulatedVaultClient, runSteps, signSteps, type VaultDraft } from "./vault-client.ts";
 import { JUP_VAULT } from "./vault-demo.ts";
@@ -415,5 +415,34 @@ describe("a JUP vault's screens", () => {
     assert.equal(exceedsBalance(fitToBalance(solStart, sol.sampleBalances), sol.sampleBalances), false);
     const small: [number, number] = [1, 1];
     assert.deepEqual(fitToBalance(small, jup.sampleBalances), small);
+  });
+});
+
+describe("a vault out of the pool", () => {
+  it("reads positionOpen: false as out, and a view without it as in", () => {
+    assert.equal(outOfPool({ ...JUP_VAULT, positionOpen: false }), true);
+    assert.equal(outOfPool({ ...JUP_VAULT, positionOpen: true }), false);
+    assert.equal(outOfPool(JUP_VAULT), false);
+  });
+
+  it("lists every token as idle out of the pool, with no in-LP row", () => {
+    const holdings = { ...JUP_VAULT.holdings, lpSol: 0, idleSol: 467, jitoSol: 0, jitoSolInSol: 0, usdc: 103 };
+    const view = { ...JUP_VAULT, holdings, price: 0.2071, positionOpen: false };
+    const rows = tokenRows(view, poolById("jup-usdc"));
+    assert.deepEqual(
+      rows.map((r) => `${r.sym} ${r.note}`),
+      ["JUP idle", "USDC idle"],
+    );
+    assert.ok(Math.abs((rows[0]?.usd ?? 0) - 467 * 0.2071) < 1e-9);
+  });
+
+  it("marks the range history's hours out of the pool", () => {
+    assert.equal(segmentOut({ h: 4, out: true }), true);
+    assert.equal(segmentOut({ h: 0 }), false);
+  });
+
+  it("says the exit in words", () => {
+    assert.equal(choiceWords("close_range"), "leave the pool");
+    assert.equal(choiceWords("move_range"), "move range");
   });
 });
