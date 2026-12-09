@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { overlap, positionAmounts, positionValue } from "@familiar/sol-data";
+import { overlap, positionValue } from "@familiar/sol-data";
 import { UNSTAKE_COST } from "../coingecko.ts";
 import type { ModelRequest } from "../model.ts";
 import { kitSchema } from "../prompts.ts";
