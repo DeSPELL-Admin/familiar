@@ -64,7 +64,8 @@ if (values.data) {
 } else {
   const client = new CoinGeckoClient();
   console.log(`Fetching mainnet data (CoinGecko plan: ${client.config.plan})…`);
-  snapshot = await fetchSnapshot(client, { days: LOOKBACK_DAYS + days });
+  // A day more than the lookback and the replay: the first meeting waits for a full hour and the newest candle is cut.
+  snapshot = await fetchSnapshot(client, { days: LOOKBACK_DAYS + days + 1 });
   await writeSnapshot(join(out, "snapshot.json"), snapshot);
   hourly = await fetchSnapshot(client, { days: HOURLY_DAYS, barSec: HOUR_BAR_SEC });
   await writeSnapshot(join(out, "snapshot-hourly.json"), hourly);
@@ -79,7 +80,12 @@ let windows: WindowsResult | null = null;
 let sameSpan: ReplayResult | null = null;
 if (hourly) {
   const world = new ReplayWorld(hourly);
-  windows = await runWindows(world, { windowDays: 30 });
+  try {
+    windows = await runWindows(world, { windowDays: 30 });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    console.warn(`No windows: ${error.message}`);
+  }
   // The headline's own days on hourly candles, when the hourly data holds them with their lookback.
   const startSec = Date.parse(result.from) / 1000;
   if (startSec >= world.firstMeetingSec && Date.parse(result.to) / 1000 <= world.endSec) {

@@ -244,6 +244,8 @@ function holdStrategy(s: Span, sol: number, usdc: number): StrategyResult {
     totals: {
       feesUsd: 0,
       lvrUsd: 0,
+      lvrHighLowUsd: 0,
+      lvrConservativeUsd: 0,
       swapFeeUsd: 0,
       slippageUsd: 0,
       networkUsd: 0,
@@ -308,7 +310,7 @@ async function runCouncil(
 ): Promise<StrategyResult> {
   const clock = new ReplayClock(s.t0);
   const program = new ReplayProgram(clock, book);
-  const data = new ReplayData(s.world, clock, tier, book.moves);
+  const data = new ReplayData(s.world, clock, tier, book.moves === "shift" ? book : null);
   const store = new AgentStore();
   const memo = new MemoLog({ writer: null, cluster: "devnet", now: () => clock.now() });
   const executor = new Executor({ program, store, clock, explorer: () => "" });

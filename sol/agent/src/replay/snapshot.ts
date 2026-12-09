@@ -64,8 +64,13 @@ export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptio
     days: options.days,
     maxPages: Math.ceil((options.days * 86_400) / barSec / 1000) + 2,
   });
-  if (!ohlcv.data.coverage.complete) {
-    throw new Error(`the pool's candles stop short of ${options.days} days: ${ohlcv.data.coverage.note ?? ""}`);
+  const first = ohlcv.data.candles[0];
+  const wantFrom = Date.parse(ohlcv.data.coverage.requestedFrom) / 1000;
+  // "Complete" also covers an API that has nothing older: check the first candle against the asked start too.
+  if (!ohlcv.data.coverage.complete || !first || first.t > wantFrom + barSec) {
+    throw new Error(
+      `the pool's candles stop short of ${options.days} days (first ${first ? new Date(first.t * 1000).toISOString() : "none"}): ${ohlcv.data.coverage.note ?? ""}`,
+    );
   }
   // CoinGecko serves hourly points for 2 to 90 days and daily points beyond: past 90 days the JitoSOL yield lands in
   // daily steps (the same total over a window).

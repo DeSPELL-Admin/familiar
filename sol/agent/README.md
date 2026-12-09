@@ -156,15 +156,17 @@ around the start price (−4.3%/+4.7%). Nothing is sent to any chain.
   leaves. Its tools are `scoring.ts` over sol/data, fed only the candles that closed before the meeting.
 - ③a leaves every signature request unsigned (the demo tiers: LP 2, rebalance 1, hedge 1, LST 2); ③b has the owner sign
   each one right after the meeting, at the meeting's price (it starts the job's wait, as on chain).
-- ③c is a test variant, not what the program does: a range move swaps nothing. The new range keeps the chosen width and
-  slides so the LP's own tokens fill it (one-sided when they are all one token). Its move candidates carry no swap, so
-  the LP tier limit, which measures the swap, never blocks them. The rule code is the same; only the replay's program
-  and move tool differ.
+- ③c is a test variant, not what the program does: a range move swaps nothing. Its move tool offers one candidate, the
+  current width slid so the position's own tokens fill it (one-sided when they are all one token), priced by the same
+  scorer with no swap and the network fee as its cost. So the LP tier limit, which measures the swap, never blocks it,
+  and the council's gate (unchanged) moves only when the slid range beats the current one. The rule code is the same;
+  only the replay's program and move tool differ.
 - Fees: each bar's volume inside the range × the fee rate × L / (active L + L), left uncollected in the position until
   a move closes it. A range move swaps the position's tokens and fees in our pool (fee, price impact, network fee); a
   rebalancing swap uses idle tokens and leaves what it buys idle, as the program does. LVR is summed bar by bar on
   candle closes, so it is on the low side (more so on hourly candles); the report reruns the headline days on hourly
-  candles to show how much the candle length moves the numbers.
+  candles to show how much the candle length moves the numbers, and the windows add a conservative LVR (each candle's
+  larger of the close LVR and the one its high and low imply, Parkinson variance) with vs hold under it.
 - The tables are at 0.04%, the mainnet pool's own rate. 0.20% (our devnet pool's rate) is in the appendix and the JSON
   only: it counts the 0.04% pool's volume at 0.20%, an income no 0.20% position would get.
 - Not replayed: outside signals (no open-interest or funding history), the active liquidity's changes, funding for the

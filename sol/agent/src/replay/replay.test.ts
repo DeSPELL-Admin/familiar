@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { overlap, positionValue } from "@familiar/sol-data";
+import { overlap, positionAmounts, positionValue } from "@familiar/sol-data";
 import { UNSTAKE_COST } from "../coingecko.ts";
 import type { ModelRequest } from "../model.ts";
 import { kitSchema } from "../prompts.ts";
-import { Book, BookError, shiftedRange } from "./book.ts";
+import { Book, BookError, highLowLvr, shiftedRange } from "./book.ts";
 import { chartSvg, markdownReport, niceTicks } from "./report.ts";
 import { rulesModel, runReplay, runWindows, START_SOL_SHARE, START_USD } from "./run.ts";
 import { BAR_SEC, completeCandles, readSnapshot } from "./snapshot.ts";
@@ -95,15 +95,37 @@ describe("replay book", () => {
   it("③c slides the range onto the LP's own tokens: the same width, no swap, only the network fee", () => {
     const book = new Book(0.0004, 1e5, start, "shift");
     book.open(95, 105);
-    // The price falls below the range: the LP is all SOL, so the new range starts at the price.
+    // The price falls below the range: the LP is all SOL, so the slid range starts at the price.
     book.step({ t: 0, seconds: BAR_SEC, low: 90, high: 100, close: 90, volumeUsd: 0 }, 1.25);
+    const slid = book.slidRange(105 / 95);
+    assert.ok(Math.abs(slid.lower - 90) < 1e-6);
+    assert.ok(Math.abs(slid.upper / slid.lower - 105 / 95) < 1e-9);
     const before = book.value();
-    book.apply({ kind: "move_range", lower: 85.5, upper: 94.5 });
+    const idleSol = book.idleSol;
+    book.apply({ kind: "move_range", ...slid });
     assert.equal(book.counts.moves, 1);
+    assert.equal(book.lower, slid.lower);
     assert.equal(book.totals.swapFeeUsd + book.totals.slippageUsd, 0);
-    assert.ok(Math.abs(book.lower - 90) < 1e-6);
-    assert.ok(Math.abs(book.upper / book.lower - 94.5 / 85.5) < 1e-9);
     assert.ok(Math.abs(book.value() - (before - book.totals.networkUsd)) < 1e-6);
+    // The slid range takes all the tokens: nothing new is left idle (the network fee came out of idle SOL).
+    assert.ok(book.idleSol <= idleSol + 1e-9);
+  });
+
+  it("prices LVR from the candle's high and low, and keeps each candle's larger LVR as the conservative one", () => {
+    const book = new Book(0.0004, 1e9, start);
+    book.open(95, 105);
+    const L = book.L;
+    const bar = { t: 0, seconds: BAR_SEC, low: 97, high: 104, close: 102, volumeUsd: 0 };
+    book.step(bar, 1.25);
+    // Wholly inside the range: L √P σ² / 4 at the candle's geometric middle, σ² = ln(H/L)² / (4 ln 2).
+    const variance = Math.log(104 / 97) ** 2 / (4 * Math.LN2);
+    const expected = (L * Math.sqrt(Math.sqrt(104 * 97)) * variance) / 4;
+    assert.ok(Math.abs(highLowLvr(L, 95, 105, bar) - expected) < 1e-9);
+    assert.ok(Math.abs(book.totals.lvrHighLowUsd - expected) < 1e-9);
+    assert.equal(book.totals.lvrConservativeUsd, Math.max(book.totals.lvrUsd, expected));
+    // A flat candle or one wholly outside the range loses nothing.
+    assert.equal(highLowLvr(L, 95, 105, { ...bar, low: 100, high: 100 }), 0);
+    assert.equal(highLowLvr(L, 95, 105, { ...bar, low: 110, high: 112 }), 0);
   });
 
   it("finds the slid range for a token mix", () => {
@@ -243,6 +265,13 @@ describe("runReplay", () => {
     assert.ok(md.indexOf("2 back-to-back 0.75-day windows") < appendix);
     assert.match(md, /Each council variant against ② the fixed-range LP/);
     assert.match(md, /③c is a test variant/);
+    // Every table row has as many cells as its header.
+    for (const table of md.split("\n\n").filter((b) => b.startsWith("|"))) {
+      const [head, ...rest] = table.split("\n").filter((l) => l.startsWith("|"));
+      const cells = (l: string) => l.split("|").length;
+      for (const l of rest) assert.equal(cells(l), cells(head ?? ""), l);
+    }
+    assert.match(md, /With the conservative LVR, ③c (beats|trails) hold by/);
     assert.match(md, /active liquidity is held at one value/);
     assert.match(md, /No outside signals/);
     assert.match(md, /paper hedge is not in the value/);

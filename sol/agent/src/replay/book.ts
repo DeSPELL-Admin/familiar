@@ -15,9 +15,10 @@
  * transaction pays the network fee the scorer counts, out of the vault's idle tokens. An action with nothing to act on
  * (no idle tokens for a swap or a stake) fails, as the program's transfer would.
  *
- * With `moves: "shift"` (the ③c test variant, not what the program does) a range move swaps nothing: the new range keeps
- * the chosen width and is slid so the LP's own tokens fill it (all SOL: the range sits just above the price; all USDC:
- * just below; a mix: where the price splits the range in that mix).
+ * With `moves: "shift"` (the ③c test variant, not what the program does) a range move swaps nothing: the position's
+ * tokens go back into the asked range as they are, and what does not fit stays idle. The replay's move tool asks for the
+ * range `slidRange` finds, which the tokens fill exactly (all SOL: the range sits just above the price; all USDC: just
+ * below; a mix: where the price splits the range in that mix).
  */
 import {
   type Amounts,
@@ -39,6 +40,16 @@ export interface BookTotals {
   feesUsd: number;
   /** Loss-versus-rebalancing of the position, summed bar by bar: x (P' - P) - (V(P') - V(P)). */
   lvrUsd: number;
+  /**
+   * LVR from each candle's high and low instead of its close: L √P σ² / 4 with the candle's Parkinson variance
+   * ln(high / low)² / (4 ln 2), times the share of the candle inside the range. Not in the value.
+   */
+  lvrHighLowUsd: number;
+  /**
+   * The conservative LVR: each candle's larger of the close-to-close and the high-low LVR. Not in the value (the replay
+   * values on closes); the report subtracts the difference from vs hold to bound what intra-candle swings could cost.
+   */
+  lvrConservativeUsd: number;
   swapFeeUsd: number;
   slippageUsd: number;
   networkUsd: number;
@@ -68,6 +79,8 @@ export class Book {
   readonly totals: BookTotals = {
     feesUsd: 0,
     lvrUsd: 0,
+    lvrHighLowUsd: 0,
+    lvrConservativeUsd: 0,
     swapFeeUsd: 0,
     slippageUsd: 0,
     networkUsd: 0,
@@ -136,7 +149,11 @@ export class Book {
       this.totals.feesUsd += fee;
       const x = positionAmounts(this.L, P, this.lower, this.upper).amountA;
       const dV = positionValue(this.L, next, this.lower, this.upper) - positionValue(this.L, P, this.lower, this.upper);
-      this.totals.lvrUsd += x * (next - P) - dV;
+      const closeLvr = x * (next - P) - dV;
+      const rangeLvr = highLowLvr(this.L, this.lower, this.upper, bar);
+      this.totals.lvrUsd += closeLvr;
+      this.totals.lvrHighLowUsd += rangeLvr;
+      this.totals.lvrConservativeUsd += Math.max(closeLvr, rangeLvr);
     }
     this.totals.stakingYieldUsd += this.jitoSol * (ratio - this.ratio) * next;
     this.price = next;
@@ -182,19 +199,26 @@ export class Book {
     this.counts.moves += 1;
   }
 
-  /** ③c: the same width, slid so the LP's tokens fill it without a swap. */
+  /**
+   * ③c: where a range of width ratio `w` would sit if the position were closed now and its tokens and fees put back
+   * without a swap. The replay's move tool offers this range, so the council prices what the book opens.
+   */
+  slidRange(w: number): { lower: number; upper: number } {
+    const lp = positionAmounts(this.L, this.price, this.lower, this.upper);
+    return shiftedRange({ amountA: lp.amountA, amountB: lp.amountB + this.unclaimedUsdc }, this.price, w);
+  }
+
+  /** ③c: close the position and reopen it in [lower, upper] with its own tokens, no swap; what does not fit stays idle. */
   #shift(lower: number, upper: number): void {
     const P = this.price;
     const lp = this.#close();
     const network = this.#network();
-    const { lower: Pa, upper: Pb } = shiftedRange(lp, P, upper / lower);
-    this.L = liquidityForAmounts(lp, P, Pa, Pb);
-    const used = positionAmounts(this.L, P, Pa, Pb);
-    // What the slid range could not take (rounding at the edges) stays idle.
+    this.L = liquidityForAmounts(lp, P, lower, upper);
+    const used = positionAmounts(this.L, P, lower, upper);
     this.idleSol += Math.max(0, lp.amountA - used.amountA);
     this.idleUsdc += Math.max(0, lp.amountB - used.amountB);
-    this.lower = Pa;
-    this.upper = Pb;
+    this.lower = lower;
+    this.upper = upper;
     this.totals.networkUsd += network;
     this.counts.moves += 1;
   }
@@ -298,4 +322,19 @@ export function shiftedRange(amounts: Amounts, P: number, w: number): { lower: n
   }
   const Pa = Math.exp((lo + hi) / 2);
   return { lower: Pa, upper: Pa * w };
+}
+
+/**
+ * LVR over one candle from its high and low: a concentrated position loses L √P σ² / 4 to arbitrage per unit of variance
+ * while in range (½ |V''| P² σ²), with σ² the candle's Parkinson variance ln(high / low)² / (4 ln 2), an unbiased
+ * estimate of a random walk's variance that sees the swings a close does not. Weighted by the candle's share inside the
+ * range, at its geometric middle held to the range.
+ */
+export function highLowLvr(L: number, lower: number, upper: number, bar: FlowBar): number {
+  if (!(L > 0) || !(bar.high > 0) || !(bar.low > 0)) return 0;
+  const inside = overlap(bar, lower, upper);
+  if (!(inside > 0)) return 0;
+  const variance = Math.log(bar.high / bar.low) ** 2 / (4 * Math.LN2);
+  const P = Math.min(upper, Math.max(lower, Math.sqrt(bar.high * bar.low)));
+  return (inside * L * Math.sqrt(P) * variance) / 4;
 }

@@ -14,7 +14,7 @@
  *   - the stake pool's ratio: the market ratio, so there is no depeg;
  *   - scored results: none, so the tiers stay where the demo vault starts.
  */
-import type { Sourced as DataSourced, PerpSummary } from "@familiar/sol-data";
+import { type Sourced as DataSourced, moveEconomicsOf, type PerpSummary } from "@familiar/sol-data";
 import { DEMO_VAULT, demoVault, FakeProgram } from "../fake.ts";
 import { defaultReadyAt } from "../jobs.ts";
 import type {
@@ -163,18 +163,21 @@ export class ReplayData implements MarketData, StakePool {
   readonly #clock: ReplayClock;
   readonly #contexts: ScoringContexts;
   readonly #tier: FeeTier;
-  readonly #moves: "swap" | "shift";
+  /** ③c's book: its move tool offers the range the book would slide to, instead of re-centered ranges. */
+  readonly #shift: Book | null;
 
   /**
-   * `moves: "shift"` (the ③c test variant): a range move swaps nothing, so each move candidate's swap (what the LP tier
-   * limit measures) is 0 and its cost is the network fee alone. Its fees and LVR stay the scorer's, which prices a
-   * re-centered range: the slid range the variant opens earns less while the price sits near its edge.
+   * With `shift` (the ③c test variant) a range move swaps nothing. The move tool then offers one candidate: the current
+   * width slid onto the position's own tokens (Book.slidRange), with its fees and LVR priced by the same scorer
+   * (sol/data scoreRanges prices the range it is given as `hold`, with the liquidity those tokens make there), no swap
+   * (so the LP tier limit, which measures the swap, never blocks it) and the network fee as its cost. Its gain is
+   * against the current range, as for any move.
    */
-  constructor(world: ReplayWorld, clock: ReplayClock, tier: FeeTier, moves: "swap" | "shift" = "swap") {
+  constructor(world: ReplayWorld, clock: ReplayClock, tier: FeeTier, shift: Book | null = null) {
     this.#world = world;
     this.#clock = clock;
     this.#tier = tier;
-    this.#moves = moves;
+    this.#shift = shift;
     // A new context at each meeting time: the clock in ms drives the adapter's own cache.
     this.#contexts = new ScoringContexts(async () => world.contextAt(clock.sec, tier), {
       now: () => clock.sec * 1000,
@@ -233,12 +236,28 @@ export class ReplayData implements MarketData, StakePool {
 
   async moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
     const answer = await scoring.moveEconomics(this.#contexts, vault);
-    if (this.#moves === "swap") return answer;
-    const network = (await this.#contexts.get()).params.networkCostUsd;
-    return {
-      ...answer,
-      data: answer.data.map((c) => (c.id === "hold" ? c : { ...c, swapUsd: 0, costUsd: network })),
+    const book = this.#shift;
+    const hold = answer.data.find((c) => c.id === "hold");
+    if (!book || !hold || !(vault.range.upper > vault.range.lower)) return answer;
+    const ctx = await this.#contexts.get();
+    const slid = book.slidRange(vault.range.upper / vault.range.lower);
+    const position = scoring.positionOf(vault);
+    // The position's tokens and fees as the book will put them back, priced in the slid range.
+    const lp = { amountA: position.lp.amountA, amountB: position.lp.amountB + book.unclaimedUsdc };
+    const row = moveEconomicsOf(ctx, { ...position, lp, range: slid }).data.rows.find((r) => r.id === "hold");
+    if (!row) return answer;
+    const candidate: RangeCandidate = {
+      id: "price",
+      label: "Range slid onto the position's tokens (no swap)",
+      lower: slid.lower,
+      upper: slid.upper,
+      feeUsd: row.feeUsd,
+      lvrUsd: row.lvrUsd,
+      costUsd: ctx.params.networkCostUsd,
+      swapUsd: 0,
+      narrower: false,
     };
+    return { ...answer, data: [hold, candidate] };
   }
 
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>> {

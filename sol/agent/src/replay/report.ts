@@ -10,6 +10,12 @@ const usd = (n: number) => `${n < 0 ? "−" : ""}$${Math.abs(n).toFixed(2)}`;
 const signedUsd = (n: number) => `${n >= 0 ? "+" : "−"}$${Math.abs(n).toFixed(2)}`;
 const signedPct = (n: number) => `${n >= 0 ? "+" : "−"}${Math.abs(n * 100).toFixed(2)}%`;
 
+/** Notes that hold only when the windows section is in the report. */
+export const WINDOW_NOTES = [
+  "The windows use hourly candles over 180 days, the most the keyless API serves. Past 90 days CoinGecko's JitoSOL ratio is daily, so staking yield there lands in daily steps.",
+  "The windows section also shows a conservative LVR: each candle's larger of the close-to-close LVR and the LVR its high and low imply (Parkinson variance). DEX candles' highs and lows include one-trade wicks, so the high-low LVR runs high: on the headline's days it is about twice the close LVR on both 15-minute and hourly candles.",
+];
+
 export const REPLAY_NOTES = [
   "The pool's active liquidity is held at one value read now (no history of it): our share of fees is L / (active L + L).",
   "No outside signals: CoinGecko keeps no open-interest or funding history, so none is ever on in the replay.",
@@ -19,8 +25,7 @@ export const REPLAY_NOTES = [
   "Fees stay uncollected in the position (as USDC) until a range move closes it, as on chain. A rebalance swap leaves what it buys idle: the program has no instruction that adds idle tokens to an open position.",
   "The network fee of every transaction is counted, out of the vault's idle tokens. A swap or stake with nothing idle fails, as the program's transfer would.",
   "Prices are candle closes: LVR sees only close-to-close moves, while fees count every price the candle touched inside the range. LVR is on the low side, more so for ranges that move often and on hourly candles.",
-  "The windows use hourly candles over 180 days, the most the keyless API serves. Past 90 days CoinGecko's JitoSOL ratio is daily, so staking yield there lands in daily steps.",
-  "③c is a test variant, not what the program does: a range move swaps nothing and slides the range onto the LP's own tokens. The council's gate still prices a re-centered range (fees and LVR from the scorer), with the move's swap and cost set to 0 and the network fee.",
+  "③c is a test variant, not what the program does: a range move swaps nothing. Its move tool offers one candidate, the current width slid onto the position's own tokens, priced by the same scorer (fees and LVR of that range, the network fee as cost, no swap, so the LP tier limit never blocks it); the council's gate is unchanged.",
   "Costs = swap fees + price impact + network fees + unstake cost. LVR is part of the value change, not a cost.",
   "vs hold = fees − LVR − costs + JitoSOL yield + SOL exposure vs hold. The last is what holding more or less SOL than hold made as the price moved: the price path, not fee income.",
 ];
@@ -32,7 +37,11 @@ const RULE = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|";
 function row(s: StrategyResult): string {
   const c = s.council;
   const requests = c ? Object.values(c.requests).reduce((a, b) => a + b, 0) : 0;
-  const requestCell = c ? (s.id === "signed" ? `${requests} (all signed)` : `${requests} (unsigned)`) : "—";
+  const requestCell = c
+    ? s.id === "signed"
+      ? `${requests} (${c.signed} signed${c.ownerFailed > 0 ? `, ${c.ownerFailed} failed` : ""})`
+      : `${requests} (unsigned)`
+    : "—";
   const cells = [
     s.label,
     usd(s.finalUsd),
@@ -53,6 +62,11 @@ function row(s: StrategyResult): string {
 /** Fees − LVR − costs + staking: what the position earned beyond its SOL exposure. */
 export function netIncome(s: StrategyResult): number {
   return s.totals.feesUsd - s.totals.lvrUsd - s.costsUsd + s.totals.stakingYieldUsd;
+}
+
+/** vs hold with the conservative LVR in place of the close-to-close one (hold has no LVR). */
+export function vsHoldHighLow(s: StrategyResult): number {
+  return s.vsHoldUsd - (s.totals.lvrConservativeUsd - s.totals.lvrUsd);
 }
 
 function headline(r: ReplayResult): TierResult {
@@ -137,14 +151,14 @@ export function markdownReport(
   lines.push("## Council actions");
   lines.push("");
   lines.push(
-    "| Strategy | Meetings | Agent sent (lp/rebalance/hedge/lst) | Requests (lp/rebalance/hedge/lst) | Waited |",
+    "| Strategy | Meetings | Agent sent (lp/rebalance/hedge/lst) | Requests (lp/rebalance/hedge/lst) | Waited | Agent sends that failed (nothing idle) |",
   );
-  lines.push("|---|---:|---|---|---:|");
+  lines.push("|---|---:|---|---|---:|---:|");
   const per = (x: Record<string, number>) => `${x.lp}/${x.rebalance}/${x.hedge}/${x.lst}`;
   for (const s of t.strategies) {
     const c = s.council;
     if (!c) continue;
-    lines.push(`| ${s.label} | ${c.meetings} | ${per(c.agent)} | ${per(c.requests)} | ${c.waiting} |`);
+    lines.push(`| ${s.label} | ${c.meetings} | ${per(c.agent)} | ${per(c.requests)} | ${c.waiting} | ${c.failed} |`);
   }
 
   if (windows && windows.windows.length > 0) lines.push("", ...windowsSection(windows, 0, true));
@@ -168,6 +182,7 @@ export function markdownReport(
   lines.push("");
   lines.push("Notes:");
   for (const n of REPLAY_NOTES) lines.push(`- ${n}`);
+  if (windows && windows.windows.length > 0) for (const n of WINDOW_NOTES) lines.push(`- ${n}`);
   lines.push("- Data provided by CoinGecko (GeckoTerminal pool candles, JitoSOL/SOL market chart).");
 
   // Appendix: the upper bound.
@@ -272,6 +287,53 @@ function windowsSection(w: WindowsResult, tierIndex: number, full: boolean): str
   const reqTotal = sumOver(w.windows, tierIndex, "council", (s) => s.council?.requests.lp ?? 0);
   const moveTotal = sumOver(w.windows, tierIndex, "shift", (s) => s.counts.moves);
   lines.push(`| **Total** | ${netTotals.join(" | ")} | ${reqTotal} | ${moveTotal} |`);
+
+  lines.push("");
+  lines.push(
+    "Conservative LVR: each candle's larger of the close-to-close LVR and the LVR its high and low imply (Parkinson variance), since closes miss the swings inside a candle and that favours ranges that move often. vs hold with the extra LVR taken off, USD:",
+  );
+  lines.push("");
+  lines.push(`| Window | ${head} |`);
+  lines.push(`|---|${WINDOW_IDS.map(() => "---:").join("|")}|`);
+  for (const r of w.windows) {
+    const t = r.tiers[tierIndex];
+    if (!t) continue;
+    const cells = WINDOW_IDS.map((id) => {
+      const s = by(t, id);
+      return s ? signedUsd(vsHoldHighLow(s)) : "—";
+    });
+    lines.push(`| ${r.from.slice(0, 10)} – ${r.to.slice(0, 10)} | ${cells.join(" | ")} |`);
+  }
+  const hlTotals = WINDOW_IDS.map((id) => sumOver(w.windows, tierIndex, id, vsHoldHighLow));
+  const lvrTotals = WINDOW_IDS.map((id) => sumOver(w.windows, tierIndex, id, (s) => s.totals.lvrConservativeUsd));
+  const closeLvr = WINDOW_IDS.map((id) => sumOver(w.windows, tierIndex, id, (s) => s.totals.lvrUsd));
+  const rangeLvr = WINDOW_IDS.map((id) => sumOver(w.windows, tierIndex, id, (s) => s.totals.lvrHighLowUsd));
+  const hlWins = WINDOW_IDS.map(
+    (id) =>
+      w.windows.filter((r) => {
+        const s = r.tiers[tierIndex]?.strategies.find((x) => x.id === id);
+        return s ? vsHoldHighLow(s) > 0 : false;
+      }).length,
+  );
+  lines.push(`| **Total**, vs hold | ${hlTotals.map(signedUsd).join(" | ")} |`);
+  lines.push(`| LVR: conservative | ${lvrTotals.map(usd).join(" | ")} |`);
+  lines.push(`| LVR: closes only (the tables above) | ${closeLvr.map(usd).join(" | ")} |`);
+  lines.push(`| LVR: high-low only | ${rangeLvr.map(usd).join(" | ")} |`);
+  lines.push(`| Windows ahead of hold | ${hlWins.map((x) => `${x} of ${n}`).join(" | ")} |`);
+  const i3c = WINDOW_IDS.indexOf("shift");
+  const i2 = WINDOW_IDS.indexOf("fixed");
+  const c = hlTotals[i3c] ?? 0;
+  const f = hlTotals[i2] ?? 0;
+  const cWins = w.windows.filter((r) => {
+    const t = r.tiers[tierIndex];
+    const sc = t ? by(t, "shift") : undefined;
+    const sf = t ? by(t, "fixed") : undefined;
+    return sc && sf ? vsHoldHighLow(sc) > vsHoldHighLow(sf) : false;
+  }).length;
+  lines.push("");
+  lines.push(
+    `With the conservative LVR, ③c ${c > 0 ? "beats" : "trails"} hold by ${signedUsd(c)} over the ${n} windows (ahead in ${hlWins[i3c]} of ${n}) and ${c > f ? "beats" : "trails"} ② by ${signedUsd(c - f)} (ahead of ② in ${cWins} of ${n}).`,
+  );
   return lines;
 }
 
