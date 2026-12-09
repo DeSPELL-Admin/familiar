@@ -3,7 +3,16 @@
  * executor's idempotency keys. The Memo log is the public copy; this is what the API serves. In memory, and in the
  * state file when SOL_AGENT_STATE_DIR is set (`state.ts`), so a restart keeps them.
  */
-import type { Job, MeetingRecord, Outcome, ScoredResult, SignatureRequest, Tier, TierChange } from "./types.ts";
+import type {
+  Job,
+  MeetingRecord,
+  Outcome,
+  OwnerGoal,
+  ScoredResult,
+  SignatureRequest,
+  Tier,
+  TierChange,
+} from "./types.ts";
 
 export interface PaperHedge {
   on: boolean;
@@ -28,6 +37,8 @@ export interface SavedStore {
   lastMoveAt: Entries<AgentStore["lastMoveAt"]>;
   windowStart: Entries<AgentStore["windowStart"]>;
   handled: Entries<AgentStore["handled"]>;
+  /** Missing in a state file from before DES-1000. */
+  goals?: Entries<AgentStore["goals"]>;
 }
 
 export class AgentStore {
@@ -59,6 +70,8 @@ export class AgentStore {
   readonly windowStart = new Map<string, number>();
   /** Executor results by `<meeting>:<job>`: the same meeting never acts twice. */
   readonly handled = new Map<string, { outcome: Outcome; limit: number }>();
+  /** The goal each vault's owner picked (DES-1000); a vault with none keeps the adapter's −3%. */
+  readonly goals = new Map<string, OwnerGoal>();
 
   /** Everything above as plain JSON, for the state file (SOL_AGENT_STATE_DIR). */
   dump(): SavedStore {
@@ -75,6 +88,7 @@ export class AgentStore {
       lastMoveAt: [...this.lastMoveAt],
       windowStart: [...this.windowStart],
       handled: [...this.handled],
+      goals: [...this.goals],
     };
   }
 
@@ -96,6 +110,7 @@ export class AgentStore {
     // A meeting cut off mid-action left "in progress": it never acts again, so it stays failed.
     // JSON wrote the in-progress limit (NaN) as null.
     for (const [k, v] of saved.handled) this.handled.set(k, { ...v, limit: v.limit ?? Number.NaN });
+    for (const [k, v] of saved.goals ?? []) this.goals.set(k, v);
   }
 
   meetingsOf(vault: string): MeetingRecord[] {

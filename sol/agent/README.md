@@ -137,8 +137,16 @@ read yet, and leaves out a read within a minute of a flow. It is not known, and 
 rather than the adapter's fixed 0, before a second point, before the flows are read (or past the reader's cap), or with a flow it cannot value or place;
 a meeting says so when it is not for lack of history. A demo vault keeps its scripted figure.
 
-The limit (`goal.maxBehindHold`) is the adapter's −3%: the program keeps no goal, and the goal picked in the new-vault
-flow is not stored yet. As on the ETH version, the goal only makes the council more careful (`src/goal.ts`):
+The limit (`goal.maxBehindHold`) is the owner's (DES-1000). The program keeps no goal, and storing one there would
+mean deploying it again, so the goal picked in the new-vault flow is saved with the agent, in the state file
+(`store.goals`): `POST /vaults/:v/goal` with `{ maxBehindHold: -0.01 | -0.03 | -0.05, move: "normal" | "calm",
+end: "any" | "base" | "usd" }`, the flow's choices and nothing else. Like the agent's other writes it takes the admin
+token, and the web's proxy passes it only when the vault's owner signed it in their wallet (sol/web
+`lib/owner-check.ts`): no transaction, no fee. Every read of the vault (the council's, the goal watch's, the page's)
+then carries the owner's limit (`OwnerGoals`); a vault with none keeps the adapter's −3%. `GET /vaults/:v` says which
+in `goal.source` (`owner` or `default`) and gives the saved choice in `goal.chosen`. Only the limit changes what the
+council does: `move` and `end` are kept and shown back, not used yet. As on the ETH version, the goal only makes the
+council more careful (`src/goal.ts`):
 
 - From 80% of the limit Nyx warns, and the meeting's facts carry the figure and the limit.
 - At the limit every on-chain move (range move, rebalancing swap, staking) goes to the owner as a signature request

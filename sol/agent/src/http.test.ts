@@ -118,6 +118,25 @@ describe("http api", () => {
     assert.equal((await post(`/signatures/${request.id}/tx`, {})).status, 409);
   });
 
+  it("saves the owner's goal and serves it with the vault (DES-1000)", async () => {
+    const goal = { maxBehindHold: -0.05, move: "calm", end: "base" };
+    assert.equal((await post(`/vaults/${DEMO_VAULT}/goal`, goal, null)).status, 401);
+    const bad = await post(`/vaults/${DEMO_VAULT}/goal`, { ...goal, maxBehindHold: -0.2 });
+    assert.equal(bad.status, 400);
+    assert.match((bad.body as { error: string }).error, /maxBehindHold must be one of/);
+    assert.equal((await post("/vaults/NoSuchVault1111111111111111111111111111111/goal", goal)).status, 404);
+    const saved = await post(`/vaults/${DEMO_VAULT}/goal`, goal);
+    assert.equal(saved.status, 200);
+    assert.equal((saved.body as VaultView["goal"]).source, "owner");
+    const vault = (await get(`/vaults/${DEMO_VAULT}`)).body as VaultView;
+    assert.equal(vault.goal.maxBehindHold, -0.05);
+    assert.equal(vault.goal.source, "owner");
+    assert.deepEqual(
+      [vault.goal.chosen?.maxBehindHold, vault.goal.chosen?.move, vault.goal.chosen?.end],
+      [-0.05, "calm", "base"],
+    );
+  });
+
   it("answers unknown paths and vaults with 404", async () => {
     assert.equal((await get("/vaults/unknown")).status, 404);
     assert.equal((await get("/nothing")).status, 404);
