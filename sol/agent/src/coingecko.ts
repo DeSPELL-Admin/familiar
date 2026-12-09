@@ -27,6 +27,7 @@ import type {
   HedgePaper,
   LstEconomics,
   MarketData,
+  MoveEconomicsOptions,
   OutsideSignals,
   RangeCandidate,
   RebalanceEconomics,
@@ -112,9 +113,9 @@ export class CoinGeckoData implements MarketData {
     });
   }
 
-  moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
-    if (this.#o.scoring) return scoring.moveEconomics(this.#o.scoring, vault);
-    return this.#o.rest.moveEconomics(vault);
+  moveEconomics(vault: VaultState, options?: MoveEconomicsOptions): Promise<Sourced<RangeCandidate[]>> {
+    if (this.#o.scoring) return scoring.moveEconomics(this.#o.scoring, vault, options);
+    return this.#o.rest.moveEconomics(vault, options);
   }
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>> {
     if (this.#o.scoring) return scoring.rebalanceEconomics(this.#o.scoring, vault);

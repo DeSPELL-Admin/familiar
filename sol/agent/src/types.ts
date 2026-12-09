@@ -213,6 +213,8 @@ export type JobChoice =
       /** false: reopened with the position's own tokens, no swap. */
       swap?: false;
     }
+  /** Close the LP position and keep its tokens idle (DES-991): the council's exit when no range pays its LVR. */
+  | { kind: "close_range"; candidate: "exit" }
   | { kind: "swap"; side: "sell_sol" | "buy_sol"; amountUsd: number }
   | { kind: "hedge_resize"; fromSol: number; toSol: number; trigger: HedgeTrigger }
   | { kind: "stake"; sol: number }
@@ -293,7 +295,10 @@ export interface MeetingRecord {
 export interface VaultSnapshot {
   price: number;
   valueUsd: number;
+  /** After the position was closed (`positionOpen: false`), the last range. */
   range: { lower: number; upper: number };
+  /** false: out of the pool, every token idle (DES-991). The council leaves it out while the position is open. */
+  positionOpen?: boolean;
   holdings: Holdings;
   targetSolShare: number;
   readAt: string;
@@ -453,7 +458,13 @@ export interface VaultView {
   /** Optional only so the web's demo views compile without it; the agent always sends it. */
   depositSource?: DepositBasis;
   feesUsd: number;
+  /** After the position was closed (`positionOpen: false`), the last range. */
   range: { lower: number; upper: number };
+  /**
+   * false: out of the pool (DES-991), the position closed and every token idle; true while a position is open.
+   * Optional only so the web's demo views compile without it; the agent always sends it.
+   */
+  positionOpen?: boolean;
   holdings: Holdings;
   /** Target SOL share of value (0.5 = 50/50). */
   targetSolShare: number;
@@ -552,7 +563,8 @@ export interface RangeHistory {
   price: number[];
   /** The range from each hour on, with the Memo seq of the meeting that moved it (null: found moved on chain). */
   /** `forced`: a rehearsal's forced move (`SOL_AGENT_FORCE_ACTION`), not the formula's. */
-  ranges: { h: number; lower: number; upper: number; memo: number | null; forced?: true }[];
+  /** `out`: out of the pool from that hour (DES-991), the position closed; the bounds are the last range's. */
+  ranges: { h: number; lower: number; upper: number; memo: number | null; forced?: true; out?: true }[];
   /** LP moves that failed, or that Nyx held, with their meeting's Memo seq. */
   events: { h: number; kind: "failed" | "held"; memo: number; text: string }[];
   /** Paper short size from each hour on; "shadow" while the hedge is at Tier 0 (scored only). */

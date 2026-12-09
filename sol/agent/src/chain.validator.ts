@@ -62,7 +62,8 @@ import { demoModel, demoSignals, FakeData } from "./fake.ts";
 import { JUP_USDC, PairedProgram, type PoolProfile, PoolProfiles, pairName, SOL_USDC } from "./pairs.ts";
 import type { ProgramAction, RangeCandidate, TokenCheck, VaultPair, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
-import { nextToPrice, shiftWidths } from "./scoring.ts";
+import { ENTER_LABEL, EXIT_LABEL, nextToPrice, OUT_LABEL, shiftWidths } from "./scoring.ts";
+import { lpModel } from "./test-helpers.ts";
 
 const RPC_PORT = 8971;
 const HTTP = `http://127.0.0.1:${RPC_PORT}`;
@@ -468,6 +469,124 @@ describe("the vault program on a local validator", { timeout: 600_000, skip: !ex
       rangeAfter: after2.range,
     };
     record("noSwapMove", evidence);
+  });
+
+  it("leaves the pool with the agent key when no range pays its LVR, and comes back from idle without a swap", async () => {
+    const evidence: Record<string, unknown> = { vault: vaultAddress };
+    // The vault as the scene before left it: LP Tier 1, a position above the price.
+    let state = await adapter.read(vaultAddress);
+    assert.equal(state.positionOpen, true, "the adapter reports the open position");
+    assert.ok(state.tiers.lp.tier >= 1);
+
+    const clock = systemClock;
+    const data = new FakeData(clock);
+    data.tokens = {
+      [state.mints.sol]: passing(state.mints.sol, "SOL"),
+      [state.mints.usdc]: passing(state.mints.usdc, "USDC"),
+    };
+    data.outsideNow = demoSignals({ oi: null, fundingVs: null });
+    data.rebalance = { ...data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+    data.lst = { ...data.lst, idleSol: 0, needSol: 0 };
+    data.hedge = { ...data.hedge, justMoved: false };
+    const lpValue = (s: typeof state) => s.holdings.lpSol * s.price + (s.holdings.lpUsdc ?? 0);
+    const base = { costUsd: 0.003, swapUsd: 0, narrower: false };
+    const agent = (label: string) =>
+      new Agent({
+        data,
+        stakePool: data,
+        program: adapter,
+        model: lpModel(label),
+        memoWriter: null,
+        cluster: { custom: HTTP },
+        clock,
+        vaults: [],
+        listVaults: () => adapter.list(),
+      });
+
+    // Meeting 1: the range loses more to LVR than it earns, and nothing else pays: the agent closes alone (the gain
+    // clears twice the move bar: 0.1% of the vault's value, about $3,300 here).
+    await waitForChain(state.readyAt.lp);
+    data.referencePrice = state.price;
+    data.referenceAgeSec = 3;
+    data.candidates = [
+      { id: "hold", label: "Hold", ...state.range, feeUsd: 0.2, lvrUsd: 20, ...base, costUsd: 0 },
+      {
+        id: "exit",
+        label: EXIT_LABEL,
+        ...state.range,
+        feeUsd: 0,
+        lvrUsd: 0,
+        ...base,
+        swap: false,
+        movedUsd: lpValue(state),
+      },
+    ];
+    const leaving = agent(`${EXIT_LABEL}: gain over holding`);
+    assert.equal(await leaving.knows(vaultAddress), true);
+    const first = await leaving.council.meet(vaultAddress, { reason: "owner", detail: "chain e2e, leave the pool" });
+    const lp1 = first.decisions.find((d) => d.job === "lp");
+    assert.equal(lp1?.choice.kind, "close_range", JSON.stringify(lp1));
+    assert.equal(lp1.outcome.status, "executed", JSON.stringify(lp1.outcome));
+    const signature1 = lp1.outcome.status === "executed" ? lp1.outcome.signature : null;
+    assert.ok(signature1);
+    const ran1 = vaultInstructions(await logsOf(signature1));
+    assert.ok(ran1.includes("ClosePosition") && !ran1.includes("OpenPosition"), `instructions ${ran1.join(", ")}`);
+    assert.ok(!ran1.some((name) => /^Swap/.test(name)), `a swap ran: ${ran1.join(", ")}`);
+    const out = await adapter.read(vaultAddress);
+    assert.equal(out.positionOpen, false);
+    assert.equal(out.holdings.lpSol, 0);
+    assert.ok((out.moveBudgetUsd ?? 0) > 0, "the close leaves the agent a move budget");
+    close(out.range.lower, state.range.lower, 1e-6, "the last range is kept");
+    assert.equal((await leaving.vaultView(vaultAddress)).positionOpen, false);
+    evidence.leave = {
+      lp: lp1.outcome,
+      vaultInstructions: ran1,
+      holdingsBefore: state.holdings,
+      holdingsAfter: out.holdings,
+      out,
+    };
+
+    // Meeting 2: the last range pays again: the agent reopens it from idle, alone and without a swap.
+    state = out;
+    await waitForChain(state.readyAt.lp);
+    data.referencePrice = state.price;
+    data.candidates = [
+      { id: "hold", label: OUT_LABEL, ...state.range, feeUsd: 0, lvrUsd: 0, ...base, costUsd: 0 },
+      {
+        id: "enter",
+        label: ENTER_LABEL,
+        ...state.range,
+        feeUsd: 12,
+        lvrUsd: 1,
+        ...base,
+        swap: false,
+        movedUsd: state.moveBudgetUsd ?? 0,
+        shiftWidths: 0,
+      },
+    ];
+    const coming = agent(`${ENTER_LABEL}: gain over staying out`);
+    assert.equal(await coming.knows(vaultAddress), true);
+    const second = await coming.council.meet(vaultAddress, { reason: "owner", detail: "chain e2e, come back" });
+    const lp2 = second.decisions.find((d) => d.job === "lp");
+    assert.equal(lp2?.choice.kind === "move_range" && lp2.choice.swap, false, JSON.stringify(lp2?.choice));
+    assert.equal(lp2?.outcome.status, "executed", JSON.stringify(lp2?.outcome));
+    const signature2 = lp2.outcome.status === "executed" ? lp2.outcome.signature : null;
+    assert.ok(signature2);
+    const ran2 = vaultInstructions(await logsOf(signature2));
+    assert.ok(ran2.includes("OpenPosition") && !ran2.includes("ClosePosition"), `instructions ${ran2.join(", ")}`);
+    assert.ok(!ran2.some((name) => /^Swap/.test(name)), `a swap ran: ${ran2.join(", ")}`);
+    const back = await adapter.read(vaultAddress);
+    assert.equal(back.positionOpen, true);
+    assert.ok(back.holdings.lpSol > 0, "the position holds the base token again");
+    close(back.holdings.usdc, state.holdings.usdc, 1e-6, "no swap: the vault's USDC is what it was");
+    close(back.range.lower, state.range.lower, 1e-6, "lower");
+    evidence.comeBack = {
+      lp: lp2.outcome,
+      vaultInstructions: ran2,
+      holdingsBefore: state.holdings,
+      holdingsAfter: back.holdings,
+    };
+    record("leaveAndComeBack", evidence);
   });
 
   it("runs a JUP/USDC vault beside the SOL one, and moves it next to the price on its 6/6 grid without a swap", async () => {

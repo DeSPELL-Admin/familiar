@@ -15,7 +15,7 @@
  * drawn as straight lines.
  */
 
-import { hasRange, type VaultState } from "./ports.ts";
+import { hasRange, positionClosed, type VaultState } from "./ports.ts";
 import type {
   Breakdown,
   HedgeDay,
@@ -50,6 +50,8 @@ interface Point {
   jitoSolInSol: number;
   solShare: number;
   range: { lower: number; upper: number };
+  /** Out of the pool (DES-991): the position closed, `range` the last one. */
+  out: boolean;
   provider: Provider;
   /** The meeting this snapshot is from; null for the vault's last read. */
   meeting: MeetingRecord | null;
@@ -189,6 +191,7 @@ function pointsOf(meetings: readonly MeetingRecord[], last: VaultState | null): 
       jitoSolInSol: s.holdings.jitoSolInSol,
       solShare: solShareOf(s.holdings, s.price, s.valueUsd),
       range: { ...s.range },
+      out: s.positionOpen === false,
       provider: s.provider ?? last?.provider ?? "solana",
       meeting: m,
     });
@@ -205,6 +208,7 @@ function pointsOf(meetings: readonly MeetingRecord[], last: VaultState | null): 
       jitoSolInSol: last.holdings.jitoSolInSol,
       solShare: solShareOf(last.holdings, last.price, last.valueUsd),
       range: { ...last.range },
+      out: positionClosed(last),
       provider: last.provider,
       meeting: null,
     });
@@ -400,15 +404,17 @@ function rangeOf(points: Point[], requests: readonly SignedRequest[]): RangeHist
   let startIndex = 0;
   for (let i = 0; i < points.length; i++) if ((points[i] as Point).at <= start) startIndex = i;
   // A snapshot with no range (0..0, before the first one) is not a range: it is never drawn.
-  const opening = (points[startIndex] as Point).range;
+  const openingPoint = points[startIndex] as Point;
+  const opening = openingPoint.range;
   let current = hasRange(opening) ? opening : null;
+  let currentOut = openingPoint.out;
   const ranges: RangeHistory["ranges"] = current
-    ? [{ h: 0, lower: current.lower, upper: current.upper, memo: null }]
+    ? [{ h: 0, lower: current.lower, upper: current.upper, memo: null, ...(currentOut ? { out: true as const } : {}) }]
     : [];
   for (let i = startIndex; i + 1 < points.length; i++) {
     const before = points[i] as Point;
     const after = points[i + 1] as Point;
-    if (!hasRange(after.range) || (current && sameRange(after.range, current))) continue;
+    if (!hasRange(after.range) || (current && sameRange(after.range, current) && after.out === currentOut)) continue;
     // A move this agent sent: at its meeting's end, with its Memo. Otherwise (the owner signed one): when it was seen.
     const m = before.meeting;
     const move = m?.decisions.find((d) => d.job === "lp" && d.outcome.status === "executed");
@@ -424,11 +430,13 @@ function rangeOf(points: Point[], requests: readonly SignedRequest[]): RangeHist
       upper: after.range.upper,
       memo: moved ? (m?.memo?.seq ?? null) : null,
       ...(move?.forced || ownerForced ? { forced: true as const } : {}),
+      ...(after.out ? { out: true as const } : {}),
     };
     // A move that ended before the window shows as the range at its start, not a second entry at hour 0.
     if (entry.h === 0) ranges.splice(0, ranges.length, entry);
     else ranges.push(entry);
     current = after.range;
+    currentOut = after.out;
   }
 
   const events: RangeHistory["events"] = [];
@@ -450,8 +458,8 @@ function rangeOf(points: Point[], requests: readonly SignedRequest[]): RangeHist
     const lp = m.decisions.find((d) => d.job === "lp");
     if (!lp) continue;
     const o = lp.outcome;
-    // Only a move that was on the table: a failed send, or one Nyx held.
-    if (o.status === "failed" && lp.choice.kind === "move_range") {
+    // Only a move (or a close, DES-991) that was on the table: a failed send, or one Nyx held.
+    if (o.status === "failed" && (lp.choice.kind === "move_range" || lp.choice.kind === "close_range")) {
       events.push({ h: h(ended), kind: "failed", memo: m.memo.seq, text: line(`Failed · ${o.reason}`) });
     } else if (o.status === "held" && lp.nyx === "oppose") {
       events.push({ h: h(ended), kind: "held", memo: m.memo.seq, text: line(`Held by Nyx · ${o.reason}`) });

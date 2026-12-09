@@ -13,7 +13,16 @@ import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import { pairOf } from "./pairs.ts";
 import type { PoolSource } from "./pools.ts";
-import type { Clock, MarketData, MemoWriter, StakePool, VaultProgram, VaultState } from "./ports.ts";
+import {
+  type Clock,
+  hasRange,
+  type MarketData,
+  type MemoWriter,
+  positionClosed,
+  type StakePool,
+  type VaultProgram,
+  type VaultState,
+} from "./ports.ts";
 import { Scorer } from "./scorer.ts";
 import type { StatePart } from "./state.ts";
 import { AgentStore } from "./store.ts";
@@ -263,6 +272,8 @@ export class Agent {
       depositSource: deposit.source,
       feesUsd: vault.feesUsd,
       range: vault.range,
+      // A vault with no range yet has no position either.
+      positionOpen: hasRange(vault.range) && !positionClosed(vault),
       holdings: vault.holdings,
       targetSolShare: vault.targetSolShare,
       tiers: this.scorer.tiers(vault),

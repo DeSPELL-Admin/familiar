@@ -34,7 +34,7 @@ import type {
   VaultState,
   VaultTokenSafety,
 } from "./ports.ts";
-import { hasRange } from "./ports.ts";
+import { hasRange, positionClosed } from "./ports.ts";
 import { kitSchema, LUMEN_SCHEMA, nyxSchema, SYSTEM } from "./prompts.ts";
 import type { Scorer } from "./scorer.ts";
 import type { AgentStore } from "./store.ts";
@@ -194,6 +194,10 @@ interface LpRow {
 interface LpFacts {
   rows: LpRow[];
   movable: RangeCandidate[];
+  /** The position is closed (DES-991): "hold" is staying out, "enter" the way back in. */
+  out: boolean;
+  /** Some range (kept or moved to) earns more fees than its LVR: no reason to leave the pool. */
+  paysLvr: boolean;
   /** Every candidate that is a move (not hold, not the range the vault has), bar or no bar. */
   moves: LpRow[];
   /** What a rehearsal forces: the re-centered move with a swap, or else the best move. */
@@ -329,7 +333,8 @@ export class Council {
     const stakeable = canStake(pair);
     const settled = await Promise.allSettled([
       data.outsideSignals(vault),
-      data.moveEconomics(vault),
+      // At the goal's limit every LP move waits for the owner: coming back is priced as the owner's reopening.
+      data.moveEconomics(vault, { ownerSigns: goal?.state === "over" }),
       data.rebalanceEconomics(vault),
       data.hedgePaper(vault, this.#hedgeInput(vault)),
       stakeable ? data.lstEconomics(vault) : Promise.resolve(noLst(vault)),
@@ -442,7 +447,7 @@ export class Council {
       this.#rebalancePlan(facts, rebalance, pair.base),
       this.#hedgePlan(facts, vault, hedge, risk),
       stakeable
-        ? this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null)
+        ? this.#lstPlan(facts, lst, poolEnv.data, vault.mints.jitoSol !== null, positionClosed(vault))
         : noLstPlan(`${pair.base} has no liquid staking token (only SOL stakes, into JitoSOL): nothing to stake`),
     ];
 
@@ -465,8 +470,13 @@ export class Council {
       // At the limit nothing on chain goes alone (an unstake back to SOL only makes the vault smaller and goes on).
       const limit = formatLimit(goal.maxBehindHold);
       const detail = `The vault is at its ${limit} limit against just holding (${goalDetail(goal)}): the owner signs every on-chain move`;
+      // Leaving the pool still goes alone (it only stops fees and LVR); a plan whose only move is that is not asked.
       const asked = plans.filter(
-        (p) => p.job !== "hedge" && p.options.some((o) => o !== "hold" && p.choices[o]?.kind !== "unstake"),
+        (p) =>
+          p.job !== "hedge" &&
+          p.options.some(
+            (o) => o !== "hold" && p.choices[o]?.kind !== "unstake" && p.choices[o]?.kind !== "close_range",
+          ),
       );
       for (const plan of asked) plan.goalOwner = { reason: "GoalLimit", detail };
       const jobs = asked.length > 0 ? ` (${asked.map((p) => p.job).join(", ")})` : "";
@@ -558,7 +568,8 @@ export class Council {
     const tried = ["executed", "needs-signature", "failed"];
     if (lpDecision?.forced && tried.includes(lpDecision.outcome.status)) ticket.used = true;
     const kept =
-      lpDecision?.outcome.status === "executed" && lpDecision.choice.kind === "move_range"
+      lpDecision?.outcome.status === "executed" &&
+      (lpDecision.choice.kind === "move_range" || lpDecision.choice.kind === "close_range")
         ? lpDecision.choice.candidate
         : "hold";
     const lvr24hUsd = lp.rows.find((r) => r.c.id === kept)?.c.lvrUsd ?? null;
@@ -622,19 +633,29 @@ export class Council {
     const net = (c: RangeCandidate) => c.feeUsd - c.lvrUsd - c.costUsd;
     const hold = candidates.find((c) => c.id === "hold");
     const holdNet = hold ? net(hold) : 0;
+    const out = positionClosed(vault);
     const rows: LpRow[] = candidates.map((c) => {
-      const fee = facts.add(`${c.label}: fees, 24 h`, c.feeUsd, "usd", "move_economics", "mainnet-data");
-      const lvr = facts.add(`${c.label}: LVR, 24 h`, c.lvrUsd, "usd", "move_economics", "mainnet-data");
-      const cost = facts.add(`${c.label}: cost`, c.costUsd, "usd", "move_economics", "mainnet-data");
+      const exit = c.id === "exit";
+      // Leaving earns nothing and pays no LVR: its cost and what it closes say it all.
+      const ids = exit
+        ? []
+        : [
+            facts.add(`${c.label}: fees, 24 h`, c.feeUsd, "usd", "move_economics", "mainnet-data"),
+            facts.add(`${c.label}: LVR, 24 h`, c.lvrUsd, "usd", "move_economics", "mainnet-data"),
+          ];
+      if (!(out && c.id === "hold"))
+        ids.push(facts.add(`${c.label}: cost`, c.costUsd, "usd", "move_economics", "mainnet-data"));
       const gain = net(c) - holdNet;
-      const threshold = Math.max(2 * c.costUsd, 0.001 * vault.valueUsd);
-      const ids = [fee, lvr, cost];
+      // Leaving pays for a way back too, so it must clear the bar twice (DES-991): one margin to leave, one to return.
+      const threshold = (exit ? 2 : 1) * Math.max(2 * c.costUsd, 0.001 * vault.valueUsd);
       if (c.id !== "hold") {
-        ids.push(facts.add(`${c.label}: gain over holding`, gain, "usd", "move_economics", "mainnet-data"));
+        const over = out ? "staying out" : "holding";
+        ids.push(facts.add(`${c.label}: gain over ${over}`, gain, "usd", "move_economics", "mainnet-data"));
         ids.push(facts.add(`${c.label}: bar to clear`, threshold, "usd", "move_economics", "mainnet-data"));
         // A move without a swap: what it reopens and how far, the program's limit on it (the vault's own numbers).
         if (c.movedUsd !== undefined) {
-          ids.push(facts.add(`${c.label}: LP value moved`, c.movedUsd, "usd", "vault_state", "devnet"));
+          const what = exit ? "LP value closed" : out ? "LP value reopened" : "LP value moved";
+          ids.push(facts.add(`${c.label}: ${what}`, c.movedUsd, "usd", "vault_state", "devnet"));
         }
         if (c.shiftWidths !== undefined) {
           ids.push(facts.add(`${c.label}: shift, range widths`, c.shiftWidths, "multiple", "vault_state", "devnet"));
@@ -642,12 +663,17 @@ export class Council {
       }
       return { c, gain, threshold, ids };
     });
-    // A candidate that is the range the vault already has is no move, whatever the tool says it gains.
-    const same = (c: RangeCandidate) => c.lower === vault.range.lower && c.upper === vault.range.upper;
+    // A candidate that is the range the vault already has is no move, whatever the tool says it gains. Leaving keeps
+    // the range as the last one, and coming back may reopen it: both are moves.
+    const same = (c: RangeCandidate) =>
+      c.id !== "exit" && c.id !== "enter" && c.lower === vault.range.lower && c.upper === vault.range.upper;
+    const paysLvr = !out && candidates.some((c) => c.id !== "exit" && c.feeUsd > c.lvrUsd);
     const moves = rows.filter((r) => r.c.id !== "hold" && !same(r.c)).sort((a, b) => b.gain - a.gain);
-    const movable = moves.filter((r) => r.gain > r.threshold).map((r) => r.c);
-    const rehearsal = all.find((c) => c.rehearsal && !same(c)) ?? moves[0]?.c ?? null;
-    return { rows, movable, moves, rehearsal };
+    // One margin both ways (DES-991): leaving and coming back each clear the bar over the other, so a vault does not
+    // go in and out on noise. Leaving only when no range pays its LVR.
+    const movable = moves.filter((r) => r.gain > r.threshold && !(r.c.id === "exit" && paysLvr)).map((r) => r.c);
+    const rehearsal = all.find((c) => c.rehearsal && !same(c)) ?? moves.find((r) => r.c.id !== "exit")?.c ?? null;
+    return { rows, movable, moves, rehearsal, out, paysLvr };
   }
 
   /**
@@ -698,9 +724,11 @@ export class Council {
       .sort((a, b) => b.gain - a.gain);
     const choices: Record<string, JobChoice> = { hold: { kind: "hold" } };
     for (const r of passing) {
-      choices[r.c.id] = moveChoice(r.c);
+      choices[r.c.id] = lpChoice(r.c);
     }
     const best = passing[0];
+    const ranges = lp.moves.filter((r) => r.c.id !== "exit");
+    const exit = lp.moves.find((r) => r.c.id === "exit");
     return {
       job: "lp",
       options: passing.length > 0 ? passing.map((r) => r.c.id) : ["hold"],
@@ -711,12 +739,18 @@ export class Council {
       holdReason: !ranged
         ? "No range yet: the owner places the vault's first range"
         : passing.length > 0
-          ? "Kit kept the range"
-          : inside && lp.moves.length === 0
-            ? "The price is inside the range: the LP's own tokens fill it as it is, so there is no move without a swap"
-            : lp.moves.length === 0
-              ? "The price is less than a tick spacing outside the range: the range next to it is this one, so there is no move"
-              : "No candidate range gains more than its bar over keeping the range",
+          ? lp.out
+            ? "Kit kept the vault out of the pool"
+            : "Kit kept the range"
+          : lp.out
+            ? "Out of the pool: coming back does not gain more than its bar over staying out"
+            : exit && !lp.paysLvr && ranges.every((r) => !lp.movable.includes(r.c))
+              ? "No range earns more fees than its LVR, but leaving the pool does not yet gain more than its bar"
+              : inside && ranges.length === 0
+                ? "The price is inside the range: the LP's own tokens fill it as it is, so there is no move without a swap"
+                : ranges.length === 0
+                  ? "The price is less than a tick spacing outside the range: the range next to it is this one, so there is no move"
+                  : "No candidate range gains more than its bar over keeping the range",
     };
   }
 
@@ -855,7 +889,7 @@ export class Council {
   }
 
   /** `stakePoolSet`: the owner has picked the vault's stake pool (the program refuses stake and unstake without one). */
-  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null, stakePoolSet: boolean): JobPlan {
+  #lstPlan(facts: FactTable, lst: LstEconomics, pool: number | null, stakePoolSet: boolean, out: boolean): JobPlan {
     const poolRatio = pool ?? 0;
     // The APY compounds; the daily rate that earns it is ln(1 + apy) / 365.
     const daily = lst.apy > 0 ? Math.log1p(lst.apy) / 365 : 0;
@@ -918,6 +952,11 @@ export class Council {
       });
     }
     if (needSol > 0) return unstakeNeed();
+    // Out of the pool (DES-991) the idle SOL is what going back in puts in: staked, it would not be there, and getting
+    // it back pays the unstake cost. How long the vault stays out is not what the idle days measure (the last range).
+    if (out) {
+      return plan(["hold"], {}, "Out of the pool: the idle SOL waits to go back in, not staked");
+    }
     if (lst.idleSol >= MIN_SOL && lst.expectedIdleDays > breakeven) {
       return plan(["stake"], { stake: { kind: "stake", sol: floor4(lst.idleSol) } }, "Kit kept the idle SOL as SOL");
     }
@@ -939,11 +978,14 @@ export class Council {
     const base = POLICIES[job].base === "lp-delta" ? hp.deltaSol : vault.valueUsd;
     // The chosen range: one of the scored rows, or a rehearsal's forced re-centered move.
     const moved =
-      choice.kind === "move_range"
+      choice.kind === "move_range" || choice.kind === "close_range"
         ? (lp.rows.find((r) => r.c.id === choice.candidate)?.c ??
           (lp.rehearsal?.id === choice.candidate ? lp.rehearsal : undefined))
         : undefined;
-    const costUsd = choice.kind === "move_range" ? (moved?.costUsd ?? 0) : (plan.costOf?.(choice, vault.price) ?? 0);
+    const costUsd =
+      choice.kind === "move_range" || choice.kind === "close_range"
+        ? (moved?.costUsd ?? 0)
+        : (plan.costOf?.(choice, vault.price) ?? 0);
     const decision = (outcome: Outcome, sizeUsd: number, limitUsd: number): JobDecision => ({
       job,
       tier,
@@ -977,6 +1019,10 @@ export class Council {
         narrowsWidth = choice.widthChange;
         break;
       }
+      case "close_range":
+        // Nothing moves into the pool: the program checks the LP tier (1 or more) and its wait, not a size.
+        size = 0;
+        break;
       case "swap":
         size = choice.amountUsd;
         break;
@@ -993,7 +1039,8 @@ export class Council {
         ownerOnly = plan.ownerOnly;
         break;
     }
-    if (!ownerOnly && plan.goalOwner && !reducesOnly) ownerOnly = plan.goalOwner;
+    // Leaving the pool is the step away from the goal limit, not toward it: it goes alone like any tier-checked action.
+    if (!ownerOnly && plan.goalOwner && !reducesOnly && choice.kind !== "close_range") ownerOnly = plan.goalOwner;
     const result = await this.#o.executor.act({
       vault: vault.address,
       meeting,
@@ -1085,9 +1132,11 @@ export class Council {
   #lumenPrompt(vault: VaultState, wake: Wake, facts: FactTable): string {
     return [
       `Vault ${vault.name}, ${pairOf(vault).base}/${pairOf(vault).quote}. Woke on: ${(wake.details?.length ? wake.details : [wake.detail]).join("; ")}.`,
-      `Range now ${vault.range.lower} to ${vault.range.upper}.`,
+      positionClosed(vault)
+        ? `Out of the pool, every token idle; the last range was ${vault.range.lower} to ${vault.range.upper}.`
+        : `Range now ${vault.range.lower} to ${vault.range.upper}.`,
       facts.render(),
-      "What do you read, and is the range move on the table (if any) worth making now?",
+      "What do you read, and is the LP option on the table (if any) worth taking now?",
     ].join("\n\n");
   }
 
@@ -1167,6 +1216,7 @@ export class Council {
         price: m.vault.price,
         valueUsd: m.vault.valueUsd,
         range: { ...m.vault.range },
+        ...(positionClosed(m.vault) ? { positionOpen: false as const } : {}),
         holdings: { ...m.vault.holdings },
         targetSolShare: m.vault.targetSolShare,
         readAt: m.vault.readAt,
@@ -1251,6 +1301,11 @@ function blocked(job: Job, vault: VaultState, reason: string): JobDecision {
 }
 
 /** A range candidate as Kit's choice: a move without a swap says so, so the adapter builds close -> open only. */
+/** The LP job's choice for a candidate: leave the pool, or move (or reopen) the range. */
+function lpChoice(c: RangeCandidate): JobChoice {
+  return c.id === "exit" ? { kind: "close_range", candidate: "exit" } : moveChoice(c);
+}
+
 function moveChoice(c: RangeCandidate): Extract<JobChoice, { kind: "move_range" }> {
   return {
     kind: "move_range",

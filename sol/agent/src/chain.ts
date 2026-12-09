@@ -29,18 +29,23 @@ export function chainProgram(options: SolanaVaultProgramOptions): VaultProgram {
  */
 export class FeeTotals implements VaultProgram {
   readonly #inner: VaultProgram;
-  readonly #seen = new Map<string, { uncollected: number; collected: number; range: string; readAt: string }>();
+  readonly #seen = new Map<
+    string,
+    { uncollected: number; collected: number; range: string; readAt: string; open?: boolean }
+  >();
 
   constructor(inner: VaultProgram) {
     this.#inner = inner;
   }
 
   /** For the state file: the fees collected so far, so the total does not restart with the agent. */
-  dump(): [string, { uncollected: number; collected: number; range: string; readAt: string }][] {
+  dump(): [string, { uncollected: number; collected: number; range: string; readAt: string; open?: boolean }][] {
     return [...this.#seen];
   }
 
-  restore(saved: [string, { uncollected: number; collected: number; range: string; readAt: string }][]): void {
+  restore(
+    saved: [string, { uncollected: number; collected: number; range: string; readAt: string; open?: boolean }][],
+  ): void {
     for (const [vault, seen] of saved) this.#seen.set(vault, { ...seen });
   }
 
@@ -51,11 +56,15 @@ export class FeeTotals implements VaultProgram {
     // An older state (a view's last good read during an RPC outage, or a slow read landing late) must not look like
     // a move back: it changes nothing, and shows the latest total.
     if (prev && state.readAt < prev.readAt) return { ...state, feesUsd: prev.collected + prev.uncollected };
-    const seen = prev ?? { uncollected: state.feesUsd, collected: 0, range, readAt: state.readAt };
-    if (range !== seen.range) seen.collected += seen.uncollected;
+    const open = state.positionOpen !== false;
+    const seen = prev ?? { uncollected: state.feesUsd, collected: 0, range, readAt: state.readAt, open };
+    // A move collects the position's fees (a new range), and so does a close (DES-991): it keeps the last range, but
+    // the position goes. A saved total from before this field counts as open.
+    if (range !== seen.range || (seen.open !== false && !open)) seen.collected += seen.uncollected;
     seen.uncollected = state.feesUsd;
     seen.range = range;
     seen.readAt = state.readAt;
+    seen.open = open;
     this.#seen.set(vault, seen);
     return { ...state, feesUsd: seen.collected + state.feesUsd };
   }

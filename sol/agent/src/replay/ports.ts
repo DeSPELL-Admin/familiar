@@ -31,6 +31,7 @@ import type {
   HedgePaper,
   LstEconomics,
   MarketData,
+  MoveEconomicsOptions,
   OutsideSignals,
   PreparedTx,
   ProgramAction,
@@ -111,6 +112,9 @@ export class ReplayProgram extends FakeProgram {
     const lp = b.lp();
     vault.price = b.price;
     vault.range = { lower: b.lower, upper: b.upper };
+    // DES-991: out of the pool, as the chain adapter reads it.
+    vault.positionOpen = !b.out;
+    vault.moveBudgetUsd = b.moveBudgetUsd;
     vault.holdings = {
       lpSol: lp.sol,
       // As the program reads it: the position's USDC and the idle USDC, not the uncollected fees.
@@ -141,7 +145,8 @@ export class ReplayProgram extends FakeProgram {
     if (a.kind === "set_tier") {
       if (a.tier > vault.tiers[a.job].tier) vault.lastActionAt[a.job] = this.#clock.now();
       vault.tiers[a.job].tier = a.tier;
-    } else {
+    } else if (a.kind !== "close_range") {
+      // Closing does not start the LP wait (DES-991).
       vault.lastActionAt[jobOf(a)] = this.#clock.now();
     }
     return { signature };
@@ -157,7 +162,12 @@ export class ReplayProgram extends FakeProgram {
     if (!v) throw new Error(`no vault ${vault}`);
     if (action.kind !== "set_tier") {
       this.#apply("owner", action);
-      v.lastActionAt[jobOf(action)] = this.#clock.now();
+      if (action.kind !== "close_range") v.lastActionAt[jobOf(action)] = this.#clock.now();
+    }
+    // The owner stepping in on the range or the tiers clears the agent's move budget, as the program does (DES-961:
+    // the owner's close, open, withdrawal and settings; not a swap or a stake).
+    if (action.kind === "move_range" || action.kind === "close_range" || action.kind === "set_tier") {
+      this.book.moveBudgetUsd = 0;
     }
     const signature = `replay-owner-${++this.#ownerSeq}`;
     this.ownerTxs.set(signature, { vault, owner: v.owner, action, at: this.#clock.now() });
@@ -166,7 +176,7 @@ export class ReplayProgram extends FakeProgram {
 
   #apply(by: "agent" | "owner", action: Exclude<ProgramAction, { kind: "set_tier" }>): void {
     const before = this.book.idleSol;
-    this.book.apply(action);
+    this.book.apply(action, by, this.vaults.get(REPLAY_VAULT)?.tiers ?? null);
     this.log.push({
       at: this.#clock.now(),
       by,
@@ -178,7 +188,7 @@ export class ReplayProgram extends FakeProgram {
 }
 
 function jobOf(a: Exclude<ProgramAction, { kind: "set_tier" }>): Job {
-  return a.kind === "move_range" ? "lp" : a.kind === "swap" ? "rebalance" : "lst";
+  return a.kind === "move_range" || a.kind === "close_range" ? "lp" : a.kind === "swap" ? "rebalance" : "lst";
 }
 
 export class ReplayData implements MarketData, StakePool {
@@ -257,8 +267,8 @@ export class ReplayData implements MarketData, StakePool {
     });
   }
 
-  async moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
-    const answer = await scoring.moveEconomics(this.#contexts, vault);
+  async moveEconomics(vault: VaultState, options?: MoveEconomicsOptions): Promise<Sourced<RangeCandidate[]>> {
+    const answer = await scoring.moveEconomics(this.#contexts, vault, options);
     const book = this.#shift;
     const hold = answer.data.find((c) => c.id === "hold");
     if (!book || !hold || !(vault.range.upper > vault.range.lower)) return answer;

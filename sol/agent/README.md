@@ -95,6 +95,37 @@ swap, and the request carries `shift: { widths, allowed }` (its `sizeUsd` is the
 carry the LP value moved (`movedUsd`) and the shift (`shiftWidths`) as a record. The rebalancing job still swaps on
 its own, against its own tier. The result scorer reopens the same tokens: what does not fit stays idle.
 
+## Leaving the pool and coming back
+
+When no range earns more fees than its LVR, a range that stays in the pool only loses to the market (the mainnet
+replay, DES-991: on JUP/USDC the first range kept losing to its LVR, about $498 behind holding over the window). So the
+LP job has one more candidate, leaving: `close_range` closes the position and its tokens stay idle in the vault. It
+earns no fees, pays no LVR and costs the network fee; its gain over keeping the range is the range's loss it avoids.
+It is only offered when no range (keeping it included) earns more fees than its LVR, and only where the program says
+whether its position is open (`positionOpen`; a program without `close_range` never reports it, so no exit is offered
+there). Leaving must gain more than twice the bar a move clears (twice its cost, at least 0.1% of the vault): it pays
+one margin to go out and another to come back. Its facts carry the LP value it closes.
+
+While out (`positionOpen: false`; the vault keeps its last range), the LP job weighs staying out (no fees, no LVR, no
+cost) against coming back: the same width centered on the price (sol/data's "Center on price" range), opened from
+idle without a swap. Coming back must gain more than one bar over staying out, so the way out is wider than the way
+back and a vault does not go in and out on noise (in the SOL/USDC replay a single bar let the vault leave on a 24 h
+loss 8% past its bar and stay out for the rest of the month, $24.65 behind staying in; with two it stays in, and the
+JUP/USDC exits are unchanged). The agent reopens alone within the program's shift limit from the last range (1/2/4
+widths at LP Tier 1/2/3), as the adapter does: the value it took out on the close plus the tier's share of idle
+(10/25/50%, less 5%), at the smaller liquidity those tokens make at the price ±0.1%, times 0.999 (or, where that band
+would halve it, the liquidity at the price times 0.995). Past the limit, at Tier 0, or at the goal limit, the owner
+signs and reopens from all of idle (97%). The owner's close, open, withdrawal or settings change clears the move
+budget (a swap or a stake does not).
+
+The agent closes alone at LP Tier 1 and up, after the LP wait, with the reference price within 2%; closing does not
+restart the wait. At the goal limit (below) closing still goes ahead with the agent key, since it is the step that
+protects the vault; coming back goes to the owner like any move. While out, the idle SOL is not staked: it is what
+coming back puts in. The paper hedge follows the LP's SOL after a close as after a move. A close collects the
+position's fees into the vault's fee total, as a move does. The result scorer scores a close against keeping the range
+(the tokens idle at the end price, less the fee) and coming back against staying out (the position that reopened, the
+rest idle).
+
 ## Goal against just holding
 
 The vault page's "vs. just holding" (`goal.vsHold` in `GET /vaults/:v`) is the vault's change since its first meeting
@@ -169,7 +200,7 @@ has no signature. Either way the meeting stays recorded.
 `results.ts` scores each executed LP move, rebalancing swap and stake once its window (`SOL_AGENT_SCORE_HOURS`,
 default 24) has passed, from sol/data's raw functions: the mainnet price path, the pool math and the JitoSOL ratio.
 A move is scored against keeping the old range (end value plus in-range fees at the mainnet pool's 0.04%, minus the
-cost); a swap against not swapping; a stake against plain SOL. The vault's devnet prices move by the mainnet path's
+cost); leaving the pool against keeping the range, and coming back against staying out; a swap against not swapping; a stake against plain SOL. The vault's devnet prices move by the mainnet path's
 ratio. Scores are kept, so a result never changes. Actions are scored in order: while one action's data does not
 reach the end of its window yet, the later ones wait too, so none is skipped. The paper hedge and unstaking are not
 scored.
@@ -316,7 +347,7 @@ The demo vault keeps its own figure (`demo`).
 
 sol/program's adapter is behind `VaultProgram` (see `prepare` in `src/ports.ts`): a range move is close_position, swap
 (job lp) and open_position with the same width in one transaction, and without the swap for the council's moves
-(`swap: false`); a rebalance is swap with a raw amount and job
+(`swap: false`); leaving the pool is `close_range` (close_position only); a rebalance is swap with a raw amount and job
 rebalance; every agent instruction but set_tier carries the meeting's CoinGecko reference.
 
 With the chain program:
