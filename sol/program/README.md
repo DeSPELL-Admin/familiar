@@ -135,6 +135,7 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
 | Port action | Program instructions |
 |---|---|
 | `move_range` | `close_position` → `swap` (job `lp`) → `open_position`, one transaction, compute limit 350k (303k measured); with `swap: false`, `close_position` → `open_position` |
+| `close_range` | `close_position` only, compute limit 150k (81k measured): out of the pool, the position's tokens and fees left idle |
 | `swap` | `swap` (job `rebalance`); `amountUsd` in token units at the reference price (the pool price for the owner) |
 | `stake`, `unstake` | `stake` (lamports of idle wSOL), `unstake` (pool tokens worth that SOL at the stake pool's ratio) |
 | `set_tier` | `set_tier` |
@@ -162,9 +163,19 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
 - Liquidity: a move swaps the tokens on hand to the new range's mix and opens 97% of what that would fit, leaving room
   for the price after its own swap. With `swap: false` it opens what the tokens on hand fit at the pool price and the
   rest stays idle. Closing and reopening in one transaction, it keeps back only 0.5%: a price move before it lands
-  changes what the close gives back the same way it changes what the new range takes. Opening from idle tokens has
-  no such offset and keeps 3% back. A move the tokens on hand fill nothing of (SOL only and a range below or across
+  changes what the close gives back the same way it changes what the new range takes. The agent's opening from idle
+  tokens without a swap (after a `close_range`) keeps back 0.5% too; it has no such offset, so a price move against
+  the scarcer token before it lands fails it and the agent tries again at its next meeting. Other openings from idle
+  tokens (with a swap, or the owner's) keep 3% back. A move the tokens on hand fill nothing of (SOL only and a range below or across
   the price, without a swap) is refused in `prepare` rather than closing the position into an empty one.
+- Out of the pool and back (DES-991): `close_range` closes the position alone and leaves its tokens and fees idle.
+  The agent's needs LP tier 1 or more, the LP cooldown passed and a fresh reference; it does not restart the cooldown
+  clock. `read` then gives `positionOpen: false`, the last `range` (the agent's next range is measured from it: same
+  width, 1, 2 or 4 widths away by tier) and `moveBudgetUsd`, what the close took out. With no position the agent's
+  `move_range` opens from idle tokens: at most `moveBudgetUsd` plus the LP tier share of the idle value (the adapter
+  asks for 95% of the share), so it is scaled down to that rather than refused. The owner stepping in (a close,
+  withdrawal, or change of tier, cap, agent, limits or pause) clears the budget, leaving only the share. The owner's
+  `move_range` with no position opens from all the idle tokens.
 - Token maxima: Orca's most of each token for the new position cover what the range takes anywhere within 0.5% of the
   pool price (and 10% over), so a range right beside the price still opens if the price steps into it before it
   lands; the token it then also takes comes from idle. The program bounds the value the agent puts in.

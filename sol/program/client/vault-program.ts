@@ -18,7 +18,10 @@
  *
  * Actions map onto the program like this:
  *   move_range  close_position -> swap (job lp) -> open_position, one transaction (a lookup table keeps it in size);
- *               with `swap: false`, close_position -> open_position only, what does not fit staying idle
+ *               with `swap: false`, close_position -> open_position only, what does not fit staying idle. With no
+ *               position (after close_range) it opens from idle tokens: the agent within what its close took out
+ *               plus the LP share, the owner with all of them
+ *   close_range close_position only: the position's tokens and fees go to idle (DES-991, out of the pool)
  *   swap        swap (job rebalance), USD -> raw at the meeting's reference price (the pool price for the owner)
  *   stake       stake (lamports of idle wSOL)            unstake   unstake (pool tokens for that much SOL)
  *   set_tier    set_tier
@@ -170,8 +173,18 @@ export interface VaultState {
   depositUsd: number;
   /** The open position's uncollected fees (closing collects them into the vault's idle tokens). */
   feesUsd: number;
-  /** The range in USDC per SOL (per base token); 0 and 0 before the owner places the first one. */
+  /**
+   * The range in USDC per SOL (per base token); 0 and 0 before the owner places the first one. After a close_range
+   * it stays the last range: the agent's next range is measured from it (same width, 1/2/4 widths away by tier).
+   */
   range: { lower: number; upper: number };
+  /** Whether a position is open in the pool (false after a close_range, until a move_range opens one). */
+  positionOpen?: boolean;
+  /**
+   * What the agent's last close took out, in USD at today's price (0 when none, or once the owner stepped in). With no
+   * position the agent may put back this much plus the LP tier share of the idle tokens' value.
+   */
+  moveBudgetUsd?: number;
   holdings: Holdings;
   targetSolShare: number;
   goal: { maxBehindHold: number; vsHold: number };
@@ -191,6 +204,11 @@ export type ProgramAction =
    * tokens on hand at today's price and the rest stays idle (the agent picks a range its tokens fit).
    */
   | { kind: "move_range"; lower: number; upper: number; swap?: false }
+  /**
+   * Out of the pool: closes the position and leaves its tokens and fees idle in the vault. The agent's needs LP tier 1
+   * or more and the LP cooldown passed (readyAt.lp); it does not restart that clock.
+   */
+  | { kind: "close_range" }
   | { kind: "swap"; side: "sell_sol" | "buy_sol"; amountUsd: number }
   | { kind: "stake"; sol: number }
   | { kind: "unstake"; sol: number }
@@ -254,6 +272,7 @@ const TRANSACTION_SIZE_LIMIT = 1232;
 /** Measured on a local validator: a move is about 303k units (tests/adapter.test.ts), so 350k leaves room. */
 const UNITS: Record<ProgramAction["kind"], number | null> = {
   move_range: 350_000,
+  close_range: 150_000,
   swap: 200_000,
   stake: 200_000,
   unstake: 200_000,
@@ -288,9 +307,11 @@ const CLOCK_SLACK_MS = 60_000;
 /** Liquidity kept back from the estimate, so the post-swap price and rounding never ask for more than is there. */
 const LIQUIDITY_HAIRCUT = 0.97;
 /**
- * The same without a swap, when the move closes a position in its own transaction: a price move before it lands
- * changes what the close gives back the same way it changes what the new range takes, so far less is kept back.
- * Opening from idle tokens has no such offset and keeps LIQUIDITY_HAIRCUT.
+ * The same for the agent's move without a swap. When it closes a position in its own transaction a price move before
+ * it lands changes what the close gives back the same way it changes what the new range takes. Opening from idle
+ * tokens (after a close_range) has no such offset: a price move against the scarcer token fails the transaction, and
+ * the agent tries again at its next meeting. The owner's opening from idle keeps LIQUIDITY_HAIRCUT (a person signs
+ * later).
  */
 const REOPEN_HAIRCUT = 0.995;
 /**
@@ -491,6 +512,9 @@ export class SolanaVaultProgram {
         ? { lower: tickPrice(vault.tickLower), upper: tickPrice(vault.tickUpper) }
         : { lower: 1 / tickPrice(vault.tickUpper), upper: 1 / tickPrice(vault.tickLower) };
 
+    // The close's value is kept in token B's raw units.
+    const moveBudgetUsd = s.baseIsA ? usdc(vault.moveBudget) : sol(vault.moveBudget) * price;
+
     const iso = (seconds: bigint) => new Date(Number(seconds) * 1000).toISOString();
     const tiers = {} as VaultState["tiers"];
     const lastActionAt = {} as VaultState["lastActionAt"];
@@ -520,6 +544,8 @@ export class SolanaVaultProgram {
       valueUsd,
       feesUsd: sol(fee.sol) * price + usdc(fee.usdc),
       range,
+      positionOpen: s.position !== null,
+      moveBudgetUsd,
       holdings,
       tiers,
       paused: vault.paused,
@@ -628,6 +654,8 @@ export class SolanaVaultProgram {
         return [await this.#unstake(s, action.sol, authority, ref)];
       case "move_range":
         return this.#move(s, action, authority, signer, ref);
+      case "close_range":
+        return [await this.#close(s, authority, ref)];
     }
   }
 
@@ -843,7 +871,7 @@ export class SolanaVaultProgram {
       }
     }
 
-    const haircut = swaps || !s.position ? LIQUIDITY_HAIRCUT : REOPEN_HAIRCUT;
+    const haircut = swaps || (!s.position && signer === "owner") ? LIQUIDITY_HAIRCUT : REOPEN_HAIRCUT;
     const liquidity = Math.floor(
       liquidityForAmounts(Math.max(0, afterA), Math.max(0, afterB), afterSqrt, sl, su) * haircut,
     );
@@ -1147,7 +1175,8 @@ export class SolanaVaultProgram {
    *   stake       exactly the asked lamports
    *   unstake     pool tokens worth half to double the asked SOL at the stake pool's ratio
    *   move_range  a new position at the asked ticks with liquidity, not closed again in the same transaction, and
-   *               with `swap: false` no vault swap in that transaction
+   *               with `swap: false` no vault swap in that transaction (with no position it opens from idle tokens)
+   *   close_range the vault's position closed, with no new position opened after it in that transaction
    * With `after` (the request's time) a transaction from more than a minute before it is a mismatch, so an old
    * transaction cannot answer a new request.
    */
@@ -1179,7 +1208,9 @@ export class SolanaVaultProgram {
     const action = expected.action;
     const wantedName = OWNER_INSTRUCTION[action.kind];
     const s =
-      action.kind === "set_tier" || action.kind === "stake" ? null : await this.#snapshot(address(expected.vault));
+      action.kind === "set_tier" || action.kind === "stake" || action.kind === "close_range"
+        ? null
+        : await this.#snapshot(address(expected.vault));
     const ticks =
       s && action.kind === "move_range"
         ? rangeTicks({ ...s, solIsA: s.baseIsA }, action.lower, action.upper, "owner")
@@ -1221,6 +1252,10 @@ export class SolanaVaultProgram {
         ) {
           continue;
         }
+      } else if (action.kind === "close_range") {
+        // Out of the pool, not a move: no new position on this vault after the close.
+        const later = [...instructions.slice(at + 1), ...inner.filter((ix) => ix.parent > at)];
+        if (later.some((ix) => onVault(ix, "open_position"))) continue;
       } else if (ticks && action.kind === "move_range") {
         if (view.getInt32(8, true) !== ticks.tickLower || view.getInt32(12, true) !== ticks.tickUpper) continue;
         const liquidity = view.getBigUint64(16, true) | (view.getBigUint64(24, true) << 64n);
@@ -1275,6 +1310,7 @@ export function landedInstructions(
 
 const OWNER_INSTRUCTION: Record<ProgramAction["kind"], VaultInstructionName> = {
   move_range: "open_position",
+  close_range: "close_position",
   swap: "swap",
   stake: "stake",
   unstake: "unstake",
