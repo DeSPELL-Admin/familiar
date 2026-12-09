@@ -19,7 +19,8 @@ export function tokenRows(view: VaultView, pool: PoolOption): TokenRow[] {
   const sym = pool.token0;
   const dp = pool.amountDecimals;
   if (h.lpSol + h.idleSol + h.jitoSol + h.usdc > 0 && outOfPool(view)) {
-    // Out of the pool every token is idle: no "in LP" row, whatever a stale lpSol still says.
+    // Out of the pool every token is idle: no "in LP" row. The agent moves lpSol into idleSol on a close (lpSol 0),
+    // so the sum is idleSol there; it only keeps the total whole for a reader that has not moved it yet.
     const base = h.lpSol + h.idleSol;
     const rows: TokenRow[] = [{ sym, amount: fmt(base, dp), usd: base * view.price, note: "idle" }];
     if (sym === "SOL" && h.jitoSol > 0)
