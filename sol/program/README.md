@@ -152,8 +152,8 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
   restarts it) and `readyAt[job]` that plus the cooldown the vault stores for the current tier. `mints.jitoSol` is
   null while no stake pool is set. `holdings.usdc` is the position's USDC plus idle USDC, and `holdings.lpUsdc` the
   position's own (no fees), so the idle part is the difference. Name, deposit, target share and goal come from the
-  `extras` option (the agent's store); without it they default to "SOL/USDC", the current value, 0.5 and
-  `{ -0.03, 0 }`.
+  `extras` option (the agent's store); without it they default to "SOL/USDC" (for a pair without SOL, the base
+  mint's first and last four characters, as in "JUPy…DvCN/USDC"), the current value, 0.5 and `{ -0.03, 0 }`.
 - Ranges: the owner's is the asked price range widened to tick spacings. The agent's keeps the vault's width around
   the asked centre; a width more than one spacing off is passed as asked, so the program answers `WidthNeedsOwner`.
   A bound within a millionth of a tick of a whole tick counts as that tick, so the price of an aligned tick comes back
