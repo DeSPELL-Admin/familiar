@@ -94,20 +94,30 @@ function trim(text: string): string {
 
 const CITATION = /\{(F\d+)\}/g;
 
-/** "24 h" in "Hold: fees, 24 h", "1h" in "Center on 1h TWAP": the time windows the table's own labels name. */
-const LABEL_WINDOW = /\b(\d+)\s?h\b/g;
+/**
+ * The time windows a label names: "24 h" in "Hold: fees, 24 h", "1h" in "Center on 1h TWAP", "8-hour" in
+ * "Funding vs its 8-hour average", "7-day" in "Funding vs its 7-day average".
+ */
+const LABEL_WINDOW = /\b(\d+)(?:\s?h\b|-hour\b|-day\b)/g;
+const HOURS = "h|hr|hrs|hour|hours";
+const DAYS = "d|day|days";
 
 /**
- * Drops the time windows the table's labels name ("24-hour fees", "the 1 h change"): a fact's name, not a value, so
- * an agent that repeats it has not written a number. Any other digit still fails (DES-991: Lumen wrote "24-hour"
- * from "Hold: fees, 24 h" and the whole turn fell back to the rules).
+ * Drops the time windows that the labels of the facts a statement cites name ("the 24-hour fees {F7}"): a fact's name,
+ * not a value, so an agent that repeats it has not written a number. Only the cited facts' windows count, so a window
+ * with no fact behind it ("within 24 hours") still fails, as does any other digit (DES-991: Lumen wrote "24-hour" next
+ * to the fact "Hold: fees, 24 h" and the whole turn fell back to the rules).
  */
-function withoutWindows(text: string, table: FactTable): string {
-  const hours = new Set<string>();
-  for (const fact of table.facts) for (const m of fact.label.matchAll(LABEL_WINDOW)) hours.add(m[1] as string);
-  if (hours.size === 0) return text;
-  const window = new RegExp(`\\b(?:${[...hours].join("|")})[- ]?(?:h|hr|hrs|hour|hours)\\b`, "gi");
-  return text.replace(window, "");
+function withoutWindows(text: string, cited: readonly Fact[]): string {
+  const windows = new Set<string>();
+  for (const fact of cited) {
+    for (const m of fact.label.matchAll(LABEL_WINDOW)) {
+      const units = m[0].endsWith("day") ? DAYS : HOURS;
+      windows.add(`${m[1]}[- ]?(?:${units})`);
+    }
+  }
+  if (windows.size === 0) return text;
+  return text.replace(new RegExp(`\\b(?:${[...windows].join("|")})\\b`, "gi"), "");
 }
 
 export type StatementCheck = { ok: true; text: string } | { ok: false; error: string };
@@ -116,7 +126,8 @@ export type StatementCheck = { ok: true; text: string } | { ok: false; error: st
 export function fillStatement(template: string, table: FactTable): StatementCheck {
   if (typeof template !== "string" || template.trim() === "") return { ok: false, error: "empty statement" };
   if (template.length > 600) return { ok: false, error: "statement longer than 600 characters" };
-  const bare = withoutWindows(template.replace(CITATION, "").replace(/Tier \d/g, ""), table);
+  const cited = [...template.matchAll(CITATION)].flatMap((m) => table.facts.filter((f) => f.id === m[1]));
+  const bare = withoutWindows(template.replace(CITATION, "").replace(/Tier \d/g, ""), cited);
   if (/\d/.test(bare)) return { ok: false, error: "statement writes a digit itself" };
   let missing: string | null = null;
   const text = template.replace(CITATION, (_, id: string) => {

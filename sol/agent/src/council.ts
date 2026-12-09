@@ -1015,9 +1015,9 @@ export class Council {
   ): Promise<{ answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } | null> {
     const requested = this.#models[agent];
     let asked = prompt;
-    // One more try when only the statement failed (a digit, an unknown id): told why, the model nearly always fixes it,
-    // and a meeting whose agent fell back to the rules reads as broken (DES-991). A failed call is not retried: the
-    // client already retries what is worth retrying.
+    // One more try when the model answered but the answer was rejected (a digit, an unknown id, a missing statement):
+    // told why, the model nearly always fixes it, and a meeting whose agent fell back to the rules reads as broken
+    // (DES-991). A call that throws is not retried: the client already retries what is worth retrying.
     for (let attempt = 1; attempt <= 2; attempt++) {
       let answer: unknown;
       try {
@@ -1031,8 +1031,8 @@ export class Council {
       console.warn(`[council] ${agent} (${requested}) answer rejected, try ${attempt} of 2: ${result.error}`);
       asked = [
         prompt,
-        `Your last answer was rejected: ${result.error}. Answer again. Cite every number as {ID} and write no digit`,
-        "yourself; name a time window in words (over a day, in the last hour).",
+        `Your last answer was rejected: ${result.error}. Answer again. Cite every number as {ID}; the only digits you`,
+        "may write are Tier names and the time window in the label of a fact you cite.",
       ].join("\n\n");
     }
     return null;

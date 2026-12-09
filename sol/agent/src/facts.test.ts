@@ -18,24 +18,32 @@ describe("facts", () => {
     assert.equal(fillStatement("Gains {F9}", table).ok, false);
     assert.equal(fillStatement("  ", table).ok, false);
   });
-  it("lets a statement name a time window its labels use, and nothing else (DES-991)", () => {
+  it("lets a statement name the time window of a fact it cites, and no other digit (DES-991)", () => {
     const windows = new FactTable("JUP");
     windows.stamp("move_economics", { provider: "coingecko", fetchedAt: "2026-12-09T13:46:00.000Z" });
+    windows.stamp("outside_signals", { provider: "coingecko", fetchedAt: "2026-12-09T13:46:00.000Z" });
     windows.add("Hold: fees, 24 h", 1.63, "usd", "move_economics", "mainnet-data");
     windows.add("Center on 1h TWAP: cost", 0.2, "usd", "move_economics", "mainnet-data");
+    windows.add("Funding vs its 8-hour average", 3.1, "multiple", "outside_signals", "mainnet-data");
+    windows.add("Funding vs its 7-day average", 2.2, "multiple", "outside_signals", "mainnet-data");
+    windows.add("Vault value", 200, "usd", "move_economics", "mainnet-data");
     for (const said of [
-      "Estimated 24-hour LVR runs above fees of {F1}.",
+      "Estimated 24-hour fees of {F1} trail the LVR.",
       "Holding keeps the 24 h fees at {F1}.",
       "Fees over 24 hours come to {F1}; the 1h TWAP move costs {F2}.",
+      "Funding runs at {F3} its 8-hour average and {F4} its 7-day average.",
+      "Funding is {F4} its 7 days average.",
     ]) {
       assert.equal(fillStatement(said, windows).ok, true, said);
     }
-    assert.deepEqual(fillStatement("Fees over 48 hours are {F1}.", windows), {
-      ok: false,
-      error: "statement writes a digit itself",
-    });
-    assert.equal(fillStatement("Fees of 24 h are up 5%.", windows).ok, false);
-    assert.equal(fillStatement("Fees of {F1} over 24 hours.", table).ok, false, "no label of this table names 24 h");
+    for (const said of [
+      "The vault holds {F5} and the price may leave the range within 24 hours.",
+      "Fees over 48 hours are {F1}.",
+      "Fees of {F1} over 24 hours are up 5%.",
+      "Funding is {F3} its 8-day average.",
+    ]) {
+      assert.deepEqual(fillStatement(said, windows), { ok: false, error: "statement writes a digit itself" }, said);
+    }
   });
   it("tags every fact with who supplied it and when", () => {
     assert.equal(table.get("F2").provider, "coingecko");
