@@ -141,25 +141,32 @@ hedge re-size the owner signs between meetings shows from the next meeting on.
 
 ## Mainnet replay
 
-`pnpm -C sol/agent replay` (`scripts/replay.ts`, `src/replay/`) runs the council on the mainnet Orca SOL/USDC pool's
-last 30 days and compares it with holding and with a fixed-range LP. Same start for all: $1,000 at 50% SOL, the demo
-vault's range around the start price (−4.3%/+4.7%). Nothing is sent to any chain.
+`pnpm -C sol/agent replay` (`scripts/replay.ts`, `src/replay/`) runs the council on the mainnet Orca SOL/USDC pool and
+compares it with holding and with a fixed-range LP. Same start for all: $1,000 at 50% SOL, the demo vault's range
+around the start price (−4.3%/+4.7%). Nothing is sent to any chain.
 
-- Data: 60 days of the pool's 15-minute candles (the first 30 are the tools' lookback, the last 30 are replayed),
-  CoinGecko's JitoSOL/SOL ratio over the same days, and the pool's active liquidity read once now. Keyless works:
-  GeckoTerminal serves the last 180 days without a key. The data is saved to `snapshot.json`;
-  `pnpm -C sol/agent replay --data <snapshot.json>` reruns offline with the same numbers. `--out <dir>` (default
-  `~/.familiar/sol-replay`) and `--days <n>` (default 30).
+- Data: 60 days of the pool's 15-minute candles (the first 30 are the tools' lookback, the last 30 are the headline
+  replay) and 180 days of hourly candles (the most GeckoTerminal serves without a key) for back-to-back 30-day
+  windows, each after its own 30-day lookback. Also CoinGecko's JitoSOL/SOL ratio over the same days (daily past 90
+  days) and the pool's active liquidity read once now. Both are saved (`snapshot.json`, `snapshot-hourly.json`);
+  `pnpm -C sol/agent replay --data <snapshot.json> --hourly <snapshot-hourly.json>` reruns offline with the same
+  numbers. `--out <dir>` (default `~/.familiar/sol-replay`) and `--days <n>` (default 30).
 - The council is `Council.meet` with the real executor, tier limits and scorer, every hour, on rules without a model:
   Lumen and Nyx do not answer (every candidate is scored, Nyx opposes) and Kit takes the first option each formula
   leaves. Its tools are `scoring.ts` over sol/data, fed only the candles that closed before the meeting.
 - ③a leaves every signature request unsigned (the demo tiers: LP 2, rebalance 1, hedge 1, LST 2); ③b has the owner sign
-  each one right after the meeting, at the meeting's price.
-- Fees: each 15-minute bar's volume inside the range × the fee rate × L / (active L + L), paid as USDC. A range move
-  swaps the LP's tokens in our pool (fee, price impact, network fee); a rebalancing swap uses idle tokens and adds them
-  to the range. LVR is summed bar by bar.
-- Two fee tiers: 0.04%, the mainnet pool's own rate (the headline), and 0.20% (our devnet pool's rate), an upper bound
-  on income since the 0.20% pools trade far less than the 0.04% one.
+  each one right after the meeting, at the meeting's price (it starts the job's wait, as on chain).
+- ③c is a test variant, not what the program does: a range move swaps nothing. The new range keeps the chosen width and
+  slides so the LP's own tokens fill it (one-sided when they are all one token). Its move candidates carry no swap, so
+  the LP tier limit, which measures the swap, never blocks them. The rule code is the same; only the replay's program
+  and move tool differ.
+- Fees: each bar's volume inside the range × the fee rate × L / (active L + L), left uncollected in the position until
+  a move closes it. A range move swaps the position's tokens and fees in our pool (fee, price impact, network fee); a
+  rebalancing swap uses idle tokens and leaves what it buys idle, as the program does. LVR is summed bar by bar on
+  candle closes, so it is on the low side (more so on hourly candles); the report reruns the headline days on hourly
+  candles to show how much the candle length moves the numbers.
+- The tables are at 0.04%, the mainnet pool's own rate. 0.20% (our devnet pool's rate) is in the appendix and the JSON
+  only: it counts the 0.04% pool's volume at 0.20%, an income no 0.20% position would get.
 - Not replayed: outside signals (no open-interest or funding history), the active liquidity's changes, funding for the
   paper hedge (and the hedge is not in the value), token safety and depegs (passed), scored results (tiers stay put).
 

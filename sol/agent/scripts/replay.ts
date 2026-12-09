@@ -1,12 +1,18 @@
 /**
  * Mainnet replay comparison (DES-985): hold, a fixed-range LP and Familiar's council on the mainnet Orca SOL/USDC
- * pool's last 30 days, at the 0.04% and 0.20% fee tiers. Nothing is sent to any chain.
+ * pool, at the 0.04% fee tier (the headline) and 0.20% (an income upper bound, appendix only). Nothing is sent to any
+ * chain.
  *
- *   pnpm -C sol/agent replay                         fetch 60 days (30 lookback + 30 replay), save, run
- *   pnpm -C sol/agent replay --data <snapshot.json>  rerun offline on a saved snapshot: the same numbers
+ *   pnpm -C sol/agent replay
+ *       fetch 60 days of 15-minute candles (30 lookback + 30 replay) and 180 days of hourly candles (the most the
+ *       keyless API serves), save both, and run: the last 30 days on 15-minute candles, then every back-to-back
+ *       30-day window the hourly data holds after its lookback
+ *   pnpm -C sol/agent replay --data <snapshot.json> --hourly <snapshot-hourly.json>
+ *       rerun offline on saved snapshots: the same numbers (leave out --hourly to skip the windows)
  *
  * Options: --out <dir> (default ~/.familiar/sol-replay), --days <replay days, default 30>.
- * Writes snapshot.json (when fetched), report.md, report.json and chart.svg into the out folder and prints the report.
+ * Writes snapshot.json and snapshot-hourly.json (when fetched), report.md, report.json and chart.svg into the out
+ * folder and prints the report.
  */
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -14,13 +20,23 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { CoinGeckoClient } from "@familiar/sol-data";
 import { chartSvg, markdownReport } from "../src/replay/report.ts";
-import { runReplay } from "../src/replay/run.ts";
-import { fetchSnapshot, type ReplaySnapshot, readSnapshot, writeSnapshot } from "../src/replay/snapshot.ts";
+import { FEE_TIERS, type ReplayResult, runReplay, runWindows, type WindowsResult } from "../src/replay/run.ts";
+import {
+  fetchSnapshot,
+  HOUR_BAR_SEC,
+  type ReplaySnapshot,
+  readSnapshot,
+  writeSnapshot,
+} from "../src/replay/snapshot.ts";
 import { LOOKBACK_DAYS, ReplayWorld } from "../src/replay/world.ts";
+
+/** The keyless OHLCV history: GeckoTerminal serves 180 days. */
+const HOURLY_DAYS = 180;
 
 const { values } = parseArgs({
   options: {
     data: { type: "string" },
+    hourly: { type: "string" },
     out: { type: "string" },
     days: { type: "string" },
   },
@@ -33,27 +49,46 @@ if (!(days > 0)) {
 const out = resolve(values.out ?? join(homedir(), ".familiar", "sol-replay"));
 await mkdir(out, { recursive: true });
 
+const describe = (name: string, s: ReplaySnapshot) => {
+  console.log(`${name}: ${s.candles.length} candles of ${s.barSec / 60} minutes, fetched ${s.fetchedAt}`);
+  console.log(`  Candles: ${s.sources.candles}`);
+  console.log(`  JitoSOL: ${s.sources.lstRatio}`);
+  console.log(`  Active liquidity: ${s.sources.activeLiquidity}`);
+};
+
 let snapshot: ReplaySnapshot;
+let hourly: ReplaySnapshot | null = null;
 if (values.data) {
   snapshot = await readSnapshot(resolve(values.data));
-  console.log(`Snapshot ${values.data} (fetched ${snapshot.fetchedAt})`);
+  if (values.hourly) hourly = await readSnapshot(resolve(values.hourly));
 } else {
   const client = new CoinGeckoClient();
-  console.log(`Fetching ${LOOKBACK_DAYS + days} days of mainnet data (CoinGecko plan: ${client.config.plan})…`);
+  console.log(`Fetching mainnet data (CoinGecko plan: ${client.config.plan})…`);
   snapshot = await fetchSnapshot(client, { days: LOOKBACK_DAYS + days });
-  const path = join(out, "snapshot.json");
-  await writeSnapshot(path, snapshot);
-  console.log(`Saved ${path}: ${snapshot.candles.length} candles, ${snapshot.lstRatio.length} ratio points`);
+  await writeSnapshot(join(out, "snapshot.json"), snapshot);
+  hourly = await fetchSnapshot(client, { days: HOURLY_DAYS, barSec: HOUR_BAR_SEC });
+  await writeSnapshot(join(out, "snapshot-hourly.json"), hourly);
+  console.log(`Saved snapshot.json and snapshot-hourly.json to ${out}`);
 }
-console.log(`Candles: ${snapshot.sources.candles}`);
-console.log(`JitoSOL: ${snapshot.sources.lstRatio}`);
-console.log(`Active liquidity: ${snapshot.sources.activeLiquidity}`);
+describe("Snapshot", snapshot);
+if (hourly) describe("Hourly snapshot", hourly);
 
 const started = Date.now();
 const result = await runReplay(new ReplayWorld(snapshot), { days });
-const report = markdownReport(result);
+let windows: WindowsResult | null = null;
+let sameSpan: ReplayResult | null = null;
+if (hourly) {
+  const world = new ReplayWorld(hourly);
+  windows = await runWindows(world, { windowDays: 30 });
+  // The headline's own days on hourly candles, when the hourly data holds them with their lookback.
+  const startSec = Date.parse(result.from) / 1000;
+  if (startSec >= world.firstMeetingSec && Date.parse(result.to) / 1000 <= world.endSec) {
+    sameSpan = await runReplay(world, { startSec, days: result.days, tiers: FEE_TIERS.slice(0, 1) });
+  }
+}
+const report = markdownReport(result, windows, sameSpan);
 await writeFile(join(out, "report.md"), report);
-await writeFile(join(out, "report.json"), `${JSON.stringify(result, null, 2)}\n`);
+await writeFile(join(out, "report.json"), `${JSON.stringify({ replay: result, windows, sameSpan }, null, 2)}\n`);
 await writeFile(join(out, "chart.svg"), chartSvg(result));
 console.log("");
 console.log(report);

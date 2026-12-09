@@ -53,8 +53,21 @@ export class ReplayClock implements Clock {
   }
 }
 
+/** One landed transaction of the replay. */
+export interface ReplayAction {
+  at: string;
+  by: "agent" | "owner";
+  action: Exclude<ProgramAction, { kind: "set_tier" }>;
+  /** SOL price when it landed. */
+  price: number;
+  /** SOL the vault's idle tokens gained (a swap buying SOL is positive), less what a stake took. */
+  idleSolChange: number;
+}
+
 export class ReplayProgram extends FakeProgram {
   readonly book: Book;
+  /** Every action that landed, in order. */
+  readonly log: ReplayAction[] = [];
   readonly #clock: ReplayClock;
   readonly #depositUsd: number;
   #ownerSeq = 0;
@@ -78,7 +91,8 @@ export class ReplayProgram extends FakeProgram {
     vault.range = { lower: b.lower, upper: b.upper };
     vault.holdings = {
       lpSol: lp.sol,
-      usdc: lp.usdc + b.idleUsdc,
+      // As the program reads it: the position's USDC and the idle USDC, not the uncollected fees.
+      usdc: lp.usdc + Math.max(0, b.idleUsdc),
       jitoSol: b.jitoSol,
       jitoSolInSol: b.jitoSol * b.ratio,
       idleSol: b.idleSol,
@@ -96,14 +110,15 @@ export class ReplayProgram extends FakeProgram {
     if (tx.signer !== "agent") throw new Error("the agent only sends its own transactions");
     const vault = this.vaults.get(tx.vault);
     if (!vault) throw new Error(`no vault ${tx.vault}`);
+    const a = tx.action;
+    // A BookError (nothing to swap or stake) is the transaction failing: nothing lands and no wait starts.
+    if (a.kind !== "set_tier") this.#apply("agent", a);
     const signature = `replay-agent-${this.sent.length + 1}`;
     this.sent.push({ signature, tx });
-    const a = tx.action;
     if (a.kind === "set_tier") {
       if (a.tier > vault.tiers[a.job].tier) vault.lastActionAt[a.job] = this.#clock.now();
       vault.tiers[a.job].tier = a.tier;
     } else {
-      this.book.apply(a);
       vault.lastActionAt[jobOf(a)] = this.#clock.now();
     }
     return { signature };
@@ -111,15 +126,31 @@ export class ReplayProgram extends FakeProgram {
 
   /**
    * The owner signs a request in their wallet (③b): the instruction lands now, at the meeting's price, and is recorded
-   * so the executor's resolve finds it. It does not start the agent's wait.
+   * so the executor's resolve finds it. It starts the job's wait, as the program does for any signer (position.rs,
+   * swap.rs, stake.rs set last_action_at). Throws a BookError when there is nothing to act on.
    */
   ownerSigns(vault: string, action: ProgramAction): string {
     const v = this.vaults.get(vault);
     if (!v) throw new Error(`no vault ${vault}`);
-    this.book.apply(action);
+    if (action.kind !== "set_tier") {
+      this.#apply("owner", action);
+      v.lastActionAt[jobOf(action)] = this.#clock.now();
+    }
     const signature = `replay-owner-${++this.#ownerSeq}`;
     this.ownerTxs.set(signature, { vault, owner: v.owner, action, at: this.#clock.now() });
     return signature;
+  }
+
+  #apply(by: "agent" | "owner", action: Exclude<ProgramAction, { kind: "set_tier" }>): void {
+    const before = this.book.idleSol;
+    this.book.apply(action);
+    this.log.push({
+      at: this.#clock.now(),
+      by,
+      action,
+      price: this.book.price,
+      idleSolChange: this.book.idleSol - before,
+    });
   }
 }
 
@@ -132,11 +163,18 @@ export class ReplayData implements MarketData, StakePool {
   readonly #clock: ReplayClock;
   readonly #contexts: ScoringContexts;
   readonly #tier: FeeTier;
+  readonly #moves: "swap" | "shift";
 
-  constructor(world: ReplayWorld, clock: ReplayClock, tier: FeeTier) {
+  /**
+   * `moves: "shift"` (the ③c test variant): a range move swaps nothing, so each move candidate's swap (what the LP tier
+   * limit measures) is 0 and its cost is the network fee alone. Its fees and LVR stay the scorer's, which prices a
+   * re-centered range: the slid range the variant opens earns less while the price sits near its edge.
+   */
+  constructor(world: ReplayWorld, clock: ReplayClock, tier: FeeTier, moves: "swap" | "shift" = "swap") {
     this.#world = world;
     this.#clock = clock;
     this.#tier = tier;
+    this.#moves = moves;
     // A new context at each meeting time: the clock in ms drives the adapter's own cache.
     this.#contexts = new ScoringContexts(async () => world.contextAt(clock.sec, tier), {
       now: () => clock.sec * 1000,
@@ -193,8 +231,14 @@ export class ReplayData implements MarketData, StakePool {
     });
   }
 
-  moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
-    return scoring.moveEconomics(this.#contexts, vault);
+  async moveEconomics(vault: VaultState): Promise<Sourced<RangeCandidate[]>> {
+    const answer = await scoring.moveEconomics(this.#contexts, vault);
+    if (this.#moves === "swap") return answer;
+    const network = (await this.#contexts.get()).params.networkCostUsd;
+    return {
+      ...answer,
+      data: answer.data.map((c) => (c.id === "hold" ? c : { ...c, swapUsd: 0, costUsd: network })),
+    };
   }
 
   rebalanceEconomics(vault: VaultState): Promise<Sourced<RebalanceEconomics>> {

@@ -1,9 +1,10 @@
 /**
- * The replay's table and chart (DES-985). The first table is the mainnet pool's own fee rate (0.04%), the headline
- * numbers; the 0.20% table counts the same mainnet volume at our devnet pool's rate, an upper bound on income (the
- * 0.20% pools trade far less).
+ * The replay's tables and chart (DES-985). The tables in the body are at the mainnet pool's own fee rate (0.04%), the
+ * headline numbers. The 0.20% tier counts the same mainnet volume at our devnet pool's rate, an upper bound on income
+ * (the 0.20% pools trade far less), and is only in the appendix and the JSON.
  */
-import type { ReplayResult, StrategyResult, TierResult } from "./run.ts";
+import type { ReplayResult, StrategyResult, TierResult, WindowsResult } from "./run.ts";
+import { STRATEGY_SHORT } from "./run.ts";
 
 const usd = (n: number) => `${n < 0 ? "−" : ""}$${Math.abs(n).toFixed(2)}`;
 const signedUsd = (n: number) => `${n >= 0 ? "+" : "−"}$${Math.abs(n).toFixed(2)}`;
@@ -15,15 +16,18 @@ export const REPLAY_NOTES = [
   "The paper hedge is not in the value: it is paper only (it is still sized and recorded in the meetings).",
   "The council runs on rules, without a model: Lumen scores every candidate, Nyx opposes, Kit takes each formula's best.",
   "Tiers stay at the demo vault's (LP 2, rebalance 1, hedge 1, LST 2); no results are scored during the replay.",
-  "Fees are paid out as USDC and sit idle; the network fee of every transaction is counted.",
-  "Prices are 15-minute closes: moves inside a bar are not seen, so LVR here is on the low side.",
+  "Fees stay uncollected in the position (as USDC) until a range move closes it, as on chain. A rebalance swap leaves what it buys idle: the program has no instruction that adds idle tokens to an open position.",
+  "The network fee of every transaction is counted, out of the vault's idle tokens. A swap or stake with nothing idle fails, as the program's transfer would.",
+  "Prices are candle closes: LVR sees only close-to-close moves, while fees count every price the candle touched inside the range. LVR is on the low side, more so for ranges that move often and on hourly candles.",
+  "The windows use hourly candles over 180 days, the most the keyless API serves. Past 90 days CoinGecko's JitoSOL ratio is daily, so staking yield there lands in daily steps.",
+  "③c is a test variant, not what the program does: a range move swaps nothing and slides the range onto the LP's own tokens. The council's gate still prices a re-centered range (fees and LVR from the scorer), with the move's swap and cost set to 0 and the network fee.",
+  "Costs = swap fees + price impact + network fees + unstake cost. LVR is part of the value change, not a cost.",
+  "vs hold = fees − LVR − costs + JitoSOL yield + SOL exposure vs hold. The last is what holding more or less SOL than hold made as the price moved: the price path, not fee income.",
 ];
 
-function tierTitle(t: TierResult, first: boolean): string {
-  return first
-    ? `Fee tier ${t.tier.id}% — the mainnet pool's own rate (headline)`
-    : `Fee tier ${t.tier.id}% — income upper bound (mainnet volume counted at ${t.tier.id}%)`;
-}
+const HEADER =
+  "| Strategy | Final value | vs hold | Fees | LVR | Costs | JitoSOL yield | SOL exposure vs hold | Range moves | Swaps | Stakes/unstakes | Signature requests |";
+const RULE = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|";
 
 function row(s: StrategyResult): string {
   const c = s.council;
@@ -46,68 +50,236 @@ function row(s: StrategyResult): string {
   return `| ${cells.join(" | ")} |`;
 }
 
-export function markdownReport(r: ReplayResult): string {
+/** Fees − LVR − costs + staking: what the position earned beyond its SOL exposure. */
+export function netIncome(s: StrategyResult): number {
+  return s.totals.feesUsd - s.totals.lvrUsd - s.costsUsd + s.totals.stakingYieldUsd;
+}
+
+function headline(r: ReplayResult): TierResult {
+  const t = r.tiers[0];
+  if (!t) throw new RangeError("no tier");
+  return t;
+}
+
+function by(t: TierResult, id: StrategyResult["id"]): StrategyResult | undefined {
+  return t.strategies.find((s) => s.id === id);
+}
+
+function sumOver(
+  windows: readonly ReplayResult[],
+  tierIndex: number,
+  id: StrategyResult["id"],
+  f: (s: StrategyResult) => number,
+): number {
+  return windows.reduce((sum, w) => {
+    const s = w.tiers[tierIndex]?.strategies.find((x) => x.id === id);
+    return sum + (s ? f(s) : 0);
+  }, 0);
+}
+
+const WINDOW_IDS = ["fixed", "council", "signed", "shift"] as const;
+
+/**
+ * `sameSpan` is the headline replay's days rerun on the windows' hourly candles: how much the candle length alone moves
+ * the numbers.
+ */
+export function markdownReport(
+  r: ReplayResult,
+  windows: WindowsResult | null = null,
+  sameSpan: ReplayResult | null = null,
+): string {
   const lines: string[] = [];
+  const t = headline(r);
+  const minutes = r.barSec / 60;
   lines.push(
-    `# Mainnet replay: Orca SOL/USDC (${r.from.slice(0, 16)}Z to ${r.to.slice(0, 16)}Z, ${r.hours.length - 1} hourly meetings)`,
+    `# Mainnet replay: Orca SOL/USDC (${r.from.slice(0, 16)}Z to ${r.to.slice(0, 16)}Z, ${r.hours.length - 1} hourly meetings, ${minutes}-minute candles)`,
   );
   lines.push("");
   lines.push(
     `$1,000 at 50% SOL, start range ${r.startRange.lower.toFixed(2)}–${r.startRange.upper.toFixed(2)} (the demo vault's −4.3%/+4.7%). ` +
-      `SOL ${r.startPrice.toFixed(2)} → ${r.endPrice.toFixed(2)} (${signedPct(r.endPrice / r.startPrice - 1)}).`,
+      `SOL ${r.startPrice.toFixed(2)} → ${r.endPrice.toFixed(2)} (${signedPct(r.endPrice / r.startPrice - 1)}). ` +
+      `Fee tier ${t.tier.id}%: the mainnet pool's own rate.`,
   );
-  r.tiers.forEach((t, i) => {
+  lines.push("");
+  lines.push(HEADER);
+  lines.push(RULE);
+  for (const s of t.strategies) lines.push(row(s));
+
+  const fixed = by(t, "fixed");
+  if (fixed) {
     lines.push("");
-    lines.push(`## ${tierTitle(t, i === 0)}`);
+    lines.push("## Each council variant against ② the fixed-range LP");
     lines.push("");
-    lines.push(
-      "| Strategy | Final value | vs hold | Fees | LVR | Costs | JitoSOL yield | SOL exposure vs hold | Range moves | Swaps | Stakes/unstakes | Signature requests |",
-    );
-    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
-    for (const s of t.strategies) lines.push(row(s));
-  });
+    lines.push("| Variant | vs ② | Fees | LVR (less is better) | Costs | JitoSOL yield | SOL exposure |");
+    lines.push("|---|---:|---:|---:|---:|---:|---:|");
+    for (const id of ["council", "signed", "shift"] as const) {
+      const s = by(t, id);
+      if (!s) continue;
+      lines.push(
+        `| ${s.label} | ${signedUsd(s.vsHoldUsd - fixed.vsHoldUsd)} | ${signedUsd(s.totals.feesUsd - fixed.totals.feesUsd)} | ${signedUsd(s.totals.lvrUsd - fixed.totals.lvrUsd)} | ${signedUsd(s.costsUsd - fixed.costsUsd)} | ${signedUsd(s.totals.stakingYieldUsd - fixed.totals.stakingYieldUsd)} | ${signedUsd(s.exposureUsd - fixed.exposureUsd)} |`,
+      );
+    }
+  }
+
+  const council = by(t, "council");
+  if (fixed && council) lines.push("", councilVsFixed(council, fixed, r.endPrice));
   lines.push("");
   lines.push("## vs hold by half (the same rules in both halves; nothing was tuned)");
   lines.push("");
-  lines.push("| Fee tier | Strategy | First half | Second half |");
-  lines.push("|---|---|---:|---:|");
-  for (const t of r.tiers) {
-    for (const s of t.strategies) {
-      if (s.id === "hold") continue;
-      lines.push(`| ${t.tier.id}% | ${s.label} | ${signedUsd(s.halves[0])} | ${signedUsd(s.halves[1])} |`);
-    }
+  lines.push("| Strategy | First half | Second half |");
+  lines.push("|---|---:|---:|");
+  for (const s of t.strategies) {
+    if (s.id === "hold") continue;
+    lines.push(`| ${s.label} | ${signedUsd(s.halves[0])} | ${signedUsd(s.halves[1])} |`);
   }
+
   lines.push("");
   lines.push("## Council actions");
   lines.push("");
   lines.push(
-    "| Fee tier | Strategy | Meetings | Agent sent (lp/rebalance/hedge/lst) | Requests (lp/rebalance/hedge/lst) | Waited |",
+    "| Strategy | Meetings | Agent sent (lp/rebalance/hedge/lst) | Requests (lp/rebalance/hedge/lst) | Waited |",
   );
-  lines.push("|---|---|---:|---|---|---:|");
-  for (const t of r.tiers) {
-    for (const s of t.strategies) {
-      const c = s.council;
-      if (!c) continue;
-      const per = (x: Record<string, number>) => `${x.lp}/${x.rebalance}/${x.hedge}/${x.lst}`;
-      lines.push(
-        `| ${t.tier.id}% | ${s.label} | ${c.meetings} | ${per(c.agent)} | ${per(c.requests)} | ${c.waiting} |`,
-      );
-    }
+  lines.push("|---|---:|---|---|---:|");
+  const per = (x: Record<string, number>) => `${x.lp}/${x.rebalance}/${x.hedge}/${x.lst}`;
+  for (const s of t.strategies) {
+    const c = s.council;
+    if (!c) continue;
+    lines.push(`| ${s.label} | ${c.meetings} | ${per(c.agent)} | ${per(c.requests)} | ${c.waiting} |`);
   }
+
+  if (windows && windows.windows.length > 0) lines.push("", ...windowsSection(windows, 0, true));
+  const check = sameSpan?.tiers[0];
+  if (check && check.tier.id === t.tier.id) {
+    const cell = (tier: TierResult, id: StrategyResult["id"]) => {
+      const x = by(tier, id);
+      return x ? signedUsd(x.vsHoldUsd) : "—";
+    };
+    lines.push("");
+    lines.push(
+      `Candle length check: the headline's days (${r.from.slice(0, 16)}Z to ${r.to.slice(0, 16)}Z) on ${(sameSpan?.barSec ?? 0) / 60}-minute candles instead of ${minutes}-minute ones, vs hold:`,
+    );
+    lines.push("");
+    lines.push(`| Candles | ${WINDOW_IDS.map((id) => STRATEGY_SHORT[id]).join(" | ")} |`);
+    lines.push(`|---|${WINDOW_IDS.map(() => "---:").join("|")}|`);
+    lines.push(`| ${minutes} minutes (the headline) | ${WINDOW_IDS.map((id) => cell(t, id)).join(" | ")} |`);
+    lines.push(`| ${(sameSpan?.barSec ?? 0) / 60} minutes | ${WINDOW_IDS.map((id) => cell(check, id)).join(" | ")} |`);
+  }
+
   lines.push("");
   lines.push("Notes:");
   for (const n of REPLAY_NOTES) lines.push(`- ${n}`);
-  lines.push(
-    "- Costs = swap fees + price impact + network fees + unstake cost. LVR is part of the value change, not a cost.",
-  );
   lines.push("- Data provided by CoinGecko (GeckoTerminal pool candles, JitoSOL/SOL market chart).");
+
+  // Appendix: the upper bound.
+  const upper = r.tiers[1];
+  if (upper) {
+    lines.push("");
+    lines.push(
+      `## Appendix: fee tier ${upper.tier.id}% — income upper bound (mainnet volume counted at ${upper.tier.id}%)`,
+    );
+    lines.push("");
+    lines.push(
+      `Not a result: the ${upper.tier.id}% pools trade a small part of the 0.04% pool's volume, so this counts income no ${upper.tier.id}% position would get.`,
+    );
+    lines.push("");
+    lines.push(HEADER);
+    lines.push(RULE);
+    for (const s of upper.strategies) lines.push(row(s));
+    if (windows && windows.windows.some((w) => w.tiers[1])) lines.push("", ...windowsSection(windows, 1, false));
+  }
   return `${lines.join("\n")}\n`;
+}
+
+/** One line: what made ③a differ from ② (t15z asked why it trails with its moves all waiting for a signature). */
+export function councilVsFixed(council: StrategyResult, fixed: StrategyResult, endPrice: number): string {
+  const gap = council.vsHoldUsd - fixed.vsHoldUsd;
+  const income = netIncome(council) - netIncome(fixed);
+  const swaps = council.actions.filter((a) => a.action.kind === "swap");
+  const solChange = swaps.reduce((sum, a) => sum + a.idleSolChange, 0);
+  const effect = swaps.reduce((sum, a) => sum + a.idleSolChange * (endPrice - a.price), 0);
+  const spent = swaps.reduce((sum, a) => sum + Math.abs(a.idleSolChange) * a.price, 0);
+  const moves = council.counts.moves;
+  const requests = council.council?.requests.lp ?? 0;
+  const avg = solChange !== 0 ? spent / Math.abs(solChange) : 0;
+  const rest = gap - income - effect;
+  return (
+    `③a against ②: ${signedUsd(gap)}. ${moves} range moves landed (${requests} LP moves waited for a signature), so ` +
+    `fees − LVR − costs differ by ${signedUsd(income)}. Its ${swaps.length} rebalance swaps ` +
+    `${solChange >= 0 ? "bought" : "sold"} ${Math.abs(solChange).toFixed(3)} SOL of idle tokens at $${avg.toFixed(2)} on average; ` +
+    `SOL ended at $${endPrice.toFixed(2)}, which is ${signedUsd(effect)}. The rest is ${signedUsd(rest)}.`
+  );
+}
+
+function windowsSection(w: WindowsResult, tierIndex: number, full: boolean): string[] {
+  const lines: string[] = [];
+  const tierId = w.windows[0]?.tiers[tierIndex]?.tier.id ?? "";
+  const n = w.windows.length;
+  lines.push(
+    `## ${full ? "" : "Appendix: "}${n} back-to-back ${w.windowDays}-day windows (${w.barSec / 60}-minute candles, fee tier ${tierId}%)`,
+  );
+  lines.push("");
+  if (full) {
+    lines.push(
+      `Each window starts afresh: $1,000 at 50% SOL, the demo range around that window's first price, the same rules. vs hold, USD (%):`,
+    );
+    lines.push("");
+  }
+  const head = WINDOW_IDS.map((id) => STRATEGY_SHORT[id]).join(" | ");
+  lines.push(`| Window | SOL | ① hold | ${head} |`);
+  lines.push(`|---|---:|---:|${WINDOW_IDS.map(() => "---:").join("|")}|`);
+  for (const r of w.windows) {
+    const t = r.tiers[tierIndex];
+    if (!t) continue;
+    const hold = by(t, "hold");
+    const cells = WINDOW_IDS.map((id) => {
+      const s = by(t, id);
+      return s ? `${signedUsd(s.vsHoldUsd)} (${signedPct(s.vsHoldPct)})` : "—";
+    });
+    lines.push(
+      `| ${r.from.slice(0, 10)} – ${r.to.slice(0, 10)} | ${signedPct(r.endPrice / r.startPrice - 1)} | ${hold ? usd(hold.finalUsd) : "—"} | ${cells.join(" | ")} |`,
+    );
+  }
+  const totals = WINDOW_IDS.map((id) => signedUsd(sumOver(w.windows, tierIndex, id, (s) => s.vsHoldUsd)));
+  const wins = WINDOW_IDS.map((id) => {
+    const won = w.windows.filter(
+      (r) => (r.tiers[tierIndex]?.strategies.find((s) => s.id === id)?.vsHoldUsd ?? 0) > 0,
+    ).length;
+    return `${won} of ${n}`;
+  });
+  lines.push(`| **Total** (${n} × $1,000) | | | ${totals.join(" | ")} |`);
+  lines.push(`| Windows ahead of hold | | | ${wins.join(" | ")} |`);
+  if (!full) return lines;
+
+  lines.push("");
+  lines.push(
+    "Fees − LVR − costs + JitoSOL yield per window (the part that does not depend on holding more or less SOL than hold):",
+  );
+  lines.push("");
+  lines.push(`| Window | ${head} | ③a LP requests (unsigned) | ③c range moves |`);
+  lines.push(`|---|${WINDOW_IDS.map(() => "---:").join("|")}|---:|---:|`);
+  for (const r of w.windows) {
+    const t = r.tiers[tierIndex];
+    if (!t) continue;
+    const cells = WINDOW_IDS.map((id) => {
+      const s = by(t, id);
+      return s ? signedUsd(netIncome(s)) : "—";
+    });
+    lines.push(
+      `| ${r.from.slice(0, 10)} – ${r.to.slice(0, 10)} | ${cells.join(" | ")} | ${by(t, "council")?.council?.requests.lp ?? 0} | ${by(t, "shift")?.counts.moves ?? 0} |`,
+    );
+  }
+  const netTotals = WINDOW_IDS.map((id) => signedUsd(sumOver(w.windows, tierIndex, id, netIncome)));
+  const reqTotal = sumOver(w.windows, tierIndex, "council", (s) => s.council?.requests.lp ?? 0);
+  const moveTotal = sumOver(w.windows, tierIndex, "shift", (s) => s.counts.moves);
+  lines.push(`| **Total** | ${netTotals.join(" | ")} | ${reqTotal} | ${moveTotal} |`);
+  return lines;
 }
 
 const COLORS: Record<string, string> = {
   fixed: "#a0522d",
   council: "#2f6fbf",
   signed: "#1b9e77",
+  shift: "#9b59b6",
 };
 
 /** Round tick values covering [lo, hi]: steps of 1, 2 or 5 times a power of ten. */
@@ -186,7 +358,7 @@ export function chartSvg(r: ReplayResult): string {
   for (const e of ends) {
     const y = Math.max(yd(e.v) + 4, lastY + 15);
     lastY = y;
-    const short = e.s.id === "fixed" ? "②" : e.s.id === "council" ? "③a" : "③b";
+    const short = STRATEGY_SHORT[e.s.id];
     out.push(
       `<text x="${right + 6}" y="${y}" fill="${COLORS[e.s.id] ?? "#000"}" font-weight="600">${short} ${signedUsd(e.v)}</text>`,
     );

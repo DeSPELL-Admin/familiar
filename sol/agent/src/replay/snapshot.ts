@@ -20,15 +20,19 @@ import {
   type RatioPoint,
 } from "@familiar/sol-data";
 
-export const SNAPSHOT_VERSION = 1;
+export const SNAPSHOT_VERSION = 2;
+/** The live agent's candles: 15 minutes. The longer look (several 30-day windows) uses hourly candles. */
 export const BAR_SEC = 15 * 60;
+export const HOUR_BAR_SEC = 60 * 60;
 
 export interface ReplaySnapshot {
   version: typeof SNAPSHOT_VERSION;
   /** ISO time the data was fetched. */
   fetchedAt: string;
+  /** Candle length: 900 (15 minutes) or 3600 (an hour). */
+  barSec: number;
   pool: { address: string; feeRate: number; tickSpacing: number };
-  /** Oldest first, 15-minute candles, USDC per SOL. */
+  /** Oldest first, `barSec` candles, USDC per SOL. */
   candles: Candle[];
   /** JitoSOL/SOL market ratio, oldest first. */
   lstRatio: RatioPoint[];
@@ -43,22 +47,28 @@ export interface ReplaySnapshot {
 export interface FetchOptions {
   /** Total days of candles and ratios: the tools' lookback plus the replay. */
   days: number;
+  /** Candle length, 900 or 3600. Default 900. */
+  barSec?: number;
   rpcUrl?: string;
 }
 
 export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptions): Promise<ReplaySnapshot> {
   const pool = ORCA_SOL_USDC;
+  const barSec = options.barSec ?? BAR_SEC;
+  if (barSec !== BAR_SEC && barSec !== HOUR_BAR_SEC) throw new RangeError(`candles of ${barSec} s are not supported`);
   const ohlcv = await getPoolOhlcv(client, {
     pool,
-    timeframe: "minute",
-    aggregate: 15,
+    ...(barSec === HOUR_BAR_SEC
+      ? { timeframe: "hour" as const, aggregate: 1 }
+      : { timeframe: "minute" as const, aggregate: 15 }),
     days: options.days,
-    maxPages: Math.ceil((options.days * 96) / 1000) + 2,
+    maxPages: Math.ceil((options.days * 86_400) / barSec / 1000) + 2,
   });
   if (!ohlcv.data.coverage.complete) {
     throw new Error(`the pool's candles stop short of ${options.days} days: ${ohlcv.data.coverage.note ?? ""}`);
   }
-  // CoinGecko serves hourly points for 2 to 90 days.
+  // CoinGecko serves hourly points for 2 to 90 days and daily points beyond: past 90 days the JitoSOL yield lands in
+  // daily steps (the same total over a window).
   const lst = await getLstRatio(client, { coinId: COIN_IDS.jitoSol, days: options.days });
   const whirlpool = await getWhirlpoolState({
     pool,
@@ -68,8 +78,9 @@ export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptio
   return {
     version: SNAPSHOT_VERSION,
     fetchedAt: new Date(client.now()).toISOString(),
+    barSec,
     pool: { address: pool.address, feeRate: whirlpool.feeRate, tickSpacing: whirlpool.tickSpacing },
-    candles: ohlcv.data.candles,
+    candles: completeCandles(ohlcv.data.candles, barSec, client.now()),
     lstRatio: lst.data.points,
     activeLiquidity: whirlpool.liquidity,
     sources: {
@@ -83,14 +94,31 @@ export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptio
 
 export async function readSnapshot(path: string): Promise<ReplaySnapshot> {
   const parsed = JSON.parse(await readFile(path, "utf8")) as ReplaySnapshot;
+  // Version 1 had 15-minute candles only and no barSec.
+  if ((parsed.version as number) === 1 && parsed.barSec === undefined) {
+    parsed.version = SNAPSHOT_VERSION;
+    parsed.barSec = BAR_SEC;
+  }
+  if (typeof parsed.fetchedAt !== "string" || !(Date.parse(parsed.fetchedAt) > 0))
+    throw new Error(`${path}: no fetchedAt`);
+  if (typeof parsed.pool?.address !== "string") throw new Error(`${path}: no pool`);
+  if (typeof parsed.sources?.candles !== "string") throw new Error(`${path}: no sources`);
   if (parsed.version !== SNAPSHOT_VERSION)
     throw new Error(`${path}: snapshot version ${parsed.version} is not ${SNAPSHOT_VERSION}`);
+  if (parsed.barSec !== BAR_SEC && parsed.barSec !== HOUR_BAR_SEC)
+    throw new Error(`${path}: candles of ${parsed.barSec} s`);
   if (!Array.isArray(parsed.candles) || parsed.candles.length === 0) throw new Error(`${path}: no candles`);
   if (!Array.isArray(parsed.lstRatio) || parsed.lstRatio.length < 2) throw new Error(`${path}: no JitoSOL ratio`);
   if (!(parsed.activeLiquidity > 0)) throw new Error(`${path}: no active liquidity`);
+  parsed.candles = completeCandles(parsed.candles, parsed.barSec, Date.parse(parsed.fetchedAt));
   return parsed;
 }
 
 export async function writeSnapshot(path: string, snapshot: ReplaySnapshot): Promise<void> {
   await writeFile(path, `${JSON.stringify(snapshot)}\n`);
+}
+
+/** The candles that had closed when the data was read: the newest one may still be forming. */
+export function completeCandles(candles: readonly Candle[], barSec: number, readAtMs: number): Candle[] {
+  return candles.filter((c) => (c.t + barSec) * 1000 <= readAtMs);
 }

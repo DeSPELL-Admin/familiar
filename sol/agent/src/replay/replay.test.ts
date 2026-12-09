@@ -5,10 +5,10 @@ import { overlap, positionValue } from "@familiar/sol-data";
 import { UNSTAKE_COST } from "../coingecko.ts";
 import type { ModelRequest } from "../model.ts";
 import { kitSchema } from "../prompts.ts";
-import { Book } from "./book.ts";
+import { Book, BookError, shiftedRange } from "./book.ts";
 import { chartSvg, markdownReport, niceTicks } from "./report.ts";
-import { rulesModel, runReplay, START_SOL_SHARE, START_USD } from "./run.ts";
-import { BAR_SEC, readSnapshot } from "./snapshot.ts";
+import { rulesModel, runReplay, runWindows, START_SOL_SHARE, START_USD } from "./run.ts";
+import { BAR_SEC, completeCandles, readSnapshot } from "./snapshot.ts";
 import { ReplayWorld } from "./world.ts";
 
 // Four days of the mainnet pool's candles and JitoSOL ratio, cut from a real snapshot (2026-12-09).
@@ -28,7 +28,7 @@ describe("replay book", () => {
     assert.ok(Math.abs(book.value() - 1000) < 1e-9);
   });
 
-  it("earns the volume in range times the fee rate times our share, as USDC", () => {
+  it("earns the volume in range times the fee rate times our share, left uncollected in the position", () => {
     const book = new Book(0.0004, 1e6, start);
     book.open(95, 105);
     const L = book.L;
@@ -39,6 +39,7 @@ describe("replay book", () => {
     // The price did not move: no LVR, and the value grew by the fee.
     assert.equal(book.totals.lvrUsd, 0);
     assert.ok(Math.abs(book.value() - 1000 - expected) < 1e-9);
+    assert.ok(Math.abs(book.unclaimedUsdc - expected) < 1e-12);
   });
 
   it("counts LVR as what the position lost against holding its own tokens bar by bar", () => {
@@ -63,6 +64,58 @@ describe("replay book", () => {
     assert.ok(Math.abs(book.value() - (before - book.costsUsd)) < 1e-6);
   });
 
+  it("rolls the uncollected fees into a move, as the close does", () => {
+    const book = new Book(0.0004, 1e6, start);
+    book.open(95, 105);
+    book.step({ t: 0, seconds: BAR_SEC, low: 99, high: 101, close: 100, volumeUsd: 1_000_000 }, 1.25);
+    assert.ok(book.unclaimedUsdc > 0);
+    const before = book.value();
+    book.apply({ kind: "move_range", lower: 97, upper: 103 });
+    assert.equal(book.unclaimedUsdc, 0);
+    assert.ok(Math.abs(book.value() - (before - book.costsUsd)) < 1e-6);
+  });
+
+  it("swaps idle tokens only and leaves what it buys idle; with nothing idle the swap fails", () => {
+    const book = new Book(0.0004, 1e9, start);
+    book.open(95, 105);
+    book.idleSol = 0;
+    book.idleUsdc = 0;
+    assert.throws(() => book.apply({ kind: "swap", side: "buy_sol", amountUsd: 10 }), BookError);
+    assert.throws(() => book.apply({ kind: "stake", sol: 1 }), BookError);
+    assert.equal(book.counts.swaps + book.totals.networkUsd, 0);
+    const funded = new Book(0.0004, 1e9, { ...start, usdc: 600 });
+    funded.open(95, 105);
+    const L = funded.L;
+    const idle = funded.idleUsdc;
+    funded.apply({ kind: "swap", side: "buy_sol", amountUsd: 50 });
+    assert.equal(funded.L, L);
+    assert.ok(funded.idleSol > 0 && Math.abs(funded.idleUsdc - (idle - 50 - funded.totals.networkUsd)) < 1e-9);
+  });
+
+  it("③c slides the range onto the LP's own tokens: the same width, no swap, only the network fee", () => {
+    const book = new Book(0.0004, 1e5, start, "shift");
+    book.open(95, 105);
+    // The price falls below the range: the LP is all SOL, so the new range starts at the price.
+    book.step({ t: 0, seconds: BAR_SEC, low: 90, high: 100, close: 90, volumeUsd: 0 }, 1.25);
+    const before = book.value();
+    book.apply({ kind: "move_range", lower: 85.5, upper: 94.5 });
+    assert.equal(book.counts.moves, 1);
+    assert.equal(book.totals.swapFeeUsd + book.totals.slippageUsd, 0);
+    assert.ok(Math.abs(book.lower - 90) < 1e-6);
+    assert.ok(Math.abs(book.upper / book.lower - 94.5 / 85.5) < 1e-9);
+    assert.ok(Math.abs(book.value() - (before - book.totals.networkUsd)) < 1e-6);
+  });
+
+  it("finds the slid range for a token mix", () => {
+    const P = 100;
+    for (const share of [0.2, 0.5, 0.8]) {
+      const { lower, upper } = shiftedRange({ amountA: share * 10, amountB: (1 - share) * 1000 }, P, 1.1);
+      assert.ok(lower < P && P < upper);
+      assert.ok(Math.abs(upper / lower - 1.1) < 1e-12);
+    }
+    assert.deepEqual(shiftedRange({ amountA: 0, amountB: 500 }, P, 1.1), { lower: P / 1.1, upper: P });
+  });
+
   it("stakes at the market ratio and unstakes less the instant unstake cost", () => {
     const book = new Book(0.0004, 1e9, { ...start, sol: 2, usdc: 0 });
     book.apply({ kind: "stake", sol: 1 });
@@ -72,6 +125,16 @@ describe("replay book", () => {
     const networkSol = book.totals.networkUsd / 100;
     assert.ok(Math.abs(book.idleSol - (1 + (1 - UNSTAKE_COST) - networkSol)) < 1e-9);
     assert.ok(Math.abs(book.totals.unstakeCostUsd - UNSTAKE_COST * 100) < 1e-9);
+  });
+});
+
+describe("replay snapshot", () => {
+  it("drops the candle still forming when the data was read", () => {
+    const c = (t: number) => ({ t, open: 1, high: 1, low: 1, close: 1, volumeUsd: 1 });
+    assert.deepEqual(
+      completeCandles([c(0), c(900), c(1800)], 900, 2_400_000).map((x) => x.t),
+      [0, 900],
+    );
   });
 });
 
@@ -109,7 +172,7 @@ describe("rules model", () => {
 });
 
 describe("runReplay", () => {
-  it("runs the four strategies at both fee tiers, the same on every run", async () => {
+  it("runs the five strategies at both fee tiers, the same on every run", async () => {
     const w = await world();
     const a = await runReplay(w, { days: 2 });
     const b = await runReplay(await world(), { days: 2 });
@@ -117,12 +180,12 @@ describe("runReplay", () => {
     assert.equal(a.tiers.length, 2);
     const hours = a.hours.length;
     for (const tier of a.tiers) {
-      const [hold, fixed, council, signed] = tier.strategies;
+      const [hold, fixed, council, signed, shift] = tier.strategies;
       assert.deepEqual(
         tier.strategies.map((s) => s.id),
-        ["hold", "fixed", "council", "signed"],
+        ["hold", "fixed", "council", "signed", "shift"],
       );
-      assert.ok(hold && fixed && council && signed);
+      assert.ok(hold && fixed && council && signed && shift);
       // Hold is the start mix at the end price.
       const sol = (START_USD * START_SOL_SHARE) / a.startPrice;
       assert.ok(Math.abs(hold.finalUsd - (sol * a.endPrice + START_USD * (1 - START_SOL_SHARE))) < 1e-9);
@@ -130,6 +193,9 @@ describe("runReplay", () => {
       assert.equal(fixed.counts.moves + fixed.counts.swaps, 0);
       assert.equal(council.council?.meetings, hours - 1);
       assert.equal(signed.council?.meetings, hours - 1);
+      assert.equal(shift.council?.meetings, hours - 1);
+      // ③c's moves swap nothing, so its LP job never needs the owner.
+      assert.equal(shift.council?.requests.lp, 0);
       for (const s of tier.strategies) {
         assert.equal(s.series.length, hours);
         // vs hold splits into fees, LVR, costs, staking and SOL exposure.
@@ -149,23 +215,41 @@ describe("runReplay", () => {
     const signed = a.tiers[0]?.strategies[3]?.council;
     assert.ok(signed);
     assert.equal(
-      signed.signed,
+      signed.signed + signed.ownerFailed,
       Object.values(signed.requests).reduce((x, y) => x + y, 0),
     );
   });
 
-  it("writes a table with the headline tier first and the upper bound labelled, and one chart", async () => {
+  it("runs back-to-back windows that each start afresh", async () => {
+    const w = await world();
+    const r = await runWindows(w, { windowDays: 0.75 });
+    assert.equal(r.windows.length, 2);
+    const [a, b] = r.windows;
+    assert.ok(a && b);
+    assert.equal(a.to, b.from);
+    assert.equal(b.hours.length, 19);
+    // Each window is the same as a replay started at its own hour.
+    assert.deepEqual(b, await runReplay(await world(), { startSec: Date.parse(b.from) / 1000, days: 0.75 }));
+  });
+
+  it("writes the headline tier in the body and the upper bound only in the appendix, and one chart", async () => {
     const r = await runReplay(await world(), { days: 2 });
-    const md = markdownReport(r);
-    const first = md.indexOf("Fee tier 0.04%");
-    const second = md.indexOf("Fee tier 0.20% — income upper bound (mainnet volume counted at 0.20%)");
-    assert.ok(first > 0 && second > first);
+    const windows = await runWindows(await world(), { windowDays: 0.75 });
+    const md = markdownReport(r, windows);
+    const appendix = md.indexOf("## Appendix: fee tier 0.20% — income upper bound (mainnet volume counted at 0.20%)");
+    assert.ok(appendix > 0);
+    assert.ok(md.indexOf("Fee tier 0.04%") < appendix);
+    assert.ok(md.indexOf("0.20%") >= appendix);
+    assert.ok(md.indexOf("2 back-to-back 0.75-day windows") < appendix);
+    assert.match(md, /Each council variant against ② the fixed-range LP/);
+    assert.match(md, /③c is a test variant/);
     assert.match(md, /active liquidity is held at one value/);
     assert.match(md, /No outside signals/);
     assert.match(md, /paper hedge is not in the value/);
     const svg = chartSvg(r);
     assert.match(svg, /^<svg /);
-    assert.equal((svg.match(/<path /g) ?? []).length, 4);
+    // The price and one line per strategy but hold.
+    assert.equal((svg.match(/<path /g) ?? []).length, 5);
   });
 });
 

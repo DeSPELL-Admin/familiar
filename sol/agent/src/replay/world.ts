@@ -19,7 +19,7 @@ import {
   type Sourced,
   type WhirlpoolState,
 } from "@familiar/sol-data";
-import { BAR_SEC, type ReplaySnapshot } from "./snapshot.ts";
+import type { ReplaySnapshot } from "./snapshot.ts";
 
 /** Days of candles and ratio points the tools look back over, as the live agent's scoring context does. */
 export const LOOKBACK_DAYS = 30;
@@ -35,6 +35,8 @@ export class ReplayWorld {
   readonly snapshot: ReplaySnapshot;
   /** Every 15-minute bar from the first candle to the last, oldest first; a missing candle is a flat bar, no volume. */
   readonly bars: FlowBar[];
+  /** Candle length, seconds. */
+  readonly barSec: number;
   readonly #ratio: { t: number; ratio: number }[];
   readonly #lookbackBars: number;
   readonly #stats = new Map<number, ReturnType<typeof marketStats>>();
@@ -42,15 +44,16 @@ export class ReplayWorld {
 
   constructor(snapshot: ReplaySnapshot, options: { lookbackDays?: number } = {}) {
     this.snapshot = snapshot;
+    this.barSec = snapshot.barSec;
     this.bars = evenBars(snapshot);
     this.#ratio = [...snapshot.lstRatio].sort((a, b) => a.t - b.t);
-    this.#lookbackBars = Math.round(((options.lookbackDays ?? LOOKBACK_DAYS) * 86_400) / BAR_SEC);
+    this.#lookbackBars = Math.round(((options.lookbackDays ?? LOOKBACK_DAYS) * 86_400) / this.barSec);
   }
 
   /** Index of the bar that starts at `t`. */
   indexAt(t: number): number {
     const first = this.bars[0] as FlowBar;
-    return Math.round((t - first.t) / BAR_SEC);
+    return Math.round((t - first.t) / this.barSec);
   }
 
   /** The price at time t: the close of the bar that ended at t. */
@@ -77,7 +80,7 @@ export class ReplayWorld {
   /** The first time a meeting can see a full lookback: the end of the lookback window. */
   get firstMeetingSec(): number {
     const first = this.bars[0] as FlowBar;
-    return first.t + this.#lookbackBars * BAR_SEC;
+    return first.t + this.#lookbackBars * this.barSec;
   }
 
   get endSec(): number {
@@ -113,8 +116,8 @@ export class ReplayWorld {
     });
     const ohlcv: PoolOhlcv = {
       pool: ORCA_SOL_USDC,
-      timeframe: "minute",
-      aggregate: 15,
+      timeframe: this.barSec === 3_600 ? "hour" : "minute",
+      aggregate: this.barSec === 3_600 ? 1 : 15,
       currency: "token",
       candles: [],
       coverage: { requestedFrom: iso(bars[0]?.t ?? t), requestedTo: at, from: null, to: null, complete: true },
@@ -159,7 +162,7 @@ export class ReplayWorld {
   lstAt(t: number): LstRatio {
     let lst = this.#lst.get(t);
     if (!lst) {
-      const from = t - this.#lookbackBars * BAR_SEC;
+      const from = t - this.#lookbackBars * this.barSec;
       const prices = this.#ratio.filter((p) => p.t >= from && p.t <= t).map((p) => [p.t * 1000, p.ratio]);
       lst = readLstRatio({ prices }, COIN_IDS.jitoSol);
       this.#lst.set(t, lst);
@@ -170,6 +173,7 @@ export class ReplayWorld {
 
 /** The candles on an even grid. A missing candle (no trade) is a flat bar at the previous close with no volume. */
 function evenBars(snapshot: ReplaySnapshot): FlowBar[] {
+  const step = snapshot.barSec;
   const candles = [...snapshot.candles].sort((a, b) => a.t - b.t);
   const byT = new Map(candles.map((c) => [c.t, c]));
   const first = candles[0];
@@ -177,14 +181,14 @@ function evenBars(snapshot: ReplaySnapshot): FlowBar[] {
   if (!first || !last) throw new RangeError("no candles");
   const out: FlowBar[] = [];
   let prev = first.close;
-  for (let t = first.t; t <= last.t; t += BAR_SEC) {
+  for (let t = first.t; t <= last.t; t += step) {
     const c = byT.get(t);
     if (c) {
-      const [bar] = barsFromCandles([c], BAR_SEC);
+      const [bar] = barsFromCandles([c], step);
       out.push(bar as FlowBar);
       prev = c.close;
     } else {
-      out.push({ t, seconds: BAR_SEC, low: prev, high: prev, close: prev, volumeUsd: 0 });
+      out.push({ t, seconds: step, low: prev, high: prev, close: prev, volumeUsd: 0 });
     }
   }
   return out;
