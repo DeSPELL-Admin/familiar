@@ -62,15 +62,17 @@ export function VaultTop({
   }, [menu]);
 
   return (
-    <header className="top">
+    <header className="top vtop">
       <PairIcon token0={pool.token0} token1={pool.token1} size={32} />
-      <div style={{ minWidth: 0 }}>
+      <div className="tophead">
         <div className="title">
           {pool.token0} / {pool.token1}
         </div>
         <div className="sub">
-          <SolanaLogo size={14} />
-          Solana Devnet · Orca Whirlpool · {pct(view.feeBps / 10_000, 2)} fee
+          <span className="pooltext">
+            <SolanaLogo size={14} />
+            <span className="ell">Solana Devnet · Orca Whirlpool · {pct(view.feeBps / 10_000, 2)} fee</span>
+          </span>
           <span className="chipsep">·</span>
           <ReferenceChip reference={view.reference} />
         </div>

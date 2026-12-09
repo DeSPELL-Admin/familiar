@@ -8,6 +8,7 @@ import { DEMO_STAMP } from "../lib/demo.ts";
 import { usd } from "../lib/format.ts";
 import { JOBS as JOB_TABLE } from "../lib/jobs.ts";
 import {
+  axisTicks,
   baselineAt,
   breakdownTotal,
   demoLedger,
@@ -237,6 +238,13 @@ function gapShare(l: LedgerView): number | null {
   return end.vault - end.hold;
 }
 
+/** Why there is no paper hedge result yet: at Tier 0 every hedge waits for the owner's approval. */
+function noHedgeYet(ledger: LedgerView): string {
+  return ledger.tiers.hedge.tier === 0
+    ? "No paper hedge yet · at Tier 0 each one waits for your approval"
+    : "No paper hedge has run yet";
+}
+
 function Tiles({ ledger }: { ledger: LedgerView }) {
   const counts = scoredCounts(ledger.results);
   const scored = JOB_ORDER.reduce((a, j) => a + counts[j].scored, 0);
@@ -282,7 +290,7 @@ function Tiles({ ledger }: { ledger: LedgerView }) {
         <div className="s">
           {h
             ? `Max drawdown ${(h.ddFrom * 100).toFixed(1)}% → ${(h.ddTo * 100).toFixed(1)}% · after funding`
-            : "Paper hedge results come with the agent API"}
+            : noHedgeYet(ledger)}
         </div>
       </div>
     </div>
@@ -442,8 +450,7 @@ function BaselineChart({ s, unit, on }: { s: ValueSeries; unit: "USD" | "SOL"; o
   const step = hi - lo > 8 ? 2 : 1;
   const ticks: number[] = [];
   for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) ticks.push(v);
-  const t0 = Date.parse(s.start);
-  const days = Array.from({ length: Math.floor(s.days) + 1 }, (_, d) => d);
+  const marks = axisTicks(s.start, s.days);
   return (
     <svg className="chart" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Vault and baselines in ${unit}`}>
       {ticks.map((v) => (
@@ -462,16 +469,16 @@ function BaselineChart({ s, unit, on }: { s: ValueSeries; unit: "USD" | "SOL"; o
           </text>
         </g>
       ))}
-      {days.map((d) => (
+      {marks.map((m) => (
         <text
-          key={d}
-          x={x(((n - 1) * d) / s.days)}
+          key={m.label}
+          x={x((n - 1) * m.at)}
           y={H - 6}
           fill="var(--dim)"
           fontSize="11"
-          textAnchor={d ? "middle" : "start"}
+          textAnchor={m.at === 0 ? "start" : m.at > 0.97 ? "end" : "middle"}
         >
-          {md(new Date(t0 + d * 86_400_000).toISOString())}
+          {m.label}
         </text>
       ))}
       {shown.map((b, j) => (
@@ -1196,8 +1203,7 @@ function HedgeCard({ ledger }: { ledger: LedgerView }) {
     </>
   );
   const days = ledger.hedgePnl;
-  if (!days || days.length === 0)
-    return <NotYet title={title}>Paper hedge P&amp;L comes once the agent records it per day.</NotYet>;
+  if (!days || days.length === 0) return <NotYet title={title}>{noHedgeYet(ledger)}.</NotYet>;
   const total = hedgeTotal(days);
   return (
     <div className="card sec" data-card="hedge">

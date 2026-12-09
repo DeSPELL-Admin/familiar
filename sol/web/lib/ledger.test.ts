@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { MeetingSummary, TrackRecord, VaultView } from "./api-types.ts";
 import {
+  axisTicks,
   baselineAt,
   breakdownTotal,
   demoLedger,
@@ -358,4 +359,31 @@ describe("ledgerFromRecord", () => {
     assert.equal(u.log[0]?.memo?.unconfirmed, true);
     assert.equal(logCsv(u.log)[1]?.at(-1), "#2 (unconfirmed)");
   });
+});
+
+it("axisTicks: dates for two days or more, clock times on round steps for a new vault", () => {
+  const long = axisTicks("2026-11-01T00:00:00.000Z", 30);
+  assert.equal(long.length, 31);
+  assert.deepEqual(long[0], { at: 0, label: "11-01" });
+  assert.equal(long[30]?.label, "12-01");
+
+  // 13 hours from 03:20 UTC: the date, then every 3 hours, the last marked UTC.
+  const short = axisTicks("2026-12-08T03:20:00.000Z", 13 / 24);
+  assert.deepEqual(
+    short.map((t) => t.label),
+    ["12-08", "06:00", "09:00", "12:00", "15:00 UTC"],
+  );
+  assert.ok(short.every((t) => t.at >= 0 && t.at <= 1));
+
+  // Across midnight the 00:00 step shows the new date.
+  assert.deepEqual(
+    axisTicks("2026-12-08T17:40:00.000Z", 13 / 24).map((t) => t.label),
+    ["12-08", "21:00", "12-09", "03:00", "06:00 UTC"],
+  );
+
+  // 40 minutes: 10-minute steps; a step too near the start is skipped.
+  assert.deepEqual(
+    axisTicks("2026-12-08T10:01:00.000Z", 40 / 1440).map((t) => t.label),
+    ["12-08", "10:10", "10:20", "10:30", "10:40 UTC"],
+  );
 });
