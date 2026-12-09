@@ -179,6 +179,7 @@ describe("deposits (since deposit)", () => {
     // More than a pass's worth: not done yet, and due again in a few seconds (not on the very next page load). The
     // failed transaction is not kept to read, so the pass reads a full DEPOSITS_PER_PASS of the others.
     assert.equal(deposits.flows(VAULT), null);
+    assert.equal(deposits.through(VAULT), null);
     assert.equal(calls.transactions.length, DEPOSITS_PER_PASS);
     assert.ok(!calls.transactions.includes("sig1"));
     await deposits.refresh(VAULT);
@@ -188,6 +189,8 @@ describe("deposits (since deposit)", () => {
     // One listing, read over two passes: the cursor moves only once it is all read.
     assert.deepEqual(calls.signatures, [undefined]);
     assert.equal(deposits.flows(VAULT)?.length, 2);
+    // Complete through the listing, taken at the first pass (not the second, which listed nothing).
+    assert.equal(deposits.through(VAULT), "2026-12-09T03:00:00.000Z");
     assert.equal(deposits.decimals(USDC), 6);
     assert.equal(deposits.decimals(SOL), 9);
     assert.equal(calls.accounts, 1);
@@ -205,6 +208,7 @@ describe("deposits (since deposit)", () => {
     assert.equal(calls.signatures.at(-1), `sig${DEPOSITS_PER_PASS + 1}`);
     assert.deepEqual(calls.transactions.at(-1), "sigW");
     assert.equal(deposits.flows(VAULT)?.at(-1)?.amount, -1_000_000n);
+    assert.equal(deposits.through(VAULT), "2026-12-09T03:02:06.000Z");
   });
 
   it("lists every page back to the last read before reading, so a burst of transactions skips nothing", async () => {

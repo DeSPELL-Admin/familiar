@@ -11,7 +11,9 @@
  */
 import type { Executor } from "./executor.ts";
 import { FactTable, fillStatement } from "./facts.ts";
+import { formatLimit, type GoalReading, goalDetail } from "./goal.ts";
 import { POLICIES, shareAt } from "./jobs.ts";
+import { NOT_TWO_POINTS } from "./ledger.ts";
 import type { MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type {
@@ -47,6 +49,7 @@ import {
   type JobDecision,
   type MeetingRecord,
   type Outcome,
+  type OwnerOnlyReason,
   type SafetyCheck,
   type ScoredResult,
   type TierChange,
@@ -86,6 +89,8 @@ export interface CouncilOptions {
   clock: Clock;
   /** A rehearsal's one forced choice (`SOL_AGENT_FORCE_ACTION`), for the next meeting that can make it. */
   force?: ForceOnce;
+  /** The vault against just holding and its limit (the vault page's figure); null when not known. */
+  goalOf?: (vault: VaultState) => GoalReading;
   /** After each meeting, held or failed: the state file writes the records. */
   afterMeeting?: () => void;
 }
@@ -168,6 +173,8 @@ interface JobPlan {
   holdReason: string;
   /** Only the owner may do it, whatever the tier (a depeg). */
   ownerOnly?: { reason: "Depeg"; detail: string };
+  /** The vault is at its goal limit: an action that is not only smaller goes to the owner. */
+  goalOwner?: { reason: "GoalLimit"; detail: string };
   /** The tools' cost estimate of an action, USD (an LP move's is its candidate row's). */
   costOf?: (choice: JobChoice, price: number) => number;
   /** A rehearsal forced the only option (`SOL_AGENT_FORCE_ACTION`). */
@@ -273,6 +280,21 @@ export class Council {
       }
     }
     facts.add("Vault value", vault.valueUsd, "usd", "vault_state", "devnet");
+    const goalReading = this.#o.goalOf?.(vault) ?? null;
+    const goal = goalReading?.status ?? null;
+    if (goalReading?.why && goalReading.why !== NOT_TWO_POINTS) {
+      say(
+        "nyx",
+        null,
+        `Not measured against just holding (${goalReading.why}): the goal's limit is not checked this meeting.`,
+      );
+    }
+    if (goal) {
+      facts.add("Vault vs. just holding", goal.vsHold, "ratio", "vault_state", "devnet");
+      facts.add("Goal limit behind holding", goal.maxBehindHold, "ratio", "vault_state", "devnet");
+    }
+    // At the limit no tier goes up: the results wait (in order) for a meeting under the limit.
+    const raiseFrom = goal?.state === "over" ? [] : scored;
 
     const unsafe = checks.filter((c) => !c.ok && c.name !== "reference-fresh" && c.name !== "reference-near-pool");
     if (unsafe.length > 0) {
@@ -296,7 +318,7 @@ export class Council {
       });
     }
     // A raise that waited out a running wait goes now, before acting, if that wait has passed.
-    tierChanges.push(...(await this.#o.scorer.apply(vault, scored, { phase: "safe" })));
+    tierChanges.push(...(await this.#o.scorer.apply(vault, raiseFrom, { phase: "safe" })));
 
     // ---- tools
     const settled = await Promise.allSettled([
@@ -332,7 +354,7 @@ export class Council {
         turns,
         decisions,
         tierChanges,
-        scored,
+        scored: raiseFrom,
         lvr24hUsd: null,
       });
     }
@@ -423,6 +445,23 @@ export class Council {
         verdicts.set(plan.job, "oppose");
       }
       if (held.length > 0) say("nyx", null, `${drift}: ${held.map((p) => p.job).join(", ")}.`);
+    }
+    if (goal?.state === "over") {
+      // At the limit nothing on chain goes alone (an unstake back to SOL only makes the vault smaller and goes on).
+      const limit = formatLimit(goal.maxBehindHold);
+      const detail = `The vault is at its ${limit} limit against just holding (${goalDetail(goal)}): the owner signs every on-chain move`;
+      const asked = plans.filter(
+        (p) => p.job !== "hedge" && p.options.some((o) => o !== "hold" && p.choices[o]?.kind !== "unstake"),
+      );
+      for (const plan of asked) plan.goalOwner = { reason: "GoalLimit", detail };
+      const jobs = asked.length > 0 ? ` (${asked.map((p) => p.job).join(", ")})` : "";
+      say(
+        "nyx",
+        null,
+        `At the ${limit} limit against just holding: every on-chain move waits for the owner${jobs}, and no tier goes up.`,
+      );
+    } else if (goal?.state === "near") {
+      say("nyx", null, `Careful, ${goalDetail(goal)}. At the limit every on-chain move waits for the owner.`);
     }
     const active = plans.filter((p) => p.options.some((o) => o !== "hold"));
     if (active.length > 0) {
@@ -516,7 +555,7 @@ export class Council {
       turns,
       decisions,
       tierChanges,
-      scored,
+      scored: raiseFrom,
       lvr24hUsd,
     });
   }
@@ -891,7 +930,7 @@ export class Council {
     let size: number;
     let narrowsWidth = false;
     let reducesOnly = false;
-    let ownerOnly: { reason: "Depeg"; detail: string } | undefined;
+    let ownerOnly: { reason: OwnerOnlyReason; detail: string } | undefined;
     switch (choice.kind) {
       case "move_range": {
         const row = lp.rows.find((r) => r.c.id === choice.candidate);
@@ -915,6 +954,7 @@ export class Council {
         ownerOnly = plan.ownerOnly;
         break;
     }
+    if (!ownerOnly && plan.goalOwner && !reducesOnly) ownerOnly = plan.goalOwner;
     const result = await this.#o.executor.act({
       vault: vault.address,
       meeting,

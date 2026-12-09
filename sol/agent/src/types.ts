@@ -70,7 +70,13 @@ export const AGENTS = ["lumen", "nyx", "kit"] as const;
 export type AgentName = (typeof AGENTS)[number];
 
 /** Why the council met. `outside` = a CoinGecko signal (open interest, funding); `owner` = the owner asked. */
-export type WakeReason = "near-edge" | "out-of-range" | "outside" | "scheduled" | "new-vault" | "owner";
+export type WakeReason = "near-edge" | "out-of-range" | "outside" | "scheduled" | "new-vault" | "owner" | "goal";
+
+/**
+ * Why a request goes to the owner whatever the tier says: JitoSOL off its pool ratio ("Depeg"), or the vault at its
+ * limit against just holding ("GoalLimit": every on-chain move waits for the owner).
+ */
+export type OwnerOnlyReason = "Depeg" | "GoalLimit";
 
 /** Errors the vault program can return; the executor maps a failed simulation onto these. */
 /**
@@ -210,7 +216,7 @@ export type Outcome =
   /** Inside the tier: the agent key sent it (Devnet), or it was recorded (Paper). */
   | { status: "executed"; source: Source; signature: string | null; explorer: string | null }
   /** Over the tier, a narrower width, a stale reference or a depeg: it waits for the owner. */
-  | { status: "needs-signature"; request: string; reason: ProgramErrorName | "Depeg" }
+  | { status: "needs-signature"; request: string; reason: ProgramErrorName | OwnerOnlyReason }
   /** The tier allows it but the job's wait has not passed. */
   | { status: "waiting"; until: string }
   /** Nothing was sent: a simulation or send failed. */
@@ -333,7 +339,7 @@ export interface SignatureRequest {
   job: Job;
   choice: JobChoice;
   /** Why the agent cannot do it alone, in program terms (shown as the red line on the sign screen). */
-  reason: ProgramErrorName | "Depeg";
+  reason: ProgramErrorName | OwnerOnlyReason;
   detail: string;
   sizeUsd: number;
   limitUsd: number;
@@ -403,7 +409,8 @@ export interface VaultView {
   targetSolShare: number;
   tiers: JobTiers;
   hedge: { deltaSol: number; paperShortSol: number; targetRatio: number; on: boolean };
-  goal: { maxBehindHold: number; vsHold: number };
+  /** vsHold: over just holding, minus 1 (−0.008 = 0.8% behind); null while it cannot be measured yet. */
+  goal: { maxBehindHold: number; vsHold: number | null };
   paused: boolean;
   lastMoveAt: string | null;
   pendingSignatures: number;

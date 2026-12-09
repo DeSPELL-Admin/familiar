@@ -28,6 +28,14 @@ export function pct(fraction: number, decimals = 0): string {
   return `${(fraction * 100).toFixed(decimals)}%`;
 }
 
+/** A share with its sign ("+1.2%", "−0.4%"); one that rounds to zero gets none ("0.0%", not "−0.0%"). */
+export function signedPct(fraction: number, decimals = 0): string {
+  const s = pct(Math.abs(fraction), decimals);
+  // A value that rounds to zero gets no sign ("0.0%", not "−0.0%").
+  if (Number(s.replace(/[^0-9.]/g, "")) === 0) return s;
+  return fraction < 0 ? `−${s}` : `+${s}`;
+}
+
 /** The text an amount box shows when not being typed in: like `amount`, but plain digits (no commas). */
 export function amountInputText(n: number, decimals: number): string {
   if (n !== 0 && Math.abs(n) < 10 ** -decimals) {

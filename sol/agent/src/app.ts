@@ -4,10 +4,11 @@
  */
 
 import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
-import { type DepositReader, depositValueOf } from "./deposits.ts";
+import { type DepositReader, depositValueOf, flowValuesOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
+import { type GoalReading, type GoalStatus, goalStatusOf } from "./goal.ts";
 import { shareAt } from "./jobs.ts";
-import { trackLedger } from "./ledger.ts";
+import { trackLedger, type VsHold, vsHoldOf } from "./ledger.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type { PoolSource } from "./pools.ts";
@@ -61,6 +62,9 @@ export interface AgentOptions {
 /** The shortest gap between two reads of the vault list. */
 export const LIST_MIN_GAP_MS = 15_000;
 
+/** How many recent vault reads the goal keeps per vault. */
+const RECENT_READS = 5;
+
 export class Agent {
   readonly store = new AgentStore();
   readonly memo: MemoLog;
@@ -70,6 +74,8 @@ export class Agent {
   /** The rehearsal's forced choice while it is still to be made. */
   readonly force: ForceOnce;
   readonly #o: AgentOptions;
+  /** The last few vault reads per vault: the goal uses the newest one the deposit reader is complete through. */
+  readonly #recentReads = new Map<string, VaultState[]>();
   #vaults: string[];
   #listedAtMs = Number.NEGATIVE_INFINITY;
   #listing: Promise<void> | null = null;
@@ -103,8 +109,67 @@ export class Agent {
       scorer: this.scorer,
       clock: options.clock,
       force: this.force,
+      goalOf: (vault) => this.goalOf(vault),
       afterMeeting: () => this.changed(),
     });
+  }
+
+  /**
+   * The vault against just holding and its limit, or why it is not known. The Track record's figure with the chain's
+   * deposits and withdrawals taken out; with the chain's flow reader it stops at the last vault read the flows are
+   * complete through (a later read may hold a flow not read yet). A demo vault keeps its scripted figure, as it keeps
+   * its deposit.
+   */
+  goalOf(vault: VaultState): GoalReading {
+    const r = this.measureVsHold(vault);
+    if (r.value === null) return { status: null, why: r.why };
+    const status = goalStatusOf(r.value, vault.goal.maxBehindHold);
+    return status ? { status, why: null } : { status: null, why: "no limit set" };
+  }
+
+  /** The vault against just holding (see `goalOf`), or why it is not known yet. */
+  measureVsHold(vault: VaultState): VsHold {
+    if (vault.provider === "demo") return { value: vault.goal.vsHold, why: null };
+    const address = vault.address;
+    const reads = [...(this.#recentReads.get(address) ?? []).filter((r) => r.readAt !== vault.readAt), vault].sort(
+      (a, b) => Date.parse(a.readAt) - Date.parse(b.readAt),
+    );
+    const meetings = this.store.meetingsOf(address);
+    const deposits = this.#o.deposits;
+    if (!deposits) {
+      this.#recentReads.set(address, [vault]);
+      return vsHoldOf(meetings, vault);
+    }
+    void deposits.refresh(address);
+    const flows = deposits.flows(address);
+    const through = deposits.through(address);
+    if (!flows || !through) {
+      this.#recentReads.set(address, reads.slice(-RECENT_READS));
+      return { value: null, why: "the vault's deposits and withdrawals are not read yet" };
+    }
+    const throughMs = Date.parse(through);
+    const seen = (s: { readAt: string }) => Date.parse(s.readAt) <= throughMs;
+    // Kept: the newest read the flows are complete through (however many reads came since), and the latest few after
+    // it, one of which the next listing will cover.
+    this.#recentReads.set(address, [
+      ...reads.filter(seen).slice(-1),
+      ...reads.filter((r) => !seen(r)).slice(-RECENT_READS),
+    ]);
+    // Each flow at the price of the read nearest to it, the latest reads included.
+    const valued = flowValuesOf(vault, flows, (mint) => deposits.decimals(mint) ?? null, [
+      ...meetings.map((m) => m.state),
+      ...reads,
+    ]);
+    return vsHoldOf(
+      meetings.filter((m) => seen(m.state)),
+      reads.filter(seen).at(-1) ?? null,
+      valued,
+    );
+  }
+
+  /** The goal now, from a fresh view read (the goal watch). */
+  async goalStatus(address: string): Promise<GoalStatus | null> {
+    return this.goalOf(await this.#o.program.read(address, { view: true })).status;
   }
 
   /** The records changed outside a meeting (a signature answer, a fresh owner transaction). */
@@ -205,7 +270,9 @@ export class Agent {
         targetRatio: hedge.targetRatio,
         on: hedge.on,
       },
-      goal: vault.goal,
+      // The chain keeps no goal, so the adapter's vsHold is a fixed 0: the measured figure replaces it, and until it is
+      // known (fewer than two points, the deposits not read yet) the page gets null, not a 0 that reads as "even".
+      goal: { maxBehindHold: vault.goal.maxBehindHold, vsHold: this.measureVsHold(vault).value },
       paused: vault.paused,
       lastMoveAt: this.store.lastMoveAt.get(address) ?? null,
       pendingSignatures: this.store.signaturesOf(address).filter((s) => s.status === "pending").length,
