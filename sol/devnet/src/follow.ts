@@ -6,22 +6,26 @@
 import { driftPct, type FollowPoolState, type FollowSwap, planFollowSwap, sqrtPriceX64ToPrice } from "./pool-math.ts";
 import type { ReferencePrice } from "./reference.ts";
 
+/** Token A of our pools ("SOL", "JUP"), or the test USDC they are quoted in. */
+export type SwapSymbol = "SOL" | "JUP" | "USDC";
+
 /** One line of the bot's JSON-lines log. */
 export interface FollowRecord {
   /** Tick time, ISO-8601. */
   t: string;
   pool: string;
-  /** USD per SOL from CoinGecko; null if none has been fetched yet. */
+  /** USD per token A from CoinGecko; null if none has been fetched yet. */
   referencePrice: number | null;
   referenceUpdatedAt: string | null;
   referenceAgeSec: number | null;
-  /** USDC per SOL in our pool before any swap this tick. */
+  /** USDC per token A in our pool before any swap this tick. */
   poolPriceBefore: number;
   /** Signed gap before the swap, percent (+ = pool above the reference). */
   driftBeforePct: number | null;
   /** dry-run: a swap was due but the bot only reads (`swap` holds the plan, with no signature). */
   action: "hold" | "swap" | "dry-run" | "stale-reference" | "error";
-  swap?: { input: "SOL" | "USDC"; amount: number; capped: boolean; signature: string };
+  /** `input`: token A's symbol or "USDC". */
+  swap?: { input: SwapSymbol; amount: number; capped: boolean; signature: string };
   poolPriceAfter?: number;
   driftAfterPct?: number;
   error?: string;
@@ -35,9 +39,11 @@ export interface FollowSettings {
   maxReferenceAgeMs: number;
   /** Fetch the reference again when the cached one was fetched longer ago than this. */
   referenceRefreshMs: number;
-  /** Largest single swap, raw units: SOL lamports and USDC base units. */
-  maxInputSol: bigint;
-  maxInputUsdc: bigint;
+  /** Token A's symbol in the log (default "SOL"). */
+  symbolA?: "SOL" | "JUP";
+  /** Largest single swap, raw units of token A (lamports for SOL) and USDC base units. */
+  maxInputA: bigint;
+  maxInputB: bigint;
   /** Plan swaps but never send them (no key needed). */
   dryRun?: boolean;
 }
@@ -117,15 +123,15 @@ export class FollowBot {
 
     const plan = planFollowSwap(pool, reference.price, {
       deadbandPct: this.settings.deadbandPct,
-      maxInputA: this.settings.maxInputSol,
-      maxInputB: this.settings.maxInputUsdc,
+      maxInputA: this.settings.maxInputA,
+      maxInputB: this.settings.maxInputB,
     });
     if (!plan) return record;
     if (this.settings.dryRun) {
       const decimals = plan.input === "a" ? pool.decimalsA : pool.decimalsB;
       record.action = "dry-run";
       record.swap = {
-        input: plan.input === "a" ? "SOL" : "USDC",
+        input: plan.input === "a" ? (this.settings.symbolA ?? "SOL") : "USDC",
         amount: round(Number(plan.amount) / 10 ** decimals, decimals),
         capped: plan.capped,
         signature: "",
@@ -144,7 +150,7 @@ export class FollowBot {
     const decimals = plan.input === "a" ? pool.decimalsA : pool.decimalsB;
     record.action = "swap";
     record.swap = {
-      input: plan.input === "a" ? "SOL" : "USDC",
+      input: plan.input === "a" ? (this.settings.symbolA ?? "SOL") : "USDC",
       amount: round(Number(plan.amount) / 10 ** decimals, decimals),
       capped: plan.capped,
       signature,

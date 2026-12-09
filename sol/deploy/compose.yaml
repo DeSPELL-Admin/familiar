@@ -13,7 +13,8 @@
 # ~/familiar from either.
 # Non-secret settings are in sol/deploy/sol-settings.env.
 #
-# Memory: limits keep the four under about 1.2 GB together, so they fit beside the Ethereum app in 4 GB.
+# Memory: limits keep the five under about 1.4 GB together (each uses far less: about 70 MB a bot), so they fit
+# beside the Ethereum app in 4 GB.
 name: familiar-sol
 
 services:
@@ -78,6 +79,25 @@ services:
     mem_limit: 256m
     volumes:
       - sol_bot_logs:/app/sol/devnet/logs
+
+  sol-bot-jup:
+    # The same bot for the JUP/USDC pool (DES-991): follows CoinGecko's JUP price, logs to follow-devnet-jup.log on
+    # the same volume. Same key file and dry-run switch as sol-bot.
+    image: familiar-sol-bot
+    pull_policy: never
+    restart: unless-stopped
+    env_file:
+      - path: sol-settings.env
+      - path: ../../../sol-bot.env
+        required: false
+    command: ["node", "src/bot.ts", "--cluster", "devnet", "--pair", "jup", "--http", "3432"]
+    environment:
+      NODE_OPTIONS: --max-old-space-size=128
+    mem_limit: 192m
+    volumes:
+      - sol_bot_logs:/app/sol/devnet/logs
+    depends_on:
+      - sol-bot
 
   sol-sampler:
     # sol/data's derivatives collector (DES-970), from the agent's image: one CoinGecko /derivatives call every 5

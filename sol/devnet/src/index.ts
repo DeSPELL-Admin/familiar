@@ -1,13 +1,17 @@
 /**
- * @familiar/sol-devnet: our devnet SOL/USDC pool and its price-follow bot, and our test JitoSOL stake pool.
+ * @familiar/sol-devnet: our devnet SOL/USDC and JUP/USDC pools and their price-follow bot, and our test JitoSOL
+ * stake pool.
  * sol/agent reads the pool record, the drift reading and the stake pool ratio (StakePool port) from here.
  */
 export { type ClusterName, NATIVE_MINT, ORCA_DEVNET, resolveCluster, WHIRLPOOL_PROGRAM } from "./cluster.ts";
 export {
   deploymentPath,
   followLogPath,
+  type JupPoolDeployment,
+  jupDeploymentPath,
   type PoolDeployment,
   readDeployment,
+  readJupDeployment,
   readStakeDeployment,
   requireDeployment,
   type StakePoolDeployment,
@@ -27,8 +31,18 @@ export {
   readLastRecords,
 } from "./drift.ts";
 export type { FollowRecord } from "./follow.ts";
+export {
+  JUP_COIN_ID,
+  jupPair,
+  type PairId,
+  type PoolPair,
+  parsePairId,
+  requirePair,
+  SOL_COIN_ID,
+  solPair,
+} from "./pair.ts";
 export { driftPct, priceToSqrtPriceX64, sqrtPriceX64ToPrice } from "./pool-math.ts";
-export { fetchSolUsd, type ReferencePrice } from "./reference.ts";
+export { fetchSolUsd, fetchUsdPrice, type ReferencePrice } from "./reference.ts";
 export {
   decodeStakePool,
   depositSolInstruction,

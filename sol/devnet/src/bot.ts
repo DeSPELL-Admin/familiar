@@ -1,12 +1,15 @@
 /**
- * The price-follow bot: keeps our pool's SOL price near CoinGecko's mainnet SOL/USD by swapping in the pool.
- * Appends one JSON line per tick to the follow log (see deployment.ts) and prints a short line.
+ * The price-follow bot: keeps one of our pools near CoinGecko's mainnet price of its token A (SOL/USD for the SOL
+ * pool, JUP/USD for the JUP pool) by swapping in the pool.
+ * Appends one JSON line per tick to the pool's follow log (see deployment.ts) and prints a short line.
  *
- *   node sol/devnet/src/bot.ts --cluster localnet --minutes 10
- *   node --env-file=<team key file> sol/devnet/src/bot.ts --cluster devnet
+ *   node sol/devnet/src/bot.ts --cluster localnet --minutes 10 [--pair jup]
+ *   node --env-file=<team key file> sol/devnet/src/bot.ts --cluster devnet [--pair jup]
  *
- * Flags: --interval <s> tick (10) · --deadband <pct> no swap within this gap (0.15) · --max-sol <n> largest swap
- * (localnet 10, devnet 0.5; the USDC cap is that much SOL at 1.5x the pool's starting price) · --minutes <n> stop after n minutes (runs until
+ * Flags: --pair sol|jup (sol) · --interval <s> tick (10) · --deadband <pct> no swap within this gap (0.15) ·
+ * --max-sol <n> largest SOL swap (localnet 10, devnet 0.5) or, for JUP, --max-usd <n> largest swap in dollars at the
+ * pool's starting price (localnet 600, devnet 30, the size of 0.5 SOL at $60); the USDC cap is 1.5x the token A cap's
+ * value · --minutes <n> stop after n minutes (runs until
  * stopped otherwise) · --http <port> serve GET /drift (the live reading from drift.ts) and GET /health on
  * --http-host (127.0.0.1) · --dry-run read the pool and plan swaps but send nothing (no key needed).
  * Env: COINGECKO_API_KEY / COINGECKO_PLAN (optional; keyless uses the public API). SOL_BOT_DRY_RUN=true is --dry-run.
@@ -16,11 +19,12 @@ import { createServer, type Server } from "node:http";
 import { dirname } from "node:path";
 import { connect, describeError, loadSigner } from "./chain.ts";
 import { parseClusterName, readFlags, resolveCluster } from "./cluster.ts";
-import { followLogPath, requireDeployment } from "./deployment.ts";
+import { followLogPath } from "./deployment.ts";
 import { readDrift } from "./drift.ts";
 import { FollowBot, type FollowRecord } from "./follow.ts";
 import { readPoolState, swapInPool } from "./orca.ts";
-import { coinGeckoOptionsFromEnv, fetchSolUsd } from "./reference.ts";
+import { parsePairId, requirePair } from "./pair.ts";
+import { coinGeckoOptionsFromEnv, fetchUsdPrice } from "./reference.ts";
 
 function describe(record: FollowRecord): string {
   const drift = (value: number | null | undefined) =>
@@ -48,7 +52,7 @@ function describe(record: FollowRecord): string {
 async function main(): Promise<void> {
   const flags = readFlags(process.argv.slice(2));
   const cluster = resolveCluster(parseClusterName(flags.get("cluster")));
-  const deployment = requireDeployment(cluster.name);
+  const deployment = requirePair(cluster.name, parsePairId(flags.get("pair")));
   const chain = connect(cluster);
   const dryRun = flags.has("dry-run") || /^(1|true|yes)$/i.test(process.env.SOL_BOT_DRY_RUN?.trim() ?? "");
   // A dry run only reads, so it never loads a key.
@@ -58,9 +62,16 @@ async function main(): Promise<void> {
   }
 
   const intervalMs = Number(flags.get("interval") ?? 10) * 1000;
-  const maxSol = Number(flags.get("max-sol") ?? (cluster.name === "localnet" ? 10 : 0.5));
+  // Largest swap of token A, in whole tokens. The SOL pool keeps its old --max-sol; the JUP pool sizes it in dollars.
+  const otherSizeFlag = deployment.id === "sol" ? "max-usd" : "max-sol";
+  if (flags.has(otherSizeFlag)) throw new Error(`--${otherSizeFlag} is not for the ${deployment.symbolA} pool`);
+  const maxA =
+    deployment.id === "sol"
+      ? Number(flags.get("max-sol") ?? (cluster.name === "localnet" ? 10 : 0.5))
+      : Number(flags.get("max-usd") ?? (cluster.name === "localnet" ? 600 : 30)) / deployment.initialPrice;
+  if (!(maxA > 0)) throw new Error("--max-sol / --max-usd must be > 0");
   const minutes = flags.has("minutes") ? Number(flags.get("minutes")) : null;
-  const logPath = followLogPath(cluster.name);
+  const logPath = followLogPath(cluster.name, deployment.id);
   mkdirSync(dirname(logPath), { recursive: true });
 
   const bot = new FollowBot(
@@ -68,15 +79,17 @@ async function main(): Promise<void> {
       pool: deployment.pool,
       deadbandPct: Number(flags.get("deadband") ?? 0.15),
       maxReferenceAgeMs: 180_000,
-      // The keyless public API allows a few calls a minute; 30 s leaves room for sol/data on the same IP.
-      referenceRefreshMs: 30_000,
-      maxInputSol: BigInt(Math.round(maxSol * 1e9)),
-      maxInputUsdc: BigInt(Math.round(maxSol * deployment.initialPrice * 1.5 * 10 ** deployment.usdcDecimals)),
+      // The keyless public API allows a few calls a minute; 30 s leaves room for sol/data on the same IP. A second
+      // (JUP) bot on the same IP without a key asks every 60 s, so the two together stay at the SOL bot's old rate.
+      referenceRefreshMs: deployment.id === "sol" || process.env.COINGECKO_API_KEY ? 30_000 : 60_000,
+      symbolA: deployment.symbolA,
+      maxInputA: BigInt(Math.round(maxA * 10 ** deployment.decimalsA)),
+      maxInputB: BigInt(Math.round(maxA * deployment.initialPrice * 1.5 * 10 ** deployment.decimalsB)),
       dryRun,
     },
     {
       readPool: () => readPoolState(chain, deployment),
-      fetchReference: () => fetchSolUsd(coinGeckoOptionsFromEnv()),
+      fetchReference: () => fetchUsdPrice(deployment.coinId, deployment.symbolA, coinGeckoOptionsFromEnv()),
       executeSwap: (swap) => {
         if (!signer) throw new Error("dry run: no swaps are sent");
         return swapInPool(chain, deployment, signer, swap);
@@ -136,7 +149,7 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    `[bot] ${cluster.name} pool ${deployment.pool} · log ${logPath}${dryRun ? " · dry run (no swaps sent)" : ""}`,
+    `[bot] ${cluster.name} ${deployment.symbolA}/USDC pool ${deployment.pool} · log ${logPath}${dryRun ? " · dry run (no swaps sent)" : ""}`,
   );
   const stopAt = minutes === null ? Number.POSITIVE_INFINITY : Date.now() + minutes * 60_000;
   let stopping = false;
