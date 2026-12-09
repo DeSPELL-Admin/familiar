@@ -37,7 +37,8 @@ const pool = SCORING_POOLS[id];
 const out = resolve(values.out ?? join(homedir(), ".familiar", "sol-replay", id));
 await mkdir(out, { recursive: true });
 
-const client = new CoinGeckoClient();
+// A one-off fetch of about 20 calls: ride out a keyless 429 longer than a meeting would (up to 6 waits, 60 s at most).
+const client = new CoinGeckoClient({ maxRetries: 6 });
 console.log(`${pool.name} ${pool.address} · CoinGecko plan ${client.config.plan} · into ${out}`);
 
 const runs: { file: string; days: number; barSec: number }[] = [
@@ -53,7 +54,7 @@ for (const r of runs) {
   // The whole window, from the first slot asked for to the last closed one, so quiet edges count too.
   const fetchedSec = Math.floor(Date.parse(snapshot.fetchedAt) / 1000);
   const toSec = Math.floor(fetchedSec / r.barSec) * r.barSec - r.barSec;
-  const fromSec = Math.ceil((fetchedSec - r.days * 86_400) / r.barSec) * r.barSec;
+  const fromSec = Math.floor((fetchedSec - r.days * 86_400) / r.barSec) * r.barSec;
   const gaps = candleGaps(snapshot.candles, snapshot.barSec, { fromSec, toSec });
   summary.push({ file: r.file, snapshot, gaps });
   const c = snapshot.candles;
