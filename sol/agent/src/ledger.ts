@@ -138,7 +138,7 @@ export type VsHold = { value: number; why: null } | { value: null; why: string }
  * The vault against just holding its start mix, as a share of the start value: vault change − start SOL share × price
  * change, as at the end of the Track record's value series. Deposits and withdrawals (`flows`, USD at their time) are
  * no gain or loss here: the vault's change is chained from one point to the next with each flow taken out of the
- * point after it (a time-weighted return). Without flows this is the Track record's figure; the Track record still
+ * point after it (a time-weighted return, Modified Dietz within a stretch). Without flows this is the Track record's figure; the Track record still
  * shows a flow as a jump. A point within FLOW_MARGIN_MS of a flow is left out, since it may or may not hold it.
  */
 export function vsHoldOf(
@@ -155,15 +155,20 @@ export function vsHoldOf(
   for (let i = 1; i < points.length; i++) {
     const before = points[i - 1] as Point;
     const after = points[i] as Point;
+    // Modified Dietz: a flow counts in the stretch's base for the share of the stretch it was in the vault, so a large
+    // deposit early in a stretch does not make a small loss on it look large.
     let flowUsd = 0;
+    let weighted = 0;
     for (const [j, flow] of flows.entries()) {
       const at = flowAt[j] as number;
       if (!(at > before.at && at <= after.at)) continue;
       if (flow.usd === null) return { value: null, why: "a deposit or withdrawal it cannot value" };
       flowUsd += flow.usd;
+      weighted += flow.usd * ((after.at - at) / (after.at - before.at));
     }
-    const factor = (after.valueUsd - flowUsd) / before.valueUsd;
-    if (!(factor > 0)) return { value: null, why: "a deposit or withdrawal it cannot place between reads" };
+    const base = before.valueUsd + weighted;
+    const factor = (after.valueUsd - flowUsd + weighted) / base;
+    if (!(base > 0 && factor > 0)) return { value: null, why: "a deposit or withdrawal it cannot place between reads" };
     growth *= factor;
   }
   const value = growth - 1 - first.solShare * (end.price / first.price - 1);

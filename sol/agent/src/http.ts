@@ -28,7 +28,15 @@ import { NoReadingYetError } from "./signals.ts";
 import type { WakeReason } from "./types.ts";
 
 const MAX_BODY = 4096;
-const WAKES: readonly WakeReason[] = ["near-edge", "out-of-range", "outside", "scheduled", "new-vault", "owner"];
+const WAKES: readonly WakeReason[] = [
+  "near-edge",
+  "out-of-range",
+  "outside",
+  "scheduled",
+  "new-vault",
+  "owner",
+  "goal",
+];
 
 export interface HttpOptions {
   agent: Agent;

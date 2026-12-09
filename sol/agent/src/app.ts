@@ -127,22 +127,31 @@ export class Agent {
     };
     if (vault.provider === "demo") return reading(vault.goal.vsHold);
     const address = vault.address;
-    const reads = [...(this.#recentReads.get(address) ?? []).filter((r) => r.readAt !== vault.readAt), vault]
-      .sort((a, b) => Date.parse(a.readAt) - Date.parse(b.readAt))
-      .slice(-RECENT_READS);
-    this.#recentReads.set(address, reads);
+    const reads = [...(this.#recentReads.get(address) ?? []).filter((r) => r.readAt !== vault.readAt), vault].sort(
+      (a, b) => Date.parse(a.readAt) - Date.parse(b.readAt),
+    );
     const meetings = this.store.meetingsOf(address);
     const deposits = this.#o.deposits;
     if (!deposits) {
+      this.#recentReads.set(address, [vault]);
       const r = vsHoldOf(meetings, vault);
       return r.value === null ? { status: null, why: r.why } : reading(r.value);
     }
     void deposits.refresh(address);
     const flows = deposits.flows(address);
     const through = deposits.through(address);
-    if (!flows || !through) return { status: null, why: "the vault's deposits and withdrawals are not read yet" };
+    if (!flows || !through) {
+      this.#recentReads.set(address, reads.slice(-RECENT_READS));
+      return { status: null, why: "the vault's deposits and withdrawals are not read yet" };
+    }
     const throughMs = Date.parse(through);
     const seen = (s: { readAt: string }) => Date.parse(s.readAt) <= throughMs;
+    // Kept: the newest read the flows are complete through (however many reads came since), and the latest few after
+    // it, one of which the next listing will cover.
+    this.#recentReads.set(address, [
+      ...reads.filter(seen).slice(-1),
+      ...reads.filter((r) => !seen(r)).slice(-RECENT_READS),
+    ]);
     // Each flow at the price of the read nearest to it, the latest reads included.
     const valued = flowValuesOf(vault, flows, (mint) => deposits.decimals(mint) ?? null, [
       ...meetings.map((m) => m.state),

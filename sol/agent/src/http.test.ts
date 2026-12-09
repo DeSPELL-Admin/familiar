@@ -78,6 +78,10 @@ describe("http api", () => {
     assert.equal((await get(`/vaults/${DEMO_VAULT}/meetings/nope`)).status, 404);
     const record = (await get(`/vaults/${DEMO_VAULT}/record`)).body as { memos: unknown[] };
     assert.equal(record.memos.length, 1);
+    // A goal wake can be asked for too (a rehearsal of the goal watch's meeting).
+    const goal = await post(`/vaults/${DEMO_VAULT}/meetings`, { reason: "goal", detail: "test" });
+    assert.equal(goal.status, 200);
+    assert.equal((goal.body as MeetingRecord).wake.reason, "goal");
   });
 
   it("serves tiers, signals and signature requests, and takes the owner's answer", async () => {

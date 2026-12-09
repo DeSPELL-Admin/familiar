@@ -69,15 +69,26 @@ describe("vs. just holding with deposits", () => {
     assert.deepEqual(unvalued, { value: null, why: "a deposit or withdrawal it cannot value" });
   });
 
+  it("weighs a flow by the share of its stretch it was in the vault (Modified Dietz)", () => {
+    // $9000 in six minutes into an hour, then 1% lost on everything: about 1.1% behind, not the 10% that taking the
+    // deposit out at the end would show.
+    const got = vsHoldOf(
+      [snapshot({ ...first, readAt: "2026-12-09T00:00:00.000Z" })],
+      at("2026-12-09T01:00:00.000Z", 9900),
+      [{ at: "2026-12-09T00:06:00.000Z", usd: 9000 }],
+    );
+    assert.ok(Math.abs((got.value ?? Number.NaN) - (9000 / 9100 - 1)) < 1e-12, JSON.stringify(got));
+  });
+
   it("leaves out a read that may or may not hold a flow, and never gives a figure from a negative stretch", () => {
     // A $1500 deposit at 02:00:09; a lagging node's read half a second later still shows $1000.
     const flow = [{ at: "2026-12-09T02:00:09.000Z", usd: 1500 }];
     const lagging = at("2026-12-09T02:00:09.500Z", 1000);
     const got = vsHoldOf([snapshot(first), snapshot(lagging)], at("2026-12-09T03:00:00.000Z", 2500), flow);
     assert.ok(near0(got.value), JSON.stringify(got));
-    // A flow placed in a stretch whose end did not hold it: no figure rather than a −150% stretch.
+    // A flow placed in a stretch whose end did not hold it: no figure rather than a stretch below −100%.
     const misplaced = vsHoldOf([snapshot(first)], at("2026-12-09T03:00:00.000Z", 1000), [
-      { at: "2026-12-09T02:00:00.000Z", usd: 1500 },
+      { at: "2026-12-09T02:00:00.000Z", usd: 2500 },
     ]);
     assert.equal(misplaced.value, null);
     assert.equal(vsHoldOf([snapshot(first)], null).why, NOT_TWO_POINTS);
@@ -136,6 +147,29 @@ describe("the vault page's goal with the chain's flow reader", () => {
     through = "2026-12-09T03:00:00.000Z";
     const after = agent.goalOf(await program.read(VAULT));
     assert.ok(near0(after.status?.vsHold), JSON.stringify(after));
+  });
+
+  it("keeps the read the flows are complete through, however many reads came since", async () => {
+    const reader: DepositReader = {
+      flows: () => [],
+      through: () => "2026-12-09T02:00:00.000Z",
+      refresh: async () => {},
+      decimals: () => 6,
+    };
+    // At 01:30 the vault had lost 4%; the reader is complete through 02:00 and the page then read it ten more times.
+    const { agent } = chainAgent(() => ({ ...start, valueUsd: 1920 }), reader);
+    await firstMeeting(agent);
+    agent.goalOf({ ...start, valueUsd: 1920, readAt: "2026-12-09T01:30:00.000Z" });
+    let last: GoalReading | null = null;
+    for (let i = 0; i < 10; i++) {
+      last = agent.goalOf({
+        ...start,
+        valueUsd: 1920,
+        readAt: `2026-12-09T02:${String(10 + i).padStart(2, "0")}:00.000Z`,
+      });
+    }
+    assert.equal(last?.status?.state, "over", JSON.stringify(last));
+    assert.ok(Math.abs((last?.status?.vsHold ?? Number.NaN) + 0.04) < 1e-12);
   });
 
   it("values a deposit after the last meeting at the latest read's price", async () => {

@@ -43,7 +43,7 @@ pnpm -C sol/agent dev              # HTTP API on 127.0.0.1:3431 (settings: SOL_A
 The vault page's "vs. just holding" (`goal.vsHold` in `GET /vaults/:v`) is the vault's change since its first meeting
 less the start SOL share × the price change, as at the end of the Track record's value series. The chain's deposits
 and withdrawals are taken out of it (the vault's change is chained around each flow, each valued at the read nearest to
-it), so they are no gain or loss; without any, it is the Track record's figure (the Track record still shows a flow as
+it and weighted by the share of its stretch it was in the vault), so they are no gain or loss; without any, it is the Track record's figure (the Track record still shows a flow as
 a jump). It stops at the last vault read the flow reader is complete through, since a later read may hold a flow not
 read yet, and leaves out a read within a minute of a flow. It is not known, and the page keeps the adapter's figure,
 before a second point, before the flows are read (or past the reader's cap), or with a flow it cannot value or place;
