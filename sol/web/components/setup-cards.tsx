@@ -233,7 +233,7 @@ export function DepositCard({
             Not enough balance
           </span>
         ) : (
-          <span className="cgnote plain">Devnet test tokens from the Familiar faucet · no real value</span>
+          <span className="cgnote plain">Devnet test tokens sent by the Familiar team · no real value</span>
         )}
         {(invalid[0] || invalid[1]) && <span className="pill coral">Enter an amount like 0.25</span>}
         <button

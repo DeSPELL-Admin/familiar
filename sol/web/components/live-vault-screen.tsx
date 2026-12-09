@@ -16,7 +16,7 @@ import { explorerTx } from "../lib/devnet-vault-client.ts";
 import { usd } from "../lib/format.ts";
 import { requestLimitNote, requestReasonText, wakeLabel } from "../lib/goal.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
-import { POOLS, type PoolOption, poolById, withPrice } from "../lib/pools.ts";
+import { type PoolOption, poolForVault, withPrice } from "../lib/pools.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
@@ -43,8 +43,7 @@ const tiersOf = (v: VaultView): Record<Job, Tier> => ({
 
 /** The pool option for the vault's Whirlpool, priced at the vault's own pool price. */
 function poolFor(view: VaultView): PoolOption {
-  const base = POOLS.find((p) => p.devnetPool === view.pool) ?? poolById("sol-usdc");
-  const priced = withPrice(base, view.price);
+  const priced = withPrice(poolForVault(view), view.price);
   return view.reference.provider === "demo" ? { ...priced, priceStamp: DEMO_STAMP } : priced;
 }
 
@@ -111,7 +110,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
               }}
             />
           ))}
-          {signals.state === "ok" && <OutsideCard signals={signals.data} view={v} extras={NO_EXTRAS} />}
+          {signals.state === "ok" && <OutsideCard signals={signals.data} view={v} pool={pool} extras={NO_EXTRAS} />}
           {meetings.state === "ok" && meetings.data.length > 0 ? (
             meetings.data.map((m, i) => (
               <MeetingRow

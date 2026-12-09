@@ -32,6 +32,11 @@ import { LST_DEMO, type LstFigures } from "./lst.ts";
 
 export const JOB_ORDER: readonly Job[] = ["lp", "hedge", "rebalance", "lst"];
 
+/** The jobs a vault's record scores: LST only in a SOL vault (JUP has no liquid staking token). */
+export function scoredJobs(base: string): readonly Job[] {
+  return JOB_ORDER.filter((j) => j !== "lst" || base === "SOL");
+}
+
 export const JOB_INFO: Record<Job, { name: string; color: string; pill: string; baseline: string; paper: boolean }> = {
   lp: { name: "LP range", color: "var(--ember)", pill: "ember", baseline: "vs. just holding", paper: false },
   rebalance: { name: "Rebalance", color: "var(--mint)", pill: "mint", baseline: "vs. not rebalancing", paper: false },
@@ -70,6 +75,10 @@ export type LedgerTags = Partial<Record<LedgerSection, { source: Source; stamp: 
 
 export interface LedgerView {
   stamp: Stamp;
+  /** The pool's base token the "sol" figures count in: SOL, or JUP in a JUP/USDC vault (the agent's `pair`). */
+  base: string;
+  /** Places a price shows with: 2 for SOL, 4 for JUP (the pool's `priceDecimals`). */
+  priceDecimals: number;
   /** Per-section tags from the agent; empty for the demo (the screen's defaults are the design's). */
   tags: LedgerTags;
   startedAt: string;
@@ -144,6 +153,25 @@ export function axisTicks(start: string, days: number): AxisTick[] {
 }
 
 /** The gap to just holding that the breakdown explains: everything but the paper hedge. */
+/**
+ * A price chart's y axis: a margin of 15% of the span on each side, grid lines at a round step (1, 2 or 5 × a power of
+ * ten, about four of them), whatever the price level: SOL near 60 and JUP near 0.20 both get a readable band.
+ */
+export function priceAxis(values: readonly number[]): { lo: number; hi: number; grid: number[]; step: number } {
+  const finite = values.filter(Number.isFinite);
+  const min = finite.length ? Math.min(...finite) : 0;
+  const max = finite.length ? Math.max(...finite) : 1;
+  const span = max - min || Math.abs(max) * 0.02 || 1;
+  const raw = (span * 1.3) / 4;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const step = ([1, 2, 5, 10].find((m) => m * mag >= raw) ?? 10) * mag;
+  const lo = Math.floor((min - span * 0.15) / step) * step;
+  const hi = Math.ceil((max + span * 0.15) / step) * step;
+  const grid: number[] = [];
+  for (let i = 0; lo + i * step <= hi + step / 1e6; i++) grid.push(Number((lo + i * step).toPrecision(12)));
+  return { lo, hi, grid, step };
+}
+
 export function breakdownTotal(b: Breakdown): number {
   return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs + (b.other ?? 0);
 }
@@ -343,6 +371,8 @@ export function ledgerFromRecord(
   };
   return {
     stamp: demo ? DEMO_STAMP : { provider: "solana", fetchedAt: new Date().toISOString() },
+    base: view.pair?.base ?? "SOL",
+    priceDecimals: view.price > 0 && view.price < 1 ? 4 : 2,
     startedAt,
     results,
     tierChanges: changes,
@@ -679,6 +709,8 @@ const DEMO_HEDGE: HedgeDay[] = [
 export function demoLedger(): LedgerView {
   return {
     stamp: DEMO_STAMP,
+    base: "SOL",
+    priceDecimals: 2,
     tags: {},
     startedAt: D0,
     results: demoResults(),

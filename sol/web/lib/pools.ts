@@ -1,4 +1,4 @@
-import type { PoolStats, Stamp } from "./api-types.ts";
+import type { PoolStats, Stamp, VaultView } from "./api-types.ts";
 import { DEMO_STAMP } from "./demo.ts";
 import type { Amounts } from "./deposit.ts";
 import { pct } from "./format.ts";
@@ -84,20 +84,21 @@ export const POOLS: readonly PoolOption[] = [
     token0: "JUP",
     token1: "USDC",
     fee: 0.002,
-    price: 0.8124,
+    price: 0.2067,
     priceDecimals: 4,
     amountDecimals: 2,
+    // The mainnet Orca JUP/USDC 0.04% pool the agent scores with (4Ui9QdDNuUaAGqCPcDSp191QrixLzQiLxJ1Gnqvz3szP).
     mainnet: {
-      pool: null,
-      poolFee: null,
-      feeAprEstimate: 0.227,
-      volume24hUsd: 2_900_000,
-      tvlUsd: 3_100_000,
-      tradesPerDay: 9_400,
+      pool: "4Ui9…3szP",
+      poolFee: 0.0004,
+      feeAprEstimate: 0.242,
+      volume24hUsd: 57_000,
+      tvlUsd: 34_000,
+      tradesPerDay: 8_900,
       stamp: DEMO_STAMP,
     },
-    // DES-962 recorded only the SOL/USDC pool so far.
-    devnetPool: null,
+    // Our devnet JUP/USDC Whirlpool with test JUP (sol/devnet/deployments/jup-devnet.json): 0.20%, tick spacing 64.
+    devnetPool: "CjfmEj24LQozM5vC1Nc7bZCSXTwLPXQTyuLqwrNLFXGP",
     sampleBalances: [1400, 1200],
     vaultPath: "/vaults/jup-usdc",
   },
@@ -108,6 +109,21 @@ export function feeBasis(pool: PoolOption): string {
   const m = pool.mainnet;
   const fee = m.poolFee === null ? "" : ` (${pct(m.poolFee, 2)})`;
   return `Fees as if this position sat in Orca's main ${pool.token0}/${pool.token1} pool${fee}`;
+}
+
+/**
+ * A vault's pair: the agent's `pair` (DES-991), else the pool's tokens (`pool`), else SOL/USDC. Fields named "sol" in
+ * the API (`lpSol`, `idleSol`, `deltaSol`) hold this base token.
+ */
+export function pairOf(
+  view: Pick<VaultView, "pair">,
+  pool?: Pick<PoolOption, "token0" | "token1">,
+): {
+  base: string;
+  quote: string;
+} {
+  if (view.pair) return { base: view.pair.base, quote: view.pair.quote };
+  return { base: pool?.token0 ?? "SOL", quote: pool?.token1 ?? "USDC" };
 }
 
 /** "J4oN…Qv5Y" */
@@ -125,6 +141,16 @@ export function devnetPoolsLine(pools: readonly PoolOption[] = POOLS): string {
   if (later.length === 0)
     return open.length === 1 ? `${open[0]} is open on devnet.` : `Pools open on devnet: ${both(open)}.`;
   return `${both(open)} ${open.length === 1 ? "is" : "are"} open on devnet; ${both(later)} comes next.`;
+}
+
+/**
+ * The pool option a vault runs on: by its Whirlpool address, else by the agent's pair id (a pool this build doesn't
+ * list), else SOL/USDC.
+ */
+export function poolForVault(view: Pick<VaultView, "pool" | "pair">): PoolOption {
+  return (
+    POOLS.find((p) => p.devnetPool === view.pool) ?? POOLS.find((p) => p.id === view.pair?.id) ?? poolById("sol-usdc")
+  );
 }
 
 export function poolById(id: PoolId): PoolOption {

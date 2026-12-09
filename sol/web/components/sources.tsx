@@ -38,10 +38,12 @@ const TOOLS: Record<string, string> = {
   "coingecko.pool_ohlcv": "CoinGecko · pool candles, 1s to 1d",
   token_safety: "Mint and freeze authority read from chain, checked against CoinGecko (GT score)",
   backtest_range: "Replays 30 days of mainnet price history through a range: fees and LVR",
-  outside_signals: "sol/data · SOL perp open interest and funding (CoinGecko derivatives), sampled over time",
+  outside_signals:
+    "sol/data · the base token’s perp open interest and funding (CoinGecko derivatives), sampled over time",
   move_economics: "A range move’s fees against its LVR and costs, from mainnet prices",
   markout: "Each mainnet trade valued at the price 5 minutes later: realized LVR, an estimate",
-  hedge_paper: "Paper short against the SOL in the LP: swing, drawdown, funding and cost, never sent",
+  hedge_paper:
+    "Paper short against the base token in the LP (SOL or JUP): swing, drawdown, funding and cost, never sent",
   rebalance_economics: "Swap cost from mainnet pool depth against the gain of going back to the target mix",
   stake_pool: "Our devnet stake pool: stake and unstake JitoSOL",
   lst_economics: "JitoSOL yield from the CoinGecko JitoSOL/SOL ratio against the exit cost",

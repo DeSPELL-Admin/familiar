@@ -18,6 +18,19 @@ export function splitValue(value: number, price: number, range: PriceRange): Amo
   return [liquidity * x, liquidity * y];
 }
 
+/**
+ * A starting deposit the wallet can cover: scaled down, keeping the range's ratio, so neither token takes more than
+ * `share` of its balance. Unchanged when it already fits.
+ */
+export function fitToBalance(amounts: Amounts, balances: Amounts, share = 0.9): Amounts {
+  const k = Math.min(
+    1,
+    amounts[0] > 0 ? (balances[0] * share) / amounts[0] : 1,
+    amounts[1] > 0 ? (balances[1] * share) / amounts[1] : 1,
+  );
+  return [amounts[0] * k, amounts[1] * k];
+}
+
 export function depositValue(amounts: Amounts, price: number): number {
   return amounts[0] * price + amounts[1];
 }
