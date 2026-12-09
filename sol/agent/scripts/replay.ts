@@ -21,7 +21,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { type Candle, CoinGeckoClient } from "@familiar/sol-data";
+import { type Candle, CoinGeckoClient, ORCA_SOL_USDC } from "@familiar/sol-data";
 import { type FineCandles, type FineLvr, fetchFine, fineLvrOf, readFine, writeFine } from "../src/replay/fine.ts";
 import { type FundingInput, fetchFunding, readFunding, writeFunding } from "../src/replay/funding.ts";
 import { chartSvg, markdownReport } from "../src/replay/report.ts";
@@ -78,6 +78,13 @@ if ((values.hourly || values.minute || values.five || values.funding?.length) &&
 if (values.data) {
   snapshot = await readSnapshot(resolve(values.data));
   if (values.hourly) hourly = await readSnapshot(resolve(values.hourly));
+  // The replay world is SOL/USDC's (its mints, reference and JitoSOL): another pool's data would be scored as SOL.
+  for (const s of [snapshot, hourly]) {
+    if (s && s.pool.address !== ORCA_SOL_USDC.address) {
+      console.error(`${s.pool.address}: the replay runs on Orca SOL/USDC (${ORCA_SOL_USDC.address}) only`);
+      process.exit(2);
+    }
+  }
   if (values.minute) minute = await readFine(resolve(values.minute));
   if (values.five) five = await readFine(resolve(values.five));
   if (minute && minute.barSec !== 60) throw new Error(`--minute: ${minute.barSec}-second candles, not 1-minute`);

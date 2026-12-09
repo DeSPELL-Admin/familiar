@@ -7,6 +7,8 @@
  *   - CoinGecko's JitoSOL/SOL ratio, hourly over the same days (market_chart, vs SOL).
  *   - The pool's active liquidity, read once from the chain now: there is no history of it, so the replay holds it
  *     fixed (our share of fees is L / (active L + L)).
+ *
+ * Another pool's data (JUP/USDC, DES-991) is fetched the same way with `pool`; the replay itself runs SOL/USDC only.
  */
 import { readFile, writeFile } from "node:fs/promises";
 import {
@@ -17,6 +19,7 @@ import {
   getPoolOhlcv,
   getWhirlpoolState,
   ORCA_SOL_USDC,
+  type PoolRef,
   type RatioPoint,
 } from "@familiar/sol-data";
 
@@ -50,10 +53,12 @@ export interface FetchOptions {
   /** Candle length, 900 or 3600. Default 900. */
   barSec?: number;
   rpcUrl?: string;
+  /** The mainnet pool. Default ORCA_SOL_USDC, the only one the replay runs. */
+  pool?: PoolRef;
 }
 
 export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptions): Promise<ReplaySnapshot> {
-  const pool = ORCA_SOL_USDC;
+  const pool = options.pool ?? ORCA_SOL_USDC;
   const barSec = options.barSec ?? BAR_SEC;
   if (barSec !== BAR_SEC && barSec !== HOUR_BAR_SEC) throw new RangeError(`candles of ${barSec} s are not supported`);
   const ohlcv = await getPoolOhlcv(client, {
@@ -121,6 +126,41 @@ export async function readSnapshot(path: string): Promise<ReplaySnapshot> {
 
 export async function writeSnapshot(path: string, snapshot: ReplaySnapshot): Promise<void> {
   await writeFile(path, `${JSON.stringify(snapshot)}\n`);
+}
+
+export interface CandleGaps {
+  /** Candle slots from the first candle to the last, both included. */
+  slots: number;
+  present: number;
+  /** Slots with no candle: no trade in that time (GeckoTerminal leaves an empty slot out). */
+  missing: number;
+  missingShare: number;
+  /** The longest run of missing slots, and where it starts (ISO). */
+  longestGap: { candles: number; from: string | null };
+}
+
+/** How many candle slots between the first and last candle have no candle (DES-991: a thin pool's empty slots). */
+export function candleGaps(candles: readonly Candle[], barSec: number): CandleGaps {
+  const first = candles[0];
+  const last = candles.at(-1);
+  if (!first || !last)
+    return { slots: 0, present: 0, missing: 0, missingShare: 0, longestGap: { candles: 0, from: null } };
+  const slots = Math.round((last.t - first.t) / barSec) + 1;
+  const present = new Set(candles.map((c) => c.t)).size;
+  let longest = 0;
+  let from: string | null = null;
+  for (let i = 1; i < candles.length; i += 1) {
+    const prev = candles[i - 1];
+    const cur = candles[i];
+    if (!prev || !cur) continue;
+    const gap = Math.round((cur.t - prev.t) / barSec) - 1;
+    if (gap > longest) {
+      longest = gap;
+      from = new Date((prev.t + barSec) * 1000).toISOString();
+    }
+  }
+  const missing = slots - present;
+  return { slots, present, missing, missingShare: missing / slots, longestGap: { candles: longest, from } };
 }
 
 /** The candles that had closed when the data was read: the newest one may still be forming. */

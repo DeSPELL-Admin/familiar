@@ -1,0 +1,23 @@
+{
+  "url": "https://api.devnet.solana.com",
+  "address": "4VkoTajARVFVcRVUP1iZbfhGieyuk5WxL65XmodVuLCb",
+  "recordedAt": "2026-12-09T12:54:28.477Z",
+  "body": {
+    "jsonrpc": "2.0",
+    "result": {
+      "context": { "apiVersion": "4.5.0-rc.1", "slot": 531189977 },
+      "value": {
+        "data": [
+          "AAAAAFwFuuBjdBNz10yvrQKoUxl3z74CJq3gzNcNkpFGC5JKAIDGpH6NAwAGAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+          "base64"
+        ],
+        "executable": false,
+        "lamports": 540750,
+        "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "rentEpoch": 18446744073709552000,
+        "space": 82
+      }
+    },
+    "id": 1
+  }
+}

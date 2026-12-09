@@ -14,7 +14,8 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"src/**/*.test.ts\"",
     "test:validator": "node --test --test-concurrency=1 \"src/**/*.validator.ts\"",
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "replay-data": "node --env-file-if-exists=../../.env.local scripts/replay-data.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.16.0",

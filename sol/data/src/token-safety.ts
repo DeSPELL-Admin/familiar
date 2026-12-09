@@ -3,6 +3,7 @@ import { getMintAccount, type MintAccount, type MintExtension, type MintRead } f
 import { solanaAddress } from "./parse.ts";
 import {
   DEVNET_TEST_JITOSOL_MINT,
+  DEVNET_TEST_JUP_MINT,
   DEVNET_TEST_USDC_MINT,
   JITOSOL_MINT,
   JUP_MINT,
@@ -84,8 +85,8 @@ export const KNOWN_TOKENS: Readonly<Record<string, KnownToken>> = {
 };
 
 /**
- * The devnet tokens Familiar vaults hold. Native SOL is the same mint on every cluster. Our test USDC has no
- * authorities (removed at setup). Our test JitoSOL's mint authority is our devnet stake pool's withdraw authority,
+ * The devnet tokens Familiar vaults hold. Native SOL is the same mint on every cluster. Our test USDC and test JUP
+ * (DES-991, read 2026-12-09) have no authorities (removed at setup). Our test JitoSOL's mint authority is our devnet stake pool's withdraw authority,
  * the program address of [32eBnkov…hiW7, "withdraw"] under the SPL stake pool program (bump 255); its manager is our
  * devnet key 7CDa…Hsz9. Read from the mint accounts on 2026-12-08.
  */
@@ -97,6 +98,15 @@ export const DEVNET_TOKENS: Readonly<Record<string, KnownToken>> = {
     name: "devnet test USDC",
     tag: DEVNET_TEST_TOKEN,
     standsFor: USDC_MINT,
+    mintAuthority: null,
+    freezeAuthority: null,
+  },
+  [DEVNET_TEST_JUP_MINT]: {
+    mint: DEVNET_TEST_JUP_MINT,
+    symbol: "JUP",
+    name: "devnet test JUP",
+    tag: DEVNET_TEST_TOKEN,
+    standsFor: JUP_MINT,
     mintAuthority: null,
     freezeAuthority: null,
   },

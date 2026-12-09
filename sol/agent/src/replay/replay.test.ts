@@ -11,7 +11,7 @@ import { readFunding, weightedFunding } from "./funding.ts";
 import { REPLAY_VAULT, ReplayClock, ReplayProgram } from "./ports.ts";
 import { chartSvg, councilVsFixed, markdownReport, niceTicks } from "./report.ts";
 import { rulesModel, runReplay, runWindows, START_SOL_SHARE, START_USD, TOP_TIER } from "./run.ts";
-import { BAR_SEC, completeCandles, readSnapshot } from "./snapshot.ts";
+import { BAR_SEC, candleGaps, completeCandles, readSnapshot } from "./snapshot.ts";
 import { ReplayWorld } from "./world.ts";
 
 // Four days of the mainnet pool's candles and JitoSOL ratio, cut from a real snapshot (2026-12-09).
@@ -454,5 +454,31 @@ describe("niceTicks", () => {
   it("covers the range with round steps", () => {
     assert.deepEqual(niceTicks(-164, 105, 8), [-200, -150, -100, -50, 0, 50, 100, 150]);
     assert.deepEqual(niceTicks(0, 1, 5), [0, 0.2, 0.4, 0.6, 0.8, 1]);
+  });
+});
+
+describe("candle gaps (DES-991)", () => {
+  const c = (t: number) => ({ t, open: 1, high: 1, low: 1, close: 1, volumeUsd: 1 });
+
+  it("counts the slots with no candle between the first and the last, and the longest run", () => {
+    // 15-minute slots 0..9; 3 and 4 missing (one run of two), 7 missing.
+    const candles = [0, 1, 2, 5, 6, 8, 9].map((i) => c(i * 900));
+    const g = candleGaps(candles, 900);
+    assert.equal(g.slots, 10);
+    assert.equal(g.present, 7);
+    assert.equal(g.missing, 3);
+    assert.equal(g.missingShare, 0.3);
+    assert.deepEqual(g.longestGap, { candles: 2, from: new Date(3 * 900 * 1000).toISOString() });
+  });
+
+  it("a full run has no gap, and no candles none either", () => {
+    assert.deepEqual(
+      candleGaps(
+        [0, 1, 2].map((i) => c(i * 3600)),
+        3600,
+      ).missing,
+      0,
+    );
+    assert.equal(candleGaps([], 900).slots, 0);
   });
 });

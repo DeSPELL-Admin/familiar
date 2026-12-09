@@ -218,7 +218,10 @@ around the start price (−4.3%/+4.7%). Nothing is sent to any chain.
   `snapshot-hourly.json`, `fine-60.json`, `fine-300.json`, `funding.json`); the fresh fetch takes about 20 minutes at
   the keyless rate. `pnpm -C sol/agent replay --data <snapshot.json> --hourly <snapshot-hourly.json> --minute
   <fine-60.json> --five <fine-300.json> --funding <funding.json>` reruns offline with the same numbers. `--out <dir>` (default `~/.familiar/sol-replay`) and
-  `--days <n>` (default 30).
+  `--days <n>` (default 30). The replay runs SOL/USDC only (its world prices SOL and JitoSOL) and refuses another
+  pool's snapshot. `pnpm -C sol/agent replay-data -- --pool jup-usdc [--out <dir>]` fetches and saves the JUP/USDC
+  pool's data in the same format (61 days of 15-minute and 180 days of hourly candles) with `gaps.json`: how many
+  candle slots have no candle (DES-991).
 - The council is `Council.meet` with the real executor, tier limits and scorer, every hour, on rules without a model:
   Lumen and Nyx do not answer (every candidate is scored, Nyx opposes) and Kit takes the first option each formula
   leaves. Its tools are `scoring.ts` over sol/data, fed only the candles that closed before the meeting.

@@ -12,6 +12,7 @@ import { CoinGeckoClient, keylessConfig } from "../src/index.ts";
 import {
   COIN_IDS,
   DEVNET_TEST_JITOSOL_MINT,
+  DEVNET_TEST_JUP_MINT,
   JITOSOL_MINT,
   JUP_MINT,
   ORCA_JUP_USDC,
@@ -143,6 +144,7 @@ const mints: Array<{ file: string; rpc: string; address: string }> = [
   { file: "mint-usdc-lookalike.json", rpc: SOLANA_MAINNET_RPC, address: SAFETY_EXAMPLES.usdcLookalike },
   { file: "mint-devnet-usdc.json", rpc: SOLANA_DEVNET_RPC, address: SAFETY_EXAMPLES.devnetUsdc },
   { file: "mint-devnet-jitosol.json", rpc: SOLANA_DEVNET_RPC, address: DEVNET_TEST_JITOSOL_MINT },
+  { file: "mint-devnet-jup.json", rpc: SOLANA_DEVNET_RPC, address: DEVNET_TEST_JUP_MINT },
   // Not a mint: the JUP/USDC Whirlpool account (DES-991), read the same way.
   { file: "whirlpool-4ui9.json", rpc: SOLANA_MAINNET_RPC, address: ORCA_JUP_USDC.address },
 ];
