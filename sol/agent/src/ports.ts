@@ -103,7 +103,7 @@ export interface OutsideSignals {
 
 /** move_economics: one range candidate over the next 24 h, priced from 30 days of mainnet Orca trades. */
 export interface RangeCandidate {
-  id: "hold" | "twap" | "price" | "reference";
+  id: "hold" | "twap" | "price" | "reference" | "recenter";
   label: string;
   lower: number;
   upper: number;
@@ -127,6 +127,8 @@ export interface RangeCandidate {
   movedUsd?: number;
   /** How far the move shifts the range, in range widths: the program's LP limit (1/2/4 widths at Tier 1/2/3). */
   shiftWidths?: number;
+  /** Only a rehearsal's forced move may take it (`SOL_AGENT_FORCE_ACTION`): not in the council's facts or options. */
+  rehearsal?: true;
 }
 
 /** rebalance_economics: the swap that brings the vault back to its target ratio. */

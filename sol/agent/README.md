@@ -48,11 +48,22 @@ and the one candidate is the same-width range on the aligned ticks right next to
 those tokens fill whole. It is scored as that exact range (the adapter keeps the ticks), with the liquidity they make
 there at 99.5% (the adapter's margin for the price moving between prepare and send; the rest stays idle), and costs
 only the network fee. The old rule swapped back to the target mix on every move, about half the vault, so in the
-mainnet replay (DES-985) every move was over the LP tier and waited for the owner.
+mainnet replay (DES-985) every move was over the LP tier and waited for the owner. Lumen's list of re-centered
+ranges no longer filters it: it is the one range the tokens fill, not a pick.
+
+The range sits right next to the price, with no gap. The adapter asks for none of the other token, so a price that
+crosses into the new range before the transaction lands fails it: nothing is lost and the next meeting tries again. A
+one-spacing gap would avoid that, but a range opened away from the price earns less, so the move comes later, often
+after the price has run past the shift limit: in the replay's windows it left 229 moves waiting for the owner in one
+window and cut the council's total by about $230.
+
+Above the range the position is all USDC, and its share of the vault's USDC is read from `holdings.lpUsdc` when the
+reader gives it (the chain adapter); otherwise all the USDC counts as the position's.
 
 The program measures a move's tier share by its swap, which is now 0, so the limit that holds a move without a swap
 is how far it shifts the range: at most 1/2/4 range widths at LP Tier 1/2/3 (the program's `LP_SHIFT_MULTIPLE`). The
-agent checks the same before simulating; further goes to the owner, still without a swap. The decision and the facts
+agent checks the same against the vault it reads just before simulating; further goes to the owner, still without a
+swap, and the request carries `shift: { widths, allowed }` (its `sizeUsd` is the swap, 0). The decision and the facts
 carry the LP value moved (`movedUsd`) and the shift (`shiftWidths`) as a record. The rebalancing job still swaps on
 its own, against its own tier. The result scorer reopens the same tokens: what does not fit stays idle.
 
@@ -139,7 +150,9 @@ scored.
 On devnet a range move rarely clears its bar, so a rehearsal would never reach the owner's signature.
 `SOL_AGENT_FORCE_ACTION=range_move` (unset by default; never set it in production) makes the next meeting of the
 rehearsal vault (`SOL_AGENT_FORCE_VAULT`, needed with `SOL_AGENT_PROGRAM=chain`) that can move the range choose a
-move instead of the formula, once: the candidate that gains the most over keeping the range, bar or no bar. Only the
+move instead of the formula, once: the range re-centered on the price with a swap (the move before DES-965's rule,
+offered for rehearsals only, so a swap over the LP tier still reaches the owner's signature while the price is in
+range), or, without one, the move that gains the most over keeping the range, bar or no bar. Only the
 choosing is forced: the formula's bar, Lumen's proposal, Nyx's verdict and Kit's pick are overridden for that move.
 Nyx's reference check (the pool off CoinGecko), the LP tier and its limit, the cooldown and the owner's signature all
 apply as usual, so a move over the tier still becomes a signature request.

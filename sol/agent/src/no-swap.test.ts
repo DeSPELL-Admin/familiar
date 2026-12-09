@@ -18,8 +18,9 @@ import {
   tickToPrice,
 } from "@familiar/sol-data";
 import { rangeTicks } from "@familiar/sol-program/vault-program";
-import { demoVault } from "./fake.ts";
+import { demoModel, demoVault } from "./fake.ts";
 import { checkLimits } from "./jobs.ts";
+import { type ModelRequest, ScriptedModel } from "./model.ts";
 import type { RangeCandidate, VaultState } from "./ports.ts";
 import { scoreDecision } from "./results.ts";
 import {
@@ -135,12 +136,25 @@ describe("the range a move opens without a swap", () => {
 });
 
 describe("move_economics without a swap", () => {
-  it("offers only hold while the price is inside the range", async () => {
+  it("offers no move while the price is inside the range, only a rehearsal's re-centered one", async () => {
     const answer = await moveEconomics(contexts(context(140)), aligned(140));
     assert.deepEqual(
       answer.data.map((c) => c.id),
-      ["hold"],
+      ["hold", "recenter"],
     );
+    const recenter = answer.data[1];
+    assert.equal(recenter?.rehearsal, true);
+    assert.equal(recenter?.swap, undefined);
+    assert.ok((recenter?.swapUsd ?? 0) >= 0);
+  });
+
+  it("counts the position's own USDC above the range when the reader knows it, not the idle USDC too", () => {
+    const v = aligned(170);
+    const above = { ...v, holdings: { ...v.holdings, lpSol: 0, usdc: 800, lpUsdc: 300 } };
+    assert.deepEqual(positionOf(above).lp, { amountA: 0, amountB: 300 });
+    assert.equal(positionOf(above).idle.amountB, 500);
+    const { lpUsdc: _, ...unknown } = above.holdings;
+    assert.equal(positionOf({ ...above, holdings: unknown }).lp.amountB, 800);
   });
 
   it("prices the range that opens, with the liquidity the LP's tokens make there, and only the network fee", async () => {
@@ -258,11 +272,86 @@ describe("a council move without a swap", () => {
     assert.ok(!t.program.sent.some((s) => s.tx.action.kind === "move_range"));
   });
 
-  it("says why it holds while the price is inside the range", async () => {
+  it("says why it holds while the price is inside the range, and not when it is outside", async () => {
     const t = setup();
     t.data.candidates = noSwapCandidates(0.8).filter((c) => c.id === "hold");
     const lp = lpDecision(await t.meet());
     assert.ok(lp.outcome.status === "held" && /inside the range/.test(lp.outcome.reason));
+    const out = setup();
+    out.data.candidates = noSwapCandidates(0.8).filter((c) => c.id === "hold");
+    out.vault().range = { lower: 150, upper: 160 };
+    const held = lpDecision(await out.meet());
+    assert.ok(held.outcome.status === "held" && !/inside the range/.test(held.outcome.reason));
+  });
+
+  it("is not dropped when Lumen proposes only re-centered ranges: it is the one range the tokens fill", async () => {
+    const demo = demoModel();
+    const model = new ScriptedModel((request: ModelRequest) =>
+      request.agent === "lumen"
+        ? { read: "trend-down", proposed: ["twap"], statement: "The price is trending down." }
+        : demo.complete(request),
+    );
+    const t = setup({ model });
+    t.vault().tiers.lp.tier = 1;
+    t.data.candidates = noSwapCandidates(0.8);
+    const lp = lpDecision(await t.meet());
+    assert.equal(lp.outcome.status, "executed");
+    assert.ok(lp.choice.kind === "move_range" && lp.choice.swap === false);
+  });
+
+  it("files a request over the shift limit with the shift and what the tier allows, from the vault read just now", async () => {
+    const t = setup();
+    t.vault().tiers.lp.tier = 1;
+    // The candidate says 0.8 widths, but the vault's range has moved since: from it the move is about 1.8 widths.
+    t.data.candidates = noSwapCandidates(0.8);
+    const read = t.program.read.bind(t.program);
+    let reads = 0;
+    t.program.read = async (address: string) => {
+      const v = await read(address);
+      // The executor's read (after the meeting's own) sees a range one width lower.
+      if (++reads > 1) {
+        const k = 136.2 / 149.1;
+        v.range = { lower: v.range.lower * k, upper: v.range.upper * k };
+      }
+      return v;
+    };
+    const lp = lpDecision(await t.meet());
+    assert.ok(lp.outcome.status === "needs-signature" && lp.outcome.reason === "OverTierLimit");
+    const request = t.agent.store.signatures[0];
+    assert.ok(request?.shift);
+    assert.ok(Math.abs(request.shift.widths - 1.8) < 1e-6, `${request.shift.widths}`);
+    assert.equal(request.shift.allowed, 1);
+    assert.equal(request.sizeUsd, 0);
+  });
+});
+
+describe("a rehearsal's forced move (SOL_AGENT_FORCE_ACTION)", () => {
+  it("re-centers with a swap while the price is in range, so it still reaches the owner over the tier", async () => {
+    const t = setup({ forceAction: "range_move" });
+    t.vault().tiers.lp.tier = 1;
+    t.data.candidates = [
+      ...noSwapCandidates(0.8).filter((c) => c.id === "hold"),
+      {
+        id: "recenter",
+        label: "Re-centered on price, with a swap (rehearsal only)",
+        lower: 138.1,
+        upper: 151.2,
+        feeUsd: 2.6,
+        lvrUsd: 0.7,
+        costUsd: 0.2,
+        swapUsd: 400,
+        narrower: false,
+        rehearsal: true,
+      },
+    ];
+    const m = await t.meet();
+    const lp = lpDecision(m);
+    assert.equal(lp.forced, true);
+    assert.ok(lp.choice.kind === "move_range" && lp.choice.candidate === "recenter" && lp.choice.swap === undefined);
+    assert.equal(lp.sizeUsd, 400);
+    assert.ok(lp.outcome.status === "needs-signature" && lp.outcome.reason === "OverTierLimit");
+    // Not one of the council's own options: no facts of its own beyond the forced ones.
+    assert.ok(!m.facts.some((f) => f.label.startsWith("Re-centered") && !f.forced));
   });
 });
 

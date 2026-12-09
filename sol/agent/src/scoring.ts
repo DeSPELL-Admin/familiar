@@ -41,6 +41,9 @@ export function positionOf(vault: Pick<VaultState, "price" | "range" | "holdings
   if (!hasRange(vault.range)) {
     // No position yet: every token is idle.
     lpUsdc = 0;
+  } else if (h.lpUsdc !== undefined) {
+    // The reader knows the position's own USDC.
+    lpUsdc = Math.min(h.usdc, Math.max(0, h.lpUsdc));
   } else if (per.amountA > 0 && h.lpSol > 0) {
     // The LP's SOL fixes its liquidity, and the liquidity its USDC (none below the range).
     lpUsdc = Math.min(h.usdc, (h.lpSol / per.amountA) * per.amountB);
@@ -112,6 +115,7 @@ export class ScoringContexts {
 export const NO_SWAP_REOPEN = 0.995;
 
 /** The no-swap move's label in the facts table ("…: cost"), and the result scorer's key to its cost. */
+export const RECENTER_LABEL = "Re-centered on price, with a swap (rehearsal only)";
 export const NO_SWAP_LABEL = "Next to the price, with the LP's own tokens (no swap)";
 
 /**
@@ -129,14 +133,21 @@ export async function moveEconomics(contexts: ScoringContexts, vault: VaultState
   const ctx = await contexts.get();
   const position = positionOf(vault);
   const table = moveEconomicsOf(ctx, position);
-  const hold = candidatesFrom(table.data).find((c) => c.id === "hold");
+  const rows = candidatesFrom(table.data);
+  const hold = rows.find((c) => c.id === "hold");
   if (!hold) return envelope(table, []);
+  // A rehearsal's forced move (SOL_AGENT_FORCE_ACTION) is the old one: re-centered on the price with a swap, sized by
+  // the swap against the LP tier, so the rehearsal still reaches the owner's signature. Never the council's own choice.
+  const centered = rows.find((c) => c.id === "price");
+  const rehearsal: RangeCandidate[] = centered
+    ? [{ ...centered, id: "recenter", label: RECENTER_LABEL, rehearsal: true }]
+    : [];
   const next = nextToPrice(vault, ctx.params.tickSpacing);
-  if (!next) return envelope(table, [hold]);
+  if (!next) return envelope(table, [hold, ...rehearsal]);
   const lp = { amountA: position.lp.amountA * NO_SWAP_REOPEN, amountB: position.lp.amountB * NO_SWAP_REOPEN };
   // sol/data prices the range it is given as `hold`, with the liquidity those tokens make there: the range that opens.
   const row = moveEconomicsOf(ctx, { ...position, lp, range: next }).data.rows.find((r) => r.id === "hold");
-  if (!row) return envelope(table, [hold]);
+  if (!row) return envelope(table, [hold, ...rehearsal]);
   const candidate: RangeCandidate = {
     id: "price",
     label: NO_SWAP_LABEL,
@@ -151,14 +162,19 @@ export async function moveEconomics(contexts: ScoringContexts, vault: VaultState
     movedUsd: position.lp.amountA * vault.price + position.lp.amountB,
     shiftWidths: shiftWidths(vault.range, next),
   };
-  return envelope(table, [hold, candidate]);
+  return envelope(table, [hold, candidate, ...rehearsal]);
 }
 
 /**
  * The range of the vault's width that the LP's tokens fill whole without a swap, once the price has left the range;
  * null while it is inside (the tokens fill the range the vault has) or with no range yet. Ticks are our pool's (SOL is
- * token A, sol/data priceToTick): all SOL opens at the first aligned tick above the price's tick, all USDC closes at the
- * last aligned tick at or below it, as Orca counts a position wholly in one token.
+ * token A, sol/data priceToTick): all SOL opens above the price's tick, all USDC closes below it, as Orca counts a
+ * position wholly in one token. The near edge sits right next to the price, with no gap: the adapter asks for none of
+ * the other token, so a price that crosses into the range before the transaction lands fails it (DES-961), with
+ * nothing lost and the next meeting trying again. A gap would avoid that, but a range opened away from the price earns
+ * less, so the move comes later, after the price may have run past the tier's shift limit: in the mainnet replay
+ * (DES-985 windows) a one-spacing gap left 229 moves waiting for the owner in one window and cut the council's total by
+ * about $230.
  */
 export function nextToPrice(
   vault: Pick<VaultState, "price" | "range">,

@@ -359,6 +359,11 @@ export interface SignatureRequest {
   sizeUsd: number;
   limitUsd: number;
   /**
+   * An LP move without a swap: how far it shifts the range and how far the tier lets the agent shift it alone, in range
+   * widths. Its `sizeUsd` is the swap (0), so a request over the shift limit is read from this, not from size and limit.
+   */
+  shift?: { widths: number; allowed: number };
+  /**
    * The unsigned transaction for the owner's wallet (base64), when the program client could build one. Its blockhash
    * runs out after about a minute: the sign screen asks for a fresh one (POST /signatures/:id/tx) when it opens.
    */
@@ -385,6 +390,11 @@ export interface Holdings {
   lpSol: number;
   /** USDC in the LP position plus idle USDC. */
   usdc: number;
+  /**
+   * The LP position's own USDC, when the reader knows it (the chain adapter does). Without it the split is inferred from
+   * the position's SOL, which says nothing above the range (all USDC there).
+   */
+  lpUsdc?: number;
   /** JitoSOL held for idle SOL, and its value in SOL. */
   jitoSol: number;
   jitoSolInSol: number;
