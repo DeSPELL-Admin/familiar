@@ -12,6 +12,8 @@
 !sol/program/client
 !sol/agent
 sol/data/src/fixtures
+sol/agent/src/replay/fixtures
+sol/agent/scripts
 sol/**/*.test.ts
 **/.env*
 **/node_modules
