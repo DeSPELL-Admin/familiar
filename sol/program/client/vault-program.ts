@@ -12,7 +12,8 @@
  * It serves the vaults its agent key runs: `prepare` refuses any other vault, for the owner's transactions too.
  *
  * Actions map onto the program like this:
- *   move_range  close_position -> swap (job lp) -> open_position, one transaction (a lookup table keeps it in size)
+ *   move_range  close_position -> swap (job lp) -> open_position, one transaction (a lookup table keeps it in size);
+ *               with `swap: false`, close_position -> open_position only, what does not fit staying idle
  *   swap        swap (job rebalance), USD -> raw at the meeting's reference price (the pool price for the owner)
  *   stake       stake (lamports of idle wSOL)            unstake   unstake (pool tokens for that much SOL)
  *   set_tier    set_tier
@@ -174,7 +175,11 @@ export interface VaultState {
 }
 
 export type ProgramAction =
-  | { kind: "move_range"; lower: number; upper: number }
+  /**
+   * A new LP range in USDC per SOL. `swap: false` moves it without a swap: the new position takes what fits of the
+   * tokens on hand at today's price and the rest stays idle (the agent picks a range its tokens fit).
+   */
+  | { kind: "move_range"; lower: number; upper: number; swap?: boolean }
   | { kind: "swap"; side: "sell_sol" | "buy_sol"; amountUsd: number }
   | { kind: "stake"; sol: number }
   | { kind: "unstake"; sol: number }
@@ -258,6 +263,12 @@ const AGENT_INSTRUCTIONS: readonly VaultInstructionName[] = [
 const CLOCK_SLACK_MS = 60_000;
 /** Liquidity kept back from the estimate, so the post-swap price and rounding never ask for more than is there. */
 const LIQUIDITY_HAIRCUT = 0.97;
+/**
+ * The same without a swap, when the move closes a position in its own transaction: a price move before it lands
+ * changes what the close gives back the same way it changes what the new range takes, so far less is kept back.
+ * Opening from idle tokens has no such offset and keeps LIQUIDITY_HAIRCUT.
+ */
+const REOPEN_HAIRCUT = 0.995;
 
 /** Kit's names: the base58 encoder turns text into bytes, the decoder bytes into text. */
 const base58 = getBase58Encoder();
@@ -756,7 +767,8 @@ export class SolanaVaultProgram {
     let afterSqrt = sp;
     const sellA = sourceA - targetA;
     const swapValue = Math.abs(sellA) * priceRaw;
-    if (poolLiquidity > 0 && swapValue > value * 0.005 && swapValue >= 1) {
+    const swaps = action.swap !== false;
+    if (swaps && poolLiquidity > 0 && swapValue > value * 0.005 && swapValue >= 1) {
       const aToB = sellA > 0;
       // Never more than the move has of the token sold (a range wholly above or below the price takes all of it),
       // less a hair for the close's rounding.
@@ -795,8 +807,8 @@ export class SolanaVaultProgram {
       }
     }
 
-    const liquidity =
-      liquidityForAmounts(Math.max(0, afterA), Math.max(0, afterB), afterSqrt, sl, su) * LIQUIDITY_HAIRCUT;
+    const haircut = swaps || !s.position ? LIQUIDITY_HAIRCUT : REOPEN_HAIRCUT;
+    const liquidity = liquidityForAmounts(Math.max(0, afterA), Math.max(0, afterB), afterSqrt, sl, su) * haircut;
     const need = amountsForLiquidity(liquidity, afterSqrt, sl, su);
     // Orca's token maxima: room for the post-swap price landing off the estimate (the program bounds the value).
     const max = (v: number) => BigInt(Math.ceil(v * 1.1)) + 1n;
@@ -1094,7 +1106,8 @@ export class SolanaVaultProgram {
    *               within half to double the asked USD at today's pool price (a rebuilt transaction prices it again)
    *   stake       exactly the asked lamports
    *   unstake     pool tokens worth half to double the asked SOL at the stake pool's ratio
-   *   move_range  a new position at the asked ticks with liquidity, not closed again in the same transaction
+   *   move_range  a new position at the asked ticks with liquidity, not closed again in the same transaction, and
+   *               with `swap: false` no vault swap in that transaction
    * With `after` (the request's time) a transaction from more than a minute before it is a mismatch, so an old
    * transaction cannot answer a new request.
    */
@@ -1178,6 +1191,13 @@ export class SolanaVaultProgram {
               keys[later.accounts[accountIndex("close_position", "vault")] ?? -1] === expected.vault,
           );
         if (closedAgain) continue;
+        const swapped = instructions.some(
+          (other) =>
+            other.program === PROGRAM_ID &&
+            instructionNameOf(other.data) === "swap" &&
+            keys[other.accounts[accountIndex("swap", "vault")] ?? -1] === expected.vault,
+        );
+        if (action.swap === false && swapped) continue;
       } else {
         continue;
       }
