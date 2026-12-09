@@ -10,7 +10,10 @@
  *   - the owner creates a vault for the agent key, deposits, sets LP Tier 2 and places the first range;
  *   - the agent finds the vault in its list and a meeting moves the range alone, on chain;
  *   - with LP Tier 1 the next move is over the tier: the owner is asked, the sign screen gets a fresh transaction,
- *     the owner signs it and the answer is confirmed against the chain.
+ *     the owner signs it and the answer is confirmed against the chain (a move with a swap, as a rehearsal's is);
+ *   - the council's own move, without a swap (DES-965): a position out of range is closed and reopened next to the
+ *     price with no swap in the transaction, and a move past LP Tier 1's one-width shift goes to the owner, who signs
+ *     a transaction without a swap too.
  * The market data and the council model are the demo ones, pointed at this pool's price and mints.
  *
  * Set EVIDENCE_FILE to write what happened as JSON.
@@ -39,12 +42,21 @@ import {
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
-import { chainTime, createMarket, fund, type Market, send, wrapSolInstructions } from "../../program/tests/support.ts";
+import {
+  chainTime,
+  createMarket,
+  fund,
+  type Market,
+  send,
+  TICK_SPACING,
+  wrapSolInstructions,
+} from "../../program/tests/support.ts";
 import { Agent } from "./app.ts";
 import { chainProgram, FeeTotals } from "./chain.ts";
 import { demoModel, demoSignals, FakeData } from "./fake.ts";
-import type { ProgramAction, TokenCheck, VaultProgram } from "./ports.ts";
+import type { ProgramAction, RangeCandidate, TokenCheck, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
+import { nextToPrice, shiftWidths } from "./scoring.ts";
 
 const RPC_PORT = 8971;
 const HTTP = `http://127.0.0.1:${RPC_PORT}`;
@@ -227,7 +239,7 @@ describe("the vault program on a local validator", { timeout: 600_000, skip: !ex
     validator?.kill("SIGTERM");
   });
 
-  it("finds the vault, moves its range alone within the tier, and asks the owner over it", async () => {
+  it("finds the vault, moves its range alone within the tier, and asks the owner over it (with a swap)", async () => {
     const evidence: Record<string, unknown> = { vault: vaultAddress, pool: market.whirlpool.toBase58() };
 
     // The owner: LP Tier 2, then the first range around the price.
@@ -317,6 +329,173 @@ describe("the vault program on a local validator", { timeout: 600_000, skip: !ex
     evidence.meeting2 = { lp: lp2?.outcome, reason: request.reason, ownerSignature: signature, range: after2.range };
     evidence.lastRead = { valueUsd: after2.valueUsd, feesUsd: after2.feesUsd, tiers: after2.tiers };
 
-    if (process.env.EVIDENCE_FILE) writeFileSync(process.env.EVIDENCE_FILE, `${JSON.stringify(evidence, null, 2)}\n`);
+    record("swapMove", evidence);
+  });
+
+  it("moves an out-of-range position next to the price without a swap, and asks the owner past the tier's shift", async () => {
+    const evidence: Record<string, unknown> = { vault: vaultAddress };
+    // The owner: LP Tier 2 (2 widths alone), then a range above the price from idle SOL, as the adapter opens it
+    // without a swap: the position is all SOL, and its price is below the range.
+    await ownerDoes({ kind: "set_tier", job: "lp", tier: 2 });
+    let state = await adapter.read(vaultAddress);
+    await ownerDoes({ kind: "move_range", lower: state.price * 1.08, upper: state.price * 1.24, swap: false });
+    state = await adapter.read(vaultAddress);
+    assert.ok(state.price < state.range.lower, `price ${state.price} below ${JSON.stringify(state.range)}`);
+    assert.equal(state.holdings.lpUsdc, 0, "the position above the price holds no USDC");
+    assert.ok(state.holdings.lpSol > 0);
+
+    const clock = systemClock;
+    const data = new FakeData(clock);
+    data.tokens = {
+      [state.mints.sol]: passing(state.mints.sol, "SOL"),
+      [state.mints.usdc]: passing(state.mints.usdc, "USDC"),
+    };
+    data.outsideNow = demoSignals({ oi: null, fundingVs: null });
+    data.rebalance = { ...data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+    data.lst = { ...data.lst, idleSol: 0, needSol: 0 };
+    data.hedge = { ...data.hedge, justMoved: false };
+    // move_economics as scoring.ts builds it for chain mode: hold, and the range next to the price without a swap.
+    const noSwapCandidates = (s: typeof state) => {
+      const next = nextToPrice(s, TICK_SPACING);
+      assert.ok(next, "the price is out of the range");
+      const hold = { ...data.candidates[0], lower: s.range.lower, upper: s.range.upper } as RangeCandidate;
+      const move: RangeCandidate = {
+        id: "price" as const,
+        // The demo model cites its facts by this label (fake.ts demoModel), as the unit tests name it.
+        label: "Center on price",
+        lower: next.lower,
+        upper: next.upper,
+        feeUsd: 10,
+        lvrUsd: 0.5,
+        costUsd: 0.01,
+        swapUsd: 0,
+        narrower: false,
+        swap: false as const,
+        movedUsd: s.holdings.lpSol * s.price + (s.holdings.lpUsdc ?? 0),
+        shiftWidths: shiftWidths(s.range, next),
+      };
+      return { hold, move };
+    };
+
+    const agent = new Agent({
+      data,
+      stakePool: data,
+      program: adapter,
+      model: demoModel(),
+      memoWriter: null,
+      cluster: { custom: HTTP },
+      clock,
+      vaults: [],
+      listVaults: () => adapter.list(),
+    });
+    assert.equal(await agent.knows(vaultAddress), true);
+
+    // Meeting 1: about half a width to the price, under Tier 2's 2 widths: the agent closes and reopens, no swap.
+    await waitForChain(state.readyAt.lp);
+    data.referencePrice = state.price;
+    data.referenceAgeSec = 3;
+    const { hold: hold1, move: target } = noSwapCandidates(state);
+    data.candidates = [hold1, target];
+    const first = await agent.council.meet(vaultAddress, { reason: "owner", detail: "chain e2e, no swap" });
+    const lp1 = first.decisions.find((d) => d.job === "lp");
+    assert.equal(lp1?.outcome.status, "executed", JSON.stringify(lp1?.outcome));
+    const signature1 = lp1.outcome.status === "executed" ? lp1.outcome.signature : null;
+    assert.ok(signature1);
+    const logs1 = await logsOf(signature1);
+    assertNoSwap(logs1);
+    const moved = await adapter.read(vaultAddress);
+    close(moved.range.lower, target.lower, 1e-6, "lower");
+    close(moved.range.upper, target.upper, 1e-6, "upper");
+    // No swap: the vault's USDC is what it was; the SOL that does not fit (the 0.5% margin) stays idle.
+    close(moved.holdings.usdc, state.holdings.usdc, 1e-6, "USDC");
+    assert.ok(moved.holdings.idleSol >= state.holdings.idleSol, "SOL left over stays idle");
+    assert.ok(moved.holdings.lpSol > state.holdings.lpSol * 0.98, "the position keeps its SOL");
+    evidence.meeting1 = {
+      lp: lp1.outcome,
+      shiftWidths: target.shiftWidths,
+      rangeBefore: state.range,
+      rangeAfter: moved.range,
+      holdingsBefore: state.holdings,
+      holdingsAfter: moved.holdings,
+      vaultInstructions: vaultInstructions(logs1),
+    };
+
+    // Meeting 2: LP Tier 1 (1 width alone) and a range about 1.5 widths above the price: the owner is asked, the
+    // request says how far, and the owner's transaction moves without a swap too.
+    await ownerDoes({ kind: "set_tier", job: "lp", tier: 1 });
+    await ownerDoes({
+      kind: "move_range",
+      lower: moved.price * 1.25,
+      upper: moved.price * 1.25 * (moved.range.upper / moved.range.lower),
+      swap: false,
+    });
+    state = await adapter.read(vaultAddress);
+    await waitForChain(state.readyAt.lp);
+    data.referencePrice = state.price;
+    const { hold: hold2, move: far } = noSwapCandidates(state);
+    data.candidates = [hold2, far];
+    assert.ok((far.shiftWidths ?? 0) > 1, `shift ${far.shiftWidths}`);
+    const second = await agent.council.meet(vaultAddress, { reason: "owner", detail: "chain e2e, past the shift" });
+    const lp2 = second.decisions.find((d) => d.job === "lp");
+    assert.equal(lp2?.outcome.status, "needs-signature", JSON.stringify(lp2?.outcome));
+    const request = agent.store.signatures.find((s) => s.status === "pending" && s.job === "lp");
+    assert.ok(request?.transaction);
+    assert.equal(request.reason, "OverTierLimit");
+    assert.equal(request.shift?.allowed, 1);
+    close(request.shift?.widths ?? 0, far.shiftWidths ?? 0, 0.02, "shift widths");
+
+    const fresh = await agent.executor.refreshTransaction(request.id);
+    assert.ok(fresh.transaction);
+    const signature2 = await ownerSends(fresh.transaction);
+    assertNoSwap(await logsOf(signature2));
+    const signed = await agent.executor.resolve(request.id, { status: "signed", signature: signature2 });
+    assert.equal(signed.status, "signed");
+    const after2 = await adapter.read(vaultAddress);
+    close(after2.range.lower, far.lower, 1e-6, "lower");
+    close(after2.holdings.usdc, state.holdings.usdc, 1e-6, "USDC");
+    evidence.meeting2 = {
+      lp: lp2.outcome,
+      reason: request.reason,
+      shift: request.shift,
+      ownerSignature: signature2,
+      rangeBefore: state.range,
+      rangeAfter: after2.range,
+    };
+    record("noSwapMove", evidence);
   });
 });
+
+/** The program instructions a transaction ran, from its logs ("Program log: Instruction: X"). */
+function vaultInstructions(logs: readonly string[]): string[] {
+  return logs.flatMap((l) => {
+    const m = /^Program log: Instruction: (\w+)$/.exec(l);
+    return m?.[1] ? [m[1]] : [];
+  });
+}
+
+/** Nothing swapped anywhere in the transaction: neither the vault's swap nor a Whirlpool swap it calls. */
+function assertNoSwap(logs: readonly string[]): void {
+  const ran = vaultInstructions(logs);
+  assert.ok(ran.includes("ClosePosition") && ran.includes("OpenPosition"), `instructions ${ran.join(", ")}`);
+  assert.ok(!ran.some((name) => /^Swap/.test(name)), `a swap ran: ${ran.join(", ")}`);
+}
+
+async function logsOf(signature: string): Promise<string[]> {
+  const tx = await connection.getTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
+  assert.ok(tx?.meta?.logMessages, `no logs for ${signature}`);
+  return tx.meta.logMessages;
+}
+
+function close(actual: number, expected: number, tolerance: number, what: string): void {
+  assert.ok(
+    Math.abs(actual - expected) <= tolerance * Math.max(1, Math.abs(expected)),
+    `${what}: ${actual} vs ${expected}`,
+  );
+}
+
+const evidenceParts: Record<string, unknown> = {};
+function record(part: string, evidence: Record<string, unknown>): void {
+  evidenceParts[part] = evidence;
+  if (process.env.EVIDENCE_FILE)
+    writeFileSync(process.env.EVIDENCE_FILE, `${JSON.stringify(evidenceParts, null, 2)}\n`);
+}
