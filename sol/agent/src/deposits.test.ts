@@ -259,7 +259,10 @@ describe("deposits (since deposit)", () => {
     await deposits.refresh(VAULT);
     assert.equal(deposits.flows(VAULT), null);
     assert.equal(calls.transactions.length, reads);
-    assert.match(warnings[0] ?? "", /more than 5000 new transactions, not read; again in an hour/);
+    assert.match(
+      warnings[0] ?? "",
+      /more than 5000 new transactions \(or 20000 with failed ones\), not read; again in an hour/,
+    );
     clock.advance(30);
     await deposits.refresh(VAULT);
     assert.equal(calls.signatures.length, listings + 6);

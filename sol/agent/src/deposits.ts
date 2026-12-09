@@ -64,7 +64,7 @@ export interface DepositRpc {
   ): { send(): Promise<{ meta: { err: unknown; logMessages: readonly string[] | null } | null } | null> };
   getAccountInfo(
     address: never,
-    config: { encoding: "jsonParsed" },
+    config: { encoding: "jsonParsed"; commitment: "confirmed" },
   ): { send(): Promise<{ value: { data: unknown } | null }> };
 }
 
@@ -145,7 +145,9 @@ export class ChainDeposits implements DepositReader {
         const listed = await this.#list(vault, log.cursor);
         if (listed === null) {
           this.#logs.set(vault, { ...log, tooMany: true, dueAtMs: now + TOO_MANY_RETRY_MS });
-          this.#warn(`[deposits] ${vault}: more than ${MAX_SIGNATURES} new transactions, not read; again in an hour`);
+          this.#warn(
+            `[deposits] ${vault}: more than ${MAX_SIGNATURES} new transactions (or ${MAX_LISTED} with failed ones), not read; again in an hour`,
+          );
           return;
         }
         pending = listed.toRead;
@@ -161,18 +163,16 @@ export class ChainDeposits implements DepositReader {
     let failure: unknown = null;
     try {
       for (const entry of pending.slice(0, DEPOSITS_PER_PASS)) {
-        {
-          const tx = await this.#rpc
-            .getTransaction(entry.signature as never, {
-              encoding: "json",
-              maxSupportedTransactionVersion: 0,
-              commitment: "confirmed",
-            })
-            .send();
-          // A node that has not caught up answers null: read it again later, never skip a listed transaction.
-          if (!tx?.meta) throw new Error(`${entry.signature}: no transaction yet`);
-          if (tx.meta.err === null) flows.push(...flowsOf(tx.meta.logMessages ?? [], vault, this.#program, entry.at));
-        }
+        const tx = await this.#rpc
+          .getTransaction(entry.signature as never, {
+            encoding: "json",
+            maxSupportedTransactionVersion: 0,
+            commitment: "confirmed",
+          })
+          .send();
+        // A node that has not caught up answers null: read it again later, never skip a listed transaction.
+        if (!tx?.meta) throw new Error(`${entry.signature}: no transaction yet`);
+        if (tx.meta.err === null) flows.push(...flowsOf(tx.meta.logMessages ?? [], vault, this.#program, entry.at));
         read += 1;
       }
     } catch (error) {
@@ -241,7 +241,9 @@ export class ChainDeposits implements DepositReader {
 
   async #readDecimals(mint: string): Promise<void> {
     if (mint === NATIVE_MINT || this.#decimals.has(mint)) return;
-    const info = await this.#rpc.getAccountInfo(mint as never, { encoding: "jsonParsed" }).send();
+    const info = await this.#rpc
+      .getAccountInfo(mint as never, { encoding: "jsonParsed", commitment: "confirmed" })
+      .send();
     const decimals = field(field(field(info.value?.data, "parsed"), "info"), "decimals");
     if (typeof decimals !== "number") throw new Error(`${mint}: no decimals`);
     this.#decimals.set(mint, decimals);
