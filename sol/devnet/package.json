@@ -12,6 +12,7 @@
     "build": "tsc -p tsconfig.json",
     "validator": "scripts/local-validator.sh",
     "setup": "node src/setup.ts",
+    "jup-setup": "node src/jup-setup.ts",
     "bot": "node src/bot.ts",
     "drift": "node src/drift.ts",
     "nudge": "node src/nudge.ts",

@@ -3,16 +3,17 @@
  * the gap is over `guardPct` (scene 2e, sol-vault.html?scene=drift), because it is our test pool lagging, not the
  * market. Reads the pool live from the chain; the reference is the caller's, or the bot's latest, or a fresh fetch.
  *
- *   node sol/devnet/src/drift.ts --cluster localnet        # prints one reading as JSON
+ *   node sol/devnet/src/drift.ts --cluster localnet [--pair jup]   # prints one reading as JSON
  */
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { connect } from "./chain.ts";
 import { parseClusterName, readFlags, resolveCluster } from "./cluster.ts";
-import { followLogPath, type PoolDeployment, requireDeployment } from "./deployment.ts";
+import { followLogPath } from "./deployment.ts";
 import type { FollowRecord } from "./follow.ts";
 import { readPoolState } from "./orca.ts";
+import { type PoolDeployment, type PoolPair, parsePairId, requirePair, solPair } from "./pair.ts";
 import { driftPct, type FollowPoolState, sqrtPriceX64ToPrice } from "./pool-math.ts";
-import { coinGeckoOptionsFromEnv, fetchSolUsd, type ReferencePrice } from "./reference.ts";
+import { coinGeckoOptionsFromEnv, fetchUsdPrice, type ReferencePrice } from "./reference.ts";
 
 /** The bot keeps the pool within this of the reference. */
 export const FOLLOW_PCT = 0.5;
@@ -28,9 +29,9 @@ export type DriftStatus = "in-sync" | "drifting" | "blocked" | "stale-reference"
 export interface DriftReading {
   pool: string;
   readAt: string;
-  /** USDC per SOL in our pool now. */
+  /** USDC per token A (SOL, JUP) in our pool now. */
   poolPrice: number;
-  /** USD per SOL from CoinGecko. */
+  /** USD per token A from CoinGecko. */
   referencePrice: number;
   referenceSource: "coingecko";
   referenceUpdatedAt: string;
@@ -148,8 +149,9 @@ function referenceFromBot(records: readonly FollowRecord[]): ReferencePrice | nu
 }
 
 export interface ReadDriftOptions {
-  deployment: PoolDeployment;
-  /** The caller's own CoinGecko SOL/USD (e.g. sol/data's), so no extra request is made. */
+  /** The SOL pool's record (as before), or either pool as a `PoolPair` (pair.ts). */
+  deployment: PoolDeployment | PoolPair;
+  /** The caller's own CoinGecko price of token A (e.g. sol/data's), so no extra request is made. */
   reference?: ReferencePrice;
   /** Defaults to the bot's log for the deployment's cluster. */
   logPath?: string;
@@ -166,27 +168,29 @@ export interface ReadDriftOptions {
  * exists at all; callers should treat a throw as guardBlocks.
  */
 export async function readDrift(options: ReadDriftOptions): Promise<DriftReading> {
-  const { deployment } = options;
+  const pair = "id" in options.deployment ? options.deployment : solPair(options.deployment);
   const now = options.now ?? Date.now;
   // Only this pool's records: a log can outlive a pool (setup --force) while an old bot still ticks on it.
-  const records = readLastRecords(options.logPath ?? followLogPath(deployment.cluster)).filter(
-    (record) => record.pool === deployment.pool,
+  const records = readLastRecords(options.logPath ?? followLogPath(pair.cluster, pair.id)).filter(
+    (record) => record.pool === pair.pool,
   );
-  const readPool = options.readPool ?? (() => readPoolState(connect(resolveCluster(deployment.cluster)), deployment));
+  const readPool = options.readPool ?? (() => readPoolState(connect(resolveCluster(pair.cluster)), pair));
   const poolState = await readPool();
-  const reference = options.reference ?? (await pickReference(records, now(), options.fetchReference));
-  return computeDrift({ pool: deployment.pool, poolState, reference, botRecords: records, now: now() });
+  const fetchReference =
+    options.fetchReference ?? (() => fetchUsdPrice(pair.coinId, pair.symbolA, coinGeckoOptionsFromEnv()));
+  const reference = options.reference ?? (await pickReference(records, now(), fetchReference));
+  return computeDrift({ pool: pair.pool, poolState, reference, botRecords: records, now: now() });
 }
 
 async function pickReference(
   records: readonly FollowRecord[],
   now: number,
-  fetchReference: (() => Promise<ReferencePrice>) | undefined,
+  fetchReference: () => Promise<ReferencePrice>,
 ): Promise<ReferencePrice> {
   const fromBot = referenceFromBot(records);
   if (fromBot && now - fromBot.updatedAtMs <= REFERENCE_STALE_SEC * 1000) return fromBot;
   try {
-    return await (fetchReference ?? (() => fetchSolUsd(coinGeckoOptionsFromEnv())))();
+    return await fetchReference();
   } catch (error) {
     if (fromBot) return fromBot;
     throw error;
@@ -196,7 +200,8 @@ async function pickReference(
 async function main(): Promise<void> {
   const flags = readFlags(process.argv.slice(2));
   const cluster = parseClusterName(flags.get("cluster"));
-  console.log(JSON.stringify(await readDrift({ deployment: requireDeployment(cluster) }), null, 2));
+  const pair = requirePair(cluster, parsePairId(flags.get("pair")));
+  console.log(JSON.stringify(await readDrift({ deployment: pair }), null, 2));
 }
 
 if (import.meta.main) {

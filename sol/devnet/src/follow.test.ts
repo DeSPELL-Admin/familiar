@@ -10,12 +10,12 @@ const settings: FollowSettings = {
   deadbandPct: 0.15,
   maxReferenceAgeMs: 180_000,
   referenceRefreshMs: 30_000,
-  maxInputSol: 10n * 10n ** 9n,
-  maxInputUsdc: 1_000n * 10n ** 6n,
+  maxInputA: 10n * 10n ** 9n,
+  maxInputB: 1_000n * 10n ** 6n,
 };
 
 /** A one-range pool that applies swaps like the Whirlpool program, and a clock and reference we control. */
-function harness(startPrice: number, referencePrice: number) {
+function harness(startPrice: number, referencePrice: number, extra: Partial<FollowSettings> = {}) {
   let clock = Date.parse("2026-12-08T10:00:00Z");
   let state: FollowPoolState = {
     sqrtPriceX64: priceToSqrtPriceX64(startPrice, 9, 6),
@@ -28,24 +28,27 @@ function harness(startPrice: number, referencePrice: number) {
   let fetches = 0;
   let failFetch = false;
   const swaps: FollowSwap[] = [];
-  const bot = new FollowBot(settings, {
-    readPool: async () => state,
-    fetchReference: async (): Promise<ReferencePrice> => {
-      fetches++;
-      if (failFetch) throw new Error("HTTP 429");
-      return { ...reference, fetchedAtMs: clock, source: "coingecko" };
+  const bot = new FollowBot(
+    { ...settings, ...extra },
+    {
+      readPool: async () => state,
+      fetchReference: async (): Promise<ReferencePrice> => {
+        fetches++;
+        if (failFetch) throw new Error("HTTP 429");
+        return { ...reference, fetchedAtMs: clock, source: "coingecko" };
+      },
+      executeSwap: async (swap) => {
+        swaps.push(swap);
+        const L = Number(state.liquidity);
+        const s0 = Number(state.sqrtPriceX64) / Q64;
+        const net = Number(swap.amount) * (1 - state.feeRate / 1_000_000);
+        const s1 = swap.input === "b" ? s0 + net / L : 1 / (1 / s0 + net / L);
+        state = { ...state, sqrtPriceX64: BigInt(Math.round(s1 * Q64)) };
+        return `sig${swaps.length}`;
+      },
+      now: () => clock,
     },
-    executeSwap: async (swap) => {
-      swaps.push(swap);
-      const L = Number(state.liquidity);
-      const s0 = Number(state.sqrtPriceX64) / Q64;
-      const net = Number(swap.amount) * (1 - state.feeRate / 1_000_000);
-      const s1 = swap.input === "b" ? s0 + net / L : 1 / (1 / s0 + net / L);
-      state = { ...state, sqrtPriceX64: BigInt(Math.round(s1 * Q64)) };
-      return `sig${swaps.length}`;
-    },
-    now: () => clock,
-  });
+  );
   return {
     bot,
     swaps,
@@ -207,4 +210,11 @@ test("a dry run plans the swap but never sends it", async () => {
   assert.equal(record.swap?.signature, "");
   assert.ok((record.swap?.amount ?? 0) > 0);
   assert.equal(record.poolPriceAfter, undefined);
+});
+
+test("a JUP pool's swap is logged with its own symbol", async () => {
+  const h = harness(102.6, 100, { symbolA: "JUP" });
+  const record = await h.bot.tick();
+  assert.equal(record.action, "swap");
+  assert.equal(record.swap?.input, "JUP");
 });

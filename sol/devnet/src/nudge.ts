@@ -2,18 +2,18 @@
  * One big test swap that pushes our pool away from its price, as a large trade would: for checking that the bot
  * pulls it back and that drift.ts reports the gap (scene 2e, sol-vault.html?scene=drift).
  *
- *   node sol/devnet/src/nudge.ts --cluster localnet --pct 2.6      # + pushes the price up, - down
+ *   node sol/devnet/src/nudge.ts --cluster localnet --pct 2.6 [--pair jup]   # + pushes the price up, - down
  */
 import { connect, describeError, explorerLink, loadSigner } from "./chain.ts";
 import { parseClusterName, readFlags, resolveCluster } from "./cluster.ts";
-import { requireDeployment } from "./deployment.ts";
 import { readPoolState, swapInPool } from "./orca.ts";
+import { parsePairId, requirePair } from "./pair.ts";
 import { planFollowSwap, sqrtPriceX64ToPrice } from "./pool-math.ts";
 
 async function main(): Promise<void> {
   const flags = readFlags(process.argv.slice(2));
   const cluster = resolveCluster(parseClusterName(flags.get("cluster")));
-  const deployment = requireDeployment(cluster.name);
+  const deployment = requirePair(cluster.name, parsePairId(flags.get("pair")));
   const pct = Number(flags.get("pct") ?? 2.6);
   if (!Number.isFinite(pct) || pct === 0) throw new Error("--pct must be a non-zero number");
   const chain = connect(cluster);

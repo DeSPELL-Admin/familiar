@@ -68,8 +68,18 @@ async function mintKeySortedAfterSol(): Promise<KeyPairSigner> {
   }
 }
 
-async function createTestUsdc(chain: Chain, authority: KeyPairSigner): Promise<Address> {
-  const mint = await mintKeySortedAfterSol();
+/**
+ * A classic SPL Token mint (not Token-2022: the vault program takes classic tokens only) with a fixed supply:
+ * `supply` raw units minted to the authority's token account, then the mint authority is removed. No freeze
+ * authority, so the token passes the vault's token safety check (a live mint or freeze authority blocks).
+ */
+export async function createFixedSupplyMint(
+  chain: Chain,
+  authority: KeyPairSigner,
+  mint: KeyPairSigner,
+  decimals: number,
+  supply: bigint,
+): Promise<string> {
   const space = BigInt(getMintSize());
   const rent = await chain.rpc.getMinimumBalanceForRentExemption(space).send();
   const [ata] = await findAssociatedTokenPda({
@@ -77,7 +87,7 @@ async function createTestUsdc(chain: Chain, authority: KeyPairSigner): Promise<A
     mint: mint.address,
     tokenProgram: TOKEN_PROGRAM_ADDRESS,
   });
-  const signature = await sendInstructions(chain, authority, [
+  return sendInstructions(chain, authority, [
     getCreateAccountInstruction({
       payer: authority,
       newAccount: mint,
@@ -87,7 +97,7 @@ async function createTestUsdc(chain: Chain, authority: KeyPairSigner): Promise<A
     }),
     getInitializeMint2Instruction({
       mint: mint.address,
-      decimals: USDC_DECIMALS,
+      decimals,
       mintAuthority: authority.address,
       freezeAuthority: null,
     }),
@@ -97,8 +107,7 @@ async function createTestUsdc(chain: Chain, authority: KeyPairSigner): Promise<A
       owner: authority.address,
       mint: mint.address,
     }),
-    getMintToInstruction({ mint: mint.address, token: ata, mintAuthority: authority, amount: USDC_SUPPLY }),
-    // Fixed supply: no mint authority and no freeze authority, so the token passes the vault's token safety check.
+    getMintToInstruction({ mint: mint.address, token: ata, mintAuthority: authority, amount: supply }),
     getSetAuthorityInstruction({
       owned: mint.address,
       owner: authority,
@@ -106,6 +115,11 @@ async function createTestUsdc(chain: Chain, authority: KeyPairSigner): Promise<A
       newAuthority: null,
     }),
   ]);
+}
+
+async function createTestUsdc(chain: Chain, authority: KeyPairSigner): Promise<Address> {
+  const mint = await mintKeySortedAfterSol();
+  const signature = await createFixedSupplyMint(chain, authority, mint, USDC_DECIMALS, USDC_SUPPLY);
   log("test USDC", `${mint.address}  supply 1,000,000,000 · mint and freeze authority none · ${signature}`);
   return mint.address;
 }

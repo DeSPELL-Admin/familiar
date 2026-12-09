@@ -1,0 +1,23 @@
+{
+  "cluster": "devnet",
+  "createdAt": "2026-12-09T12:49:09.036Z",
+  "whirlpoolProgram": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+  "whirlpoolsConfig": "FcrweFY1G9HJAHG5inkGB6pKg1HZ6x9UC2WioAfWrGkR",
+  "feeTier": "nhg1SS1hNFnJKZrJ9FBf3L6SxTjwEnkehN7dmAbg25t",
+  "tickSpacing": 64,
+  "feeRate": 2000,
+  "jupMint": "4VkoTajARVFVcRVUP1iZbfhGieyuk5WxL65XmodVuLCb",
+  "jupDecimals": 6,
+  "jupSupply": "1000000000000000",
+  "usdcMint": "8Wtmk6E75sjruyBwaWZmFr5JLotR2FqF88jeAoSrCQiT",
+  "usdcDecimals": 6,
+  "pool": "CjfmEj24LQozM5vC1Nc7bZCSXTwLPXQTyuLqwrNLFXGP",
+  "positionMint": "2jNsuR14MNb7QaFdkC4aJgkQsXu7uJNTEijho7xK1J8L",
+  "positionRange": {
+    "lower": 0.13389834499395753,
+    "upper": 0.30127127623640443
+  },
+  "authority": "7CDaQ4zG2JTVkVSN3D1RpjVdmRzNnoGzWwXEYa3EHsz9",
+  "initialPrice": 0.2008475174909363,
+  "priceSource": "coingecko jupiter-exchange-solana"
+}

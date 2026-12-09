@@ -53,11 +53,61 @@ export function writeDeployment(deployment: PoolDeployment, path = deploymentPat
   writeFileSync(path, `${JSON.stringify(deployment, null, 2)}\n`);
 }
 
-/** The bot's JSON-lines record of every tick. Gitignored (*.log). */
-export function followLogPath(cluster: ClusterName): string {
+/**
+ * The bot's JSON-lines record of every tick. Gitignored (*.log). Each pool has its own log: the SOL/USDC bot's
+ * keeps its first name, the JUP/USDC bot's ends in `-jup`.
+ */
+export function followLogPath(cluster: ClusterName, pair: "sol" | "jup" = "sol"): string {
+  const suffix = pair === "sol" ? "" : `-${pair}`;
   return cluster === "localnet"
-    ? join(LOCAL_LEDGER_DIR, "familiar-follow.log")
-    : join(PACKAGE_DIR, "logs", `follow-${cluster}.log`);
+    ? join(LOCAL_LEDGER_DIR, `familiar-follow${suffix}.log`)
+    : join(PACKAGE_DIR, "logs", `follow-${cluster}${suffix}.log`);
+}
+
+/**
+ * What jup-setup created: test JUP and our JUP/USDC Whirlpool on the same Orca config and tier as the SOL pool,
+ * quoted in the same test USDC. Devnet's record is committed next to the SOL pool's.
+ */
+export interface JupPoolDeployment {
+  cluster: ClusterName;
+  createdAt: string;
+  whirlpoolProgram: string;
+  whirlpoolsConfig: string;
+  feeTier: string;
+  tickSpacing: number;
+  /** Read back from the pool, hundredths of a basis point (2000 = 0.20%). */
+  feeRate: number;
+  /** Token A: our test JUP. Fixed supply (mint authority revoked), no freeze authority. */
+  jupMint: string;
+  jupDecimals: number;
+  jupSupply: string;
+  /** Token B: the SOL pool's test USDC. */
+  usdcMint: string;
+  usdcDecimals: number;
+  pool: string;
+  positionMint: string;
+  positionRange: { lower: number; upper: number };
+  /** Holds the JUP supply, the position and the test USDC; runs the JUP pool's bot too. */
+  authority: string;
+  /** USDC per JUP at creation, and where it came from. */
+  initialPrice: number;
+  priceSource: string;
+}
+
+export function jupDeploymentPath(cluster: ClusterName): string {
+  return cluster === "localnet"
+    ? join(LOCAL_LEDGER_DIR, "familiar-jup-localnet.json")
+    : join(PACKAGE_DIR, "deployments", `jup-${cluster}.json`);
+}
+
+export function readJupDeployment(cluster: ClusterName, path = jupDeploymentPath(cluster)): JupPoolDeployment | null {
+  if (!existsSync(path)) return null;
+  return JSON.parse(readFileSync(path, "utf8")) as JupPoolDeployment;
+}
+
+export function writeJupDeployment(deployment: JupPoolDeployment, path = jupDeploymentPath(deployment.cluster)): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(deployment, null, 2)}\n`);
 }
 
 /** What stake-setup created: our test JitoSOL stake pool. Devnet's record is committed next to the Whirlpool's. */

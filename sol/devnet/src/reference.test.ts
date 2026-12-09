@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { coinGeckoRequest, fetchSolUsd } from "./reference.ts";
+import { coinGeckoRequest, fetchSolUsd, fetchUsdPrice } from "./reference.ts";
 
 test("keyless uses the public API without a key header", () => {
   const { url, headers } = coinGeckoRequest({});
@@ -34,4 +34,21 @@ test("parses the price and CoinGecko's update time", async () => {
 test("an HTTP error or a missing price throws", async () => {
   await assert.rejects(fetchSolUsd({ fetch: async () => new Response("", { status: 429 }) }), /HTTP 429/);
   await assert.rejects(fetchSolUsd({ fetch: async () => new Response("{}") }), /no SOL\/USD price/);
+});
+
+test("another coin id reads that coin's price", async () => {
+  const { url } = coinGeckoRequest({}, "jupiter-exchange-solana");
+  assert.match(url, /ids=jupiter-exchange-solana&/);
+  const reading = await fetchUsdPrice("jupiter-exchange-solana", "JUP", {
+    fetch: async () =>
+      new Response(JSON.stringify({ "jupiter-exchange-solana": { usd: 0.2011, last_updated_at: 1_765_000_000 } })),
+    now: () => 1_765_000_005_000,
+  });
+  assert.equal(reading.price, 0.2011);
+  await assert.rejects(
+    fetchUsdPrice("jupiter-exchange-solana", "JUP", {
+      fetch: async () => new Response(JSON.stringify({ solana: { usd: 60 } })),
+    }),
+    /no JUP\/USD price/,
+  );
 });
