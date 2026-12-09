@@ -3,11 +3,14 @@
  * headline numbers. The 0.20% tier counts the same mainnet volume at our devnet pool's rate, an upper bound on income
  * (the 0.20% pools trade far less), and is only in the appendix and the JSON.
  */
+import type { FineLvr } from "./fine.ts";
+import type { FundingInput } from "./funding.ts";
 import type { ReplayResult, StrategyResult, TierResult, WindowsResult } from "./run.ts";
-import { STRATEGY_SHORT } from "./run.ts";
+import { START_USD, STRATEGY_SHORT } from "./run.ts";
 
 const usd = (n: number) => `${n < 0 ? "−" : ""}$${Math.abs(n).toFixed(2)}`;
 const signedUsd = (n: number) => `${n >= 0 ? "+" : "−"}$${Math.abs(n).toFixed(2)}`;
+const signed3 = (n: number) => `${n < 0 ? "−" : ""}${Math.abs(n).toFixed(3)}`;
 const signedPct = (n: number) => `${n >= 0 ? "+" : "−"}${Math.abs(n * 100).toFixed(2)}%`;
 
 /** Notes that hold only when the windows section is in the report. */
@@ -19,20 +22,21 @@ export const WINDOW_NOTES = [
 export const REPLAY_NOTES = [
   "The pool's active liquidity is held at one value read now (no history of it): our share of fees is L / (active L + L).",
   "No outside signals: CoinGecko keeps no open-interest or funding history, so none is ever on in the replay.",
-  "The paper hedge is not in the value: it is paper only (it is still sized and recorded in the meetings).",
+  "③'s hedge is paper and not in the value (it is still sized and recorded in the meetings). ④ counts the short the hedge job keeps as a real SOL perp short: marked to every candle's close, a 0.05% taker fee on each change of size (an assumption), no funding (CoinGecko keeps no funding history), no collateral or liquidation modelled.",
   "The council runs on rules, without a model: Lumen scores every candidate, Nyx opposes, Kit takes each formula's best.",
-  "Tiers stay at the demo vault's (LP 2, rebalance 1, hedge 1, LST 2); no results are scored during the replay.",
+  "The replay's Lumen is not Claude. Live, the formulas set the gates and Claude only picks among the options that pass and explains them; here Kit always takes each formula's best, so the replay measures the formulas, not Claude's choices.",
+  "③ keeps the demo vault's tiers (LP 2, rebalance 1, hedge 1, LST 2). ④ starts every job at the top tier (Tier 3: an LP move without a swap shifts the range up to 4 widths alone and then waits 5 minutes, rebalance swaps up to 50% of the vault, the hedge covers up to 75% of the LP's SOL delta, LST stakes up to 20%); a narrower range still needs the owner at any tier, and in ④ nobody signs. ④a moves as the council does now (DES-965: no swap, the same width on the aligned ticks next to the price); ④b moves as ③c (slid anywhere onto the LP's own tokens, a test variant). No results are scored during the replay, so no tier moves.",
   "Fees stay uncollected in the position (as USDC) until a range move closes it, as on chain. A rebalance swap leaves what it buys idle: the program has no instruction that adds idle tokens to an open position.",
   "The network fee of every transaction is counted, out of the vault's idle tokens. A swap or stake with nothing idle fails, as the program's transfer would.",
   "Prices are candle closes: LVR sees only close-to-close moves, while fees count every price the candle touched inside the range. LVR is on the low side, more so for ranges that move often and on hourly candles.",
   "③a and ③b move the range without a swap (DES-965): out of range, the same width on the aligned ticks next to the price, which the LP's own tokens fill; 99.5% of that liquidity reopens and the rest stays idle; the tier limit is the shift (1/2/4 range widths). ③c is DES-985's earlier test variant: a range move swaps nothing. Its move tool offers one candidate, the current width slid onto the position's own tokens, priced by the same scorer (fees and LVR of that range, the network fee as cost, no swap, so the LP tier limit never blocks it); the council's gate is unchanged.",
   "Costs = swap fees + price impact + network fees + unstake cost. LVR is part of the value change, not a cost.",
-  "vs hold = fees − LVR − costs + JitoSOL yield + SOL exposure vs hold. The last is what holding more or less SOL than hold made as the price moved: the price path, not fee income.",
+  "vs hold = fees − LVR − costs + JitoSOL yield + real hedge + SOL exposure vs hold. The last is what holding more or less SOL than hold made as the price moved: the price path, not fee income. vs $1,000 is the final value less the starting $1,000.",
 ];
 
 const HEADER =
-  "| Strategy | Final value | vs hold | Fees | LVR | Costs | JitoSOL yield | SOL exposure vs hold | Range moves | Swaps | Stakes/unstakes | Signature requests |";
-const RULE = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|";
+  "| Strategy | Final value | vs $1,000 | vs hold | Fees | LVR | Costs | JitoSOL yield | Real hedge | SOL exposure vs hold | Range moves | Swaps | Stakes/unstakes | Signature requests |";
+const RULE = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|";
 
 function row(s: StrategyResult): string {
   const c = s.council;
@@ -45,11 +49,13 @@ function row(s: StrategyResult): string {
   const cells = [
     s.label,
     usd(s.finalUsd),
+    `${signedUsd(s.finalUsd - START_USD)} (${signedPct(s.finalUsd / START_USD - 1)})`,
     s.id === "hold" ? "—" : `${signedUsd(s.vsHoldUsd)} (${signedPct(s.vsHoldPct)})`,
     usd(s.totals.feesUsd),
     usd(s.totals.lvrUsd),
     usd(s.costsUsd),
     usd(s.totals.stakingYieldUsd),
+    isTop(s) ? signedUsd(s.hedgeUsd) : "—",
     s.id === "hold" ? "—" : signedUsd(s.exposureUsd),
     String(s.counts.moves),
     String(s.counts.swaps),
@@ -67,6 +73,20 @@ export function netIncome(s: StrategyResult): number {
 /** vs hold with the conservative LVR in place of the close-to-close one (hold has no LVR). */
 export function vsHoldHighLow(s: StrategyResult): number {
   return s.vsHoldUsd - (s.totals.lvrConservativeUsd - s.totals.lvrUsd);
+}
+
+/** The final value less the starting $1,000. */
+export function vsStart(s: StrategyResult): number {
+  return s.finalUsd - START_USD;
+}
+
+/** vs $1,000 with the conservative LVR in place of the close-to-close one. */
+export function vsStartHighLow(s: StrategyResult): number {
+  return vsStart(s) - (s.totals.lvrConservativeUsd - s.totals.lvrUsd);
+}
+
+function isTop(s: StrategyResult): boolean {
+  return s.id === "max" || s.id === "maxShift";
 }
 
 function headline(r: ReplayResult): TierResult {
@@ -91,7 +111,8 @@ function sumOver(
   }, 0);
 }
 
-const WINDOW_IDS = ["fixed", "council", "signed", "shift"] as const;
+const WINDOW_IDS = ["fixed", "council", "signed", "shift", "max", "maxShift"] as const;
+const TOP_IDS = ["max", "maxShift"] as const;
 
 /**
  * `sameSpan` is the headline replay's days rerun on the windows' hourly candles: how much the candle length alone moves
@@ -101,6 +122,8 @@ export function markdownReport(
   r: ReplayResult,
   windows: WindowsResult | null = null,
   sameSpan: ReplayResult | null = null,
+  fine: readonly FineLvr[] = [],
+  fundings: readonly FundingInput[] = [],
 ): string {
   const lines: string[] = [];
   const t = headline(r);
@@ -118,19 +141,20 @@ export function markdownReport(
   lines.push(HEADER);
   lines.push(RULE);
   for (const s of t.strategies) lines.push(row(s));
+  if (by(t, "max")) lines.push("", ...topTierSection(r, windows));
 
   const fixed = by(t, "fixed");
   if (fixed) {
     lines.push("");
     lines.push("## Each council variant against ② the fixed-range LP");
     lines.push("");
-    lines.push("| Variant | vs ② | Fees | LVR (less is better) | Costs | JitoSOL yield | SOL exposure |");
-    lines.push("|---|---:|---:|---:|---:|---:|---:|");
-    for (const id of ["council", "signed", "shift"] as const) {
+    lines.push("| Variant | vs ② | Fees | LVR (less is better) | Costs | JitoSOL yield | Real hedge | SOL exposure |");
+    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|");
+    for (const id of ["council", "signed", "shift", "max", "maxShift"] as const) {
       const s = by(t, id);
       if (!s) continue;
       lines.push(
-        `| ${s.label} | ${signedUsd(s.vsHoldUsd - fixed.vsHoldUsd)} | ${signedUsd(s.totals.feesUsd - fixed.totals.feesUsd)} | ${signedUsd(s.totals.lvrUsd - fixed.totals.lvrUsd)} | ${signedUsd(s.costsUsd - fixed.costsUsd)} | ${signedUsd(s.totals.stakingYieldUsd - fixed.totals.stakingYieldUsd)} | ${signedUsd(s.exposureUsd - fixed.exposureUsd)} |`,
+        `| ${s.label} | ${signedUsd(s.vsHoldUsd - fixed.vsHoldUsd)} | ${signedUsd(s.totals.feesUsd - fixed.totals.feesUsd)} | ${signedUsd(s.totals.lvrUsd - fixed.totals.lvrUsd)} | ${signedUsd(s.costsUsd - fixed.costsUsd)} | ${signedUsd(s.totals.stakingYieldUsd - fixed.totals.stakingYieldUsd)} | ${signedUsd(s.hedgeUsd - fixed.hedgeUsd)} | ${signedUsd(s.exposureUsd - fixed.exposureUsd)} |`,
       );
     }
   }
@@ -178,6 +202,10 @@ export function markdownReport(
     lines.push(`| ${minutes} minutes (the headline) | ${WINDOW_IDS.map((id) => cell(t, id)).join(" | ")} |`);
     lines.push(`| ${(sameSpan?.barSec ?? 0) / 60} minutes | ${WINDOW_IDS.map((id) => cell(check, id)).join(" | ")} |`);
   }
+
+  if (fine.length > 0) lines.push("", ...fineSection(fine));
+  if (by(t, "max") && (fine.length > 0 || fundings.length > 0))
+    lines.push("", ...sourcesSection(r, windows, fine, fundings));
 
   lines.push("");
   lines.push("Notes:");
@@ -270,6 +298,20 @@ function windowsSection(w: WindowsResult, tierIndex: number, full: boolean): str
   });
   lines.push(`| **Total** (${n} × $1,000) | | | ${totals.join(" | ")} |`);
   lines.push(`| Windows ahead of hold | | | ${wins.join(" | ")} |`);
+  const startTotals = WINDOW_IDS.map((id) => signedUsd(sumOver(w.windows, tierIndex, id, vsStart)));
+  const above = (id: StrategyResult["id"], f: (s: StrategyResult) => number) =>
+    `${
+      w.windows.filter((r) => {
+        const s = r.tiers[tierIndex]?.strategies.find((x) => x.id === id);
+        return s ? f(s) > 0 : false;
+      }).length
+    } of ${n}`;
+  lines.push(
+    `| **Total vs $1,000** (the final values less ${w.windows.length} × $1,000) | | ${signedUsd(sumOver(w.windows, tierIndex, "hold", vsStart))} | ${startTotals.join(" | ")} |`,
+  );
+  lines.push(
+    `| Windows above $1,000 | | ${above("hold", vsStart)} | ${WINDOW_IDS.map((id) => above(id, vsStart)).join(" | ")} |`,
+  );
   if (!full) return lines;
 
   lines.push("");
@@ -277,8 +319,8 @@ function windowsSection(w: WindowsResult, tierIndex: number, full: boolean): str
     "Fees − LVR − costs + JitoSOL yield per window (the part that does not depend on holding more or less SOL than hold):",
   );
   lines.push("");
-  lines.push(`| Window | ${head} | ③a LP requests (unsigned) | ③c range moves |`);
-  lines.push(`|---|${WINDOW_IDS.map(() => "---:").join("|")}|---:|---:|`);
+  lines.push(`| Window | ${head} | ④a real hedge | ④b real hedge | ③a LP requests (unsigned) | ③c range moves |`);
+  lines.push(`|---|${WINDOW_IDS.map(() => "---:").join("|")}|---:|---:|---:|---:|`);
   for (const r of w.windows) {
     const t = r.tiers[tierIndex];
     if (!t) continue;
@@ -287,13 +329,14 @@ function windowsSection(w: WindowsResult, tierIndex: number, full: boolean): str
       return s ? signedUsd(netIncome(s)) : "—";
     });
     lines.push(
-      `| ${r.from.slice(0, 10)} – ${r.to.slice(0, 10)} | ${cells.join(" | ")} | ${by(t, "council")?.council?.requests.lp ?? 0} | ${by(t, "shift")?.counts.moves ?? 0} |`,
+      `| ${r.from.slice(0, 10)} – ${r.to.slice(0, 10)} | ${cells.join(" | ")} | ${signedUsd(by(t, "max")?.hedgeUsd ?? 0)} | ${signedUsd(by(t, "maxShift")?.hedgeUsd ?? 0)} | ${by(t, "council")?.council?.requests.lp ?? 0} | ${by(t, "shift")?.counts.moves ?? 0} |`,
     );
   }
   const netTotals = WINDOW_IDS.map((id) => signedUsd(sumOver(w.windows, tierIndex, id, netIncome)));
   const reqTotal = sumOver(w.windows, tierIndex, "council", (s) => s.council?.requests.lp ?? 0);
   const moveTotal = sumOver(w.windows, tierIndex, "shift", (s) => s.counts.moves);
-  lines.push(`| **Total** | ${netTotals.join(" | ")} | ${reqTotal} | ${moveTotal} |`);
+  const hedgeTotals = TOP_IDS.map((id) => signedUsd(sumOver(w.windows, tierIndex, id, (s) => s.hedgeUsd)));
+  lines.push(`| **Total** | ${netTotals.join(" | ")} | ${hedgeTotals.join(" | ")} | ${reqTotal} | ${moveTotal} |`);
 
   lines.push("");
   lines.push(
@@ -327,6 +370,10 @@ function windowsSection(w: WindowsResult, tierIndex: number, full: boolean): str
   lines.push(`| LVR: closes only (the tables above) | ${closeLvr.map(usd).join(" | ")} |`);
   lines.push(`| LVR: high-low only | ${rangeLvr.map(usd).join(" | ")} |`);
   lines.push(`| Windows ahead of hold | ${hlWins.map((x) => `${x} of ${n}`).join(" | ")} |`);
+  lines.push(
+    `| **Total vs $1,000**, conservative LVR | ${WINDOW_IDS.map((id) => signedUsd(sumOver(w.windows, tierIndex, id, vsStartHighLow))).join(" | ")} |`,
+  );
+  lines.push(`| Windows above $1,000 | ${WINDOW_IDS.map((id) => above(id, vsStartHighLow)).join(" | ")} |`);
   const i3c = WINDOW_IDS.indexOf("shift");
   const i2 = WINDOW_IDS.indexOf("fixed");
   const c = hlTotals[i3c] ?? 0;
@@ -349,6 +396,8 @@ const COLORS: Record<string, string> = {
   council: "#2f6fbf",
   signed: "#1b9e77",
   shift: "#9b59b6",
+  max: "#d62728",
+  maxShift: "#e6a100",
 };
 
 /** Round tick values covering [lo, hi]: steps of 1, 2 or 5 times a power of ten. */
@@ -375,7 +424,8 @@ export function chartSvg(r: ReplayResult): string {
   const top = { y: 80, h: 150 };
   const bottom = { y: top.y + top.h + 56, h: 300 };
   const legendY = bottom.y + bottom.h + 48;
-  const H = legendY + 52;
+  const legendRows = Math.ceil(tier.strategies.length / 2);
+  const H = legendY + legendRows * 20 + 12;
   const n = r.hours.length;
   const x = (i: number) => pad.l + (i / Math.max(1, n - 1)) * (W - pad.l - pad.r);
   const lines = tier.strategies.filter((s) => s.id !== "hold");
@@ -460,4 +510,233 @@ export function chartSvg(r: ReplayResult): string {
 
 function escapeXml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** DES-989: the top tier's answer, against the $1,000 it started with and against hold, close and conservative LVR. */
+function topTierSection(r: ReplayResult, windows: WindowsResult | null): string[] {
+  const lines: string[] = [];
+  const t = headline(r);
+  lines.push("## ④ The top tier: does it gain?");
+  lines.push("");
+  lines.push(
+    "Every job at Tier 3, nobody signing what is still over it, the hedge counted as a real short. Each cell is with the close LVR (the value) / with the conservative LVR.",
+  );
+  lines.push("");
+  lines.push("| Span | SOL | ① hold vs $1,000 | ④a vs $1,000 | ④a vs hold | ④b vs $1,000 | ④b vs hold |");
+  lines.push("|---|---:|---:|---:|---:|---:|---:|");
+  const pair = (a: number, b: number) => `${signedUsd(a)} / ${signedUsd(b)}`;
+  const cells = (tier: TierResult) =>
+    TOP_IDS.map((id) => {
+      const s = by(tier, id);
+      return s ? `${pair(vsStart(s), vsStartHighLow(s))} | ${pair(s.vsHoldUsd, vsHoldHighLow(s))}` : "— | —";
+    }).join(" | ");
+  const holdCell = (tier: TierResult) => {
+    const h = by(tier, "hold");
+    return h ? signedUsd(vsStart(h)) : "—";
+  };
+  lines.push(
+    `| Headline ${r.from.slice(0, 10)} – ${r.to.slice(0, 10)} (${r.barSec / 60}-minute) | ${signedPct(r.endPrice / r.startPrice - 1)} | ${holdCell(t)} | ${cells(t)} |`,
+  );
+  const ws = windows?.windows ?? [];
+  for (const w of ws) {
+    const wt = w.tiers[0];
+    if (!wt) continue;
+    lines.push(
+      `| Window ${w.from.slice(0, 10)} – ${w.to.slice(0, 10)} (${w.barSec / 60}-minute) | ${signedPct(w.endPrice / w.startPrice - 1)} | ${holdCell(wt)} | ${cells(wt)} |`,
+    );
+  }
+  if (ws.length > 0) {
+    const tot = TOP_IDS.map(
+      (id) =>
+        `${pair(sumOver(ws, 0, id, vsStart), sumOver(ws, 0, id, vsStartHighLow))} | ${pair(
+          sumOver(ws, 0, id, (s) => s.vsHoldUsd),
+          sumOver(ws, 0, id, vsHoldHighLow),
+        )}`,
+    ).join(" | ");
+    lines.push(`| **${ws.length} windows, total** | | ${signedUsd(sumOver(ws, 0, "hold", vsStart))} | ${tot} |`);
+  }
+  lines.push("");
+  const per = (x: Record<string, number>) => `${x.lp}/${x.rebalance}/${x.hedge}/${x.lst}`;
+  for (const id of TOP_IDS) {
+    const s = by(t, id);
+    if (!s?.council) continue;
+    const count = (f: (x: StrategyResult) => boolean) =>
+      ws.filter((w) => {
+        const x = w.tiers[0] ? by(w.tiers[0], id) : undefined;
+        return x ? f(x) : false;
+      }).length;
+    const windowRequests: Record<string, number> = { lp: 0, rebalance: 0, hedge: 0, lst: 0 };
+    for (const w of ws) {
+      const c = w.tiers[0] ? by(w.tiers[0], id)?.council : null;
+      if (!c) continue;
+      for (const [job, n] of Object.entries(c.requests)) windowRequests[job] = (windowRequests[job] ?? 0) + n;
+    }
+    lines.push(
+      `${STRATEGY_SHORT[id]}: signature requests left ${per(s.council.requests)} (lp/rebalance/hedge/lst) on the headline, ${per(windowRequests)} over the windows.` +
+        (ws.length > 0
+          ? ` Over the ${ws.length} windows it ends above $1,000 in ${count((x) => vsStart(x) > 0)} (${count((x) => vsStartHighLow(x) > 0)} with the conservative LVR) and ahead of hold in ${count((x) => x.vsHoldUsd > 0)} (${count((x) => vsHoldHighLow(x) > 0)}).`
+          : ""),
+    );
+    lines.push("");
+  }
+  lines.pop();
+  return lines;
+}
+
+/** DES-989: the replay's LVR against the same positions' LVR on finer candles. */
+function fineSection(fine: readonly FineLvr[]): string[] {
+  const lines: string[] = [];
+  lines.push("## LVR on finer candles");
+  lines.push("");
+  lines.push(
+    "The same positions (each strategy's liquidity and range as it moved), their close-to-close LVR measured again on the finest keyless candles. Finer closes see the swings inside a candle, but also bounce trade to trade, which is not arbitrage: the noise-corrected column scales the finer LVR by the realized variance on the replay's candles over the one on the finer candles.",
+  );
+  lines.push("");
+  lines.push("| Span | Candles | Realized variance | Lag-1 autocorrelation | Noise factor |");
+  lines.push("|---|---|---:|---:|---:|");
+  for (const f of fine) {
+    lines.push(
+      `| ${f.span} | ${f.replayBarSec / 60}-minute (replay) | ${f.replay.variance.toFixed(4)} | ${signed3(f.replay.lag1)} | |`,
+    );
+    lines.push(
+      `| ${f.span} | ${f.fineBarSec / 60}-minute | ${f.finer.variance.toFixed(4)} | ${signed3(f.finer.lag1)} | ${f.noiseFactor.toFixed(3)} |`,
+    );
+  }
+  lines.push("");
+  lines.push(
+    "| Span | Strategy | Close LVR (replay candles) | Close LVR (finer) | Finer, noise-corrected | High-low LVR | Conservative LVR | vs $1,000, corrected LVR | vs hold, corrected LVR |",
+  );
+  lines.push("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+  for (const f of fine) {
+    for (const row of f.rows) {
+      const swap = row.corrected - row.close;
+      lines.push(
+        `| ${f.span} (${f.replayBarSec / 60}-minute → ${f.fineBarSec / 60}-minute) | ${STRATEGY_SHORT[row.id]} | ${usd(row.close)} | ${usd(row.fine)} | ${usd(row.corrected)} | ${usd(row.highLow)} | ${usd(row.conservative)} | ${signedUsd(row.vsStart - swap)} | ${signedUsd(row.vsHold - swap)} |`,
+      );
+    }
+  }
+  lines.push("");
+  for (const f of fine) {
+    const close = f.rows.reduce((a, x) => a + x.close, 0);
+    const cons = f.rows.reduce((a, x) => a + x.conservative, 0);
+    const raw = f.rows.reduce((a, x) => a + x.fine, 0);
+    const fixed = f.rows.reduce((a, x) => a + x.corrected, 0);
+    const nearer = Math.abs(fixed - close) <= Math.abs(fixed - cons) ? "the close LVR" : "the conservative LVR";
+    lines.push(
+      `${f.span}, all strategies: the ${f.fineBarSec / 60}-minute LVR is ${usd(raw)} (${(raw / (close || 1)).toFixed(2)}× the ${f.replayBarSec / 60}-minute close LVR), ${usd(fixed)} noise-corrected: ${(fixed / (close || 1)).toFixed(2)}× the close LVR (${usd(close)}) and ${(fixed / (cons || 1)).toFixed(2)}× the conservative (${usd(cons)}), nearer ${nearer}.`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * DES-989: where ④a's gain comes from, with the noise-corrected finer LVR in place of the close one: fee income, LVR,
+ * the real hedge, staking, costs and the SOL exposure (the price path). And what a recent funding rate would add.
+ */
+function sourcesSection(
+  r: ReplayResult,
+  windows: WindowsResult | null,
+  fine: readonly FineLvr[],
+  fundings: readonly FundingInput[],
+): string[] {
+  // The table's funding column takes the first rate; the sensitivity lines give every one.
+  const funding = fundings[0] ?? null;
+  const lines: string[] = [];
+  const id = "max" as const;
+  lines.push(`## ${STRATEGY_SHORT[id]} by source`);
+  lines.push("");
+  lines.push(
+    `vs hold = fees − LVR − costs + JitoSOL yield + real hedge + SOL exposure, with the LVR measured on the finest candles and noise-corrected (the section above). vs $1,000 adds hold's own change. The hedge and the SOL exposure are the price's direction; fees − LVR is the range's income.`,
+  );
+  lines.push("");
+  const fundingHead = funding ? " | Funding at the recent rate |" : " |";
+  lines.push(
+    `| Span | SOL | ① hold vs $1,000 | Fees | LVR (corrected) | Fees − LVR | Real hedge | JitoSOL | Costs | SOL exposure vs hold | vs hold | vs $1,000${fundingHead}`,
+  );
+  lines.push(`|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:${funding ? "|---:" : ""}|`);
+  const sum = { hold: 0, fees: 0, lvr: 0, hedge: 0, yield: 0, costs: 0, exposure: 0, funding: 0 };
+  const rowOf = (label: string, x: ReplayResult, lvr: number | null, add: boolean) => {
+    const tier = x.tiers[0];
+    const s = tier ? by(tier, id) : undefined;
+    const h = tier ? by(tier, "hold") : undefined;
+    if (!s || !h) return;
+    const L = lvr ?? s.totals.lvrUsd;
+    const holdChange = vsStart(h);
+    const vsHold = s.totals.feesUsd - L - s.costsUsd + s.totals.stakingYieldUsd + s.hedgeUsd + s.exposureUsd;
+    const fund = funding ? funding.fundingHourly * s.totals.hedgeNotionalHours : 0;
+    if (add) {
+      sum.hold += holdChange;
+      sum.fees += s.totals.feesUsd;
+      sum.lvr += L;
+      sum.hedge += s.hedgeUsd;
+      sum.yield += s.totals.stakingYieldUsd;
+      sum.costs += s.costsUsd;
+      sum.exposure += s.exposureUsd;
+      sum.funding += fund;
+    }
+    lines.push(
+      `| ${label} | ${signedPct(x.endPrice / x.startPrice - 1)} | ${signedUsd(holdChange)} | ${usd(s.totals.feesUsd)} | ${usd(L)} | ${signedUsd(s.totals.feesUsd - L)} | ${signedUsd(s.hedgeUsd)} | ${signedUsd(s.totals.stakingYieldUsd)} | ${usd(s.costsUsd)} | ${signedUsd(s.exposureUsd)} | ${signedUsd(vsHold)} | ${signedUsd(holdChange + vsHold)}${funding ? ` | ${signedUsd(fund)}` : ""} |`,
+    );
+  };
+  const finest = (span: string) =>
+    [...fine].filter((f) => f.span === span).sort((a, b) => a.fineBarSec - b.fineBarSec)[0];
+  const corrected = (f: FineLvr | undefined, from: string): number | null => {
+    const v = f?.byResult.find((b) => b.from === from)?.fine[id];
+    return f && v !== undefined ? v * f.noiseFactor : null;
+  };
+  const head = finest("Headline");
+  rowOf(
+    `Headline ${r.from.slice(0, 10)} – ${r.to.slice(0, 10)}${head ? ` (LVR on ${head.fineBarSec / 60}-minute)` : " (close LVR)"}`,
+    r,
+    corrected(head, r.from),
+    false,
+  );
+  const ws = windows?.windows ?? [];
+  const wf = fine.find((f) => f.span !== "Headline");
+  for (const w of ws) {
+    rowOf(
+      `Window ${w.from.slice(0, 10)} – ${w.to.slice(0, 10)}${wf ? ` (LVR on ${wf.fineBarSec / 60}-minute)` : " (close LVR)"}`,
+      w,
+      corrected(wf, w.from),
+      true,
+    );
+  }
+  if (ws.length > 0) {
+    const vsHold = sum.fees - sum.lvr - sum.costs + sum.yield + sum.hedge + sum.exposure;
+    lines.push(
+      `| **${ws.length} windows, total** | | ${signedUsd(sum.hold)} | ${usd(sum.fees)} | ${usd(sum.lvr)} | ${signedUsd(sum.fees - sum.lvr)} | ${signedUsd(sum.hedge)} | ${signedUsd(sum.yield)} | ${usd(sum.costs)} | ${signedUsd(sum.exposure)} | ${signedUsd(vsHold)} | ${signedUsd(sum.hold + vsHold)}${funding ? ` | ${signedUsd(sum.funding)}` : ""} |`,
+    );
+    lines.push("");
+    lines.push(
+      `Over the ${ws.length} windows ${STRATEGY_SHORT[id]} is ${signedUsd(vsHold)} against hold: fees − LVR ${signedUsd(sum.fees - sum.lvr)}, the hedge ${signedUsd(sum.hedge)}, the SOL exposure ${signedUsd(sum.exposure)}, staking ${signedUsd(sum.yield)}, costs ${signedUsd(-sum.costs)}.`,
+    );
+  }
+  if (fundings.length > 0) {
+    lines.push("");
+    lines.push(
+      "Funding sensitivity: the replay's hedge earns no funding (no history). Positive funding is longs paying shorts, so a short earns it.",
+    );
+    lines.push("");
+  }
+  const t = r.tiers[0];
+  let largest = 0;
+  for (const f of fundings) {
+    const parts = TOP_IDS.map((x) => {
+      const s = t ? by(t, x) : undefined;
+      const headUsd = s ? f.fundingHourly * s.totals.hedgeNotionalHours : 0;
+      const winUsd = sumOver(ws, 0, x, (y) => f.fundingHourly * y.totals.hedgeNotionalHours);
+      if (x === id) largest = Math.max(largest, Math.abs(winUsd), Math.abs(headUsd));
+      return `${STRATEGY_SHORT[x]} ${signedUsd(headUsd)} on the headline${ws.length > 0 ? ` and ${signedUsd(winUsd)} over the ${ws.length} windows` : ""}`;
+    });
+    const rate = `${f.fundingHourly < 0 ? "−" : ""}${Math.abs(f.fundingHourly * 100).toFixed(5)}%`;
+    lines.push(`- At ${rate} an hour (${f.label}): ${parts.join("; ")}.`);
+  }
+  if (fundings.length > 0 && ws.length > 0) {
+    const vsHold = sum.fees - sum.lvr - sum.costs + sum.yield + sum.hedge + sum.exposure;
+    lines.push("");
+    lines.push(
+      `The largest moves ${STRATEGY_SHORT[id]} by ${usd(largest)}, against ${signedUsd(vsHold)} vs hold over the ${ws.length} windows: ${largest < Math.abs(vsHold) / 10 ? "too small to change the answer" : "enough to matter"}.`,
+    );
+  }
+  return lines;
 }

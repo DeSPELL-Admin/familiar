@@ -16,6 +16,10 @@
  * transaction pays the network fee the scorer counts, out of the vault's idle tokens. An action with nothing to act on
  * (no idle tokens for a swap or a stake) fails, as the program's transfer would.
  *
+ * A real hedge (the ④ variants, `setHedge`): a SOL perp short of `hedgeSol`, marked to the replayed price every bar,
+ * paying HEDGE_TAKER_FEE on every change of size. No funding (CoinGecko keeps no funding history) and no collateral
+ * modelled: its gains and losses are cash in the vault's value.
+ *
  * With `moves: "shift"` (the ③c test variant, not what the program does) a range move swaps nothing: the position's
  * tokens go back into the asked range as they are, and what does not fit stays idle. The replay's move tool asks for the
  * range `slidRange` finds, which the tokens fill exactly (all SOL: the range sits just above the price; all USDC: just
@@ -38,6 +42,9 @@ import { UNSTAKE_COST } from "../coingecko.ts";
 import type { ProgramAction } from "../ports.ts";
 import { NO_SWAP_REOPEN } from "../scoring.ts";
 
+/** The taker fee a real SOL perp short pays on each change of size, as a share of the notional (an assumption). */
+export const HEDGE_TAKER_FEE = 0.0005;
+
 export interface BookTotals {
   feesUsd: number;
   /** Loss-versus-rebalancing of the position, summed bar by bar: x (P' - P) - (V(P') - V(P)). */
@@ -58,6 +65,12 @@ export interface BookTotals {
   unstakeCostUsd: number;
   /** JitoSOL's ratio gains, valued at the price when they accrued. */
   stakingYieldUsd: number;
+  /** A real hedge's mark-to-market, before its fees (0 when the hedge is paper). */
+  hedgePnlUsd: number;
+  /** A real hedge's taker fees. */
+  hedgeFeeUsd: number;
+  /** A real hedge's notional held over time, USD × hours: times a funding rate per hour, the funding it would get. */
+  hedgeNotionalHours: number;
 }
 
 export interface BookCounts {
@@ -65,6 +78,8 @@ export interface BookCounts {
   swaps: number;
   stakes: number;
   unstakes: number;
+  /** Changes of a real hedge's size. */
+  hedges: number;
 }
 
 export class Book {
@@ -88,8 +103,13 @@ export class Book {
     networkUsd: 0,
     unstakeCostUsd: 0,
     stakingYieldUsd: 0,
+    hedgePnlUsd: 0,
+    hedgeFeeUsd: 0,
+    hedgeNotionalHours: 0,
   };
-  readonly counts: BookCounts = { moves: 0, swaps: 0, stakes: 0, unstakes: 0 };
+  /** A real hedge's short, SOL (0 when the hedge is paper). */
+  hedgeSol = 0;
+  readonly counts: BookCounts = { moves: 0, swaps: 0, stakes: 0, unstakes: 0, hedges: 0 };
   /** Fee rate the position earns and its swaps pay. */
   readonly feeRate: number;
   /** The mainnet pool's active liquidity beside ours (fixed: there is no history of it). */
@@ -132,7 +152,23 @@ export class Book {
 
   value(): number {
     const lp = this.L > 0 ? positionValue(this.L, this.price, this.lower, this.upper) : 0;
-    return lp + (this.idleSol + this.jitoSol * this.ratio) * this.price + this.idleUsdc + this.unclaimedUsdc;
+    const hedge = this.totals.hedgePnlUsd - this.totals.hedgeFeeUsd;
+    return lp + (this.idleSol + this.jitoSol * this.ratio) * this.price + this.idleUsdc + this.unclaimedUsdc + hedge;
+  }
+
+  /** A real hedge's net: its mark-to-market less its fees. */
+  get hedgeUsd(): number {
+    return this.totals.hedgePnlUsd - this.totals.hedgeFeeUsd;
+  }
+
+  /** Resizes a real hedge to a short of `sol` at the current price, paying the taker fee on the change. */
+  setHedge(sol: number): void {
+    const next = Math.max(0, sol);
+    const change = Math.abs(next - this.hedgeSol);
+    if (!(change > 1e-9)) return;
+    this.totals.hedgeFeeUsd += change * this.price * HEDGE_TAKER_FEE;
+    this.hedgeSol = next;
+    this.counts.hedges += 1;
   }
 
   get costsUsd(): number {
@@ -158,6 +194,8 @@ export class Book {
       this.totals.lvrConservativeUsd += Math.max(closeLvr, rangeLvr);
     }
     this.totals.stakingYieldUsd += this.jitoSol * (ratio - this.ratio) * next;
+    this.totals.hedgePnlUsd -= this.hedgeSol * (next - P);
+    this.totals.hedgeNotionalHours += (this.hedgeSol * (P + next) * bar.seconds) / 2 / 3_600;
     this.price = next;
     this.ratio = ratio;
   }

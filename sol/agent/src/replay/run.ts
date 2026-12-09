@@ -11,6 +11,9 @@
  *             tokens anywhere (book.ts `shift`, not on aligned ticks, with no shift limit). The council itself now
  *             moves without a swap (DES-965: the range next to the price, held by the shift limit), so ③a and ③b
  *             are that rule
+ *   max       `council` with every job at the top tier (DES-989), nobody signing what is still over it, and the hedge
+ *             counted as a real short (book.ts setHedge: marked every bar, taker fee, no funding)
+ *   maxShift  `max` with `shift`'s moves (the test variant)
  *
  * The council runs on rules, without a model: Lumen and Nyx do not answer (their fixed rules: every candidate range is
  * scored, Nyx opposes), and Kit takes the first option each job's formula leaves (the formula's best). The decisions
@@ -38,7 +41,10 @@ export const FEE_TIERS: readonly FeeTier[] = [
   { id: "0.20", rate: 0.002, label: "0.20% (income upper bound: mainnet volume counted at 0.20%)" },
 ];
 
-export type StrategyId = "hold" | "fixed" | "council" | "signed" | "shift";
+export type StrategyId = "hold" | "fixed" | "council" | "signed" | "shift" | "max" | "maxShift";
+
+/** The top tier the ④ variants give every job (jobs.ts POLICIES). */
+export const TOP_TIER = 3 as const;
 
 export const STRATEGY_LABELS: Record<StrategyId, string> = {
   hold: "① Hold (start mix)",
@@ -46,6 +52,8 @@ export const STRATEGY_LABELS: Record<StrategyId, string> = {
   council: "③a Familiar council (requests unsigned)",
   signed: "③b Familiar council (owner signs every request)",
   shift: "③c Council, moves without a swap (test variant)",
+  max: "④a Council at the top tier, real hedge (moves as the council does now)",
+  maxShift: "④b Council at the top tier, real hedge, ③c's slid moves (test variant)",
 };
 
 /** The short names the windows table and the chart use. */
@@ -55,6 +63,8 @@ export const STRATEGY_SHORT: Record<StrategyId, string> = {
   council: "③a",
   signed: "③b",
   shift: "③c",
+  max: "④a",
+  maxShift: "④b",
 };
 
 export interface CouncilCounts {
@@ -93,6 +103,17 @@ export interface StrategyResult {
   halves: [number, number];
   /** Value at each hour of the replay, from the start to the end. */
   series: number[];
+  /** A real hedge's net (mark-to-market less fees); 0 for every strategy whose hedge is paper. */
+  hedgeUsd: number;
+  /** The position's liquidity and range from each time it changed (Unix seconds), for measuring LVR on other candles. */
+  path: PathPoint[];
+}
+
+export interface PathPoint {
+  t: number;
+  L: number;
+  lower: number;
+  upper: number;
 }
 
 export interface TierResult {
@@ -184,7 +205,9 @@ export async function runReplay(world: ReplayWorld, options: ReplayOptions = {})
     const council = await runCouncil("council", s, tier, newBook());
     const signed = await runCouncil("signed", s, tier, newBook());
     const shift = await runCouncil("shift", s, tier, newBook("shift"));
-    tiers.push({ tier, strategies: [hold, fixed, council, signed, shift] });
+    const max = await runCouncil("max", s, tier, newBook());
+    const maxShift = await runCouncil("maxShift", s, tier, newBook("shift"));
+    tiers.push({ tier, strategies: [hold, fixed, council, signed, shift, max, maxShift] });
   }
   return {
     from: iso(t0),
@@ -253,13 +276,18 @@ function holdStrategy(s: Span, sol: number, usdc: number): StrategyResult {
       networkUsd: 0,
       unstakeCostUsd: 0,
       stakingYieldUsd: 0,
+      hedgePnlUsd: 0,
+      hedgeFeeUsd: 0,
+      hedgeNotionalHours: 0,
     },
     costsUsd: 0,
-    counts: { moves: 0, swaps: 0, stakes: 0, unstakes: 0 },
+    counts: { moves: 0, swaps: 0, stakes: 0, unstakes: 0, hedges: 0 },
     council: null,
     actions: [],
     halves: [0, 0],
     series,
+    hedgeUsd: 0,
+    path: [],
   };
 }
 
@@ -272,10 +300,15 @@ async function runBook(
 ): Promise<StrategyResult> {
   const { world, t0, end, mid, holdAt } = s;
   const series: number[] = [];
+  const path: PathPoint[] = [];
   let atMid = 0;
   for (let t = t0; t < end; t += world.barSec) {
     if ((t - t0) % MEETING_SEC === 0) {
       if (onHour) await onHour(t);
+      const last = path.at(-1);
+      if (!last || last.L !== book.L || last.lower !== book.lower || last.upper !== book.upper) {
+        path.push({ t, L: book.L, lower: book.lower, upper: book.upper });
+      }
       series.push(book.value());
       if (t === mid) atMid = book.value() - holdAt(t);
     }
@@ -293,7 +326,7 @@ async function runBook(
     finalUsd,
     vsHoldUsd: finalUsd - hold,
     vsHoldPct: finalUsd / hold - 1,
-    exposureUsd: finalUsd - hold - (t.feesUsd - t.lvrUsd - book.costsUsd + t.stakingYieldUsd),
+    exposureUsd: finalUsd - hold - (t.feesUsd - t.lvrUsd - book.costsUsd + t.stakingYieldUsd + book.hedgeUsd),
     totals: { ...t },
     costsUsd: book.costsUsd,
     counts: { ...book.counts },
@@ -301,17 +334,20 @@ async function runBook(
     actions: [],
     halves: [atMid, finalUsd - hold - atMid],
     series,
+    hedgeUsd: book.hedgeUsd,
+    path,
   };
 }
 
 async function runCouncil(
-  id: "council" | "signed" | "shift",
+  id: "council" | "signed" | "shift" | "max" | "maxShift",
   s: Span,
   tier: FeeTier,
   book: Book,
 ): Promise<StrategyResult> {
+  const top = id === "max" || id === "maxShift";
   const clock = new ReplayClock(s.t0);
-  const program = new ReplayProgram(clock, book);
+  const program = new ReplayProgram(clock, book, top ? TOP_TIER : null);
   const data = new ReplayData(s.world, clock, tier, book.moves === "shift" ? book : null);
   const store = new AgentStore();
   const memo = new MemoLog({ writer: null, cluster: "devnet", now: () => clock.now() });
@@ -334,6 +370,8 @@ async function runCouncil(
   const result = await runBook(id, s, book, async (t) => {
     clock.sec = t;
     const record = await council.meet(REPLAY_VAULT, { reason: "scheduled", detail: "Hourly replay meeting" });
+    // ④: the short the hedge job keeps (inside its tier) is a real one from this meeting on.
+    if (top) book.setHedge(store.hedge(REPLAY_VAULT).shortSol);
     if (id !== "signed") return;
     for (const request of store.signatures) {
       if (request.meeting !== record.id || request.status !== "pending") continue;

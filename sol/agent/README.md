@@ -207,9 +207,12 @@ around the start price (−4.3%/+4.7%). Nothing is sent to any chain.
 - Data: 60 days of the pool's 15-minute candles (the first 30 are the tools' lookback, the last 30 are the headline
   replay) and 180 days of hourly candles (the most GeckoTerminal serves without a key) for back-to-back 30-day
   windows, each after its own 30-day lookback. Also CoinGecko's JitoSOL/SOL ratio over the same days (daily past 90
-  days) and the pool's active liquidity read once now. Both are saved (`snapshot.json`, `snapshot-hourly.json`);
-  `pnpm -C sol/agent replay --data <snapshot.json> --hourly <snapshot-hourly.json>` reruns offline with the same
-  numbers. `--out <dir>` (default `~/.familiar/sol-replay`) and `--days <n>` (default 30).
+  days) and the pool's active liquidity read once now. For the LVR check, 31 days of 1-minute and 180 days of 5-minute
+  candles, and the current perp funding (CoinGecko derivatives). All are saved (`snapshot.json`,
+  `snapshot-hourly.json`, `fine-60.json`, `fine-300.json`, `funding.json`); the fresh fetch takes about 20 minutes at
+  the keyless rate. `pnpm -C sol/agent replay --data <snapshot.json> --hourly <snapshot-hourly.json> --minute
+  <fine-60.json> --five <fine-300.json> --funding <funding.json>` reruns offline with the same numbers. `--out <dir>` (default `~/.familiar/sol-replay`) and
+  `--days <n>` (default 30).
 - The council is `Council.meet` with the real executor, tier limits and scorer, every hour, on rules without a model:
   Lumen and Nyx do not answer (every candidate is scored, Nyx opposes) and Kit takes the first option each formula
   leaves. Its tools are `scoring.ts` over sol/data, fed only the candles that closed before the meeting.
@@ -220,16 +223,30 @@ around the start price (−4.3%/+4.7%). Nothing is sent to any chain.
   scorer with no swap and the network fee as its cost. So the LP tier limit, which measures the swap, never blocks it,
   and the council's gate (unchanged) moves only when the slid range beats the current one. The rule code is the same;
   only the replay's program and move tool differ.
+- ④ asks whether the top tier gains (DES-989): every job starts at Tier 3 (`jobs.ts`: an LP move shifts the range up
+  to 4 widths alone, rebalance swaps 50% of the vault, hedge 75% of the LP delta, LST 20%), nobody signs what is still
+  over it (a narrower range needs the owner at any tier), and the short the hedge job keeps is counted as a real SOL
+  perp short, outside the vault's tier base: marked to every close, a 0.05% taker fee on each change of size (an
+  assumption), no funding (no history; `--funding` adds a sensitivity line per rate: a saved current rate, or the mean
+  of the outside-signal sampler's file), no collateral modelled. ④a moves as the council does now (DES-965), ④b as ③c.
+  The report answers against the starting $1,000 and against hold, with the close and the conservative LVR, and
+  splits ④a by source (fees, LVR, hedge, staking, costs, SOL exposure).
 - Fees: each bar's volume inside the range × the fee rate × L / (active L + L), left uncollected in the position until
   a move closes it. A range move swaps the position's tokens and fees in our pool (fee, price impact, network fee); a
   rebalancing swap uses idle tokens and leaves what it buys idle, as the program does. LVR is summed bar by bar on
   candle closes, so it is on the low side (more so on hourly candles); the report reruns the headline days on hourly
   candles to show how much the candle length moves the numbers, and the windows add a conservative LVR (each candle's
-  larger of the close LVR and the one its high and low imply, Parkinson variance) with vs hold under it.
+  larger of the close LVR and the one its high and low imply, Parkinson variance) with vs hold under it. The same
+  positions' close LVR is measured again on 1-minute (headline) and 5-minute (windows) candles (`src/replay/fine.ts`):
+  the same decisions, a finer look at the price. Finer closes also bounce trade to trade (negative lag-1
+  autocorrelation, realized variance growing as candles shrink), which is not arbitrage, so the report also gives the
+  finer LVR scaled by the replay candles' realized variance over the finer candles' (noise-corrected).
 - The tables are at 0.04%, the mainnet pool's own rate. 0.20% (our devnet pool's rate) is in the appendix and the JSON
   only: it counts the 0.04% pool's volume at 0.20%, an income no 0.20% position would get.
 - Not replayed: outside signals (no open-interest or funding history), the active liquidity's changes, funding for the
-  paper hedge (and the hedge is not in the value), token safety and depegs (passed), scored results (tiers stay put).
+  hedge (③'s paper hedge is not in the value), token safety and depegs (passed), scored results (tiers stay put).
+- The replay's Lumen is not Claude: live, the formulas set the gates and Claude picks among the options that pass and
+  explains them; here Kit takes each formula's best, so the replay measures the formulas, not Claude's choices.
 
 ## Ports
 
