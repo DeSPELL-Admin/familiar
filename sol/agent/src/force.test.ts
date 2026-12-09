@@ -90,6 +90,20 @@ describe("SOL_AGENT_FORCE_ACTION (rehearsal)", () => {
     assert.equal(t.agent.force.pending, null);
   });
 
+  it("keeps the owner's forced request when the next meeting holds the LP: the formula never wanted that move", async () => {
+    const t = setup({ forceAction: "range_move" });
+    noWinningMove(t);
+    t.vault().tiers.lp.tier = 1; // 10% of the vault
+    for (const c of t.data.candidates) if (c.id !== "hold") c.swapUsd = 200;
+    await t.meet();
+    const request = t.agent.store.signatures[0];
+    assert.ok(request?.forced && request.status === "pending");
+    t.clock.advance(20 * 60);
+    const lp = decision(await t.meet(), "lp");
+    assert.ok(lp.choice.kind === "hold" && lp.outcome.status === "held");
+    assert.equal(request.status, "pending");
+  });
+
   it("waits while the pool is off CoinGecko: not forced at all that meeting, and the next meeting makes it", async () => {
     const t = setup({ forceAction: "range_move" });
     noWinningMove(t);

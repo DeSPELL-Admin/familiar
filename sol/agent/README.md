@@ -363,6 +363,10 @@ With the chain program:
 - An owner's transaction expires about a minute after it is built. The sign screen asks for a fresh one with
   `POST /signatures/:id/tx` when it opens. When none can be built, the job holds instead of asking the owner.
 - A job's pending request expires when a later meeting acts on that job, files a newer request for it, or holds it
-  (the council no longer wants that move). A meeting that is blocked or waits out the job's clock leaves it.
+  (the council no longer wants that move; a hold because the pool is off the reference price counts, so the owner is
+  not left a trade at the off price). A meeting that is blocked, waits out the job's clock, or holds only because Kit's
+  model did not answer leaves it, and so does any meeting for a rehearsal's forced request (the formula never wanted
+  that move). An owner's transaction confirmed on chain still answers its request after it expired: the move happened,
+  so the record says signed.
 - A signature answer must be the requested instruction on this vault, signed by its owner, and not older than the
   request.
