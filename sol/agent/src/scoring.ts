@@ -198,8 +198,10 @@ export function nextToPrice(
   } else {
     return null;
   }
-  // Less than a spacing outside the range, the next aligned range is the range itself: nothing to move to.
-  if (lower === tickLower && lower + width === tickUpper) return null;
+  // A move goes toward the price: down when it is below the range, up when above. Less than a spacing outside the
+  // range the next aligned range is the range itself, and on the boundary the rounding above could point the other
+  // way: nothing to move to.
+  if (exact < tickLower ? lower >= tickLower : lower + width <= tickUpper) return null;
   return { lower: tickToPrice(lower), upper: tickToPrice(lower + width) };
 }
 
