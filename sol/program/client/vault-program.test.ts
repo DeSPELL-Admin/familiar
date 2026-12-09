@@ -43,7 +43,14 @@ import {
   setComputeUnitPrice,
   vaultInstruction,
 } from "./instructions.ts";
-import { type AgentTransactionScope, checkAgentTransaction, landedInstructions, rangeTicks } from "./vault-program.ts";
+import {
+  type AgentTransactionScope,
+  checkAgentTransaction,
+  DEFAULT_USD_MINTS,
+  landedInstructions,
+  pairSides,
+  rangeTicks,
+} from "./vault-program.ts";
 
 const { BN, BorshInstructionCoder } = anchor;
 const coder = new BorshInstructionCoder(idl as never);
@@ -509,4 +516,49 @@ test("landedInstructions: program ids resolved, inner instructions kept under th
     [["vaultProgram", 0, [0, 2], [3]]],
   );
   assert.deepEqual(landedInstructions(keys, [], null).inner, []);
+});
+
+test("a pair's base token: SOL when the pool has it, otherwise the token that is not USD", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const sol = "So11111111111111111111111111111111111111112";
+  const jup = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+  const devnet = JSON.parse(await readFile(new URL("../../devnet/deployments/devnet.json", import.meta.url), "utf8"));
+  // Our devnet test USDC counts as USD without any option.
+  assert.ok(DEFAULT_USD_MINTS.includes(devnet.usdcMint), "devnet test USDC in DEFAULT_USD_MINTS");
+  const usdc = devnet.usdcMint as string;
+  assert.deepEqual(pairSides(sol, usdc, DEFAULT_USD_MINTS), { baseIsA: true, baseIsSol: true });
+  assert.deepEqual(pairSides(usdc, sol, DEFAULT_USD_MINTS), { baseIsA: false, baseIsSol: true });
+  assert.deepEqual(pairSides(jup, usdc, DEFAULT_USD_MINTS), { baseIsA: true, baseIsSol: false });
+  assert.deepEqual(pairSides(usdc, jup, DEFAULT_USD_MINTS), { baseIsA: false, baseIsSol: false });
+  // SOL comes first, whatever the other token is (the SOL vaults' USDC on a local validator is in no list).
+  assert.deepEqual(pairSides(sol, jup, []), { baseIsA: true, baseIsSol: true });
+  assert.throws(() => pairSides(jup, usdc, []), /neither SOL nor one USD token/);
+  assert.throws(() => pairSides(usdc, DEFAULT_USD_MINTS[0] ?? "", DEFAULT_USD_MINTS), /neither SOL nor one USD token/);
+});
+
+test("ranges for a 6/6-decimal pair with the base as token B: aligned ticks come back as those ticks", () => {
+  const width = 5 * 64;
+  const pair = {
+    vault: { decimalsA: 6, decimalsB: 6, hasRange: false, tickLower: 0, tickUpper: 0 },
+    pool: { tickSpacing: 64 },
+    solIsA: false,
+  };
+  // USDC per base token at a pool tick (base per USDC): about $0.50 at tick 6931.
+  const usd = (tick: number) => 1 / 1.0001 ** tick;
+  const missed: string[] = [];
+  for (let t = 6912 - 112 * 64; t <= 6912 + 112 * 64; t += 64) {
+    for (const signer of ["owner", "agent"] as const) {
+      const placed = {
+        ...pair,
+        vault: { ...pair.vault, hasRange: signer === "agent", tickLower: 0, tickUpper: width },
+      };
+      const got = rangeTicks(placed, usd(t + width), usd(t), signer);
+      if (got.tickLower !== t || got.tickUpper !== t + width)
+        missed.push(`${signer} ${t}: ${got.tickLower}..${got.tickUpper}`);
+    }
+  }
+  assert.deepEqual(missed, []);
+  // Widened out for the owner: the ticks hold the asked prices.
+  const owner = rangeTicks(pair, 0.4, 0.6, "owner");
+  assert.ok(usd(owner.tickUpper) <= 0.4 && usd(owner.tickLower) >= 0.6);
 });

@@ -11,6 +11,11 @@
  *
  * It serves the vaults its agent key runs: `prepare` refuses any other vault, for the owner's transactions too.
  *
+ * A vault's pair is a base token and a USD token: SOL/USDC, or a pair without SOL such as JUP/USDC (DES-991). The
+ * port keeps its SOL names (`lpSol`, `sell_sol`, `mints.sol`, prices in USDC per SOL) and they mean the base token:
+ * SOL when the pool has it, otherwise the token that is not in `usdMints`. Decimals come from the vault (its mints).
+ * Staking needs SOL as the base.
+ *
  * Actions map onto the program like this:
  *   move_range  close_position -> swap (job lp) -> open_position, one transaction (a lookup table keeps it in size);
  *               with `swap: false`, close_position -> open_position only, what does not fit staying idle
@@ -123,7 +128,7 @@ import {
 
 /** The same shapes as sol/agent/src/ports.ts and types.ts (DES-965), agreed with the agent's worker. */
 export interface Holdings {
-  /** SOL in the LP position. */
+  /** SOL (the base token) in the LP position. */
   lpSol: number;
   /** USDC in the LP position plus idle USDC. */
   usdc: number;
@@ -132,12 +137,12 @@ export interface Holdings {
   /** JitoSOL held for idle SOL, and its value in SOL. */
   jitoSol: number;
   jitoSolInSol: number;
-  /** SOL outside the position and not staked. */
+  /** SOL (the base token) outside the position and not staked. */
   idleSol: number;
 }
 
 export interface ReferenceQuote {
-  /** CoinGecko SOL/USD. */
+  /** CoinGecko USD per base token (SOL/USD, or JUP/USD for a JUP/USDC vault). */
   price: number;
   /** ISO time CoinGecko last updated it. */
   at: string;
@@ -150,17 +155,22 @@ export interface VaultState {
   agent: string;
   program: string;
   pool: string;
-  /** sol = the native mint, usdc = the pool's other token, jitoSol = the stake pool's token (null: none chosen). */
+  /**
+   * sol = the base token (the native mint, or JUP for a JUP/USDC vault), usdc = the pool's USD token, jitoSol = the
+   * stake pool's token (null: none chosen, and always for a base token other than SOL).
+   */
   mints: { sol: string; usdc: string; jitoSol: string | null };
+  /** The base and USD (quote) tokens' decimals, from the vault's mints (SOL 9, JUP 6, USDC 6). */
+  decimals?: { base: number; quote: number };
   feeBps: number;
-  /** The pool price, USDC per SOL. */
+  /** The pool price, USDC per SOL (per base token). */
   price: number;
   /** Idle tokens, the position's tokens and the staked SOL at the pool price (the program's base, without fees). */
   valueUsd: number;
   depositUsd: number;
   /** The open position's uncollected fees (closing collects them into the vault's idle tokens). */
   feesUsd: number;
-  /** The range in USDC per SOL; 0 and 0 before the owner places the first one. */
+  /** The range in USDC per SOL (per base token); 0 and 0 before the owner places the first one. */
   range: { lower: number; upper: number };
   holdings: Holdings;
   targetSolShare: number;
@@ -177,7 +187,7 @@ export interface VaultState {
 
 export type ProgramAction =
   /**
-   * A new LP range in USDC per SOL. `swap: false` moves it without a swap: the new position takes what fits of the
+   * A new LP range in USDC per SOL (per base token). `swap: false` moves it without a swap: the new position takes what fits of the
    * tokens on hand at today's price and the rest stays idle (the agent picks a range its tokens fit).
    */
   | { kind: "move_range"; lower: number; upper: number; swap?: false }
@@ -217,7 +227,10 @@ export interface SolanaVaultProgramOptions {
   rpc: string | Rpc<SolanaRpcApi>;
   /** The agent key: a kit signer, or its secret as base58 of 64 bytes. It pays fees and signs only its own actions. */
   agent: KeyPairSigner | string;
-  /** Fills in what the chain does not hold. Defaults: "SOL/USDC", depositUsd = valueUsd, 0.5, { -0.03, 0 }. */
+  /**
+   * Fills in what the chain does not hold. Defaults: "SOL/USDC" (for a pair without SOL, the base mint shortened and
+   * "/USDC"), depositUsd = valueUsd, 0.5, { -0.03, 0 }.
+   */
   extras?: (state: OnChainVaultState) => Partial<VaultExtras> | Promise<Partial<VaultExtras>>;
   /** Accepted slippage on swap outputs, stake pool tokens and unstaked SOL (0.01 = 1%). */
   slippage?: number;
@@ -225,6 +238,11 @@ export interface SolanaVaultProgramOptions {
   priorityMicroLamports?: bigint;
   /** How long `send` waits for confirmation. */
   confirmTimeoutMs?: number;
+  /**
+   * The USD tokens, for a pair without SOL: its other token is the base. Default DEFAULT_USD_MINTS (mainnet USDC and
+   * our devnet test USDC). A pool with SOL needs none: SOL is the base and the other token the USD one.
+   */
+  usdMints?: readonly string[];
   now?: () => Date;
 }
 
@@ -242,6 +260,11 @@ const UNITS: Record<ProgramAction["kind"], number | null> = {
   set_tier: null,
 };
 const BLOCKHASH_LIFETIME_MS = 60_000;
+/** Mainnet USDC and our devnet test USDC (sol/devnet/deployments/devnet.json `usdcMint`). */
+export const DEFAULT_USD_MINTS: readonly string[] = [
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "8Wtmk6E75sjruyBwaWZmFr5JLotR2FqF88jeAoSrCQiT",
+];
 const VAULT_DISCRIMINATOR = Uint8Array.from(idl.accounts.find((a) => a.name === "Vault")?.discriminator ?? []);
 /** Vault layout: discriminator 8, owner 32, agent 32 at 40. */
 const AGENT_OFFSET = 40n;
@@ -300,7 +323,10 @@ interface Snapshot {
   fees: { a: bigint; b: bigint };
   stakePool: StakePoolAccount | null;
   lst: bigint;
-  solIsA: boolean;
+  /** The base token (SOL, or the pair's non-USD token) is token A. */
+  baseIsA: boolean;
+  /** The base token is SOL (staking needs it). */
+  baseIsSol: boolean;
 }
 
 export class SolanaVaultProgram {
@@ -311,6 +337,7 @@ export class SolanaVaultProgram {
   readonly #slippage: number;
   readonly #priority: bigint;
   readonly #confirmTimeoutMs: number;
+  readonly #usdMints: readonly string[];
   readonly #now: () => Date;
   /** Last good state per vault, for the screens' reads when the RPC is down. */
   readonly #lastRead = new Map<string, VaultState>();
@@ -326,6 +353,7 @@ export class SolanaVaultProgram {
     if (!(this.#slippage >= 0 && this.#slippage < 0.5)) throw new RangeError("slippage must be in [0, 0.5)");
     this.#priority = options.priorityMicroLamports ?? 0n;
     this.#confirmTimeoutMs = options.confirmTimeoutMs ?? 90_000;
+    this.#usdMints = options.usdMints ?? DEFAULT_USD_MINTS;
     this.#now = options.now ?? (() => new Date());
   }
 
@@ -386,8 +414,7 @@ export class SolanaVaultProgram {
     const [vaultData] = await this.#accounts([vaultAddress]);
     if (!vaultData) throw new Error(`no vault account at ${vaultAddress}`);
     const vault = decodeVault(vaultData);
-    const solIsA = vault.mintA === NATIVE_MINT;
-    if (!solIsA && vault.mintB !== NATIVE_MINT) throw new Error(`vault ${vaultAddress} is not on a SOL pool`);
+    const { baseIsA, baseIsSol } = pairSides(vault.mintA, vault.mintB, this.#usdMints);
     const hasPosition = vault.position !== DEFAULT_ADDRESS;
     const hasStakePool = vault.stakePool !== DEFAULT_ADDRESS;
     const wanted: Address[] = [vault.whirlpool, vault.tokenA, vault.tokenB];
@@ -421,19 +448,18 @@ export class SolanaVaultProgram {
         fees = positionFees(pool, position, lower ?? UNINITIALIZED_TICK, upper ?? UNINITIALIZED_TICK);
       }
     }
-    return { address: vaultAddress, vault, pool, idleA, idleB, position, fees, stakePool, lst, solIsA };
+    return { address: vaultAddress, vault, pool, idleA, idleB, position, fees, stakePool, lst, baseIsA, baseIsSol };
   }
 
   async #toState(s: Snapshot): Promise<VaultState> {
     const { vault, pool } = s;
-    const decSol = s.solIsA ? vault.decimalsA : vault.decimalsB;
-    const decUsdc = s.solIsA ? vault.decimalsB : vault.decimalsA;
-    const priceAB = priceFromSqrtPriceX64(pool.sqrtPrice, vault.decimalsA, vault.decimalsB);
-    const price = s.solIsA ? priceAB : 1 / priceAB;
+    // "sol" here and in the port is the base token, "usdc" the USD token (see the header).
+    const { base: decSol, usd: decUsdc } = decimalsOf(s);
+    const price = usdPerSol(s);
     const sol = (raw: bigint | number) => Number(raw) / 10 ** decSol;
     const usdc = (raw: bigint | number) => Number(raw) / 10 ** decUsdc;
     const side = (a: bigint | number, b: bigint | number) =>
-      s.solIsA ? { sol: Number(a), usdc: Number(b) } : { sol: Number(b), usdc: Number(a) };
+      s.baseIsA ? { sol: Number(a), usdc: Number(b) } : { sol: Number(b), usdc: Number(a) };
 
     let lp = { sol: 0, usdc: 0 };
     if (s.position) {
@@ -461,7 +487,7 @@ export class SolanaVaultProgram {
     const tickPrice = (tick: number) => 1.0001 ** tick * 10 ** (vault.decimalsA - vault.decimalsB);
     const range = !vault.hasRange
       ? { lower: 0, upper: 0 }
-      : s.solIsA
+      : s.baseIsA
         ? { lower: tickPrice(vault.tickLower), upper: tickPrice(vault.tickUpper) }
         : { lower: 1 / tickPrice(vault.tickUpper), upper: 1 / tickPrice(vault.tickLower) };
 
@@ -484,10 +510,11 @@ export class SolanaVaultProgram {
       program: PROGRAM_ID,
       pool: vault.whirlpool,
       mints: {
-        sol: NATIVE_MINT,
-        usdc: s.solIsA ? vault.mintB : vault.mintA,
+        sol: s.baseIsA ? vault.mintA : vault.mintB,
+        usdc: s.baseIsA ? vault.mintB : vault.mintA,
         jitoSol: s.stakePool ? vault.lstMint : null,
       },
+      decimals: { base: decSol, quote: decUsdc },
       feeBps: pool.feeRate / 100,
       price,
       valueUsd,
@@ -504,7 +531,7 @@ export class SolanaVaultProgram {
     const extras = { ...(await this.#extras?.(onChain)) };
     return {
       ...onChain,
-      name: extras.name ?? "SOL/USDC",
+      name: extras.name ?? (s.baseIsSol ? "SOL/USDC" : `${shortMint(onChain.mints.sol)}/USDC`),
       depositUsd: extras.depositUsd ?? valueUsd,
       targetSolShare: extras.targetSolShare ?? 0.5,
       goal: extras.goal ?? { maxBehindHold: -0.03, vsHold: 0 },
@@ -574,9 +601,9 @@ export class SolanaVaultProgram {
     };
   }
 
-  /** The CoinGecko quote (USD per SOL) as the program's reference: sqrt of token B per token A in raw units. */
+  /** The CoinGecko quote (USD per base token) as the program's reference: sqrt of token B per token A, raw units. */
   #programReference(s: Snapshot, quote: ReferenceQuote): Reference {
-    const priceAB = s.solIsA ? quote.price : 1 / quote.price;
+    const priceAB = s.baseIsA ? quote.price : 1 / quote.price;
     return programReference(priceAB, quote.at, s.vault.decimalsA, s.vault.decimalsB);
   }
 
@@ -646,9 +673,8 @@ export class SolanaVaultProgram {
   ): Promise<Instruction> {
     if (!(action.amountUsd > 0) || !Number.isFinite(action.amountUsd))
       throw new RangeError("swap amountUsd must be > 0");
-    const { vault, pool } = s;
-    const decSol = s.solIsA ? vault.decimalsA : vault.decimalsB;
-    const decUsdc = s.solIsA ? vault.decimalsB : vault.decimalsA;
+    const { pool } = s;
+    const { base: decSol, usd: decUsdc } = decimalsOf(s);
     const poolPrice = usdPerSol(s);
     // The meeting sized the swap at its CoinGecko reference; the owner's has none, so the pool price.
     const sizingPrice = quote?.price ?? poolPrice;
@@ -660,7 +686,7 @@ export class SolanaVaultProgram {
       ? (Number(amount) / 10 ** decSol) * poolPrice * 10 ** decUsdc
       : (Number(amount) / 10 ** decUsdc / poolPrice) * 10 ** decSol;
     const threshold = this.#minOut(expectedOut, pool.feeRate);
-    const aToB = sellSol === s.solIsA;
+    const aToB = sellSol === s.baseIsA;
     return vaultInstruction(
       "swap",
       await this.#swapAccounts(s, authority, aToB, { position: true }),
@@ -696,6 +722,7 @@ export class SolanaVaultProgram {
   }
 
   async #stake(s: Snapshot, sol: number, authority: Address, ref: Reference | null): Promise<Instruction> {
+    if (!s.baseIsSol) throw new Error(`vault ${s.address} holds no SOL to stake`);
     if (!(sol > 0) || !Number.isFinite(sol)) throw new RangeError("stake sol must be > 0");
     const accounts = await this.#stakeAccounts(s);
     const lamports = BigInt(Math.floor(sol * 1e9));
@@ -709,6 +736,7 @@ export class SolanaVaultProgram {
   }
 
   async #unstake(s: Snapshot, sol: number, authority: Address, ref: Reference | null): Promise<Instruction> {
+    if (!s.baseIsSol) throw new Error(`vault ${s.address} holds no SOL to unstake`);
     if (!(sol > 0) || !Number.isFinite(sol)) throw new RangeError("unstake sol must be > 0");
     const accounts = await this.#stakeAccounts(s);
     const ratio = s.stakePool ? stakePoolRatio(s.stakePool) : 1;
@@ -730,7 +758,7 @@ export class SolanaVaultProgram {
     ref: Reference | null,
   ): Promise<Instruction[]> {
     const { vault, pool } = s;
-    const { tickLower, tickUpper } = rangeTicks(s, action.lower, action.upper, signer);
+    const { tickLower, tickUpper } = rangeTicks({ ...s, solIsA: s.baseIsA }, action.lower, action.upper, signer);
     const instructions: Instruction[] = [];
     const sp = sqrtFromX64(pool.sqrtPrice);
     const priceRaw = sp * sp;
@@ -1152,7 +1180,10 @@ export class SolanaVaultProgram {
     const wantedName = OWNER_INSTRUCTION[action.kind];
     const s =
       action.kind === "set_tier" || action.kind === "stake" ? null : await this.#snapshot(address(expected.vault));
-    const ticks = s && action.kind === "move_range" ? rangeTicks(s, action.lower, action.upper, "owner") : null;
+    const ticks =
+      s && action.kind === "move_range"
+        ? rangeTicks({ ...s, solIsA: s.baseIsA }, action.lower, action.upper, "owner")
+        : null;
     const within = (actual: bigint, asked: number) =>
       asked > 0 && Number(actual) >= asked / 2 && Number(actual) <= asked * 2;
 
@@ -1180,10 +1211,9 @@ export class SolanaVaultProgram {
         if (!within(view.getBigUint64(8, true), (action.sol * 1e9) / ratio)) continue;
       } else if (s && action.kind === "swap") {
         const sellSol = action.side === "sell_sol";
-        if (data[40] !== (sellSol === s.solIsA ? 1 : 0) || data[41] !== JOBS.indexOf("rebalance")) continue;
+        if (data[40] !== (sellSol === s.baseIsA ? 1 : 0) || data[41] !== JOBS.indexOf("rebalance")) continue;
         const amount = view.getBigUint64(8, true);
-        const decSol = s.solIsA ? s.vault.decimalsA : s.vault.decimalsB;
-        const decUsdc = s.solIsA ? s.vault.decimalsB : s.vault.decimalsA;
+        const { base: decSol, usd: decUsdc } = decimalsOf(s);
         if (
           sellSol
             ? !within(amount, (action.amountUsd / usdPerSol(s)) * 10 ** decSol)
@@ -1348,7 +1378,8 @@ export function checkAgentTransaction(transaction: Transaction, scope: AgentTran
 }
 
 /**
- * A range in USDC per SOL as ticks. The owner's is the price range widened out to tick spacings. The agent keeps the
+ * A range in USDC per SOL as ticks (per base token: `solIsA` says the base token, SOL or the pair's non-USD token, is
+ * token A). The owner's is the price range widened out to tick spacings. The agent keeps the
  * vault's width around the asked range's centre; a width more than one spacing off is passed as asked, so the
  * program answers WidthNeedsOwner (as it does for an agent's first range). A bound within a millionth of a tick of a
  * whole tick counts as that tick, so the price of an aligned tick comes back as that tick, not one spacing wider.
@@ -1408,9 +1439,37 @@ function asTier(value: number): Tier {
   throw new Error(`tier out of range: ${value}`);
 }
 
+/**
+ * Which token of a pool is the base: SOL when the pool has it (the other token is then the USD one), otherwise the
+ * token that is not one of `usdMints`. A pair with neither SOL nor exactly one USD token has no base.
+ */
+export function pairSides(
+  mintA: string,
+  mintB: string,
+  usdMints: readonly string[],
+): { baseIsA: boolean; baseIsSol: boolean } {
+  if (mintA === NATIVE_MINT) return { baseIsA: true, baseIsSol: true };
+  if (mintB === NATIVE_MINT) return { baseIsA: false, baseIsSol: true };
+  const usdA = usdMints.includes(mintA);
+  const usdB = usdMints.includes(mintB);
+  if (usdB && !usdA) return { baseIsA: true, baseIsSol: false };
+  if (usdA && !usdB) return { baseIsA: false, baseIsSol: false };
+  throw new Error(`the pool ${mintA}/${mintB} has neither SOL nor one USD token`);
+}
+
+/** The base and USD tokens' decimals, from the vault (its mints). */
+function decimalsOf(s: Snapshot): { base: number; usd: number } {
+  const { decimalsA, decimalsB } = s.vault;
+  return s.baseIsA ? { base: decimalsA, usd: decimalsB } : { base: decimalsB, usd: decimalsA };
+}
+
+/** A mint shortened for a default vault name: "JUPy…DvCN". */
+const shortMint = (mint: string) => `${mint.slice(0, 4)}…${mint.slice(-4)}`;
+
+/** The pool price in USD per base token (USDC per SOL for a SOL vault). */
 function usdPerSol(s: Snapshot): number {
   const priceAB = priceFromSqrtPriceX64(s.pool.sqrtPrice, s.vault.decimalsA, s.vault.decimalsB);
-  return s.solIsA ? priceAB : 1 / priceAB;
+  return s.baseIsA ? priceAB : 1 / priceAB;
 }
 
 function stringify(value: unknown): string {

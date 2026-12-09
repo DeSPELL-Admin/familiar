@@ -139,6 +139,13 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
 | `stake`, `unstake` | `stake` (lamports of idle wSOL), `unstake` (pool tokens worth that SOL at the stake pool's ratio) |
 | `set_tier` | `set_tier` |
 
+- Pairs: a vault is a base token and a USD token, SOL/USDC or a pair without SOL such as JUP/USDC (DES-991; the
+  program takes any two plain SPL Token mints, not Token-2022). The base is SOL when the pool has it, otherwise the
+  token not in the `usdMints` option (default `DEFAULT_USD_MINTS`: mainnet USDC and our devnet test USDC). The port
+  keeps its SOL names and they mean the base token: `mints.sol`, `holdings.lpSol`/`idleSol`, `sell_sol`/`buy_sol`,
+  `price` and ranges in USDC per base token, the reference quote in USD per base token. `decimals` gives
+  `{ base, quote }` from the vault's mints. A pool with neither SOL nor one USD token fails to read; `stake` and
+  `unstake` need SOL as the base.
 - `read`: the vault, its pool, token accounts, position (with uncollected fees from Orca's fee growth), stake pool and
   LST. `price` is USDC per SOL at the pool price; `valueUsd` counts what the program counts (no fees). `range` is
   `{ 0, 0 }` before the owner's first range. `lastActionAt[job]` is the program's cooldown clock (an agent raise
