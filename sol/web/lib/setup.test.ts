@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { gainBasis } from "./deposit.ts";
 import { compactCount, compactUsd } from "./format.ts";
-import { DEFAULT_GOAL, goalLine } from "./goal.ts";
+import { DEFAULT_GOAL, goalLine, requestLimitNote, requestReasonText, vsHoldView, wakeLabel } from "./goal.ts";
 import {
   allowedPrograms,
   ceilingLine,
@@ -263,5 +263,43 @@ describe("gainBasis", () => {
     assert.equal(gainBasis({ depositSource: "current-value" }), null);
     assert.equal(gainBasis({})?.label, "since deposit");
     assert.equal(gainBasis({ depositSource: "demo" })?.devnet, false);
+  });
+});
+
+describe("goal on a live vault", () => {
+  it("shows vs. just holding as a dash when the agent can't measure it, neutral at 0.0%", () => {
+    assert.deepEqual(vsHoldView(null), { text: "—", tone: "neutral" });
+    assert.deepEqual(vsHoldView(undefined), { text: "—", tone: "neutral" });
+    assert.deepEqual(vsHoldView(0.0004), { text: "0.0%", tone: "neutral" });
+    assert.deepEqual(vsHoldView(-0.0021), { text: "−0.2%", tone: "neg" });
+    assert.deepEqual(vsHoldView(0.012), { text: "+1.2%", tone: "pos" });
+  });
+
+  it("names the goal check and the goal-limit signature", () => {
+    assert.equal(wakeLabel({ reason: "goal", detail: "x" }), "Goal check");
+    assert.equal(wakeLabel({ reason: "scheduled", detail: "x" }), null);
+    assert.equal(requestReasonText("GoalLimit"), "At your goal limit — needs your signature");
+    assert.equal(requestReasonText("OverTierLimit"), "OverTierLimit");
+    const usd = (n: number) => `$${n}`;
+    assert.equal(
+      requestLimitNote({ reason: "GoalLimit", sizeUsd: 5, limitUsd: 9 }, usd),
+      "Size $5 · at your goal limit every on-chain move waits for you, whatever the tier",
+    );
+    assert.equal(
+      requestLimitNote({ reason: "OverTierLimit", sizeUsd: 5, limitUsd: 1 }, usd),
+      "Size $5 · the tier allows $1 alone",
+    );
+    // A paper hedge at the limit is approved, not signed; a depeg also goes to the owner whatever the tier.
+    assert.equal(requestReasonText("Depeg"), "JitoSOL is off its pool ratio — needs your signature");
+    assert.equal(requestReasonText("GoalLimit", true), "At your goal limit — needs your approval");
+    assert.equal(
+      requestLimitNote({ reason: "GoalLimit", sizeUsd: 5, limitUsd: 9 }, usd, true),
+      "Size $5 · at your goal limit every move waits for you, whatever the tier",
+    );
+    assert.equal(
+      requestLimitNote({ reason: "Depeg", sizeUsd: 40, limitUsd: 200 }, usd),
+      "Size $40 · while JitoSOL is off its pool ratio this waits for you, whatever the tier",
+    );
+    assert.equal(vsHoldView(-0.0004).text, "0.0%");
   });
 });
