@@ -5,8 +5,9 @@
  * (`Deposited`, `Withdrawn`) in its transaction's logs. `ChainDeposits` lists the vault's transactions back to the last
  * one it read (all pages), reads them oldest first a few dozen per pass, and moves its cursor only once the whole list
  * is read, so no stretch of history is skipped. An event counts only while the vault program itself is running: anyone
- * can name the vault in a transaction of their own program and log the same bytes. A vault with more than
- * MAX_SIGNATURES transactions is not read (the page falls back), so spam cannot make the agent read without end. Each flow is valued at the
+ * can name the vault in a transaction of their own program and log the same bytes. A listing with more than
+ * MAX_SIGNATURES new transactions is not read (the page falls back) and is tried again an hour later, so spam that names
+ * the vault cannot make the agent read without end; it can only hold the page on the first meeting's value. Each flow is valued at the
  * pool price the agent saw nearest to it (a meeting's snapshot, else the price now): USDC is exact, SOL is as close as
  * the snapshots go.
  *
@@ -25,8 +26,12 @@ const WITHDRAWN = [20, 89, 223, 198, 194, 124, 219, 13];
 export const DEPOSITS_MIN_GAP_MS = 60_000;
 /** Transactions read per pass, oldest first: a long history is read over several passes, not in one burst. */
 export const DEPOSITS_PER_PASS = 40;
-/** Past this many transactions a vault's record is not read at all; its page falls back to the first meeting. */
-export const MAX_SIGNATURES = 2000;
+/** Past this many new transactions in one listing a vault's record is not read; its page falls back to the first
+ * meeting, and the listing is tried again after TOO_MANY_RETRY_MS. */
+export const MAX_SIGNATURES = 5000;
+export const TOO_MANY_RETRY_MS = 3_600_000;
+/** After a pass that left transactions unread, the next one waits this long (not a minute, not at once). */
+export const DEPOSITS_NEXT_PASS_MS = 5_000;
 const PAGE = 1000;
 
 /** One token movement into (+) or out of (−) the vault, raw units of `mint`. */
@@ -39,9 +44,9 @@ export interface Flow {
 export interface DepositReader {
   /** The vault's flows so far; null before the first read finished. Never throws. */
   flows(vault: string): Flow[] | null;
-  /** Reads the vault's new transactions unless it read them less than DEPOSITS_MIN_GAP_MS ago. Never throws. */
+  /** Reads the vault's new transactions when a pass is due (a minute after the last, sooner mid-listing). Never throws. */
   refresh(vault: string): Promise<void>;
-  /** Decimals of a mint other than SOL (cached after the first read); null when it could not be read. */
+  /** Decimals of a mint (SOL: 9; others cached after the first read); null when not read yet. */
   decimals(mint: string): number | null;
 }
 
@@ -68,10 +73,11 @@ interface VaultLog {
   /** Listed but not yet read, oldest first, and the newest of that listing (the cursor once they are read). */
   pending: { signature: string; at: string; failed: boolean }[];
   head: string | null;
-  readAtMs: number;
   done: boolean;
-  /** Too many transactions to read: never counted. */
+  /** Too many transactions to read: not counted, the listing is tried again after TOO_MANY_RETRY_MS. */
   tooMany: boolean;
+  /** When the next pass may run. */
+  dueAtMs: number;
 }
 
 export class ChainDeposits implements DepositReader {
@@ -111,62 +117,88 @@ export class ChainDeposits implements DepositReader {
     if (running) return running;
     const now = Date.parse(this.#clock.now());
     const log = this.#logs.get(vault);
-    if (log?.tooMany || (log && now - log.readAtMs < DEPOSITS_MIN_GAP_MS)) return Promise.resolve();
+    if (log && now < log.dueAtMs) return Promise.resolve();
     const fresh: VaultLog = {
       flows: [],
       cursor: null,
       pending: [],
       head: null,
-      readAtMs: now,
       done: false,
       tooMany: false,
+      dueAtMs: 0,
     };
-    const pass = this.#pass(vault, log ?? fresh, now)
-      .catch((error) => this.#warn(`[deposits] ${vault}: could not read (${messageOf(error)})`))
-      .finally(() => this.#running.delete(vault));
+    const pass = this.#pass(vault, log ?? fresh, now).finally(() => this.#running.delete(vault));
     this.#running.set(vault, pass);
     return pass;
   }
 
+  /**
+   * One pass: list what is new (when nothing is pending), read up to DEPOSITS_PER_PASS of it oldest first, and keep
+   * what was read even when a call fails partway; a failed pass waits the usual minute, not the next page load.
+   */
   async #pass(vault: string, log: VaultLog, now: number): Promise<void> {
     let { pending, head } = log;
-    if (pending.length === 0) {
-      const listed = await this.#list(vault, log.cursor);
-      if (listed === null) {
-        this.#logs.set(vault, { ...log, tooMany: true, readAtMs: now });
-        this.#warn(`[deposits] ${vault}: more than ${MAX_SIGNATURES} transactions, the deposit record is not read`);
-        return;
+    try {
+      if (pending.length === 0) {
+        const listed = await this.#list(vault, log.cursor);
+        if (listed === null) {
+          this.#logs.set(vault, { ...log, tooMany: true, dueAtMs: now + TOO_MANY_RETRY_MS });
+          this.#warn(`[deposits] ${vault}: more than ${MAX_SIGNATURES} new transactions, not read; again in an hour`);
+          return;
+        }
+        pending = listed;
+        head = listed.at(-1)?.signature ?? log.cursor;
       }
-      pending = listed;
-      head = listed.at(-1)?.signature ?? log.cursor;
+    } catch (error) {
+      this.#logs.set(vault, { ...log, dueAtMs: now + DEPOSITS_MIN_GAP_MS });
+      this.#warn(`[deposits] ${vault}: could not list (${messageOf(error)})`);
+      return;
     }
-    const batch = pending.slice(0, DEPOSITS_PER_PASS);
     const flows: Flow[] = [];
-    for (const entry of batch) {
-      if (entry.failed) continue;
-      const tx = await this.#rpc
-        .getTransaction(entry.signature as never, {
-          encoding: "json",
-          maxSupportedTransactionVersion: 0,
-          commitment: "confirmed",
-        })
-        .send();
-      if (!tx?.meta || tx.meta.err !== null) continue;
-      flows.push(...flowsOf(tx.meta.logMessages ?? [], vault, this.#program, entry.at));
+    let read = 0;
+    let failure: unknown = null;
+    try {
+      for (const entry of pending.slice(0, DEPOSITS_PER_PASS)) {
+        if (!entry.failed) {
+          const tx = await this.#rpc
+            .getTransaction(entry.signature as never, {
+              encoding: "json",
+              maxSupportedTransactionVersion: 0,
+              commitment: "confirmed",
+            })
+            .send();
+          // A node that has not caught up answers null: read it again later, never skip a listed transaction.
+          if (!tx?.meta) throw new Error(`${entry.signature}: no transaction yet`);
+          if (tx.meta.err === null) flows.push(...flowsOf(tx.meta.logMessages ?? [], vault, this.#program, entry.at));
+        }
+        read += 1;
+      }
+    } catch (error) {
+      failure = error;
     }
-    for (const flow of flows) await this.#readDecimals(flow.mint);
-    const rest = pending.slice(batch.length);
+    const all = [...log.flows, ...flows];
+    try {
+      // Every mint the record needs: one that could not be read before is tried again.
+      for (const mint of new Set(all.map((f) => f.mint))) await this.#readDecimals(mint);
+    } catch (error) {
+      failure ??= error;
+    }
+    const rest = pending.slice(read);
     this.#logs.set(vault, {
-      ...log,
-      flows: [...log.flows, ...flows],
+      flows: all,
       pending: rest,
       head,
-      // The cursor moves only once the whole listing is read: a failed pass re-reads the same rest.
+      // The cursor moves only once the whole listing is read.
       cursor: rest.length === 0 ? head : log.cursor,
-      // A pass that left transactions unread is due again at once.
-      readAtMs: rest.length > 0 ? Number.NEGATIVE_INFINITY : now,
       done: log.done || rest.length === 0,
+      tooMany: false,
+      dueAtMs: failure
+        ? now + DEPOSITS_MIN_GAP_MS
+        : rest.length > 0
+          ? now + DEPOSITS_NEXT_PASS_MS
+          : now + DEPOSITS_MIN_GAP_MS,
     });
+    if (failure) this.#warn(`[deposits] ${vault}: could not read (${messageOf(failure)})`);
   }
 
   /** Every transaction after `cursor`, oldest first, paging back through the RPC's newest-first lists; null past the cap. */
@@ -189,7 +221,8 @@ export class ChainDeposits implements DepositReader {
           failed: entry.err !== null,
         });
       }
-      if (newestFirst.length > MAX_SIGNATURES) return null;
+      // Failed transactions are not read, so they do not count toward the cap.
+      if (newestFirst.filter((e) => !e.failed).length > MAX_SIGNATURES) return null;
       if (page.length < PAGE) break;
       before = page.at(-1)?.signature;
     }
@@ -200,7 +233,8 @@ export class ChainDeposits implements DepositReader {
     if (mint === NATIVE_MINT || this.#decimals.has(mint)) return;
     const info = await this.#rpc.getAccountInfo(mint as never, { encoding: "jsonParsed" }).send();
     const decimals = field(field(field(info.value?.data, "parsed"), "info"), "decimals");
-    if (typeof decimals === "number") this.#decimals.set(mint, decimals);
+    if (typeof decimals !== "number") throw new Error(`${mint}: no decimals`);
+    this.#decimals.set(mint, decimals);
   }
 }
 
@@ -213,12 +247,12 @@ export function flowsOf(logs: readonly string[], vault: string, program: string,
   const base58 = getBase58Decoder();
   const running: string[] = [];
   for (const line of logs) {
-    const invoke = /^Program (\S+) invoke \[\d+\]$/.exec(line);
+    const invoke = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) invoke \[\d+\]$/.exec(line);
     if (invoke?.[1]) {
       running.push(invoke[1]);
       continue;
     }
-    if (/^Program \S+ (success|failed)/.test(line)) {
+    if (/^Program [1-9A-HJ-NP-Za-km-z]{32,44} (success$|failed)/.test(line)) {
       running.pop();
       continue;
     }
@@ -235,12 +269,15 @@ export function flowsOf(logs: readonly string[], vault: string, program: string,
     const u64 = (offset: number) => new DataView(bytes.buffer, bytes.byteOffset + offset, 8).getBigUint64(0, true);
     // Deposited { vault, mint, amount } · Withdrawn { vault, to, mint, amount, lamports }
     if (kind === "deposit" && bytes.length >= 8 + 72) {
-      if (key(8) !== vault) continue;
-      out.push({ at, mint: key(40), amount: u64(72) });
+      const amount = u64(72);
+      if (key(8) !== vault || amount === 0n) continue;
+      out.push({ at, mint: key(40), amount });
     }
     if (kind === "withdraw" && bytes.length >= 8 + 112) {
       if (key(8) !== vault) continue;
-      out.push({ at, mint: key(72), amount: -u64(104) });
+      const amount = u64(104);
+      // A sweep-only withdrawal moves no tokens.
+      if (amount > 0n) out.push({ at, mint: key(72), amount: -amount });
       // Stray lamports swept to the owner leave with the withdrawal.
       const lamports = u64(112);
       if (lamports > 0n) out.push({ at, mint: NATIVE_MINT, amount: -lamports });
@@ -254,15 +291,24 @@ export interface DepositValue {
   source: DepositBasis;
 }
 
+/** What a meeting snapshot gives the valuation: the pool price and the JitoSOL it held (for its SOL rate). */
+export interface PriceSnapshot {
+  readAt: string;
+  price: number;
+  holdings?: { jitoSol: number; jitoSolInSol: number };
+}
+
 /**
- * The vault's deposit value: the chain's flows (net of withdrawals) when they are known and every one can be valued,
- * else the first meeting's value, else the value now. A demo vault keeps its own figure.
+ * The vault's deposit value: the chain's flows (net of withdrawals) when they are known, every one can be valued and
+ * the net is above zero; else the first meeting's value; else the value now. A demo vault keeps its own figure.
+ * A net at or below zero (more taken out than put in) is no base for "since deposit" and falls back too. A token the
+ * agent cannot value (the position NFT taken out by hand) also falls back.
  */
 export function depositValueOf(
   vault: VaultState,
   flows: readonly Flow[] | null,
   decimals: (mint: string) => number | null,
-  snapshots: readonly { readAt: string; price: number }[],
+  snapshots: readonly PriceSnapshot[],
   firstMeetingUsd: number | null,
 ): DepositValue {
   if (vault.provider === "demo") return { usd: vault.depositUsd, source: "demo" };
@@ -270,11 +316,11 @@ export function depositValueOf(
     let usd = 0;
     let known = true;
     for (const flow of flows) {
-      const value = flowUsd(flow, vault, decimals, priceNear(flow.at, snapshots, vault.price));
+      const value = flowUsd(flow, vault, decimals, snapshotNear(flow.at, snapshots));
       if (value === null) known = false;
       else usd += value;
     }
-    if (known) return { usd, source: "chain" };
+    if (known && usd > 0) return { usd, source: "chain" };
   }
   if (firstMeetingUsd !== null) return { usd: firstMeetingUsd, source: "first-meeting" };
   return { usd: vault.valueUsd, source: "current-value" };
@@ -284,28 +330,31 @@ function flowUsd(
   flow: Flow,
   vault: VaultState,
   decimals: (mint: string) => number | null,
-  price: number,
+  near: PriceSnapshot | null,
 ): number | null {
   const places = decimals(flow.mint);
   if (places === null) return null;
   const units = Number(flow.amount) / 10 ** places;
+  const price = near?.price ?? vault.price;
   if (flow.mint === vault.mints.sol || flow.mint === NATIVE_MINT) return units * price;
   if (flow.mint === vault.mints.usdc) return units;
-  if (flow.mint === vault.mints.jitoSol && vault.holdings.jitoSol > 0) {
-    return units * (vault.holdings.jitoSolInSol / vault.holdings.jitoSol) * price;
+  if (flow.mint === vault.mints.jitoSol) {
+    // The stake pool's rate when the agent last saw JitoSOL near then, else now.
+    const rate = [near?.holdings, vault.holdings].find((h) => h && h.jitoSol > 0);
+    return rate ? units * (rate.jitoSolInSol / rate.jitoSol) * price : null;
   }
   return null;
 }
 
-/** The snapshot price nearest in time to `at`; `now` when there is none. */
-export function priceNear(at: string, snapshots: readonly { readAt: string; price: number }[], now: number): number {
+/** The snapshot nearest in time to `at` with a price; null when there is none. */
+export function snapshotNear(at: string, snapshots: readonly PriceSnapshot[]): PriceSnapshot | null {
   const t = Date.parse(at);
-  let best: { gap: number; price: number } | null = null;
-  for (const s of snapshots) {
-    const gap = Math.abs(Date.parse(s.readAt) - t);
-    if (s.price > 0 && (!best || gap < best.gap)) best = { gap, price: s.price };
+  let best: { gap: number; snap: PriceSnapshot } | null = null;
+  for (const snap of snapshots) {
+    const gap = Math.abs(Date.parse(snap.readAt) - t);
+    if (snap.price > 0 && (!best || gap < best.gap)) best = { gap, snap };
   }
-  return best?.price ?? now;
+  return best?.snap ?? null;
 }
 
 function startsWith(bytes: Uint8Array, prefix: readonly number[]): boolean {

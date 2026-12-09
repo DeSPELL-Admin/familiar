@@ -10,7 +10,7 @@ import {
   type Flow,
   flowsOf,
   MAX_SIGNATURES,
-  priceNear,
+  snapshotNear,
 } from "./deposits.ts";
 import { DEMO_VAULT, demoModel, demoVault, FakeData, FakeProgram, fixedClock } from "./fake.ts";
 import type { VaultState } from "./ports.ts";
@@ -144,7 +144,7 @@ describe("deposits (since deposit)", () => {
     const value = depositValueOf(chainVault(), flows, decimals, snapshots, 11.7395);
     assert.equal(value.source, "chain");
     assert.ok(Math.abs(value.usd - (0.05 * 134 + 5 - 1)) < 1e-9);
-    assert.equal(priceNear("2026-12-09T03:00:00.000Z", [], 130), 130);
+    assert.equal(snapshotNear("2026-12-09T03:00:00.000Z", []), null);
   });
 
   it("falls back to the first meeting's value, then to the value now, and keeps the demo's own figure", () => {
@@ -175,10 +175,13 @@ describe("deposits (since deposit)", () => {
     const deposits = new ChainDeposits(rpc, PROGRAM, clock, () => {});
 
     await deposits.refresh(VAULT);
-    // More than a pass's worth: not done yet, and due again at once.
+    // More than a pass's worth: not done yet, and due again in a few seconds (not on the very next page load).
     assert.equal(deposits.flows(VAULT), null);
     assert.equal(calls.transactions.length, DEPOSITS_PER_PASS - 1);
     assert.ok(!calls.transactions.includes("sig1"));
+    await deposits.refresh(VAULT);
+    assert.equal(calls.transactions.length, DEPOSITS_PER_PASS - 1);
+    clock.advance(0.1);
     await deposits.refresh(VAULT);
     // One listing, read over two passes: the cursor moves only once it is all read.
     assert.deepEqual(calls.signatures, [undefined]);
@@ -212,7 +215,10 @@ describe("deposits (since deposit)", () => {
     }));
     const { rpc, calls } = fakeRpc(txs);
     const deposits = new ChainDeposits(rpc, PROGRAM, clock, () => {});
-    for (let i = 0; i < 30 && deposits.flows(VAULT) === null; i += 1) await deposits.refresh(VAULT);
+    for (let i = 0; i < 30 && deposits.flows(VAULT) === null; i += 1) {
+      await deposits.refresh(VAULT);
+      clock.advance(0.1);
+    }
     assert.deepEqual(deposits.flows(VAULT), [
       { at: new Date(T0 * 1000).toISOString(), mint: USDC, amount: 5_000_000n },
     ]);
@@ -220,23 +226,130 @@ describe("deposits (since deposit)", () => {
     assert.equal(calls.transactions.length, 1001);
   });
 
-  it("does not read a vault with more transactions than the cap, and the page falls back", async () => {
+  it("does not read past the cap, tries again an hour later, and failed transactions do not count", async () => {
     const clock = fixedClock("2026-12-09T03:00:00.000Z");
     const txs = Array.from({ length: MAX_SIGNATURES + 1 }, (_, i) => ({
       signature: `sig${i}`,
       blockTime: T0 + i,
       logs: ["Program log: Swap"],
+      // Failed ones are not read, so they do not count toward the cap.
+      ...(i < 1000 ? { err: { InstructionError: [0, "Custom"] } } : {}),
     }));
     const { rpc, calls } = fakeRpc(txs);
     const warnings: string[] = [];
     const deposits = new ChainDeposits(rpc, PROGRAM, clock, (l) => warnings.push(l));
-    await deposits.refresh(VAULT);
-    clock.advance(5);
+    // 4001 that count: under the cap, read.
+    for (let i = 0; i < 200 && deposits.flows(VAULT) === null; i += 1) {
+      await deposits.refresh(VAULT);
+      clock.advance(0.1);
+    }
+    assert.deepEqual(deposits.flows(VAULT), []);
+    assert.equal(warnings.length, 0);
+
+    // Then a burst of more than the cap: not read, the page falls back, and the listing waits an hour.
+    clock.advance(2);
+    const from = txs.length;
+    for (let i = 0; i <= MAX_SIGNATURES; i += 1) {
+      txs.push({ signature: `spam${i}`, blockTime: T0 + from + i, logs: ["Program log: Swap"] });
+    }
+    const listings = calls.signatures.length;
+    const reads = calls.transactions.length;
     await deposits.refresh(VAULT);
     assert.equal(deposits.flows(VAULT), null);
-    assert.equal(calls.transactions.length, 0);
-    assert.equal(calls.signatures.length, 3);
-    assert.match(warnings[0] ?? "", /more than 2000 transactions/);
+    assert.equal(calls.transactions.length, reads);
+    assert.match(warnings[0] ?? "", /more than 5000 new transactions, not read; again in an hour/);
+    clock.advance(30);
+    await deposits.refresh(VAULT);
+    assert.equal(calls.signatures.length, listings + 6);
+    clock.advance(31);
+    await deposits.refresh(VAULT);
+    assert.equal(calls.signatures.length, listings + 12);
+  });
+
+  it("keeps what a failed pass read, reads a transaction a node did not have yet again, and waits a minute", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    const txs = [
+      { signature: "sig0", blockTime: T0, logs: call(PROGRAM, [deposited(VAULT, USDC, 5_000_000n)]) },
+      { signature: "sig1", blockTime: T0 + 60, logs: call(PROGRAM, [deposited(VAULT, SOL, 50_000_000n)]) },
+    ];
+    const { rpc, calls } = fakeRpc(txs);
+    let lagging = true;
+    const getTransaction = rpc.getTransaction;
+    rpc.getTransaction = (signature, config) =>
+      signature === ("sig1" as never) && lagging ? { send: async () => null } : getTransaction(signature, config);
+    const deposits = new ChainDeposits(rpc, PROGRAM, clock, () => {});
+    await deposits.refresh(VAULT);
+    assert.equal(deposits.flows(VAULT), null);
+    lagging = false;
+    await deposits.refresh(VAULT);
+    assert.equal(calls.signatures.length, 1);
+    clock.advance(1);
+    await deposits.refresh(VAULT);
+    // sig0 was kept and not read again; sig1 was.
+    assert.deepEqual(calls.transactions, ["sig0", "sig1"]);
+    assert.deepEqual(
+      deposits.flows(VAULT)?.map((f) => f.mint),
+      [USDC, SOL],
+    );
+    assert.equal(calls.signatures.length, 1);
+  });
+
+  it("tries a mint's decimals again until it reads them", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    const { rpc, calls } = fakeRpc([
+      { signature: "sig0", blockTime: T0, logs: call(PROGRAM, [deposited(VAULT, USDC, 5_000_000n)]) },
+    ]);
+    const getAccountInfo = rpc.getAccountInfo;
+    let missing = true;
+    rpc.getAccountInfo = (address, config) =>
+      missing ? { send: async () => ({ value: null }) } : getAccountInfo(address, config);
+    const deposits = new ChainDeposits(rpc, PROGRAM, clock, () => {});
+    await deposits.refresh(VAULT);
+    assert.equal(deposits.decimals(USDC), null);
+    missing = false;
+    clock.advance(1);
+    await deposits.refresh(VAULT);
+    assert.equal(deposits.decimals(USDC), 6);
+    assert.equal(calls.accounts, 1);
+  });
+
+  it("falls back when more was taken out than put in, and skips flows that move nothing", () => {
+    const decimals = (mint: string) => (mint === SOL ? 9 : 6);
+    const out: Flow[] = [
+      { at: "2026-12-09T03:00:00.000Z", mint: USDC, amount: 10_000_000n },
+      { at: "2026-12-09T05:00:00.000Z", mint: USDC, amount: -12_000_000n },
+    ];
+    assert.deepEqual(depositValueOf(chainVault(), out, decimals, [], 10.2), { usd: 10.2, source: "first-meeting" });
+    const logs = call(PROGRAM, [
+      deposited(VAULT, USDC, 0n),
+      withdrawn(VAULT, "PositionMint1111111111111111111111111111111", 0n, 5_000n),
+    ]);
+    assert.deepEqual(
+      flowsOf(logs, VAULT, PROGRAM, "2026-12-09T03:00:00.000Z").map((f) => [f.mint, f.amount]),
+      [[SOL, -5_000n]],
+    );
+    // A program's own log text that reads like the end of a call does not end it.
+    const tricky = call(PROGRAM, ["Program log: success", deposited(VAULT, USDC, 3n)]);
+    assert.equal(flowsOf(tricky, VAULT, PROGRAM, "2026-12-09T03:00:00.000Z").length, 1);
+  });
+
+  it("values JitoSOL at the rate the nearest snapshot held", () => {
+    const vault = chainVault({
+      mints: { sol: SOL, usdc: USDC, jitoSol: "JitoSo1Mint11111111111111111111111111111111" },
+    });
+    const flows: Flow[] = [
+      { at: "2026-12-09T03:00:00.000Z", mint: "JitoSo1Mint11111111111111111111111111111111", amount: 1_000_000_000n },
+    ];
+    const snapshots = [{ readAt: "2026-12-09T03:01:00.000Z", price: 100, holdings: { jitoSol: 2, jitoSolInSol: 2.5 } }];
+    assert.deepEqual(
+      depositValueOf(vault, flows, () => 9, snapshots, null),
+      { usd: 125, source: "chain" },
+    );
+    // None held then or now: it cannot be valued, so the page falls back.
+    assert.equal(
+      depositValueOf(vault, flows, () => 9, [{ readAt: snapshots[0]?.readAt ?? "", price: 100 }], 7).source,
+      "first-meeting",
+    );
   });
 
   it("gives the vault page the deposit value and where it came from, not the value now", async () => {

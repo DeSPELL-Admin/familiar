@@ -167,9 +167,11 @@ data mode the numbers are fixed and marked `provider: "demo"`. JUP/USDC is not l
 page's "since deposit". The program keeps no deposit total, so with the chain program the agent reads the vault's
 transactions for the program's `Deposited` and `Withdrawn` events (`src/deposits.ts`), counted only while the vault
 program itself is running (anyone can name the vault in their own program's transaction and log the same bytes). It
-lists every page back to the last transaction read, reads them oldest first a few dozen per pass, and later only the new
-ones, at most once a minute per vault, behind the page (a page load never waits on it). A vault with more than 2000
-transactions is not read. Each flow is valued
+lists every page back to the last transaction read, reads them oldest first a few dozen per pass (a few seconds apart),
+and later only the new ones, at most once a minute per vault, behind the page (a page load never waits on it). A pass
+that fails keeps what it read and waits the minute; a transaction a lagging node does not have yet is read again, never
+skipped. A listing of more than 5000 new transactions is not read and is tried again an hour later. A net at or below
+zero (more taken out than put in), or a token it cannot value (the position NFT taken out by hand), falls back too. Each flow is valued
 at the pool price of the agent's meeting snapshot nearest to it (the price now before any meeting); USDC is exact.
 Until that read is done, or for a token it cannot value, `depositSource` is `first-meeting` (the vault's value at its
 first meeting, the Track record's `startUsd`), and with no meeting yet `current-value` ("since deposit" is then zero).
