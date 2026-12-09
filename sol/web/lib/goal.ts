@@ -74,18 +74,27 @@ export function requestReasonText(reason: SignatureRequest["reason"], paper = fa
   return reason;
 }
 
-/** The note under it: what the tier would allow, or, for the agent's owner-only reasons, that the tier doesn't matter. */
+/** A distance in range widths: one decimal at most ("2.5 widths", "1 width"). */
+function widths(n: number): string {
+  const v = Number(n.toFixed(1));
+  return `${v} ${v === 1 ? "width" : "widths"}`;
+}
+
+/**
+ * The note under it: what the tier would allow, or, for the agent's owner-only reasons, that the tier doesn't matter.
+ * An LP move without a swap has size $0: it is held back by how far it shifts the range (`shift`), so the note says that.
+ */
 export function requestLimitNote(
-  r: Pick<SignatureRequest, "reason" | "sizeUsd" | "limitUsd">,
+  r: Pick<SignatureRequest, "reason" | "sizeUsd" | "limitUsd" | "shift">,
   usd: (n: number) => string,
   paper = false,
 ): string {
-  const size = `Size ${usd(r.sizeUsd)}`;
+  const size = r.shift ? `Shifts the range ${widths(r.shift.widths)}` : `Size ${usd(r.sizeUsd)}`;
   if (r.reason === "GoalLimit")
     return paper
       ? `${size} · at your goal limit every move waits for you, whatever the tier`
       : `${size} · at your goal limit every on-chain move waits for you, whatever the tier`;
   if (r.reason === "Depeg")
     return `${size} · while JitoSOL is off its pool ratio this waits for you, whatever the tier`;
-  return `${size} · the tier allows ${usd(r.limitUsd)} alone`;
+  return `${size} · the tier allows ${r.shift ? widths(r.shift.allowed) : usd(r.limitUsd)} alone`;
 }

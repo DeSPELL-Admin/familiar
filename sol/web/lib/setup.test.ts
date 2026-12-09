@@ -301,5 +301,12 @@ describe("goal on a live vault", () => {
       "Size $40 · while JitoSOL is off its pool ratio this waits for you, whatever the tier",
     );
     assert.equal(vsHoldView(-0.0004).text, "0.0%");
+    // An LP move without a swap is $0: the note reads the shift instead of size and limit.
+    const shift = { reason: "OverTierLimit" as const, sizeUsd: 0, limitUsd: 9, shift: { widths: 2.54, allowed: 2 } };
+    assert.equal(requestLimitNote(shift, usd), "Shifts the range 2.5 widths · the tier allows 2 widths alone");
+    assert.equal(
+      requestLimitNote({ ...shift, shift: { widths: 1.04, allowed: 1 } }, usd),
+      "Shifts the range 1 width · the tier allows 1 width alone",
+    );
   });
 });
