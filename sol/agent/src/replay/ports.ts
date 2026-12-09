@@ -10,13 +10,21 @@
  *   - outside signals: CoinGecko keeps no open-interest or funding history, so no signal is ever on;
  *   - funding for the hedge: 0 (paper for ③; the ④ variants count a real short in the value, without funding);
  *   - the reference price: the pool's own price at the meeting, so it is fresh and never off the pool;
- *   - token safety: passes (the tokens are mainnet SOL, USDC and JitoSOL, checked live by DES-969);
+ *   - token safety: passes (the tokens are mainnet SOL or JUP, USDC and JitoSOL, checked live by DES-969);
  *   - the stake pool's ratio: the market ratio, so there is no depeg;
  *   - scored results: none, so the tiers stay where they start (the demo vault's, or every job at the top tier for ④).
  */
-import { type Sourced as DataSourced, moveEconomicsOf, type PerpSummary } from "@familiar/sol-data";
+import {
+  type Sourced as DataSourced,
+  moveEconomicsOf,
+  ORCA_SOL_USDC,
+  type PerpSummary,
+  type PoolRef,
+  SCORING_POOLS,
+} from "@familiar/sol-data";
 import { DEMO_VAULT, demoVault, FakeProgram } from "../fake.ts";
 import { defaultReadyAt } from "../jobs.ts";
+import { pairFromPool } from "../pairs.ts";
 import type {
   Clock,
   HedgeInput,
@@ -72,11 +80,21 @@ export class ReplayProgram extends FakeProgram {
   readonly #depositUsd: number;
   #ownerSeq = 0;
 
-  /** `tier`: every job starts at this tier, its cap too (④: the top tier); default the demo vault's tiers. */
-  constructor(clock: ReplayClock, book: Book, tier: Tier | null = null) {
+  /**
+   * `tier`: every job starts at this tier, its cap too (④: the top tier); default the demo vault's tiers. `pool`: the
+   * mainnet pool replayed; a pool whose base is not SOL (JUP/USDC, DES-991) gives the vault its pair, decimals and
+   * mints, and no JitoSOL, so the council skips the LST job as it does live (`canStake`).
+   */
+  constructor(clock: ReplayClock, book: Book, tier: Tier | null = null, pool: PoolRef = ORCA_SOL_USDC) {
     const vault = demoVault();
     vault.feeBps = Math.round(book.feeRate * 10_000);
     vault.provider = "demo";
+    if (pool.base.coinId !== ORCA_SOL_USDC.base.coinId) {
+      const id = Object.entries(SCORING_POOLS).find(([, p]) => p.address === pool.address)?.[0] ?? pool.name;
+      vault.pair = pairFromPool(id, pool);
+      vault.decimals = { base: pool.base.decimals, quote: pool.quote.decimals };
+      vault.mints = { sol: pool.base.mint, usdc: pool.quote.mint, jitoSol: null };
+    }
     if (tier !== null) {
       for (const job of JOBS) vault.tiers[job] = { tier, cap: tier };
     }

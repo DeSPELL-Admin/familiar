@@ -18,6 +18,7 @@ import {
   type CoinGeckoClient,
   getPoolOhlcv,
   ORCA_SOL_USDC,
+  type PoolRef,
   positionAmounts,
   positionValue,
 } from "@familiar/sol-data";
@@ -38,11 +39,12 @@ export interface FineCandles {
 
 export async function fetchFine(
   client: CoinGeckoClient,
-  options: { barSec: 60 | 300; days: number },
+  options: { barSec: 60 | 300; days: number; pool?: PoolRef },
 ): Promise<FineCandles> {
+  const pool = options.pool ?? ORCA_SOL_USDC;
   const aggregate = options.barSec / 60;
   const ohlcv = await getPoolOhlcv(client, {
-    pool: ORCA_SOL_USDC,
+    pool,
     timeframe: "minute",
     aggregate,
     days: options.days,
@@ -59,7 +61,7 @@ export async function fetchFine(
     version: FINE_VERSION,
     fetchedAt: new Date(client.now()).toISOString(),
     barSec: options.barSec,
-    pool: ORCA_SOL_USDC.address,
+    pool: pool.address,
     candles: completeCandles(ohlcv.data.candles, options.barSec, client.now()),
     source: `${ohlcv.tool} (${ohlcv.data.coverage.from} to ${ohlcv.data.coverage.to})`,
   };
@@ -71,8 +73,7 @@ export async function readFine(path: string): Promise<FineCandles> {
   if (parsed.barSec !== 60 && parsed.barSec !== 300) throw new Error(`${path}: candles of ${parsed.barSec} s`);
   if (!Array.isArray(parsed.candles) || parsed.candles.length === 0) throw new Error(`${path}: no candles`);
   if (!(Date.parse(parsed.fetchedAt) > 0)) throw new Error(`${path}: no fetchedAt`);
-  if (parsed.pool !== ORCA_SOL_USDC.address)
-    throw new Error(`${path}: candles of pool ${parsed.pool}, not ${ORCA_SOL_USDC.address}`);
+  if (typeof parsed.pool !== "string") throw new Error(`${path}: no pool`);
   return parsed;
 }
 

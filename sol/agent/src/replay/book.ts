@@ -116,16 +116,19 @@ export class Book {
   readonly activeLiquidity: number;
   /** How a range move gets the new range's token mix: a swap (the program) or by sliding the range (③c). */
   readonly moves: "swap" | "shift";
+  /** SOL in USD for the network fees when the base token is not SOL (DES-991); null: the base is SOL, its price. */
+  readonly solPriceUsd: number | null;
 
   constructor(
     feeRate: number,
     activeLiquidity: number,
-    start: { price: number; ratio: number; sol: number; usdc: number },
+    start: { price: number; ratio: number; sol: number; usdc: number; solPriceUsd?: number },
     moves: "swap" | "shift" = "swap",
   ) {
     this.feeRate = feeRate;
     this.activeLiquidity = activeLiquidity;
     this.moves = moves;
+    this.solPriceUsd = start.solPriceUsd ?? null;
     this.price = start.price;
     this.ratio = start.ratio;
     this.idleSol = start.sol;
@@ -321,7 +324,7 @@ export class Book {
    * USDC, so the value always drops by exactly what Costs counts.
    */
   #network(): number {
-    const usd = MOVE_NETWORK_FEE_SOL * this.price;
+    const usd = MOVE_NETWORK_FEE_SOL * (this.solPriceUsd ?? this.price);
     let rest = usd;
     const fromUsdc = Math.min(rest, Math.max(0, this.idleUsdc));
     this.idleUsdc -= fromUsdc;
