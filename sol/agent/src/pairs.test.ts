@@ -196,10 +196,33 @@ describe("pairs (DES-991)", () => {
       return read(vault, options);
     };
     (t.agent as unknown as { vaults: string[] }).vaults.push("broken");
-    const list = await t.agent.vaultSummaries();
-    assert.deepEqual(
-      list.map((v) => v.id),
-      [DEMO_VAULT],
-    );
+    const warn = console.warn;
+    const warned: string[] = [];
+    console.warn = (line: string) => warned.push(line);
+    try {
+      const list = await t.agent.vaultSummaries();
+      assert.deepEqual(
+        list.map((v) => v.id),
+        [DEMO_VAULT],
+      );
+    } finally {
+      console.warn = warn;
+    }
+    assert.match(warned.join("\n"), /broken left out, its read failed: Error: RPC 429/);
+  });
+
+  it("a vault's signals view fails when the vault cannot be read, rather than show another coin's", async () => {
+    const t = setup();
+    let asked = 0;
+    const outside = t.data.outsideSignals.bind(t.data);
+    t.data.outsideSignals = async () => {
+      asked += 1;
+      return outside();
+    };
+    t.program.read = async () => {
+      throw new Error("RPC 429");
+    };
+    await assert.rejects(t.agent.signals(DEMO_VAULT), /RPC 429/);
+    assert.equal(asked, 0);
   });
 });

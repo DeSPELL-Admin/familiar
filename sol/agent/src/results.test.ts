@@ -119,6 +119,24 @@ describe("scored results (sol/data raw functions)", () => {
     assert.deepEqual(await book.scored("other", null), []);
   });
 
+  it("waits for a vault's pool to be known, and scores with that pool's context (DES-991)", async () => {
+    const clock = fixedClock(new Date((T0 + DAY + 1) * 1000).toISOString());
+    const asked: string[] = [];
+    const contexts = new ScoringContexts(async (pool) => {
+      asked.push(pool);
+      return context();
+    });
+    let pool: string | null = null;
+    const m = meeting({ kind: "swap", side: "sell_sol", amountUsd: 100 }, "rebalance");
+    const book = new ResultBook({ contexts, meetings: () => [m], clock, windowHours: 24, poolOf: () => pool });
+    // Not read yet in this process: nothing is scored, and no other pool's context is loaded for it.
+    assert.deepEqual(await book.scored("V", null), []);
+    assert.deepEqual(asked, []);
+    pool = "jup-pool";
+    assert.equal((await book.scored("V", null)).length, 1);
+    assert.deepEqual(asked, ["jup-pool"]);
+  });
+
   it("scores in order: a later action waits while an earlier one's data is short, so neither is lost", async () => {
     const clock = fixedClock(new Date((T0 + DAY + 1) * 1000).toISOString());
     // The JitoSOL ratio lags: its last point is before the stake's window ends.

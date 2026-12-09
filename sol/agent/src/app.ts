@@ -281,10 +281,14 @@ export class Agent {
     };
   }
 
-  /** One summary per vault that could be read: a vault whose read fails is left out, the others still answer. */
+  /**
+   * One summary per vault that could be read: a vault whose read fails is left out (and logged), the others still
+   * answer.
+   */
   async vaultSummaries(): Promise<VaultSummary[]> {
+    const vaults = [...this.vaults];
     const settled = await Promise.allSettled(
-      this.vaults.map(async (address) => {
+      vaults.map(async (address) => {
         const vault = await this.#o.program.read(address, { view: true });
         return {
           id: vault.address,
@@ -296,7 +300,11 @@ export class Agent {
         };
       }),
     );
-    return settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+    return settled.flatMap((r, i) => {
+      if (r.status === "fulfilled") return [r.value];
+      console.warn(`vault list: ${vaults[i]} left out, its read failed: ${String(r.reason)}`);
+      return [];
+    });
   }
 
   meetings(vault: string): MeetingSummary[] {
@@ -339,9 +347,10 @@ export class Agent {
 
   async signals(vault: string): Promise<SignalsView> {
     // A view: never checks on its own, so an unauthenticated page load cannot use up a wake.
-    // The signals of the vault's base token; a vault that cannot be read is taken as SOL/USDC (the view still answers).
-    const state = await this.#o.program.read(vault, { view: true }).catch(() => null);
-    const envelope = await this.#o.data.outsideSignals(state ?? { pool: "" }, { view: true });
+    // The signals of the vault's base token. A vault that cannot be read fails the view: showing another coin's
+    // signals as its own would mislead.
+    const state = await this.#o.program.read(vault, { view: true });
+    const envelope = await this.#o.data.outsideSignals(state, { view: true });
     const d = envelope.data;
     const avg = d.fundingAverage;
     return {

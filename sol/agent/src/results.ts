@@ -74,7 +74,10 @@ export class ResultBook {
       .sort((a, b) => a.m.endedAt.localeCompare(b.m.endedAt));
     if (due.length > 0) {
       // One vault, one pool: the context of the vault's pool (DES-991).
-      const ctx = await this.#o.contexts.get(this.#o.poolOf?.(vault) ?? "");
+      // A vault not read yet in this process has no known pool: it waits for a later round, never another pool's.
+      const pool = this.#o.poolOf ? this.#o.poolOf(vault) : "";
+      if (pool === null) return this.#doneOf(vault, since);
+      const ctx = await this.#o.contexts.get(pool);
       for (const { m, d } of due) {
         const result = scoreDecision(ctx, m, d, windowMs);
         // Scored in order: while one action's data does not reach the end of its window, the later ones wait too.
@@ -84,6 +87,10 @@ export class ResultBook {
         this.#done.set(`${m.id}:${d.job}`, result);
       }
     }
+    return this.#doneOf(vault, since);
+  }
+
+  #doneOf(vault: string, since: string | null): ScoredResult[] {
     return [...this.#done.values()]
       .filter((r) => r.vault === vault && (since === null || r.at >= since))
       .sort((a, b) => a.at.localeCompare(b.at));

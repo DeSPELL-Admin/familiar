@@ -63,12 +63,12 @@ let program: VaultProgram;
 let vaultLine = "demo vault (in memory)";
 let startVaults = [DEMO_VAULT];
 let listVaults: (() => Promise<string[]>) | undefined;
-// The meetings, for scoring past actions; filled once the agent exists.
 // The outside signals per base token's CoinGecko id (DES-991).
 const signalsByCoin = new Map<string, WatcherSignals>();
 // The pools this agent runs vaults on, and the program that fills each vault's pair from them.
 const profiles = new PoolProfiles(live ? devnetProfiles() : []);
 let paired: PairedProgram | null = null;
+// The meetings, for scoring past actions; filled once the agent exists.
 let meetingsOf: (vault: string) => ReturnType<Agent["store"]["meetingsOf"]> = () => [];
 // What the state file keeps besides the agent's own parts: the scores kept and the chain's fee totals.
 const extraParts: Record<string, StatePart> = {};
@@ -128,8 +128,9 @@ if (live) {
   }
   // Each vault's pool scores with its own mainnet pool (DES-991); our pool's fee and spacing price its own moves.
   const contexts = new ScoringContexts((address) => {
-    const profile = profiles.byPool(address) ?? profiles.list[0];
-    if (!profile) return Promise.reject(new Error(`no pool profile for ${address}`));
+    // Only a pool we know: another pool's candles and price would score the vault as the wrong coin.
+    const profile = profiles.byPool(address);
+    if (!profile) return Promise.reject(new Error(`no pool profile for ${address || "a vault not read yet"}`));
     return loadScoringContext(client, {
       pool: profile.scoringPool,
       ourFeeRate: profile.pool.feeRate,
@@ -147,6 +148,7 @@ if (live) {
       new WatcherSignals({
         watcher: new SignalWatcher(client, new ReadOnlySampleStore(new FileSampleStore(file)), {
           pool: profile.scoringPool,
+          coinId,
         }),
         clock,
         // A meeting reuses the loop's reading for two intervals, so it does not check (and use up a wake) between them.
