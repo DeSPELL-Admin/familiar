@@ -39,12 +39,12 @@ export function jobName(job: JobKey): string {
 }
 
 /** What a tier lets a job do alone, in this vault's money: "Alone up to $255 · shift 2× · 15 min". */
-export function tierLine(job: JobKey, tier: Tier, view: VaultView): string {
+export function tierLine(job: JobKey, tier: Tier, view: VaultView, pool?: PoolOption): string {
   if (tier === 0) return "You sign every one";
   const def = JOBS.find((j) => j.key === job);
   if (job === "hedge") {
     const share = (def?.pctOfDelta?.[tier] ?? 0) / 100;
-    return `Paper short up to ${pct(share)} of LP delta · ${fmt(view.hedge.deltaSol * share)} ${pairOf(view).base}`;
+    return `Paper short up to ${pct(share)} of LP delta · ${fmt(view.hedge.deltaSol * share)} ${pairOf(view, pool).base}`;
   }
   const alone = usd(view.valueUsd * (def?.share?.[tier] ?? 0), 0);
   if (job === "lp") return `Alone up to ${alone} · shift ${LP_SHIFT[tier]} · ${LP_WAIT[tier]}`;
@@ -330,7 +330,7 @@ export function VaultPanel(p: PanelProps) {
               <div
                 key={j}
                 className={`jr${sub ? " sub" : ""}`}
-                title={p.paused ? "Paused" : off ? "Off" : `${tierLine(j, tier, view)} · cap Tier ${cap}`}
+                title={p.paused ? "Paused" : off ? "Off" : `${tierLine(j, tier, view, pool)} · cap Tier ${cap}`}
                 data-job={j}
               >
                 <span className="nm">
@@ -434,7 +434,7 @@ export function TierSheet({
                   </span>
                 )}
               </div>
-              <div className="sm num">{tierLine(job, n, view)}</div>
+              <div className="sm num">{tierLine(job, n, view, pool)}</div>
             </div>
             <span className="sm">
               {n < cur ? (

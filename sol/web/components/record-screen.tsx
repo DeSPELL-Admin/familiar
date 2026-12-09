@@ -34,7 +34,7 @@ import {
   type ValueSeries,
 } from "../lib/ledger.ts";
 import { lstLine } from "../lib/lst.ts";
-import { POOLS, type PoolOption, poolById, withPrice } from "../lib/pools.ts";
+import { type PoolOption, pairOf, poolById, poolForVault, withPrice } from "../lib/pools.ts";
 import { SOL_VAULT } from "../lib/vault-demo.ts";
 import { shortAddress } from "../lib/wallet.tsx";
 import { Avatar } from "./characters.tsx";
@@ -120,14 +120,17 @@ export function LiveRecordScreen({ id }: { id: string }) {
     );
   }
   const v = view.data;
-  const pool = withPrice(POOLS.find((p) => p.devnetPool === v.pool) ?? poolById("sol-usdc"), v.price);
+  const pool = withPrice(poolForVault(v), v.price);
   return (
     <RecordLayout
       id={id}
       view={v}
       pool={pool}
       demo={false}
-      ledger={ledgerFromRecord(record.data, v, meetings.state === "ok" ? meetings.data : [])}
+      ledger={{
+        ...ledgerFromRecord(record.data, v, meetings.state === "ok" ? meetings.data : []),
+        base: pairOf(v, pool).base,
+      }}
     />
   );
 }
@@ -247,14 +250,16 @@ function noHedgeYet(ledger: LedgerView): string {
 
 function Tiles({ ledger }: { ledger: LedgerView }) {
   const counts = scoredCounts(ledger.results);
-  const scored = JOB_ORDER.reduce((a, j) => a + counts[j].scored, 0);
-  const beat = JOB_ORDER.reduce((a, j) => a + counts[j].beat, 0);
+  // Only a SOL vault has the LST job.
+  const jobs = JOB_ORDER.filter((j) => j !== "lst" || ledger.base === "SOL");
+  const scored = jobs.reduce((a, j) => a + counts[j].scored, 0);
+  const beat = jobs.reduce((a, j) => a + counts[j].beat, 0);
   const gap = gapShare(ledger);
   const h = ledger.hedge;
   return (
     <div className="tiles">
       <div className="card tile">
-        <div className="l">Scored calls · 4 jobs</div>
+        <div className="l">Scored calls · {jobs.length} jobs</div>
         <div className="n" data-testid="scored">
           {scored}
         </div>
@@ -346,7 +351,10 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
     ["LVR · price drift", b.lvr, "mainnet-data"],
     ["Rebalance", b.rebalance, "devnet"],
     // Only a SOL vault stakes into JitoSOL; a JUP vault's breakdown has no LST part.
-    ...(ledger.base === "SOL" ? [["JitoSOL yield", b.lstYield, "devnet"] as [string, number, Source]] : []),
+    // Shown on a JUP vault only if the agent counted some, so the parts still add up to the total.
+    ...(ledger.base === "SOL" || Math.round(b.lstYield * 100) !== 0
+      ? [["JitoSOL yield", b.lstYield, "devnet"] as [string, number, Source]]
+      : []),
     ["Swap and tx costs", b.costs, "devnet"],
     // The left-over when it came out as a gain (short-stretch price noise, a deposit): shown only when it isn't zero.
     ...(Math.round((b.other ?? 0) * 100) !== 0 ? [["Other", b.other ?? 0, "devnet"] as [string, number, Source]] : []),

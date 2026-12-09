@@ -14,7 +14,7 @@ import {
   tierAmount,
 } from "./jobs.ts";
 import { LST_DEMO, lstLine } from "./lst.ts";
-import { devnetPoolsLine, feeBasis, POOLS, pairOf, poolById, withStats } from "./pools.ts";
+import { devnetPoolsLine, feeBasis, POOLS, pairOf, poolById, poolForVault, withStats } from "./pools.ts";
 import { DEVNET_JUP_MINT, tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
 import { createSimulatedVaultClient, runSteps, signSteps, type VaultDraft } from "./vault-client.ts";
 import { parseVaults } from "./vault-store.ts";
@@ -104,6 +104,19 @@ describe("a vault's pair", () => {
     assert.deepEqual(pairOf({ pair }, sol), { base: "JUP", quote: "USDC" });
     assert.deepEqual(pairOf({}, jup), { base: "JUP", quote: "USDC" });
     assert.deepEqual(pairOf({}), { base: "SOL", quote: "USDC" });
+  });
+
+  it("finds a vault's pool by its Whirlpool, else by the pair, else SOL/USDC", () => {
+    assert.equal(poolForVault({ pool: jup.devnetPool ?? "" }).id, "jup-usdc");
+    const pair = {
+      id: "jup-usdc",
+      base: "JUP",
+      quote: "USDC",
+      coinId: "jupiter-exchange-solana",
+      decimals: { base: 6, quote: 6 },
+    };
+    assert.equal(poolForVault({ pool: "SomeOtherWhirlpool", pair }).id, "jup-usdc");
+    assert.equal(poolForVault({ pool: "SomeOtherWhirlpool" }).id, "sol-usdc");
   });
 
   it("checks the devnet test JUP, not mainnet JUP", () => {

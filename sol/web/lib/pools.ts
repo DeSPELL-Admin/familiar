@@ -143,6 +143,16 @@ export function devnetPoolsLine(pools: readonly PoolOption[] = POOLS): string {
   return `${both(open)} ${open.length === 1 ? "is" : "are"} open on devnet; ${both(later)} comes next.`;
 }
 
+/**
+ * The pool option a vault runs on: by its Whirlpool address, else by the agent's pair id (a pool this build doesn't
+ * list), else SOL/USDC.
+ */
+export function poolForVault(view: Pick<VaultView, "pool" | "pair">): PoolOption {
+  return (
+    POOLS.find((p) => p.devnetPool === view.pool) ?? POOLS.find((p) => p.id === view.pair?.id) ?? poolById("sol-usdc")
+  );
+}
+
 export function poolById(id: PoolId): PoolOption {
   const p = POOLS.find((x) => x.id === id);
   if (!p) throw new Error(`Unknown pool ${id}`);

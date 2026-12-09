@@ -3,7 +3,7 @@ import type { MemoRef, SignalsView, Stamp, VaultView } from "../lib/api-types.ts
 import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import type { MoveCheck } from "../lib/limits.ts";
 import type { LstFigures } from "../lib/lst.ts";
-import { pairOf } from "../lib/pools.ts";
+import { type PoolOption, pairOf } from "../lib/pools.ts";
 import type { VaultExtras } from "../lib/vault-demo.ts";
 import { Icon } from "./icons.tsx";
 import { SourceTag, Tool } from "./sources.tsx";
@@ -115,7 +115,18 @@ export function waitingText(s: SignalsView, kind: "open-interest" | "funding" | 
   return s.signals?.find((x) => x.kind === kind)?.waiting ?? null;
 }
 
-export function OutsideCard({ signals, view, extras }: { signals: SignalsView; view: VaultView; extras: VaultExtras }) {
+export function OutsideCard({
+  signals,
+  view,
+  pool,
+  extras,
+}: {
+  signals: SignalsView;
+  view: VaultView;
+  /** The vault's pool: names the base token when the view has no pair, and sets the price's decimals. */
+  pool?: PoolOption;
+  extras: VaultExtras;
+}) {
   const ref = view.reference.price;
   const gap = ref === null ? null : view.price / ref - 1;
   const oi = signals.openInterestChange1h;
@@ -123,9 +134,9 @@ export function OutsideCard({ signals, view, extras }: { signals: SignalsView; v
   const avg = fundingAverage(signals);
   const vol = extras.volatility;
   const volVsDay = signals.volatilityVsDay ?? null;
-  const { base, quote } = pairOf(view);
-  // A price under $1 (JUP) needs four places to show the gap; SOL keeps two.
-  const dp = view.price < 1 ? 4 : 2;
+  const { base, quote } = pairOf(view, pool);
+  // The pool's own price places (JUP 4, SOL 2) so a small gap still shows.
+  const dp = pool?.priceDecimals ?? 2;
   const hot = (kind: "open-interest" | "funding" | "volatility") =>
     signals.signals?.find((x) => x.kind === kind)?.on === true;
   const empty = (kind: "open-interest" | "funding" | "volatility") => {
