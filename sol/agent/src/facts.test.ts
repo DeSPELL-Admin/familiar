@@ -18,6 +18,25 @@ describe("facts", () => {
     assert.equal(fillStatement("Gains {F9}", table).ok, false);
     assert.equal(fillStatement("  ", table).ok, false);
   });
+  it("lets a statement name a time window its labels use, and nothing else (DES-991)", () => {
+    const windows = new FactTable("JUP");
+    windows.stamp("move_economics", { provider: "coingecko", fetchedAt: "2026-12-09T13:46:00.000Z" });
+    windows.add("Hold: fees, 24 h", 1.63, "usd", "move_economics", "mainnet-data");
+    windows.add("Center on 1h TWAP: cost", 0.2, "usd", "move_economics", "mainnet-data");
+    for (const said of [
+      "Estimated 24-hour LVR runs above fees of {F1}.",
+      "Holding keeps the 24 h fees at {F1}.",
+      "Fees over 24 hours come to {F1}; the 1h TWAP move costs {F2}.",
+    ]) {
+      assert.equal(fillStatement(said, windows).ok, true, said);
+    }
+    assert.deepEqual(fillStatement("Fees over 48 hours are {F1}.", windows), {
+      ok: false,
+      error: "statement writes a digit itself",
+    });
+    assert.equal(fillStatement("Fees of 24 h are up 5%.", windows).ok, false);
+    assert.equal(fillStatement("Fees of {F1} over 24 hours.", table).ok, false, "no label of this table names 24 h");
+  });
   it("tags every fact with who supplied it and when", () => {
     assert.equal(table.get("F2").provider, "coingecko");
     assert.equal(table.get("F2").fetchedAt, "2026-12-08T12:59:50.000Z");

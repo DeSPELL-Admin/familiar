@@ -1,6 +1,7 @@
 /**
  * The facts table. Tools produce numbers; agents only cite them as `{F3}`. An answer that writes a digit itself, or
- * cites an id the table does not have, is rejected and the council falls back to its rules for that agent.
+ * cites an id the table does not have, is rejected: the council asks once more, then falls back to its rules for that
+ * agent.
  */
 import type { Fact, FactUnit, Source, Stamp, ToolName } from "./types.ts";
 
@@ -93,14 +94,30 @@ function trim(text: string): string {
 
 const CITATION = /\{(F\d+)\}/g;
 
+/** "24 h" in "Hold: fees, 24 h", "1h" in "Center on 1h TWAP": the time windows the table's own labels name. */
+const LABEL_WINDOW = /\b(\d+)\s?h\b/g;
+
+/**
+ * Drops the time windows the table's labels name ("24-hour fees", "the 1 h change"): a fact's name, not a value, so
+ * an agent that repeats it has not written a number. Any other digit still fails (DES-991: Lumen wrote "24-hour"
+ * from "Hold: fees, 24 h" and the whole turn fell back to the rules).
+ */
+function withoutWindows(text: string, table: FactTable): string {
+  const hours = new Set<string>();
+  for (const fact of table.facts) for (const m of fact.label.matchAll(LABEL_WINDOW)) hours.add(m[1] as string);
+  if (hours.size === 0) return text;
+  const window = new RegExp(`\\b(?:${[...hours].join("|")})[- ]?(?:h|hr|hrs|hour|hours)\\b`, "gi");
+  return text.replace(window, "");
+}
+
 export type StatementCheck = { ok: true; text: string } | { ok: false; error: string };
 
 /** Checks an agent's statement and fills its citations with the formatted values. */
 export function fillStatement(template: string, table: FactTable): StatementCheck {
   if (typeof template !== "string" || template.trim() === "") return { ok: false, error: "empty statement" };
   if (template.length > 600) return { ok: false, error: "statement longer than 600 characters" };
-  const bare = template.replace(CITATION, "");
-  if (/\d/.test(bare.replace(/Tier \d/g, ""))) return { ok: false, error: "statement writes a digit itself" };
+  const bare = withoutWindows(template.replace(CITATION, "").replace(/Tier \d/g, ""), table);
+  if (/\d/.test(bare)) return { ok: false, error: "statement writes a digit itself" };
   let missing: string | null = null;
   const text = template.replace(CITATION, (_, id: string) => {
     const fact = table.facts.find((f) => f.id === id);

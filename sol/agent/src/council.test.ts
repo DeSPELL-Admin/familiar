@@ -481,17 +481,37 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.equal((await t.agent.vaultView(DEMO_VAULT)).lastMoveAt, t.clock.now());
   });
 
-  it("rejects an answer that writes digits itself", async () => {
-    const t = setup({
-      model: new ScriptedModel((r) => {
-        if (r.agent === "lumen") return { read: "spike", proposed: ["price"], statement: "Price is up 5% today." };
-        return demoModel().complete(r);
-      }),
+  it("rejects an answer that writes digits itself, and falls back to the rules when the retry does too", async () => {
+    const model = new ScriptedModel((r) => {
+      if (r.agent === "lumen") return { read: "spike", proposed: ["price"], statement: "Price is up 5% today." };
+      return demoModel().complete(r);
     });
+    const t = setup({ model });
     const m = await t.meet();
     const lumen = m.turns.find((x) => x.agent === "lumen");
     assert.equal(lumen?.model, "rules");
     assert.doesNotMatch(lumen?.text ?? "", /5%/);
+    assert.equal(model.calls.filter((c) => c.agent === "lumen").length, 2);
+  });
+
+  it("asks once more, saying why, when only the statement was rejected (DES-991)", async () => {
+    let lumenCalls = 0;
+    const model = new ScriptedModel((r) => {
+      if (r.agent !== "lumen") return demoModel().complete(r);
+      lumenCalls += 1;
+      return lumenCalls === 1
+        ? { read: "range-bound", proposed: [], statement: "Price is up 5% today." }
+        : { read: "range-bound", proposed: [], statement: "The pool price sits at {F1}." };
+    });
+    const t = setup({ model });
+    const m = await t.meet();
+    const lumen = m.turns.find((x) => x.agent === "lumen");
+    assert.equal(lumen?.model, "scripted");
+    assert.match(lumen?.text ?? "", /^The pool price sits at /);
+    const asked = model.calls.filter((c) => c.agent === "lumen").map((c) => c.prompt);
+    assert.equal(asked.length, 2);
+    assert.match(asked[1] ?? "", /Your last answer was rejected: statement writes a digit itself/);
+    assert.ok(asked[1]?.startsWith(asked[0] ?? "-"), "the retry keeps the whole first prompt");
   });
 
   it("only one meeting per vault at a time", async () => {

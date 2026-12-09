@@ -1014,31 +1014,58 @@ export class Council {
     perJob?: (answer: unknown) => Map<Job, string> | null,
   ): Promise<{ answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } | null> {
     const requested = this.#models[agent];
-    let answer: unknown;
-    try {
-      answer = await this.#o.model.complete({ agent, model: requested, system, prompt, schema });
-    } catch {
-      return null;
+    let asked = prompt;
+    // One more try when only the statement failed (a digit, an unknown id): told why, the model nearly always fixes it,
+    // and a meeting whose agent fell back to the rules reads as broken (DES-991). A failed call is not retried: the
+    // client already retries what is worth retrying.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      let answer: unknown;
+      try {
+        answer = await this.#o.model.complete({ agent, model: requested, system, prompt: asked, schema });
+      } catch (err) {
+        console.warn(`[council] ${agent} (${requested}) did not answer: ${err instanceof Error ? err.message : err}`);
+        return null;
+      }
+      const result = this.#turnOf(agent, requested, answer, facts, perJob);
+      if (result.ok) return result.value;
+      console.warn(`[council] ${agent} (${requested}) answer rejected, try ${attempt} of 2: ${result.error}`);
+      asked = [
+        prompt,
+        `Your last answer was rejected: ${result.error}. Answer again. Cite every number as {ID} and write no digit`,
+        "yourself; name a time window in words (over a day, in the last hour).",
+      ].join("\n\n");
     }
+    return null;
+  }
+
+  #turnOf(
+    agent: AgentName,
+    requested: string,
+    answer: unknown,
+    facts: FactTable,
+    perJob?: (answer: unknown) => Map<Job, string> | null,
+  ):
+    | { ok: true; value: { answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } }
+    | { ok: false; error: string } {
     const model = this.#o.model.answeredBy(requested);
     if (perJob) {
       const statements = perJob(answer);
-      if (!statements) return null;
+      if (!statements) return { ok: false, error: "the answer has no statement for each job" };
       const jobTurns = new Map<Job, AgentTurn>();
       for (const [job, template] of statements) {
         const filled = fillStatement(template, facts);
-        if (!filled.ok) return null;
+        if (!filled.ok) return { ok: false, error: `${job}: ${filled.error}` };
         jobTurns.set(job, { agent, job, text: filled.text, template, model });
       }
       const first = [...jobTurns.values()][0];
-      if (!first) return null;
-      return { answer, turn: first, jobTurns };
+      if (!first) return { ok: false, error: "the answer has no statement" };
+      return { ok: true, value: { answer, turn: first, jobTurns } };
     }
     const template = (answer as { statement?: unknown } | null)?.statement;
-    if (typeof template !== "string") return null;
+    if (typeof template !== "string") return { ok: false, error: "the answer has no statement" };
     const filled = fillStatement(template, facts);
-    if (!filled.ok) return null;
-    return { answer, turn: { agent, job: null, text: filled.text, template, model } };
+    if (!filled.ok) return { ok: false, error: filled.error };
+    return { ok: true, value: { answer, turn: { agent, job: null, text: filled.text, template, model } } };
   }
 
   #lumenPrompt(vault: VaultState, wake: Wake, facts: FactTable): string {
