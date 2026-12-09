@@ -3,11 +3,12 @@
  * and replay days (61) and hourly candles over the 180 days the keyless API serves, in the replay's snapshot format,
  * with how many candle slots have no candle (a thin pool's empty slots). Read only: nothing is sent to any chain.
  *
- *   pnpm -C sol/agent replay-data -- --pool jup-usdc [--out <dir>]
+ *   pnpm -C sol/agent replay-data -- --pool jup-usdc [--out <dir>]   # default ~/.familiar/sol-replay/<pool id>
  *
  * The replay itself runs SOL/USDC only (its world prices SOL and JitoSOL); these files are the JUP/USDC data for it.
  */
 import { mkdir, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { CoinGeckoClient, SCORING_POOLS } from "@familiar/sol-data";
@@ -32,7 +33,8 @@ if (id !== "sol-usdc" && id !== "jup-usdc") {
   process.exit(2);
 }
 const pool = SCORING_POOLS[id];
-const out = resolve(values.out ?? join("replay-data", id));
+// Outside the repo, like the replay's own output: the files are megabytes of candles.
+const out = resolve(values.out ?? join(homedir(), ".familiar", "sol-replay", id));
 await mkdir(out, { recursive: true });
 
 const client = new CoinGeckoClient();
@@ -45,9 +47,14 @@ const runs: { file: string; days: number; barSec: number }[] = [
 ];
 const summary: { file: string; snapshot: ReplaySnapshot; gaps: CandleGaps }[] = [];
 for (const r of runs) {
-  const snapshot = await fetchSnapshot(client, { pool, days: r.days, barSec: r.barSec });
+  // A thin pool may have had no trade in the window's first slots: up to 8 late, counted below as gaps.
+  const snapshot = await fetchSnapshot(client, { pool, days: r.days, barSec: r.barSec, lateStartBars: 8 });
   await writeSnapshot(join(out, r.file), snapshot);
-  const gaps = candleGaps(snapshot.candles, snapshot.barSec);
+  // The whole window, from the first slot asked for to the last closed one, so quiet edges count too.
+  const fetchedSec = Math.floor(Date.parse(snapshot.fetchedAt) / 1000);
+  const toSec = Math.floor(fetchedSec / r.barSec) * r.barSec - r.barSec;
+  const fromSec = Math.ceil((fetchedSec - r.days * 86_400) / r.barSec) * r.barSec;
+  const gaps = candleGaps(snapshot.candles, snapshot.barSec, { fromSec, toSec });
   summary.push({ file: r.file, snapshot, gaps });
   const c = snapshot.candles;
   console.log(

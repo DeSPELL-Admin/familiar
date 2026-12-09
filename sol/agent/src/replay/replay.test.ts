@@ -471,6 +471,14 @@ describe("candle gaps (DES-991)", () => {
     assert.deepEqual(g.longestGap, { candles: 2, from: new Date(3 * 900 * 1000).toISOString() });
   });
 
+  it("with the window given, quiet edges before the first candle and after the last count too", () => {
+    const candles = [2, 3, 4].map((i) => c(i * 900));
+    const g = candleGaps(candles, 900, { fromSec: 0, toSec: 9 * 900 });
+    assert.equal(g.slots, 10);
+    assert.equal(g.missing, 7);
+    assert.deepEqual(g.longestGap, { candles: 5, from: new Date(5 * 900 * 1000).toISOString() });
+  });
+
   it("a full run has no gap, and no candles none either", () => {
     assert.deepEqual(
       candleGaps(

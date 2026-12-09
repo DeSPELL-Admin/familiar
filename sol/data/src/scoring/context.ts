@@ -44,10 +44,8 @@ export interface ScoringContext {
 }
 
 export interface ContextOptions {
-  /** The mainnet pool to score with. Default ORCA_SOL_USDC. */
+  /** The mainnet pool to score with; its coin (`pool.base.coinId`) is the reference. Default ORCA_SOL_USDC. */
   pool?: PoolRef;
-  /** CoinGecko coin the reference price is read for. Default the pool's own (`pool.base.coinId`). */
-  coinId?: string;
   days?: number;
   horizonHours?: number;
   /** Our devnet pool's fee rate: what the vault's swaps pay, and the reference fee field. Default 0.002. */
@@ -65,7 +63,7 @@ export async function loadScoringContext(
 ): Promise<ScoringContext> {
   const pool = options.pool ?? ORCA_SOL_USDC;
   const ohlcv = await getPoolOhlcv(client, { pool, timeframe: "minute", aggregate: 15, days: options.days ?? 30 });
-  const coinId = options.coinId ?? pool.base.coinId;
+  const coinId = pool.base.coinId;
   // One call for both: the pool's coin is the reference, SOL prices the network fees.
   const prices = await getSimplePrices(client, { ids: coinId === COIN_IDS.sol ? [coinId] : [coinId, COIN_IDS.sol] });
   const coin = prices.data[coinId];
@@ -146,6 +144,10 @@ export function lstEconomicsOf(
   poolRatio: number | null,
   expectedIdleDays?: number,
 ): Sourced<LstEconomics> {
+  // Only SOL is staked: a JUP vault's idle token A is JUP, and JitoSOL's yield is not its yield.
+  if (ctx.pool.base.coinId !== COIN_IDS.sol) {
+    throw new RangeError(`lst_economics is for SOL pools: ${ctx.pool.name} holds ${ctx.pool.base.symbol}`);
+  }
   const idleDays = expectedIdleDays ?? idleDaysFromRange(ctx, vault);
   const input: LstInput = {
     idleSol: vault.idle.amountA,

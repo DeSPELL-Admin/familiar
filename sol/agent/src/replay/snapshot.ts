@@ -55,6 +55,11 @@ export interface FetchOptions {
   rpcUrl?: string;
   /** The mainnet pool. Default ORCA_SOL_USDC, the only one the replay runs. */
   pool?: PoolRef;
+  /**
+   * How many candles late the first one may start (no trade in the window's first slots: GeckoTerminal leaves an empty
+   * slot out). Default 0, as the replay needs; a thin pool's data fetch passes a few and reports them (`candleGaps`).
+   */
+  lateStartBars?: number;
 }
 
 export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptions): Promise<ReplaySnapshot> {
@@ -72,7 +77,7 @@ export async function fetchSnapshot(client: CoinGeckoClient, options: FetchOptio
   const first = ohlcv.data.candles[0];
   const wantFrom = Date.parse(ohlcv.data.coverage.requestedFrom) / 1000;
   // "Complete" also covers an API that has nothing older: check the first candle against the asked start too.
-  if (!ohlcv.data.coverage.complete || !first || first.t > wantFrom + barSec) {
+  if (!ohlcv.data.coverage.complete || !first || first.t > wantFrom + barSec * (1 + (options.lateStartBars ?? 0))) {
     throw new Error(
       `the pool's candles stop short of ${options.days} days (first ${first ? new Date(first.t * 1000).toISOString() : "none"}): ${ohlcv.data.coverage.note ?? ""}`,
     );
@@ -129,7 +134,7 @@ export async function writeSnapshot(path: string, snapshot: ReplaySnapshot): Pro
 }
 
 export interface CandleGaps {
-  /** Candle slots from the first candle to the last, both included. */
+  /** Candle slots in the window, both ends included: from the first candle to the last, or the window given. */
   slots: number;
   present: number;
   /** Slots with no candle: no trade in that time (GeckoTerminal leaves an empty slot out). */
@@ -139,24 +144,32 @@ export interface CandleGaps {
   longestGap: { candles: number; from: string | null };
 }
 
-/** How many candle slots between the first and last candle have no candle (DES-991: a thin pool's empty slots). */
-export function candleGaps(candles: readonly Candle[], barSec: number): CandleGaps {
-  const first = candles[0];
-  const last = candles.at(-1);
-  if (!first || !last)
+/**
+ * How many candle slots have no candle (DES-991: a thin pool's empty slots). `window` (seconds, the first and last
+ * slot's start) counts quiet stretches before the first candle and after the last too; without it, only between them.
+ */
+export function candleGaps(
+  candles: readonly Candle[],
+  barSec: number,
+  window?: { fromSec: number; toSec: number },
+): CandleGaps {
+  const inside = window ? candles.filter((c) => c.t >= window.fromSec && c.t <= window.toSec) : candles;
+  const start = window?.fromSec ?? inside[0]?.t;
+  const end = window?.toSec ?? inside.at(-1)?.t;
+  if (start === undefined || end === undefined || end < start)
     return { slots: 0, present: 0, missing: 0, missingShare: 0, longestGap: { candles: 0, from: null } };
-  const slots = Math.round((last.t - first.t) / barSec) + 1;
-  const present = new Set(candles.map((c) => c.t)).size;
+  const slots = Math.floor((end - start) / barSec) + 1;
+  const present = new Set(inside.map((c) => c.t)).size;
   let longest = 0;
   let from: string | null = null;
-  for (let i = 1; i < candles.length; i += 1) {
-    const prev = candles[i - 1];
-    const cur = candles[i];
-    if (!prev || !cur) continue;
-    const gap = Math.round((cur.t - prev.t) / barSec) - 1;
+  // Each candle after the one before it; the window's edges stand in as candles just outside it.
+  const times = [start - barSec, ...inside.map((c) => c.t), end + barSec];
+  for (let i = 1; i < times.length; i += 1) {
+    const prev = times[i - 1] as number;
+    const gap = Math.round(((times[i] as number) - prev) / barSec) - 1;
     if (gap > longest) {
       longest = gap;
-      from = new Date((prev.t + barSec) * 1000).toISOString();
+      from = new Date((prev + barSec) * 1000).toISOString();
     }
   }
   const missing = slots - present;

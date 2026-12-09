@@ -74,8 +74,13 @@ async function sampleOnce(): Promise<void> {
       console.error(`${all.fetchedAt} ${coin}: no perp market in the answer, sample skipped`);
       continue;
     }
-    await store.append(sampleFrom(all.fetchedAt, own));
-    await report(coin, all.fetchedAt, own, await store.load());
+    // One coin's file failing must not cost the other coins their sample.
+    try {
+      await store.append(sampleFrom(all.fetchedAt, own));
+      await report(coin, all.fetchedAt, own, await store.load());
+    } catch (err) {
+      console.error(`${all.fetchedAt} ${coin}: sample not saved: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }
 

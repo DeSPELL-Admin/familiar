@@ -11,7 +11,11 @@ export const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 export const JITOSOL_MINT = "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn";
 /** Our devnet test USDC (sol/devnet/deployments/devnet.json): mint authority removed, no freeze authority. */
 export const DEVNET_TEST_USDC_MINT = "8Wtmk6E75sjruyBwaWZmFr5JLotR2FqF88jeAoSrCQiT";
-/** Our devnet test JUP (sol/devnet/deployments/jup-devnet.json, DES-991): 6 decimals, both authorities removed. */
+/**
+ * Our devnet test JUP (DES-991, made by the DES-962 worker): classic SPL Token, 6 decimals, both authorities removed
+ * after minting. Its pool is CjfmEj24…FXGP (JUP/USDC 0.20%). Read from the mint account on 2026-12-09
+ * (src/fixtures/mint-devnet-jup.json); its deployment record lands as sol/devnet/deployments/jup-devnet.json.
+ */
 export const DEVNET_TEST_JUP_MINT = "4VkoTajARVFVcRVUP1iZbfhGieyuk5WxL65XmodVuLCb";
 /** Our devnet test JitoSOL, minted by our devnet stake pool (sol/devnet/deployments/stake-devnet.json). */
 export const DEVNET_TEST_JITOSOL_MINT = "8yFYe3uBqTUYQzaVQ9zEkqguYGgr9Th9rXVCPg27ND6c";

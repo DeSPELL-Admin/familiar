@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { getDerivatives, readDerivatives, summaryForCoin } from "./derivatives.ts";
 import { COIN_IDS, ORCA_JUP_USDC, ORCA_SOL_USDC, poolDecimals, SCORING_POOLS } from "./pools.ts";
-import { loadScoringContext, moveEconomicsOf } from "./scoring/context.ts";
+import { loadScoringContext, lstEconomicsOf, moveEconomicsOf } from "./scoring/context.ts";
 import { priceToTick, SOL_USDC_DECIMALS, tickToPrice } from "./scoring/math.ts";
 import { DEFAULT_SAMPLES_FILE, samplesFileFor } from "./signals/files.ts";
 import { MemorySampleStore } from "./signals/history.ts";
@@ -104,6 +104,29 @@ describe("scoring a JUP/USDC vault (DES-991)", () => {
     // With SOL's 9/6 the ticks would sit about 69,000 lower: a range for a different price entirely.
     assert.ok(priceToTick(P, JUP_DECIMALS) - priceToTick(P) > 69_000);
     assert.match(t.note, /JUP\/USDC/);
+  });
+});
+
+describe("SOL-only scores on a JUP/USDC context (DES-991)", () => {
+  it("lst_economics refuses: idle JUP is not SOL to stake", async () => {
+    const recs = ["pool-ohlcv-15m-jup.json", "simple-price-jup.json", "jitosol-sol-30d.json"].map((f) => recording(f));
+    const wp = recording("whirlpool-4ui9.json");
+    const rpcFetch: RpcFetch = async () => ({ status: 200, text: async () => JSON.stringify(wp.body) });
+    const t = testClient(
+      recs.map((r) => routeFor(r)),
+      recs[0]?.recordedAt ?? "",
+    );
+    const ctx = await loadScoringContext(t.client, { pool: ORCA_JUP_USDC, days: 10, rpcFetch });
+    const P = ctx.market.stats.lastPrice;
+    const vault = {
+      price: P,
+      range: { lower: P * 0.95, upper: P * 1.05 },
+      lp: { amountA: 2_500, amountB: 500 },
+      idle: { amountA: 300, amountB: 0 },
+      jitoSolHeld: 0,
+      needSol: 0,
+    };
+    assert.throws(() => lstEconomicsOf(ctx, vault, null), /lst_economics is for SOL pools: JUP \/ USDC holds JUP/);
   });
 });
 
