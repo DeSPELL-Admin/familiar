@@ -4,7 +4,7 @@
  * read from mainnet; nothing is sent there.
  */
 
-import { type CoinGeckoClient, ORCA_SOL_USDC, type PoolRef } from "@familiar/sol-data";
+import { type CoinGeckoClient, ORCA_JUP_USDC, ORCA_SOL_USDC, type PoolRef } from "@familiar/sol-data";
 import type { Clock } from "./ports.ts";
 import type { PoolStats } from "./types.ts";
 
@@ -14,8 +14,11 @@ export interface PoolSource {
   refresh?(): Promise<void>;
 }
 
-/** The pools the card lists. JUP/USDC joins once a mainnet pool is chosen for it. */
-export const CARD_POOLS: readonly { id: string; ref: PoolRef }[] = [{ id: "sol-usdc", ref: ORCA_SOL_USDC }];
+/** The pools the card lists, by the web's pool id: each with the mainnet Orca pool that scores it (DES-991 adds JUP). */
+export const CARD_POOLS: readonly { id: string; ref: PoolRef }[] = [
+  { id: "sol-usdc", ref: ORCA_SOL_USDC },
+  { id: "jup-usdc", ref: ORCA_JUP_USDC },
+];
 
 /** Five minutes: the card shows a day's totals, and the public API allows few calls. */
 export const POOL_STATS_TTL_MS = 300_000;
@@ -101,9 +104,7 @@ export class DemoPools implements PoolSource {
 
   async pools(): Promise<PoolStats[]> {
     const now = this.#clock.now();
-    return CARD_POOLS.map(({ id, ref }) =>
-      poolStatsOf(id, ref, { volume24hUsd: 66_000_000, tvlUsd: 14_000_000, trades24h: 75_000 }, "demo", now),
-    );
+    return CARD_POOLS.map(({ id, ref }) => poolStatsOf(id, ref, DEMO_NUMBERS[id] ?? EMPTY, "demo", now));
   }
 }
 
@@ -114,6 +115,12 @@ interface PoolNumbers {
 }
 
 const EMPTY: PoolNumbers = { volume24hUsd: null, tvlUsd: null, trades24h: null };
+
+/** Demo numbers near each pool's real size (JUP/USDC: 2026-12-09), so the demo never shows a pool far bigger. */
+const DEMO_NUMBERS: Record<string, PoolNumbers> = {
+  "sol-usdc": { volume24hUsd: 66_000_000, tvlUsd: 14_000_000, trades24h: 75_000 },
+  "jup-usdc": { volume24hUsd: 52_000, tvlUsd: 34_000, trades24h: 8_200 },
+};
 
 /** GET /networks/{network}/pools/{address}: volume_usd.h24, reserve_in_usd, transactions.h24 buys + sells. */
 export function readPool(body: unknown): PoolNumbers {

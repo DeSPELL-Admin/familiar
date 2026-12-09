@@ -1,12 +1,14 @@
 /**
- * One live scoring run (DES-964): 30 days of mainnet Orca SOL/USDC candles, CoinGecko's SOL price and JitoSOL ratio,
- * the mainnet pool's active liquidity (one read-only RPC call), then the four-row range table, the rebalance and LST
- * economics and the markout, for a demo vault built around today's price. Nothing is sent to any chain.
+ * One live scoring run (DES-964): 30 days of mainnet Orca candles, CoinGecko's price of the pool's coin and the JitoSOL
+ * ratio, the mainnet pool's active liquidity (one read-only RPC call), then the four-row range table, the rebalance and
+ * LST economics and the markout, for a demo vault built around today's price. Nothing is sent to any chain.
  *
- *   pnpm -C sol/data score
+ *   pnpm -C sol/data score                       # SOL/USDC
+ *   pnpm -C sol/data score -- --pool jup-usdc    # JUP/USDC (DES-991); LST is SOL's only and is left out
  */
 import { CoinGeckoClient } from "../src/client.ts";
 import { getPoolOhlcv } from "../src/ohlcv.ts";
+import { COIN_IDS, poolDecimals, SCORING_POOLS } from "../src/pools.ts";
 import {
   centeredRange,
   liquidityForAmounts,
@@ -35,9 +37,10 @@ export function demoVault(ctx: ScoringContext): VaultPosition & { stakedSol: num
   const P = ctx.market.stats.lastPrice;
   const dayAgo = ctx.market.bars.at(-97)?.close ?? P;
   const width = Math.round(Math.log(1.045 / 0.955) / Math.log(1.0001) / 64) * 64;
-  const r = centeredRange(priceToTick(dayAgo), width, 64);
-  const lower = tickToPrice(r.tickLower);
-  const upper = tickToPrice(r.tickUpper);
+  const d = poolDecimals(ctx.pool);
+  const r = centeredRange(priceToTick(dayAgo, d), width, 64);
+  const lower = tickToPrice(r.tickLower, d);
+  const upper = tickToPrice(r.tickUpper, d);
   const perL = positionAmounts(1, P, lower, upper);
   const L = 940 / (perL.amountA * P + perL.amountB);
   const lp = positionAmounts(L, P, lower, upper);
@@ -51,13 +54,24 @@ export function demoVault(ctx: ScoringContext): VaultPosition & { stakedSol: num
   };
 }
 
+const args = process.argv.slice(2).filter((a) => a !== "--");
+const at = args.indexOf("--pool");
+const poolId = at < 0 ? "sol-usdc" : args[at + 1];
+if (poolId !== "sol-usdc" && poolId !== "jup-usdc") {
+  console.error(`--pool must be one of ${Object.keys(SCORING_POOLS).join(", ")} (got ${poolId})`);
+  process.exit(2);
+}
+const pool = SCORING_POOLS[poolId];
+const coin = pool.base.symbol;
+
 const client = new CoinGeckoClient();
 const started = Date.now();
-const ctx = await loadScoringContext(client);
+const ctx = await loadScoringContext(client, { pool });
 const vault = demoVault(ctx);
 const table = moveEconomicsOf(ctx, vault);
 const rebalance = rebalanceEconomicsOf(ctx, vault);
-const lst = lstEconomicsOf(ctx, { ...vault, jitoSolHeld: 0, needSol: 0 }, null);
+const lst =
+  pool.base.coinId === COIN_IDS.sol ? lstEconomicsOf(ctx, { ...vault, jitoSolHeld: 0, needSol: 0 }, null) : null;
 const trades = await getPoolTrades(client, { pool: ctx.pool });
 const minutes = await getPoolOhlcv(client, { pool: ctx.pool, timeframe: "minute", aggregate: 1, limit: 60 });
 const L = liquidityForAmounts(vault.lp, vault.price, vault.range.lower, vault.range.upper);
@@ -65,10 +79,11 @@ const mark = markoutOf(ctx, trades, { liquidity: L, ...vault.range }, minutes);
 
 const s = ctx.market.stats;
 const t = table.data;
-console.log(`Scoring run ${new Date(started).toISOString()} (plan ${client.config.plan})`);
+console.log(`Scoring run ${pool.name} ${pool.address} ${new Date(started).toISOString()} (plan ${client.config.plan})`);
 console.log(
   `Inputs: ${ctx.ohlcv.data.candles.length} x 15m candles ${ctx.ohlcv.data.coverage.from} .. ${ctx.ohlcv.data.coverage.to}` +
-    ` (fetched ${ctx.ohlcv.fetchedAt}), SOL ref ${usd(ctx.reference.data.price)} at ${ctx.reference.data.priceAt},` +
+    ` (fetched ${ctx.ohlcv.fetchedAt}), ${coin} ref ${usd(ctx.reference.data.price)} at ${ctx.reference.data.priceAt},` +
+    ` SOL ${usd(ctx.solPriceUsd)} (network fees ${usd(ctx.params.networkCostUsd)}),` +
     ` Whirlpool ${ctx.whirlpool.address.slice(0, 4)}… slot ${ctx.whirlpool.slot} L ${ctx.whirlpool.liquidity.toFixed(0)} price ${ctx.whirlpool.price.toFixed(4)} fee ${pct(ctx.whirlpool.feeRate)}`,
 );
 console.log(
@@ -77,7 +92,7 @@ console.log(
 );
 console.log(
   `Demo vault: value ${usd(t.vaultValueUsd)}, range ${vault.range.lower.toFixed(4)} – ${vault.range.upper.toFixed(4)}` +
-    ` (${t.widthTicks} ticks), LP ${vault.lp.amountA.toFixed(4)} SOL + ${vault.lp.amountB.toFixed(2)} USDC, idle ${vault.idle.amountA.toFixed(4)} SOL`,
+    ` (${t.widthTicks} ticks), LP ${vault.lp.amountA.toFixed(4)} ${coin} + ${vault.lp.amountB.toFixed(2)} USDC, idle ${vault.idle.amountA.toFixed(4)} ${coin}`,
 );
 console.log(`\nmove_economics (${t.horizonHours} h) — ${t.note}`);
 console.log(
@@ -104,14 +119,16 @@ for (const r of t.rows) {
 console.log(`pick: ${t.pick}`);
 const rb = rebalance.data;
 console.log(
-  `\nrebalance_economics: SOL ${pct(rb.solShare, 1)} vs target ${pct(rb.targetSolShare, 0)}, ${rb.side} ${usd(rb.swapUsd)}` +
+  `\nrebalance_economics: ${coin} ${pct(rb.solShare, 1)} vs target ${pct(rb.targetSolShare, 0)}, ${rb.side} ${usd(rb.swapUsd)}` +
     `, gain ${usd(rb.gainUsd)} vs cost ${usd(rb.costUsd)} (bar ${usd(rb.barUsd)}) → ${rb.worthIt ? "swap" : "hold"}`,
 );
-const l = lst.data;
+const l = lst?.data;
 console.log(
-  `lst_economics: APY ${pct(l.apy)} (30-day trend), break-even ${l.breakevenDays.toFixed(1)} days, expected idle` +
-    ` ${l.expectedIdleDays.toFixed(1)} days, ${l.idleSol.toFixed(4)} SOL → score ${l.scoreSol.toFixed(6)} SOL (${usd(l.scoreUsd)})` +
-    ` → ${l.worthIt ? "stake" : "hold"}${l.depegKnown ? "" : " (no pool ratio: depeg not checked)"}`,
+  l === undefined
+    ? `lst_economics: not for a ${coin} pool (only idle SOL is staked)`
+    : `lst_economics: APY ${pct(l.apy)} (30-day trend), break-even ${l.breakevenDays.toFixed(1)} days, expected idle` +
+        ` ${l.expectedIdleDays.toFixed(1)} days, ${l.idleSol.toFixed(4)} SOL → score ${l.scoreSol.toFixed(6)} SOL (${usd(l.scoreUsd)})` +
+        ` → ${l.worthIt ? "stake" : "hold"}${l.depegKnown ? "" : " (no pool ratio: depeg not checked)"}`,
 );
 const m = mark.data;
 console.log(

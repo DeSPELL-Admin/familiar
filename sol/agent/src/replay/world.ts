@@ -147,6 +147,7 @@ export class ReplayWorld {
       }),
       lst: envelope("coingecko.market_chart", this.lstAt(t)),
       whirlpool,
+      solPriceUsd: price,
       params: {
         feeRate: tier.rate,
         ourFeeRate: tier.rate,

@@ -432,7 +432,11 @@ describe("whirlpool account (mainnet RPC, recorded)", () => {
 
   it("refuses a pool whose token A/B are the other way round", async () => {
     const rpcFetch: RpcFetch = async () => ({ status: 200, text: async () => JSON.stringify(rec.body) });
-    const flipped = { ...ORCA_SOL_USDC, base: ORCA_SOL_USDC.quote, quote: ORCA_SOL_USDC.base };
+    const flipped = {
+      ...ORCA_SOL_USDC,
+      base: { ...ORCA_SOL_USDC.quote, coinId: "usd-coin" },
+      quote: ORCA_SOL_USDC.base,
+    };
     await assert.rejects(getWhirlpoolState({ pool: flipped, fetch: rpcFetch }), /expected/);
     const ok = await getWhirlpoolState({ pool: ORCA_SOL_USDC, fetch: rpcFetch });
     assert.equal(ok.tickSpacing, 4);

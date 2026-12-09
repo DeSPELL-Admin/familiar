@@ -7,6 +7,7 @@
  * bot keeps it near CoinGecko's). Its holdings stay the demo's, scaled once to that price.
  */
 import {
+  COIN_IDS,
   DEVNET_TEST_JITOSOL_MINT,
   getWhirlpoolState,
   type PoolRef,
@@ -25,8 +26,8 @@ export function devnetPoolRef(): PoolRef | null {
     address: d.pool,
     dex: "orca",
     name: "SOL / USDC (devnet)",
-    base: { symbol: "SOL", mint: d.solMint },
-    quote: { symbol: "USDC", mint: d.usdcMint },
+    base: { symbol: "SOL", mint: d.solMint, decimals: 9, coinId: COIN_IDS.sol },
+    quote: { symbol: "USDC", mint: d.usdcMint, decimals: 6 },
     feeRate: d.feeRate / 1_000_000,
     tickSpacing: d.tickSpacing,
   };

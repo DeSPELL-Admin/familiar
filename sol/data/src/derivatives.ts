@@ -82,6 +82,18 @@ export async function getDerivatives(
   return client.sourced("coingecko.derivatives", fetched, summarize(tickers, exchangeIds));
 }
 
+/** One coin's part of an answer that asked for several (the sampler's one call for SOL and JUP), summed on its own. */
+export function summaryForCoin(
+  summary: PerpSummary,
+  coinId: string,
+  exchangeIds: readonly string[] = SOLANA_PERP_EXCHANGES,
+): PerpSummary {
+  return summarize(
+    summary.tickers.filter((t) => t.coinId === coinId),
+    exchangeIds,
+  );
+}
+
 export function summarize(tickers: PerpTicker[], exchangeIds: readonly string[]): PerpSummary {
   let oi = 0;
   let weighted = 0;

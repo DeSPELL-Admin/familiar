@@ -1,6 +1,6 @@
 import type { CoinGeckoClient } from "../client.ts";
 import { getDerivatives } from "../derivatives.ts";
-import type { PoolRef } from "../pools.ts";
+import { COIN_IDS, type PoolRef } from "../pools.ts";
 import { scored } from "../scoring/context.ts";
 import type { Sourced } from "../sourced.ts";
 import {
@@ -18,8 +18,8 @@ import {
 import { getVolatility, type VolatilityReading } from "./volatility.ts";
 
 /**
- * Outside signals that wake the council between its scheduled meetings (DES-970): SOL perp open interest jumping or
- * dropping within an hour, funding far from its average, and the pool's volatility well above the day's. A signal
+ * Outside signals that wake the council between its scheduled meetings (DES-970): the vault's coin's perp open interest
+ * (SOL, or JUP for a JUP/USDC vault, DES-991) jumping or dropping within an hour, funding far from its average, and the pool's volatility well above the day's. A signal
  * only wakes the council and makes it more careful; nothing here raises a limit, and a signal without enough history
  * behind it (null) never wakes anything.
  */
@@ -65,7 +65,9 @@ export interface Signal {
 }
 
 export interface OutsideSignals {
-  /** SOL perp open interest now, USD, across the venues CoinGecko reports. */
+  /** The CoinGecko coin whose perps these are ("solana", "jupiter-exchange-solana"). */
+  coinId: string;
+  /** The coin's perp open interest now, USD, across the venues CoinGecko reports. */
   openInterestUsd: number;
   /** Open interest change over the last hour, ratio, on the markets both samples have. */
   openInterestChange1h: number | null;
@@ -181,7 +183,13 @@ function times(m: number): string {
 }
 
 export interface WatcherOptions {
+  /** The mainnet pool whose volatility counts. Default ORCA_SOL_USDC. */
   pool?: PoolRef;
+  /**
+   * The coin whose perps are sampled and judged. Default the pool's own (`pool.base.coinId`), else SOL. The store must
+   * hold this coin's samples only (`samplesFileFor`): another coin's open interest would read as a jump.
+   */
+  coinId?: string;
   thresholds?: WakeThresholds;
   rewakeMinutes?: number;
 }
@@ -205,12 +213,13 @@ export class SignalWatcher {
     this.#o = {
       thresholds: options.thresholds ?? WAKE_THRESHOLDS,
       rewakeMinutes: options.rewakeMinutes ?? REWAKE_MINUTES,
+      coinId: options.coinId ?? options.pool?.base.coinId ?? COIN_IDS.sol,
       ...(options.pool === undefined ? {} : { pool: options.pool }),
     };
   }
 
   async check(): Promise<Sourced<OutsideSignals>> {
-    const derivatives = await getDerivatives(this.#client);
+    const derivatives = await getDerivatives(this.#client, { coinIds: [this.#o.coinId] });
     const sample = sampleFrom(derivatives.fetchedAt, derivatives.data);
     const nowMs = this.#client.now();
     if (nowMs - this.#lastPrune > 3_600_000) {
@@ -273,6 +282,7 @@ export class SignalWatcher {
     }
     const first = waking[0];
     return {
+      coinId: this.#o.coinId,
       openInterestUsd,
       openInterestChange1h: oi?.change ?? null,
       fundingHourly,
