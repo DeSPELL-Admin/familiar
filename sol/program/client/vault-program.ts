@@ -368,18 +368,30 @@ class TransactionFailed extends Error {
 }
 
 /**
- * Whether a failed send says the tokens fell short (a price move): a program other than the vault failed it. The
- * vault's own checks refusing it, a preflight that failed before any program ran (an expired blockhash) and a
- * transaction that did not settle in time say nothing about the price. Logs the node does not give count as short.
+ * Whether a failed transaction's logs say the tokens fell short (a price move): the innermost program that failed is
+ * not the vault (the token program or Orca under it). The vault failing it, with its own checks or otherwise, and a
+ * failure before any program ran (the fee payer short of SOL, an expired blockhash: no failed program) say nothing
+ * about the price.
+ */
+export function fellShort(logs: readonly string[]): boolean {
+  for (const line of logs) {
+    const failed = /^Program (\w+) failed: /.exec(line);
+    // The innermost failing program logs first.
+    if (failed) return failed[1] !== PROGRAM_ID;
+  }
+  return false;
+}
+
+/**
+ * The same for a failed send: its preflight's logs, or the landed transaction's. A transaction that did not settle in
+ * time says nothing about the price; one that landed and failed with logs the node does not give counts as short.
  */
 function shortOfTokens(error: unknown): boolean {
-  let logs: readonly string[] | null;
   if (isSolanaError(error, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE)) {
-    logs = error.context.logs ?? null;
-  } else if (error instanceof TransactionFailed) logs = error.logs;
-  else return false;
-  if (logs === null) return true;
-  return logs.some((line) => / failed: /.test(line)) && errorFromLogs(logs) === null;
+    return fellShort(error.context.logs ?? []);
+  }
+  if (error instanceof TransactionFailed) return error.logs === null || fellShort(error.logs);
+  return false;
 }
 
 /** Kit's names: the base58 encoder turns text into bytes, the decoder bytes into text. */
@@ -1172,8 +1184,7 @@ export class SolanaVaultProgram {
     const logs = [...(value.logs ?? [])];
     if (!value.err) return { ok: true, units: value.unitsConsumed === undefined ? null : Number(value.unitsConsumed) };
     const programError = errorFromLogs(logs);
-    // The vault's own checks refusing it say nothing about the price; anything else (the tokens) is a miss.
-    this.#reopened(tx, programError ? "refused" : "missed");
+    this.#reopened(tx, fellShort(logs) ? "missed" : "refused");
     return {
       ok: false,
       programError,

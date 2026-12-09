@@ -49,6 +49,7 @@ import {
   type AgentTransactionScope,
   checkAgentTransaction,
   DEFAULT_USD_MINTS,
+  fellShort,
   landedInstructions,
   OPEN_PRICE_BAND,
   pairSides,
@@ -597,4 +598,32 @@ test("an opening from idle rides out its price band, wider ranges keeping less b
   // Well clear of the price the band changes nothing but rounding.
   const clear = sp * Math.sqrt(1.02);
   assert.equal(reopenLiquidity(5_000, 0, sp, clear, su), liquidityForAmounts(5_000, 0, sp, clear, su) * 0.999);
+});
+
+test("a failed reopening fell short of tokens only when a program under the vault failed it", () => {
+  const vault = PROGRAM_ID;
+  const token = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+  // Orca's transfer from the vault's token account: the token program fails first, then Orca, then the vault.
+  const shortfall = [
+    `Program ${vault} invoke [1]`,
+    `Program ${WHIRLPOOL_PROGRAM_ID} invoke [2]`,
+    `Program ${token} invoke [3]`,
+    "Program log: Error: insufficient funds",
+    `Program ${token} failed: custom program error: 0x1`,
+    `Program ${WHIRLPOOL_PROGRAM_ID} failed: custom program error: 0x1`,
+    `Program ${vault} failed: custom program error: 0x1`,
+  ];
+  assert.equal(fellShort(shortfall), true);
+  // The vault's own check, and the vault failing otherwise.
+  assert.equal(
+    fellShort([`Program ${vault} invoke [1]`, `Program ${vault} failed: custom program error: 0x1771`]),
+    false,
+  );
+  assert.equal(
+    fellShort([`Program ${vault} invoke [1]`, `Program ${vault} failed: Program failed to complete`]),
+    false,
+  );
+  // Before any program ran (the fee payer short of SOL, an expired blockhash): no failed program in the logs.
+  assert.equal(fellShort([]), false);
+  assert.equal(fellShort(["Program log: Instruction: OpenPosition"]), false);
 });

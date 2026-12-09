@@ -135,7 +135,7 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
 | Port action | Program instructions |
 |---|---|
 | `move_range` | `close_position` → `swap` (job `lp`) → `open_position`, one transaction, compute limit 350k (303k measured); with `swap: false`, `close_position` → `open_position` |
-| `close_range` | `close_position` only, compute limit 150k (about 80–90k measured): out of the pool, the position's tokens and fees left idle |
+| `close_range` | `close_position` only, compute limit 150k (about 80–95k measured): out of the pool, the position's tokens and fees left idle |
 | `swap` | `swap` (job `rebalance`); `amountUsd` in token units at the reference price (the pool price for the owner) |
 | `stake`, `unstake` | `stake` (lamports of idle wSOL), `unstake` (pool tokens worth that SOL at the stake pool's ratio) |
 | `set_tier` | `set_tier` |
@@ -168,10 +168,10 @@ await vaults.confirmOwnerTx(signature, { vault, owner, action, after: request.cr
   lands fails it, and the agent tries again at its next meeting. So it opens what the tokens fill at the worse end
   of a 0.1% price band, riding out that move whatever the range's width. What it keeps back grows as the range
   narrows: about 0.9% of the scarcer token for a range 13% either side of the price, 5% for 2%. Once one has fallen
-  short of tokens (refused in simulation or when sent by another program than the vault, or failed on chain so)
-  that vault's next rides out 0.5% (about 4% and 20% kept back), until one lands or an hour passes; the vault's own
-  refusals, a preflight that fails before any program runs and a transaction that does not settle in time do not
-  count. A range too narrow for the wider band keeps the 0.1% one. The adapter keeps this in memory, so a
+  short of tokens (a program other than the vault, the token program or Orca under it, failed it in simulation,
+  preflight or on chain) that vault's next rides out 0.5% (about 4% and 20% kept back), until one lands or an hour
+  passes; the vault failing it, a failure before any program runs (the fee payer short of SOL, an expired blockhash)
+  and a transaction that does not settle in time do not count. A range too narrow for the wider band keeps the 0.1% one. The adapter keeps this in memory, so a
   restart starts at 0.1% again. Where the band would cut the opening below half of what the tokens fill at today's
   price (a range beside the price with next to none of the other token), it opens that less 0.5% instead, and a step
   into the range fails it rather than opening next to nothing; `reopenLiquidity` is exported for the executor's
