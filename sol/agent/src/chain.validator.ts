@@ -16,7 +16,8 @@
  *     a transaction without a swap too.
  * The market data and the council model are the demo ones, pointed at this pool's price and mints.
  *
- * Set EVIDENCE_FILE to write what happened as JSON.
+ * Set EVIDENCE_FILE to write what happened as JSON (to its name with ".chain" before the extension: the Memo test
+ * writes EVIDENCE_FILE itself).
  */
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
@@ -480,10 +481,15 @@ function assertNoSwap(logs: readonly string[]): void {
   assert.ok(!ran.some((name) => /^Swap/.test(name)), `a swap ran: ${ran.join(", ")}`);
 }
 
+/** A landed transaction's logs; the stored block can trail the status the adapter confirmed it by, so wait for it. */
 async function logsOf(signature: string): Promise<string[]> {
-  const tx = await connection.getTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
-  assert.ok(tx?.meta?.logMessages, `no logs for ${signature}`);
-  return tx.meta.logMessages;
+  return waitFor(`the logs of ${signature}`, async () => {
+    const tx = await connection.getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    return tx?.meta?.logMessages ?? null;
+  });
 }
 
 function close(actual: number, expected: number, tolerance: number, what: string): void {
@@ -493,9 +499,18 @@ function close(actual: number, expected: number, tolerance: number, what: string
   );
 }
 
+/**
+ * EVIDENCE_FILE with ".chain" before its extension: `test:validator` runs memo.validator.ts too, which writes
+ * EVIDENCE_FILE itself. One key per test (swapMove, noSwapMove).
+ */
 const evidenceParts: Record<string, unknown> = {};
 function record(part: string, evidence: Record<string, unknown>): void {
   evidenceParts[part] = evidence;
-  if (process.env.EVIDENCE_FILE)
-    writeFileSync(process.env.EVIDENCE_FILE, `${JSON.stringify(evidenceParts, null, 2)}\n`);
+  const file = process.env.EVIDENCE_FILE;
+  if (!file) return;
+  const ext = path.extname(file);
+  writeFileSync(
+    `${file.slice(0, file.length - ext.length)}.chain${ext}`,
+    `${JSON.stringify(evidenceParts, null, 2)}\n`,
+  );
 }
