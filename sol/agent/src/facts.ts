@@ -127,14 +127,16 @@ export function fillStatement(template: string, table: FactTable): StatementChec
   if (typeof template !== "string" || template.trim() === "") return { ok: false, error: "empty statement" };
   if (template.length > 600) return { ok: false, error: "statement longer than 600 characters" };
   const cited = [...template.matchAll(CITATION)].flatMap((m) => table.facts.filter((f) => f.id === m[1]));
-  // Checked as plain text: full-width digits count as digits, and a non-breaking hyphen or space joins a window as an
-  // ASCII one does ("24‑hour", "24 h").
+  // The citations come out first, as they are filled; the rest is checked as plain text: a full-width brace is no
+  // citation, a full-width or any other script's digit is a digit, and a non-breaking hyphen or space joins a window
+  // as an ASCII one does ("24‑hour", "24 h").
   const plain = template
+    .replace(CITATION, "")
     .normalize("NFKC")
     .replace(/[\u2010-\u2015\u2212]/g, "-")
     .replace(/[\u00a0\u2007\u2009\u202f]/g, " ");
-  const bare = withoutWindows(plain.replace(CITATION, "").replace(/Tier \d/g, ""), cited);
-  if (/\d/.test(bare)) return { ok: false, error: "statement writes a digit itself" };
+  const bare = withoutWindows(plain.replace(/Tier \d/g, ""), cited);
+  if (/\p{Nd}/u.test(bare)) return { ok: false, error: "statement writes a digit itself" };
   let missing: string | null = null;
   const text = template.replace(CITATION, (_, id: string) => {
     const fact = table.facts.find((f) => f.id === id);

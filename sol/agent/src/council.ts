@@ -1039,11 +1039,10 @@ export class Council {
       }
       const result = this.#turnOf(agent, requested, answer, facts, perJob);
       if (result.ok) return result.value;
-      const said = result.said === null ? "" : ` in ${JSON.stringify(result.said.slice(0, 300))}`;
-      console.warn(`${who} answer rejected, try ${attempt} of 2: ${result.error}${said}`);
+      console.warn(`${who} answer rejected, try ${attempt} of 2: ${result.error}`);
       asked = [
         prompt,
-        `Your last answer was rejected: ${result.error}${said}. Answer again. Cite every number as {ID}; the only`,
+        `Your last answer was rejected: ${result.error}. Answer again. Cite every number as {ID}; the only`,
         "digits you may write are Tier names and the time window in the label of a fact you cite.",
       ].join("\n\n");
     }
@@ -1058,25 +1057,28 @@ export class Council {
     perJob?: (answer: unknown) => Map<Job, string> | null,
   ):
     | { ok: true; value: { answer: unknown; turn: AgentTurn; jobTurns?: Map<Job, AgentTurn> } }
-    | { ok: false; error: string; said: string | null } {
+    | { ok: false; error: string } {
     const model = this.#o.model.answeredBy(requested);
     if (perJob) {
       const statements = perJob(answer);
-      if (!statements) return { ok: false, error: "the answer has no statement for each job", said: null };
+      if (!statements) return { ok: false, error: "the answer has no statement for each job" };
       const jobTurns = new Map<Job, AgentTurn>();
+      // Every rejected job at once, so one retry can fix them all.
+      const rejected: string[] = [];
       for (const [job, template] of statements) {
         const filled = fillStatement(template, facts);
-        if (!filled.ok) return { ok: false, error: `${job}: ${filled.error}`, said: template };
-        jobTurns.set(job, { agent, job, text: filled.text, template, model });
+        if (filled.ok) jobTurns.set(job, { agent, job, text: filled.text, template, model });
+        else rejected.push(`${job}: ${filled.error} in ${JSON.stringify(template)}`);
       }
+      if (rejected.length > 0) return { ok: false, error: rejected.join("; ") };
       const first = [...jobTurns.values()][0];
-      if (!first) return { ok: false, error: "the answer has no statement", said: null };
+      if (!first) return { ok: false, error: "the answer has no statement" };
       return { ok: true, value: { answer, turn: first, jobTurns } };
     }
     const template = (answer as { statement?: unknown } | null)?.statement;
-    if (typeof template !== "string") return { ok: false, error: "the answer has no statement", said: null };
+    if (typeof template !== "string") return { ok: false, error: "the answer has no statement" };
     const filled = fillStatement(template, facts);
-    if (!filled.ok) return { ok: false, error: filled.error, said: template };
+    if (!filled.ok) return { ok: false, error: `${filled.error} in ${JSON.stringify(template)}` };
     return { ok: true, value: { answer, turn: { agent, job: null, text: filled.text, template, model } } };
   }
 

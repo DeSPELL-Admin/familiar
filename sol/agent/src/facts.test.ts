@@ -44,6 +44,12 @@ describe("facts", () => {
       assert.equal(fillStatement(said, windows).ok, true, JSON.stringify(said));
     }
     assert.equal(fillStatement("Fees of {F1}, up \uff15%.", windows).ok, false, "a full-width digit is a digit");
+    assert.equal(
+      fillStatement("Fees of {F1}, see \uff5bF99\uff5d.", windows).ok,
+      false,
+      "a full-width brace cites nothing",
+    );
+    assert.equal(fillStatement("Fees of {F1}, up \u0665%.", windows).ok, false, "an Arabic-Indic digit is a digit");
     for (const said of [
       "The vault holds {F5} and the price may leave the range within 24 hours.",
       "Fees over 48 hours are {F1}.",
