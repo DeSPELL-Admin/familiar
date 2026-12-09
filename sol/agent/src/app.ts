@@ -7,7 +7,7 @@ import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
 import { type DepositReader, depositValueOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
 import { shareAt } from "./jobs.ts";
-import { trackLedger } from "./ledger.ts";
+import { trackLedger, vsHoldOf } from "./ledger.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import type { PoolSource } from "./pools.ts";
@@ -205,7 +205,8 @@ export class Agent {
         targetRatio: hedge.targetRatio,
         on: hedge.on,
       },
-      goal: vault.goal,
+      // The chain keeps no goal, so the adapter's vsHold is a fixed 0: the Track record's figure replaces it.
+      goal: { ...vault.goal, vsHold: vsHoldOf(meetings, vault) ?? vault.goal.vsHold },
       paused: vault.paused,
       lastMoveAt: this.store.lastMoveAt.get(address) ?? null,
       pendingSignatures: this.store.signaturesOf(address).filter((s) => s.status === "pending").length,

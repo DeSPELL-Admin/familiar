@@ -127,6 +127,19 @@ export function trackLedger(
   return ledger;
 }
 
+/**
+ * The vault against just holding its start mix, as a share of the start value: the end of the Track record's value
+ * series (vault change − start SOL share × price change), so the vault page and the Track record read the same.
+ * Null until there are two points (a first meeting and a later read or meeting).
+ */
+export function vsHoldOf(meetings: readonly MeetingRecord[], last: VaultState | null): number | null {
+  const points = pointsOf(meetings, last);
+  const first = points[0];
+  const end = points.at(-1);
+  if (!first || !end || points.length < 2) return null;
+  return end.valueUsd / first.valueUsd - 1 - first.solShare * (end.price / first.price - 1);
+}
+
 // ------------------------------------------------------------------------------------------------------ points
 
 function pointsOf(meetings: readonly MeetingRecord[], last: VaultState | null): Point[] {
