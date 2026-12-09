@@ -1,6 +1,6 @@
 /**
- * The replayed market (DES-985): the snapshot's candles on an even 15-minute grid, the JitoSOL ratio at any time, and
- * the scoring context the council's tools would have loaded at a meeting time t. The context only holds data from
+ * The replayed market (DES-985): the snapshot's candles on an even grid of their length (15 minutes or an hour), the
+ * JitoSOL ratio at any time, and the scoring context the council's tools would have loaded at a meeting time t. The context only holds data from
  * before t (candles that closed by t, ratio points up to t): the tools never see the future.
  */
 import {
@@ -33,7 +33,7 @@ export interface FeeTier {
 
 export class ReplayWorld {
   readonly snapshot: ReplaySnapshot;
-  /** Every 15-minute bar from the first candle to the last, oldest first; a missing candle is a flat bar, no volume. */
+  /** Every bar (`barSec` long) from the first candle to the last, oldest first; a missing candle is a flat bar, no volume. */
   readonly bars: FlowBar[];
   /** Candle length, seconds. */
   readonly barSec: number;

@@ -210,18 +210,25 @@ export function councilVsFixed(council: StrategyResult, fixed: StrategyResult, e
   const gap = council.vsHoldUsd - fixed.vsHoldUsd;
   const income = netIncome(council) - netIncome(fixed);
   const swaps = council.actions.filter((a) => a.action.kind === "swap");
-  const solChange = swaps.reduce((sum, a) => sum + a.idleSolChange, 0);
   const effect = swaps.reduce((sum, a) => sum + a.idleSolChange * (endPrice - a.price), 0);
-  const spent = swaps.reduce((sum, a) => sum + Math.abs(a.idleSolChange) * a.price, 0);
+  const side = (buy: boolean) => {
+    const legs = swaps.filter((a) => a.idleSolChange > 0 === buy && a.idleSolChange !== 0);
+    const sol = legs.reduce((sum, a) => sum + Math.abs(a.idleSolChange), 0);
+    if (!(sol > 0)) return null;
+    const avg = legs.reduce((sum, a) => sum + Math.abs(a.idleSolChange) * a.price, 0) / sol;
+    return `${buy ? "bought" : "sold"} ${sol.toFixed(3)} SOL at $${avg.toFixed(2)} on average`;
+  };
+  const sides = [side(true), side(false)].filter((x) => x !== null);
   const moves = council.counts.moves;
   const requests = council.council?.requests.lp ?? 0;
-  const avg = solChange !== 0 ? spent / Math.abs(solChange) : 0;
   const rest = gap - income - effect;
+  const swapText =
+    sides.length === 0
+      ? "It made no rebalance swaps."
+      : `Its ${swaps.length} rebalance swaps ${sides.join(" and ")} (idle tokens); SOL ended at $${endPrice.toFixed(2)}, which is ${signedUsd(effect)}.`;
   return (
     `③a against ②: ${signedUsd(gap)}. ${moves} range moves landed (${requests} LP moves waited for a signature), so ` +
-    `fees − LVR − costs differ by ${signedUsd(income)}. Its ${swaps.length} rebalance swaps ` +
-    `${solChange >= 0 ? "bought" : "sold"} ${Math.abs(solChange).toFixed(3)} SOL of idle tokens at $${avg.toFixed(2)} on average; ` +
-    `SOL ended at $${endPrice.toFixed(2)}, which is ${signedUsd(effect)}. The rest is ${signedUsd(rest)}.`
+    `fees − LVR − costs + JitoSOL yield differ by ${signedUsd(income)}. ${swapText} The rest is ${signedUsd(rest)}.`
   );
 }
 

@@ -58,6 +58,10 @@ const describe = (name: string, s: ReplaySnapshot) => {
 
 let snapshot: ReplaySnapshot;
 let hourly: ReplaySnapshot | null = null;
+if (values.hourly && !values.data) {
+  console.error("--hourly needs --data: give both saved snapshots, or neither to fetch both");
+  process.exit(2);
+}
 if (values.data) {
   snapshot = await readSnapshot(resolve(values.data));
   if (values.hourly) hourly = await readSnapshot(resolve(values.hourly));

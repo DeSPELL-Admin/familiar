@@ -6,7 +6,7 @@ import { UNSTAKE_COST } from "../coingecko.ts";
 import type { ModelRequest } from "../model.ts";
 import { kitSchema } from "../prompts.ts";
 import { Book, BookError, highLowLvr, shiftedRange } from "./book.ts";
-import { chartSvg, markdownReport, niceTicks } from "./report.ts";
+import { chartSvg, councilVsFixed, markdownReport, niceTicks } from "./report.ts";
 import { rulesModel, runReplay, runWindows, START_SOL_SHARE, START_USD } from "./run.ts";
 import { BAR_SEC, completeCandles, readSnapshot } from "./snapshot.ts";
 import { ReplayWorld } from "./world.ts";
@@ -279,6 +279,29 @@ describe("runReplay", () => {
     assert.match(svg, /^<svg /);
     // The price and one line per strategy but hold.
     assert.equal((svg.match(/<path /g) ?? []).length, 5);
+  });
+});
+
+describe("councilVsFixed", () => {
+  it("averages buys and sells apart, and says when there were no swaps", async () => {
+    const r = await runReplay(await world(), { days: 2, tiers: [{ id: "0.04", rate: 0.0004, label: "" }] });
+    const [, fixed, council] = r.tiers[0]?.strategies ?? [];
+    assert.ok(fixed && council);
+    const swap = (idleSolChange: number, price: number) => ({
+      at: r.from,
+      by: "agent" as const,
+      action: {
+        kind: "swap" as const,
+        side: idleSolChange > 0 ? ("buy_sol" as const) : ("sell_sol" as const),
+        amountUsd: 1,
+      },
+      price,
+      idleSolChange,
+    });
+    const mixed = councilVsFixed({ ...council, actions: [swap(1, 100), swap(-0.5, 80)] }, fixed, 90);
+    assert.match(mixed, /bought 1\.000 SOL at \$100\.00 on average and sold 0\.500 SOL at \$80\.00 on average/);
+    assert.match(mixed, /which is −\$15\.00/);
+    assert.match(councilVsFixed({ ...council, actions: [] }, fixed, 90), /It made no rebalance swaps\./);
   });
 });
 
