@@ -215,8 +215,10 @@ export class FakeProgram implements VaultProgram {
     if (Math.abs(vault.price / reference.price - 1) > this.maxReferenceDeviation) {
       return { ok: false, programError: "ReferenceMismatch", message: "pool price off the reference", logs: [] };
     }
-    const job: Job = a.kind === "move_range" ? "lp" : a.kind === "swap" ? "rebalance" : "lst";
-    const size = a.kind === "swap" ? a.amountUsd : a.kind === "move_range" ? 0 : a.sol * vault.price;
+    const job: Job =
+      a.kind === "move_range" || a.kind === "close_range" ? "lp" : a.kind === "swap" ? "rebalance" : "lst";
+    const size =
+      a.kind === "swap" ? a.amountUsd : a.kind === "move_range" || a.kind === "close_range" ? 0 : a.sol * vault.price;
     const check = checkLimits({
       job,
       tier: vault.tiers[job].tier,
