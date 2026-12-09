@@ -106,6 +106,43 @@ export function spanText(days: number): string {
   return `${Math.max(1, Math.round(hours * 60))} min`;
 }
 
+export interface AxisTick {
+  /** Place along the series, 0 (start) to 1 (now). */
+  at: number;
+  label: string;
+}
+
+const TICK_MINUTES = [5, 10, 15, 30, 60, 120, 180, 240, 360, 720];
+
+/**
+ * X-axis labels for the vault-vs-holding chart, in UTC like the rest of the page. Two days or more: one
+ * date per day. Shorter (a new vault): the start date, then clock times on round steps, at most six,
+ * midnight as the new date, the last one marked UTC.
+ */
+export function axisTicks(start: string, days: number): AxisTick[] {
+  const t0 = Date.parse(start);
+  if (days * 24 >= 48)
+    return Array.from({ length: Math.floor(days) + 1 }, (_, d) => ({
+      at: d / days,
+      label: new Date(t0 + d * 86_400_000).toISOString().slice(5, 10),
+    }));
+  const span = days * 86_400_000;
+  const ticks: AxisTick[] = [{ at: 0, label: new Date(t0).toISOString().slice(5, 10) }];
+  if (span <= 0) return ticks;
+  const minutes = TICK_MINUTES.find((m) => span / (m * 60_000) <= 6) ?? 720;
+  const step = minutes * 60_000;
+  const times: number[] = [];
+  // Skip a round time too close to the start label so the two don't overlap.
+  for (let t = Math.ceil((t0 + span * 0.08) / step) * step; t <= t0 + span; t += step) times.push(t);
+  times.forEach((t, i) => {
+    const iso = new Date(t).toISOString();
+    // Midnight shows the new date instead of 00:00.
+    const clock = iso.slice(11, 16) === "00:00" ? iso.slice(5, 10) : iso.slice(11, 16);
+    ticks.push({ at: (t - t0) / span, label: i === times.length - 1 ? `${clock} UTC` : clock });
+  });
+  return ticks;
+}
+
 /** The gap to just holding that the breakdown explains: everything but the paper hedge. */
 export function breakdownTotal(b: Breakdown): number {
   return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs + (b.other ?? 0);

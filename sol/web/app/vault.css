@@ -28,14 +28,47 @@
 .btn.ghost {
   background: transparent;
 }
+/* Pair and pool line. It takes the room the tabs leave, so a narrow header (the right column open) can
+   be measured: the reference chip then drops below the pool text instead of running under the tabs. */
+.top .tophead {
+  flex: 1 1 auto;
+  min-width: 0;
+  container-type: inline-size;
+}
+/* Too narrow even for the pool text on its own line: the tabs and menu move to a second row. */
+.vtop {
+  flex-wrap: wrap;
+  row-gap: 10px;
+}
+.vtop .tophead {
+  min-width: min(100%, 290px);
+}
 .top .sub {
-  white-space: nowrap;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  row-gap: 4px;
   min-width: 0;
 }
-/* The dot before the reference chip, spaced like the dots in the text; hidden on mobile where the chip wraps. */
+/* The pool text stays on one line (cut with an ellipsis if even that doesn't fit); the chip wraps below it. */
+.top .sub .pooltext {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+}
+.top .sub .pooltext .ell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The dot before the reference chip, spaced like the dots in the text; hidden once the chip has to wrap. */
 .top .sub .chipsep {
   margin-left: -4px;
+}
+@container (max-width: 450px) {
+  .top .sub .chipsep {
+    display: none;
+  }
 }
 .top .tabs {
   flex: none;
@@ -57,6 +90,7 @@
   font-weight: 700;
   color: var(--muted);
   white-space: nowrap;
+  flex: none;
 }
 .psrc .dot {
   width: 6px;
@@ -827,8 +861,13 @@
     white-space: normal;
     row-gap: 4px;
   }
-  .top .sub .chipsep {
-    display: none;
+  /* Phones: icon, then title and pool text on a full-width row (wrapping, not cut), then tabs. */
+  .vtop .tophead {
+    min-width: 0;
+    flex-basis: 100%;
+  }
+  .top .sub .pooltext {
+    white-space: normal;
   }
   .top .tabs {
     order: 3;
