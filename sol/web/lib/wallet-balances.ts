@@ -14,11 +14,17 @@ export const SOL_RESERVE = 0.05;
 /** The devnet SPL mint each pool token is deposited from (SOL is the wallet's own lamports, wrapped by the deposit). */
 const DEVNET_MINTS: Partial<Record<TokenSymbol, string>> = { USDC: DEVNET_USDC_MINT, JUP: DEVNET_JUP_MINT };
 
-/** Where the deposit card's balances came from: the connected wallet on devnet, or the pool's sample numbers. */
+/**
+ * Where the deposit card's balances came from: the connected wallet on devnet, the pool's sample numbers, or the
+ * sample because the wallet's could not be read ("failed").
+ */
 export interface DepositBalances {
   amounts: Amounts;
-  source: "wallet" | "sample";
+  source: "wallet" | "sample" | "failed";
 }
+
+/** One balance read for an account and pool (`key`: "<owner>:<pool id>"), or its failure. */
+export type WalletRead = { key: string; amounts: Amounts } | { key: string; failed: true };
 
 type BalanceReader = Pick<Connection, "getBalance" | "getTokenAccountBalance" | "getAccountInfo">;
 
@@ -55,20 +61,40 @@ export async function walletBalances(
 
 /**
  * The balances the deposit card checks against: the wallet's, when they were read for this account and pool, else
- * the pool's sample (no wallet, still reading, or the RPC failed).
+ * the pool's sample (no wallet, simulated signing, still reading, or the RPC failed).
  */
 export function depositBalances(
   pool: Pick<PoolOption, "id" | "sampleBalances"> | null,
   owner: string | null,
-  read: { key: string; amounts: Amounts } | null,
+  read: WalletRead | null,
 ): DepositBalances {
-  if (pool && owner && read?.key === `${owner}:${pool.id}`) return { amounts: read.amounts, source: "wallet" };
-  return { amounts: pool?.sampleBalances ?? [0, 0], source: "sample" };
+  const sample = pool?.sampleBalances ?? [0, 0];
+  if (!pool || !owner || read?.key !== `${owner}:${pool.id}`) return { amounts: sample, source: "sample" };
+  return "failed" in read ? { amounts: sample, source: "failed" } : { amounts: read.amounts, source: "wallet" };
 }
 
-/** The line under the deposit card: whose balances these are, and where more test tokens come from. */
-export function balanceNote(source: DepositBalances["source"], over: boolean, sol: boolean): string {
+/** The pool's tokens the amounts need more of than the balances hold. */
+export function shortTokens(
+  amounts: Amounts,
+  balances: Amounts,
+  pool: Pick<PoolOption, "token0" | "token1">,
+): TokenSymbol[] {
+  return ([0, 1] as const).filter((i) => amounts[i] > balances[i] + 1e-12).map((i) => (i ? pool.token1 : pool.token0));
+}
+
+/**
+ * The line under the deposit card: whose balances these are, and where more comes from: devnet SOL from Solana's
+ * faucet, test tokens from the Familiar team (fixed-supply mints, no faucet).
+ */
+export function balanceNote(source: DepositBalances["source"], short: readonly TokenSymbol[], sol: boolean): string {
   if (source === "sample") return "Sample balances · connect Phantom to use your devnet balances";
-  if (over) return "Ask the Familiar team for more devnet test tokens";
+  if (source === "failed") return "Couldn’t read your devnet balances · sample balances shown";
+  if (short.length > 0) {
+    const where = [
+      ...(short.includes("SOL") ? ["devnet SOL from faucet.solana.com"] : []),
+      ...(short.some((t) => t !== "SOL") ? ["test tokens from the Familiar team"] : []),
+    ];
+    return `Get ${where.join(" and ")}`;
+  }
   return `Your devnet balances${sol ? ` · ${SOL_RESERVE} SOL kept for the vault’s rent and fees` : ""} · no real value`;
 }

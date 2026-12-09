@@ -5,7 +5,14 @@ import { exceedsBalance, startAmounts } from "./deposit.ts";
 import { poolById } from "./pools.ts";
 import { DEVNET_JUP_MINT, DEVNET_USDC_MINT } from "./token-check.ts";
 import { associatedTokenAddress } from "./vault-tx.ts";
-import { balanceNote, depositBalances, SOL_RESERVE, tokenBalance, walletBalances } from "./wallet-balances.ts";
+import {
+  balanceNote,
+  depositBalances,
+  SOL_RESERVE,
+  shortTokens,
+  tokenBalance,
+  walletBalances,
+} from "./wallet-balances.ts";
 
 const owner = Keypair.generate().publicKey;
 
@@ -63,6 +70,10 @@ describe("the deposit card's wallet balances", () => {
     assert.equal(depositBalances(poolById("sol-usdc"), o, read).source, "sample");
     assert.equal(depositBalances(jup, Keypair.generate().publicKey.toBase58(), read).source, "sample");
     assert.equal(depositBalances(jup, o, null).source, "sample");
+    assert.deepEqual(depositBalances(jup, o, { key: `${o}:jup-usdc`, failed: true }), {
+      amounts: jup.sampleBalances,
+      source: "failed",
+    });
   });
 
   it("starts the deposit inside the balances, or unscaled when a needed token has none", () => {
@@ -74,10 +85,23 @@ describe("the deposit card's wallet balances", () => {
     assert.ok(exceedsBalance(startAmounts(start, [120, 0]), [120, 0]));
   });
 
-  it("says whose balances they are, and where more test tokens come from", () => {
-    assert.match(balanceNote("sample", false, true), /^Sample balances/);
-    assert.match(balanceNote("wallet", false, true), /0\.05 SOL kept/);
-    assert.doesNotMatch(balanceNote("wallet", false, false), /SOL kept/);
-    assert.match(balanceNote("wallet", true, false), /Ask the Familiar team/);
+  it("says whose balances they are, and where more SOL or test tokens come from", () => {
+    assert.match(balanceNote("sample", [], true), /^Sample balances/);
+    assert.match(balanceNote("failed", [], true), /^Couldn’t read your devnet balances/);
+    assert.match(balanceNote("wallet", [], true), /0\.05 SOL kept/);
+    assert.doesNotMatch(balanceNote("wallet", [], false), /SOL kept/);
+    assert.equal(balanceNote("wallet", ["USDC"], true), "Get test tokens from the Familiar team");
+    assert.equal(balanceNote("wallet", ["SOL"], true), "Get devnet SOL from faucet.solana.com");
+    assert.equal(
+      balanceNote("wallet", ["SOL", "USDC"], true),
+      "Get devnet SOL from faucet.solana.com and test tokens from the Familiar team",
+    );
+  });
+
+  it("names the tokens the deposit needs more of", () => {
+    const sol = poolById("sol-usdc");
+    assert.deepEqual(shortTokens([2, 300], [1, 500], sol), ["SOL"]);
+    assert.deepEqual(shortTokens([2, 300], [3, 0], sol), ["USDC"]);
+    assert.deepEqual(shortTokens([2, 300], [3, 500], sol), []);
   });
 });
