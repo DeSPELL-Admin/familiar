@@ -15,7 +15,7 @@ import {
 } from "./jobs.ts";
 import { LST_DEMO, lstLine } from "./lst.ts";
 import { devnetPoolsLine, feeBasis, POOLS, pairOf, poolById, poolForVault, withStats } from "./pools.ts";
-import { DEVNET_JUP_MINT, tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
+import { DEVNET_JUP_MINT, DEVNET_USDC_MINT, tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
 import { createSimulatedVaultClient, runSteps, signSteps, type VaultDraft } from "./vault-client.ts";
 import { parseVaults } from "./vault-store.ts";
 
@@ -126,6 +126,10 @@ describe("a vault's pair", () => {
       ["JUP", "USDC"],
     );
     assert.match(rows[0]?.detail ?? "", /4Vko…uLCb/);
+    // Both devnet test mints have a fixed supply: the team sends them, nobody can mint more.
+    for (const r of rows) assert.equal(r.mint.state, "none");
+    const url = new URL("../../devnet/deployments/devnet.json", import.meta.url);
+    assert.equal(DEVNET_USDC_MINT, (JSON.parse(readFileSync(url, "utf8")) as { usdcMint: string }).usdcMint);
   });
 });
 
