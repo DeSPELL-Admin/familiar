@@ -70,7 +70,9 @@ export function weightedFunding(sample: Sample): number | null {
   let weighted = 0;
   let weight = 0;
   for (const m of Object.values(sample.markets ?? {})) {
-    if (m.openInterestUsd === null || m.fundingHourly === null || !(m.openInterestUsd > 0)) continue;
+    // A missing or non-number field (a sampler version that left it out) skips that market, not the mean.
+    if (typeof m.fundingHourly !== "number" || !Number.isFinite(m.fundingHourly)) continue;
+    if (typeof m.openInterestUsd !== "number" || !(m.openInterestUsd > 0)) continue;
     weighted += m.fundingHourly * m.openInterestUsd;
     weight += m.openInterestUsd;
   }

@@ -119,7 +119,14 @@ if (values.data) {
     (x) => writeFunding(join(out, "funding.json"), x),
   );
   if (now) fundings.push(now);
-  console.log(`Saved snapshot.json, snapshot-hourly.json, fine-60.json, fine-300.json and funding.json to ${out}`);
+  const saved = [
+    "snapshot.json",
+    "snapshot-hourly.json",
+    ...(minute ? ["fine-60.json"] : []),
+    ...(five ? ["fine-300.json"] : []),
+    ...(now ? ["funding.json"] : []),
+  ];
+  console.log(`Saved ${saved.join(", ")} to ${out}`);
 }
 describe("Snapshot", snapshot);
 if (hourly) describe("Hourly snapshot", hourly);

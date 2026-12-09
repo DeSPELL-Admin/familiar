@@ -204,8 +204,7 @@ export function markdownReport(
   }
 
   if (fine.length > 0) lines.push("", ...fineSection(fine));
-  if (by(t, "max") && (fine.length > 0 || fundings.length > 0))
-    lines.push("", ...sourcesSection(r, windows, fine, fundings));
+  if (by(t, "max")) lines.push("", ...sourcesSection(r, windows, fine, fundings));
 
   lines.push("");
   lines.push("Notes:");
@@ -646,12 +645,12 @@ function sourcesSection(
   lines.push(`## ${STRATEGY_SHORT[id]} by source`);
   lines.push("");
   lines.push(
-    `vs hold = fees − LVR − costs + JitoSOL yield + real hedge + SOL exposure, with the LVR measured on the finest candles and noise-corrected (the section above). vs $1,000 adds hold's own change. The hedge and the SOL exposure are the price's direction; fees − LVR is the range's income.`,
+    `vs hold = fees − LVR − costs + JitoSOL yield + real hedge + SOL exposure, ${fine.length > 0 ? "with the LVR measured on the finest candles and noise-corrected (the section above)" : "with the close LVR (no finer candles given)"}. vs $1,000 adds hold's own change. The hedge and the SOL exposure are the price's direction; fees − LVR is the range's income.`,
   );
   lines.push("");
   const fundingHead = funding ? " | Funding at the recent rate |" : " |";
   lines.push(
-    `| Span | SOL | ① hold vs $1,000 | Fees | LVR (corrected) | Fees − LVR | Real hedge | JitoSOL | Costs | SOL exposure vs hold | vs hold | vs $1,000${fundingHead}`,
+    `| Span | SOL | ① hold vs $1,000 | Fees | ${fine.length > 0 ? "LVR (corrected)" : "LVR (close)"} | Fees − LVR | Real hedge | JitoSOL | Costs | SOL exposure vs hold | vs hold | vs $1,000${fundingHead}`,
   );
   lines.push(`|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:${funding ? "|---:" : ""}|`);
   const sum = { hold: 0, fees: 0, lvr: 0, hedge: 0, yield: 0, costs: 0, exposure: 0, funding: 0 };
@@ -725,7 +724,8 @@ function sourcesSection(
       const s = t ? by(t, x) : undefined;
       const headUsd = s ? f.fundingHourly * s.totals.hedgeNotionalHours : 0;
       const winUsd = sumOver(ws, 0, x, (y) => f.fundingHourly * y.totals.hedgeNotionalHours);
-      if (x === id) largest = Math.max(largest, Math.abs(winUsd), Math.abs(headUsd));
+      // Compared with the windows' total below, so the windows' total only.
+      if (x === id) largest = Math.max(largest, Math.abs(winUsd));
       return `${STRATEGY_SHORT[x]} ${signedUsd(headUsd)} on the headline${ws.length > 0 ? ` and ${signedUsd(winUsd)} over the ${ws.length} windows` : ""}`;
     });
     const rate = `${f.fundingHourly < 0 ? "−" : ""}${Math.abs(f.fundingHourly * 100).toFixed(5)}%`;
@@ -735,7 +735,7 @@ function sourcesSection(
     const vsHold = sum.fees - sum.lvr - sum.costs + sum.yield + sum.hedge + sum.exposure;
     lines.push("");
     lines.push(
-      `The largest moves ${STRATEGY_SHORT[id]} by ${usd(largest)}, against ${signedUsd(vsHold)} vs hold over the ${ws.length} windows: ${largest < Math.abs(vsHold) / 10 ? "too small to change the answer" : "enough to matter"}.`,
+      `The largest moves ${STRATEGY_SHORT[id]}'s ${ws.length} windows by ${usd(largest)}, against ${signedUsd(vsHold)} vs hold over the ${ws.length} windows: ${largest < Math.abs(vsHold) / 10 ? "too small to change the answer" : "enough to matter"}.`,
     );
   }
   return lines;

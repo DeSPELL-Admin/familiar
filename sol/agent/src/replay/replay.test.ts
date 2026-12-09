@@ -197,6 +197,7 @@ describe("replay funding", () => {
           a: { openInterestUsd: 300, fundingHourly: 0.00002 },
           b: { openInterestUsd: 100, fundingHourly: -0.00002 },
           c: { openInterestUsd: 50, fundingHourly: null },
+          d: { openInterestUsd: 50 } as never,
         },
       }),
       0.00001,
@@ -411,7 +412,10 @@ describe("runReplay", () => {
     const withFunding = markdownReport(r, windows, null, [], [{ fundingHourly: 0.00001, label: "a test rate" }]);
     assert.match(withFunding, /## ④a by source/);
     assert.match(withFunding, /- At 0\.00100% an hour \(a test rate\): ④a /);
-    assert.match(withFunding, /The largest moves ④a by \$/);
+    assert.match(withFunding, /The largest moves ④a's 2 windows by \$/);
+    // Without finer candles the table says it is the close LVR.
+    assert.match(withFunding, /\| LVR \(close\) \|/);
+    assert.match(markdownReport(r, windows), /## ④a by source/);
     for (const table of withFunding.split("\n\n").filter((b) => b.startsWith("|"))) {
       const [head, ...rest] = table.split("\n").filter((l) => l.startsWith("|"));
       for (const l of rest) assert.equal(l.split("|").length, (head ?? "").split("|").length, l);
