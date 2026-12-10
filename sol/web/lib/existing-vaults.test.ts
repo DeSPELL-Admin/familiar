@@ -235,6 +235,10 @@ describe("the devnet client's Create vault step on a pool where the wallet has a
     });
     assert.deepEqual(await client.signStep(create, draft), { signature: "sig" });
     assert.equal(txs.length, 1);
+    const discriminator = Buffer.from(idl.instructions.find((ix) => ix.name === "create_vault")?.discriminator ?? []);
+    assert.equal(discriminator.length, 8);
+    const calls = (txs[0]?.instructions ?? []).filter((ix) => ix.programId.equals(VAULT_PROGRAM));
+    assert.ok(calls.some((ix) => ix.data.subarray(0, 8).equals(discriminator)));
   });
 });
 

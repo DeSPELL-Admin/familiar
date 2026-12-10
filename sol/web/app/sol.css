@@ -170,6 +170,10 @@
 .choice.pool.taken {
   cursor: default;
 }
+/* Once the pool step is done the card stays as it was, not dimmed with the pools that weren't picked. */
+.locked .choice.pool.taken {
+  opacity: 1;
+}
 .choice.pool.taken:not(.on):hover {
   border-color: var(--line);
 }
@@ -188,7 +192,7 @@
   margin-left: auto;
   font-size: 12px;
 }
-/* The card dims with the rest once the pool step is done, and its link still opens that vault. */
+/* Once the pool step is done its link still opens that vault. */
 .locked .choice.pool.taken .link {
   pointer-events: auto;
 }
