@@ -1,9 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useOwnerVaults } from "../lib/owner-vaults.ts";
 import { devnetPoolsLine } from "../lib/pools.ts";
-import { useVaults } from "../lib/vault-store.ts";
 import { shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { BrandMark } from "./brand-mark.tsx";
 import { AGENTS, type AgentKey, Avatar } from "./characters.tsx";
@@ -97,15 +97,26 @@ function Hero({ onConnect, connecting }: { onConnect(): void; connecting: boolea
   );
 }
 
+/** How long the greeting waits for the chain's count of the wallet's vaults (DES-1026). */
+const GREETING_WAIT_MS = 2500;
+
 function Connected({ address, speed }: { address: string; speed: number }) {
-  const vaults = useVaults(address);
+  const wallet = usePhantom();
+  // Counted once the chain read answers (DES-1026), so a vault made in another browser is in the greeting.
+  const { vaults, settled } = useOwnerVaults(address, wallet.connection);
   const count = vaults.length;
   const { items, typing, say } = useThread(speed);
   const started = useRef(false);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: plays the greeting once, with the vault count it opened with
+  // The greeting waits for the chain read, but not for long: a slow node gets this browser's count.
+  const [waited, setWaited] = useState(false);
   useEffect(() => {
-    if (started.current) return;
+    const t = setTimeout(() => setWaited(true), GREETING_WAIT_MS);
+    return () => clearTimeout(t);
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: plays the greeting once, with the vault count once the chain read answered (or the wait ran out)
+  useEffect(() => {
+    if (started.current || !(settled || waited)) return;
     started.current = true;
     void say([
       { kind: "divider", text: `Connected · ${shortAddress(address)}` },
@@ -129,7 +140,7 @@ function Connected({ address, speed }: { address: string; speed: number }) {
         card: "start",
       },
     ]);
-  }, []);
+  }, [settled, waited]);
 
   return (
     <>
