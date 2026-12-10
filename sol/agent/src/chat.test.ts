@@ -23,10 +23,10 @@ import { MeetingBusyError } from "./council.ts";
 import { format } from "./facts.ts";
 import { cite, DEMO_VAULT, demoModel } from "./fake.ts";
 import { DEFAULT_MODELS, type ModelRequest, ScriptedModel } from "./model.ts";
-import { OWNER_CHAT_REASON } from "./scorer.ts";
+import { OWNER_CHAT_REASON, PENDING_TIER_MS } from "./scorer.ts";
 import { AgentStore, MOVE_CUT } from "./store.ts";
 import { setup } from "./test-helpers.ts";
-import type { MeetingRecord } from "./types.ts";
+import type { MeetingRecord, Tier } from "./types.ts";
 
 /** The demo meeting script, with the chat's answer from `chat`. */
 function chatModel(chat: (request: ModelRequest) => unknown) {
@@ -514,8 +514,12 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     const lost = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
     assert.deepEqual([lost.status, lost.answer], ["failed", LOWER_MAYBE]);
     t.program.send = send;
-    t.program.simulate = async () => ({ ok: false, error: "nope", logs: [] }) as never;
+    // While the lost one may still land, another is not sent: it would step twice.
     t.clock.advance(1);
+    const waiting = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
+    assert.deepEqual([waiting.status, waiting.answer, t.vault().tiers.lp.tier], ["failed", LOWER_MAYBE, 2]);
+    t.program.simulate = async () => ({ ok: false, error: "nope", logs: [] }) as never;
+    t.clock.advance(PENDING_TIER_MS);
     const refused = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
     assert.deepEqual([refused.status, refused.answer], ["failed", TIER_FAILED]);
   });
@@ -585,6 +589,84 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     assert.equal(saved, before + 1);
     const ended = chat.turn(DEMO_VAULT, turn.id);
     assert.deepEqual([ended?.status, ended?.lower?.to, ended?.lower?.tx], ["answered", 1, "sig"]);
+  });
+
+  it("fills a slow lower that ended without sending with what happened", async () => {
+    const t = setup();
+    let finish: () => void = () => {};
+    const chat = new VaultChat({
+      model: new ScriptedModel(() => ({ statement: "Yes." })),
+      models: DEFAULT_MODELS,
+      store: t.agent.store,
+      program: t.program,
+      clock: t.clock,
+      vsHold: () => null,
+      lower: () => new Promise((r) => (finish = () => r({ ok: false, maybeSent: true }))),
+      tierDeadlineMs: 20,
+    });
+    const turn = await chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
+    finish();
+    await new Promise((r) => setImmediate(r));
+    const ended = chat.turn(DEMO_VAULT, turn.id);
+    assert.deepEqual([ended?.status, ended?.answer], ["failed", LOWER_MAYBE]);
+  });
+
+  it("does not step twice when a meeting saw the lost lower land first", async () => {
+    const t = setup();
+    await t.meet();
+    const send = t.program.send.bind(t.program);
+    t.program.send = async () => {
+      throw new Error("timeout");
+    };
+    assert.equal((await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier")).answer, LOWER_MAYBE);
+    t.program.send = send;
+    t.vault().tiers.lp.tier = 1; // it landed
+    t.clock.advance(60_000);
+    await t.meet(); // the meeting records it first
+    const landing = t.agent.store.tierChanges.filter((c) => c.job === "lp" && c.reason === OWNER_CHAT_REASON);
+    assert.equal(landing.length, 1);
+    assert.ok(landing[0]?.memo);
+    t.clock.advance(1);
+    const again = await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
+    assert.equal(again.answer, "LP range is at Tier 1 now: your earlier lower went through.");
+    assert.equal(t.vault().tiers.lp.tier, 1, "no second step");
+    // Told once: asked again, it steps.
+    t.clock.advance(1);
+    const next = await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
+    assert.deepEqual([next.lower?.from, next.lower?.to], [1, 0]);
+  });
+
+  it("keeps waiting for a lost lower through a read that does not find it yet, and gives it up after", async () => {
+    const t = setup();
+    await t.meet();
+    const send = t.program.send.bind(t.program);
+    t.program.send = async () => {
+      throw new Error("timeout");
+    };
+    await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
+    t.program.send = send;
+    t.clock.advance(1);
+    await t.agent.chat.ask(DEMO_VAULT, "lower the hedge tier"); // another job's read: LP not landed yet
+    t.vault().tiers.lp.tier = 1; // now it lands
+    t.clock.advance(1);
+    await t.agent.chat.ask(DEMO_VAULT, "lower the rebalance tier");
+    const lp = t.agent.store.tierChanges.filter((c) => c.job === "lp").at(-1);
+    assert.deepEqual([lp?.from, lp?.to, lp?.by, lp?.reason], [2, 1, "owner", OWNER_CHAT_REASON]);
+    assert.ok(lp?.memo, "with its Memo");
+    // Given up after the blockhash's life: a landing then is the owner's own wallet change.
+    t.program.send = async () => {
+      throw new Error("timeout");
+    };
+    const lst = t.vault().tiers.lst.tier;
+    assert.ok(lst > 0);
+    await t.agent.chat.ask(DEMO_VAULT, "lower the LST tier");
+    t.program.send = send;
+    t.clock.advance(PENDING_TIER_MS);
+    await t.meet();
+    t.vault().tiers.lst.tier = (lst - 1) as Tier; // the tier the lost one asked for, but too late to be it
+    t.clock.advance(1);
+    await t.meet();
+    assert.equal(t.agent.store.tierChanges.filter((c) => c.job === "lst").at(-1)?.reason, "Set by the owner");
   });
 
   it("does not count a lower that found a meeting started against the per-minute bound", async () => {

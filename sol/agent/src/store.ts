@@ -46,6 +46,8 @@ export interface SavedStore {
   handled: Entries<AgentStore["handled"]>;
   /** Missing in a state file from before DES-1000. */
   goals?: Entries<AgentStore["goals"]>;
+  /** Missing in a state file from before this field. */
+  lowerLanded?: string[];
   /** Missing in a state file from before DES-1010. */
   chats?: Entries<AgentStore["chats"]>;
 }
@@ -76,8 +78,22 @@ export class AgentStore {
    */
   readonly pendingTier = new Map<
     string,
-    { from: Tier; to: Tier; reason: string; results: string[]; result: ScoredResult | null }
+    {
+      from: Tier;
+      to: Tier;
+      reason: string;
+      results: string[];
+      result: ScoredResult | null;
+      /** When it was sent; missing in a state file from before. Kept through reads for the blockhash's life. */
+      at?: string;
+    }
   >();
+  /**
+   * The owner's chat lowers whose answer was lost and that landed later, by `<vault>:<job>`, until the owner hears of it
+   * (DES-1012): "one step" asked again then says it went through instead of stepping twice. Any later change of that
+   * job's tier clears it.
+   */
+  readonly lowerLanded = new Set<string>();
   /**
    * When the LP range last moved, per vault (an agent move sent, or an owner-signed move confirmed). Not the program's
    * `lastActionAt.lp`, which a tier raise also restarts (DES-961).
@@ -104,6 +120,7 @@ export class AgentStore {
       scoredUntil: [...this.scoredUntil],
       taken: [...this.taken],
       pendingTier: [...this.pendingTier],
+      lowerLanded: [...this.lowerLanded],
       lastMoveAt: [...this.lastMoveAt],
       windowStart: [...this.windowStart],
       handled: [...this.handled],
@@ -125,6 +142,7 @@ export class AgentStore {
     for (const [k, v] of saved.scoredUntil) this.scoredUntil.set(k, v);
     for (const k of saved.taken) this.taken.add(k);
     for (const [k, v] of saved.pendingTier) this.pendingTier.set(k, v);
+    for (const k of Array.isArray(saved.lowerLanded) ? saved.lowerLanded : []) this.lowerLanded.add(k);
     for (const [k, v] of saved.lastMoveAt) this.lastMoveAt.set(k, v);
     for (const [k, v] of saved.windowStart) this.windowStart.set(k, v);
     // A meeting cut off mid-action left "in progress": it never acts again, so it stays failed.

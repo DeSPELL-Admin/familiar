@@ -300,16 +300,12 @@ export class VaultChat {
     const name = JOB_NAMES[job];
     const from = vault.tiers[job].tier;
     /**
-     * Past the wait the work goes on: when it ends, the failed turn becomes what it did (`ended`; null: it stays
-     * failed), and that is saved.
+     * Past the wait the work goes on: when it ends, the failed turn becomes what it did (`ended`), and that is saved.
+     * One that throws stays as it is.
      */
-    const late = <T>(work: Promise<T>, ended: (result: T) => ChatTurn | null) => {
+    const late = <T>(work: Promise<T>, ended: (result: T) => ChatTurn) => {
       void work.then(
-        (result) => {
-          const turn = ended(result);
-          if (turn) this.#update({ ...turn, updatedAt: this.#o.clock.now() });
-          else this.#o.onChange?.();
-        },
+        (result) => this.#update({ ...ended(result), updatedAt: this.#o.clock.now() }),
         () => {},
       );
       return fail(TIER_SLOW);
@@ -325,6 +321,13 @@ export class VaultChat {
             ? `${name} is at Tier 0 already: it cannot go lower.`
             : `${name} is at Tier ${at}: Tier ${to} would not lower it. A raise is a card you sign.`,
         );
+      const ended = (sent: OwnerLower): ChatTurn => {
+        if ("already" in sent) {
+          if (sent.landed) return say(`${name} is at Tier ${sent.already} now: your earlier lower went through.`);
+          return notLower(sent.already, route.toTier ?? sent.already);
+        }
+        return sent.ok ? lowered(sent) : fail(sent.maybeSent ? LOWER_MAYBE : TIER_FAILED);
+      };
       // A first look from this read; the hold reads again and decides (one step is from the tier it finds).
       if (from === 0 || (route.toTier !== null && route.toTier >= from)) return notLower(from, route.toTier ?? from);
       if (!this.#o.lower) return fail(TIER_FAILED);
@@ -335,14 +338,9 @@ export class VaultChat {
       } catch (error) {
         if (error instanceof MeetingBusyError) throw new ChatBusyError(`a meeting for ${address} is already running`);
         console.warn(`${who}: ${error instanceof Error ? error.message : error}`);
-        return error instanceof SlowError ? late(work, (r) => (r.ok ? lowered(r) : null)) : fail(TIER_FAILED);
+        return error instanceof SlowError ? late(work, ended) : fail(TIER_FAILED);
       }
-      if ("already" in sent) {
-        if (sent.landed) return say(`${name} is at Tier ${sent.already} now: your earlier lower went through.`);
-        return notLower(sent.already, route.toTier ?? sent.already);
-      }
-      if (!sent.ok) return fail(sent.maybeSent ? LOWER_MAYBE : TIER_FAILED);
-      return lowered(sent);
+      return ended(sent);
     }
     const to = route.toTier ?? from + 1;
     if (to > 3) return say(`${name} is at Tier 3, the highest.`);
