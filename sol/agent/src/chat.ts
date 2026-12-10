@@ -121,9 +121,9 @@ export interface VaultChatOptions {
    * council's `hold`). MeetingBusyError when a meeting runs. Without it, a lower fails.
    */
   lower?: (vault: string, job: Job, tier: Tier | null) => Promise<OwnerLower>;
-  /** Asks the owner to sign a raise (the executor's `requestOwnerTier`). Without it, a raise fails. */
   /** How long a lower or a raise waits, ms; default TIER_MS. */
   tierDeadlineMs?: number;
+  /** Asks the owner to sign a raise (the executor's `requestOwnerTier`). Without it, a raise fails. */
   raise?: (input: { vault: string; job: Job; tier: Tier; meeting: string | null }) => Promise<SignatureRequest>;
 }
 
@@ -175,7 +175,7 @@ export class VaultChat {
   /**
    * Answers one line: a question, or with `move` the owner's "Move it now", which comes back `running`. Throws
    * ChatBusyError while the vault's last line runs (or, for a move, while a meeting runs), ChatRateError past the
-   * per-minute bound; neither is counted or kept.
+   * per-minute bound; neither is counted or kept (nor is a tier line that found a meeting running).
    */
   async ask(vault: string, question: string, options: AskOptions = {}): Promise<ChatTurn> {
     // A button says what it is; a typed line is sorted without a model (DES-1014): only a plain instruction acts.
@@ -204,6 +204,13 @@ export class VaultChat {
         route.kind === "question" ? await this.#answer(vault, question) : await this.#act(vault, question, route);
       this.#keep(turn);
       return turn;
+    } catch (error) {
+      if (error instanceof ChatBusyError) {
+        const asked = this.#asked.get(vault) ?? [];
+        const at = asked.lastIndexOf(nowMs);
+        if (at >= 0) asked.splice(at, 1);
+      }
+      throw error;
     } finally {
       this.#running.delete(vault);
     }
@@ -284,15 +291,26 @@ export class VaultChat {
     }
     const name = JOB_NAMES[job];
     const from = vault.tiers[job].tier;
-    /** Past the wait the work goes on: its end is saved (onChange) whenever it comes. */
-    const late = (work: Promise<unknown>) => {
+    /**
+     * Past the wait the work goes on: when it ends, the failed turn becomes what it did (`ended`; null: it stays
+     * failed), and that is saved.
+     */
+    const late = <T>(work: Promise<T>, ended: (result: T) => ChatTurn | null) => {
       void work.then(
-        () => this.#o.onChange?.(),
+        (result) => {
+          const turn = ended(result);
+          if (turn) this.#update({ ...turn, updatedAt: this.#o.clock.now() });
+          else this.#o.onChange?.();
+        },
         () => {},
       );
       return fail(TIER_SLOW);
     };
     if (route.kind === "lower") {
+      const lowered = (sent: Extract<OwnerLower, { ok: true }>) =>
+        say(`${name} is at Tier ${sent.to} now, down from Tier ${sent.from}. The council acts under it from now on.`, {
+          lower: { job, from: sent.from, to: sent.to, tx: sent.signature },
+        });
       const notLower = (at: number, to: number) =>
         say(
           at === 0
@@ -309,31 +327,27 @@ export class VaultChat {
       } catch (error) {
         if (error instanceof MeetingBusyError) throw new ChatBusyError(`a meeting for ${address} is already running`);
         console.warn(`${who}: ${error instanceof Error ? error.message : error}`);
-        return error instanceof SlowError ? late(work) : fail(TIER_FAILED);
+        return error instanceof SlowError ? late(work, (r) => (r.ok ? lowered(r) : null)) : fail(TIER_FAILED);
       }
-      if ("already" in sent) return notLower(sent.already, route.toTier ?? sent.already);
+      if ("already" in sent) {
+        if (sent.landed) return say(`${name} is at Tier ${sent.already} now: your earlier lower went through.`);
+        return notLower(sent.already, route.toTier ?? sent.already);
+      }
       if (!sent.ok) return fail(sent.maybeSent ? LOWER_MAYBE : TIER_FAILED);
-      return say(
-        `${name} is at Tier ${sent.to} now, down from Tier ${sent.from}. The council acts under it from now on.`,
-        {
-          lower: { job, from: sent.from, to: sent.to, tx: sent.signature },
-        },
-      );
+      return lowered(sent);
     }
     const to = route.toTier ?? from + 1;
     if (to > 3) return say(`${name} is at Tier 3, the highest.`);
     if (to <= from) return say(`${name} is at Tier ${from} already: Tier ${to} would not raise it.`);
     if (!this.#o.raise) return fail(TIER_FAILED);
+    const raised = (request: SignatureRequest) =>
+      say(`Sign the raise of ${name} from Tier ${from} to Tier ${to} on the vault page: a raise takes your wallet.`, {
+        raise: { job, from, to: to as Tier, signatureId: request.id },
+      });
     // The owner's own raise: no meeting asked for it.
     const work = this.#o.raise({ vault: address, job, tier: to as Tier, meeting: null });
     try {
-      const request = await within(work, this.#o.tierDeadlineMs ?? TIER_MS, "the raise");
-      return say(
-        `Sign the raise of ${name} from Tier ${from} to Tier ${to} on the vault page: a raise takes your wallet.`,
-        {
-          raise: { job, from, to: to as Tier, signatureId: request.id },
-        },
-      );
+      return raised(await within(work, this.#o.tierDeadlineMs ?? TIER_MS, "the raise"));
     } catch (error) {
       // 409: the chain's tier moved since this read, or a newer raise replaced this one.
       if (error instanceof ResolveError && error.status === 409) {
@@ -344,7 +358,7 @@ export class VaultChat {
         );
       }
       console.warn(`${who}: ${error instanceof Error ? error.message : error}`);
-      return error instanceof SlowError ? late(work) : fail(TIER_FAILED);
+      return error instanceof SlowError ? late(work, raised) : fail(TIER_FAILED);
     }
   }
 

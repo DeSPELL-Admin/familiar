@@ -146,7 +146,8 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       return send(res, 200, saved.goal);
     }
     if (a === "vaults" && b && c === "ask" && parts.length === 3) {
-      // The owner's question (DES-1010): the web's proxy passes only a write the vault's owner signed. Read-only.
+      // The owner's chat line (DES-1010): the web's proxy passes only the vault's owner (their chat session). A
+      // question is read-only; a move, a lower, a raise request or a goal proposal is not (DES-1011, DES-1012).
       if (!(await agent.knows(b))) return send(res, 404, { error: "no such vault" });
       const question = questionOf(body);
       if (!question.text) return send(res, 400, { error: question.error });

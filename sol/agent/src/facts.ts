@@ -135,6 +135,10 @@ export function fillStatement(template: string, table: FactTable): StatementChec
     .normalize("NFKC")
     .replace(/[\u2010-\u2015\u2212]/g, "-")
     .replace(/[\u00a0\u2007\u2009\u202f]/g, " ");
+  // A digit against a citation reads as part of its value once filled ("{F1}24 hours" → "$1.6324 hours").
+  if (/\p{Nd}\{F\d+\}|\{F\d+\}\p{Nd}/u.test(template.normalize("NFKC"))) {
+    return { ok: false, error: "statement writes a digit itself" };
+  }
   const bare = withoutWindows(plain.replace(/Tier \d/g, ""), cited);
   if (/\p{Nd}/u.test(bare)) return { ok: false, error: "statement writes a digit itself" };
   let missing: string | null = null;

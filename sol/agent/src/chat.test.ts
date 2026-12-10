@@ -580,6 +580,47 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     finish();
     await new Promise((r) => setImmediate(r));
     assert.equal(saved, before + 1);
+    const ended = chat.turn(DEMO_VAULT, turn.id);
+    assert.deepEqual([ended?.status, ended?.lower?.to, ended?.lower?.tx], ["answered", 1, "sig"]);
+  });
+
+  it("does not count a lower that found a meeting started against the per-minute bound", async () => {
+    const t = setup();
+    const chat = new VaultChat({
+      model: new ScriptedModel(() => ({ statement: "Yes." })),
+      models: DEFAULT_MODELS,
+      store: t.agent.store,
+      program: t.program,
+      clock: t.clock,
+      vsHold: () => null,
+      lower: async () => {
+        throw new MeetingBusyError("busy");
+      },
+    });
+    for (let i = 0; i < 7; i++) await assert.rejects(chat.ask(DEMO_VAULT, "Lower the LP tier to 1"), ChatBusyError);
+  });
+
+  it("records a lower whose answer was lost once it lands, and does not step again on a repeat", async () => {
+    const t = setup();
+    await t.meet();
+    const send = t.program.send.bind(t.program);
+    t.program.send = async () => {
+      throw new Error("timeout");
+    };
+    const lost = await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
+    assert.equal(lost.answer, LOWER_MAYBE);
+    t.program.send = send;
+    t.vault().tiers.lp.tier = 1; // it landed after all
+    t.clock.advance(1);
+    const again = await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
+    assert.equal(again.answer, "LP range is at Tier 1 now: your earlier lower went through.");
+    assert.equal(t.vault().tiers.lp.tier, 1, "no second step");
+    const change = t.agent.store.tierChanges.at(-1);
+    assert.deepEqual(
+      [change?.job, change?.from, change?.to, change?.by, change?.reason],
+      ["lp", 2, 1, "owner", OWNER_CHAT_REASON],
+    );
+    assert.ok(change?.memo, "with its Memo");
   });
 
   it("asks the owner to sign a raise, and says when it would not raise", async () => {

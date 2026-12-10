@@ -211,8 +211,10 @@ Tier and goal lines (DES-1012) answer in fixed words (`model: "rules"`), never a
   from that tier). Changes made outside a meeting since the last one (the owner's wallet, a lost set_tier that landed)
   are recorded first, as a meeting would. Recorded in the tier history as the owner's (`by: "owner"`, "The owner
   lowered it in the chat") with its own Memo, and it restarts that job's count. A target at or above the tier sends
-  nothing and says a raise is a card. A send whose answer was lost says so, and the next meeting's read records it if
-  it landed. Past 40 s (under the web's 60 s wait) the turn says it is still going, and its end is saved when it comes.
+  nothing and says a raise is a card. A send whose answer was lost says so; the next read (a meeting's, or the next
+  lower's) records it as the owner's with its Memo once it lands, and "one step" asked again then says the earlier
+  lower went through instead of stepping twice. Past 40 s (under the web's 60 s wait) the turn says it is still going,
+  and becomes what it did when it ends. A digit written against a citation ("{F1}24 hours") is refused like any other.
   `move` and `lower` together are 400.
 - Raise ("Raise the LP tier to 3"): never sent by the agent. A signature request for the owner's own set_tier (the
   executor's `requestOwnerTier`, DES-1014), `raise: { job, from, to, signatureId }`; the page shows it like any other, under no meeting.

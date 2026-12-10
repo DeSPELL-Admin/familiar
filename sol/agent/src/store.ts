@@ -71,10 +71,11 @@ export class AgentStore {
   /**
    * A set_tier whose send threw: it may still land. By `<vault>:<job>`, with the result that caused it, so a landing
    * seen on a later read is recorded as that result's change (not the owner's) and the result is not applied twice.
+   * `result` null: the owner's lower from the chat (DES-1012), recorded as the owner's with its reason and Memo.
    */
   readonly pendingTier = new Map<
     string,
-    { from: Tier; to: Tier; reason: string; results: string[]; result: ScoredResult }
+    { from: Tier; to: Tier; reason: string; results: string[]; result: ScoredResult | null }
   >();
   /**
    * When the LP range last moved, per vault (an agent move sent, or an owner-signed move confirmed). Not the program's

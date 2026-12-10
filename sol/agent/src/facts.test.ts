@@ -59,6 +59,8 @@ describe("facts", () => {
       "Fees 2{F1}4 hours.",
       "Tier {F1}2 now.",
       "Funding is {F6} over 5 hours.",
+      "Fees {F1}24 hours.",
+      "Tier 2{F5}.",
     ]) {
       assert.deepEqual(fillStatement(said, windows), { ok: false, error: "statement writes a digit itself" }, said);
     }

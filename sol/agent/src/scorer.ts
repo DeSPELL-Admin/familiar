@@ -19,7 +19,7 @@ export const OWNER_CHAT_REASON = "The owner lowered it in the chat";
 export type OwnerLower =
   | { ok: true; from: Tier; to: Tier; signature: string }
   | { ok: false; maybeSent: boolean }
-  | { ok: false; already: Tier };
+  | { ok: false; already: Tier; landed?: true };
 
 export class Scorer {
   readonly #program: VaultProgram;
@@ -84,7 +84,12 @@ export class Scorer {
       const key = `${vault.address}:${job}`;
       const pending = this.#store.pendingTier.get(key);
       this.#store.pendingTier.delete(key);
-      if (pending && now === pending.to && (!known || known[job] !== now)) {
+      if (pending && now === pending.to && (!known || known[job] !== now) && pending.result === null) {
+        // The owner's lower from the chat whose answer was lost landed: the owner's change, with its Memo.
+        const change = this.#record(vault.address, job, pending.from, now, "owner", pending.reason, [], null);
+        await this.#log(vault, change, null);
+        changes.push(change);
+      } else if (pending?.result && now === pending.to && (!known || known[job] !== now)) {
         // Our lost set_tier landed: it is the result's change, and the result is taken in now (never applied again).
         this.#store.results.push(pending.result);
         const change = this.#record(
@@ -214,14 +219,25 @@ export class Scorer {
    * the owner's). `already`: the job is at `tier` or lower, nothing sent.
    */
   async lowerForOwner(vault: VaultState, job: Job, tier: Tier | null): Promise<OwnerLower> {
-    await this.syncOwnerChanges(vault);
+    const synced = await this.syncOwnerChanges(vault);
     const from = vault.tiers[job].tier;
+    // An earlier lower whose answer was lost has landed: "one step" again would be a second step the owner never saw.
+    const landed = synced.some((c) => c.job === job && c.by === "owner" && c.reason === OWNER_CHAT_REASON);
+    if (landed && tier === null) return { ok: false, already: from, landed: true };
     if (from === 0) return { ok: false, already: from };
     const to = tier ?? ((from - 1) as Tier);
     if (to >= from) return { ok: false, already: from };
     tier = to;
     const sent = await this.#sendTier(vault, job, tier);
-    if (!sent.ok) return sent;
+    if (!sent.ok) {
+      if (sent.maybeSent) {
+        // It may land later: the next read records it as the owner's lower, with its Memo.
+        const key = `${vault.address}:${job}`;
+        this.#store.pendingTier.set(key, { from, to: tier, reason: OWNER_CHAT_REASON, results: [], result: null });
+        this.#remember(vault);
+      }
+      return sent;
+    }
     vault.tiers[job].tier = tier;
     const change = this.#record(vault.address, job, from, tier, "owner", OWNER_CHAT_REASON, [], null);
     await this.#log(vault, change, sent.signature);
