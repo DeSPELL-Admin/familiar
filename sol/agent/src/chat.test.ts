@@ -20,6 +20,7 @@ import { cite, DEMO_VAULT, demoModel } from "./fake.ts";
 import { DEFAULT_MODELS, type ModelRequest, ScriptedModel } from "./model.ts";
 import { AgentStore, MOVE_CUT } from "./store.ts";
 import { setup } from "./test-helpers.ts";
+import type { MeetingRecord } from "./types.ts";
 
 /** The demo meeting script, with the chat's answer from `chat`. */
 function chatModel(chat: (request: ModelRequest) => unknown) {
@@ -400,6 +401,31 @@ describe('"Move it now" from the chat (DES-1011)', () => {
     assert.equal((await chat.ask(DEMO_VAULT, "Move it now", { move: true })).status, "running");
   });
 
+  it("fills a slow move's failed turn when its meeting ends after all", async () => {
+    const t = setup();
+    await t.meet();
+    const record = t.agent.store.meetings.at(-1);
+    assert.ok(record);
+    let end: (r: MeetingRecord) => void = () => {};
+    const chat = new VaultChat({
+      model: new ScriptedModel(() => ({ statement: "Yes." })),
+      models: DEFAULT_MODELS,
+      store: t.agent.store,
+      program: t.program,
+      clock: t.clock,
+      vsHold: () => null,
+      meet: () => new Promise((r) => (end = r)),
+      moveDeadlineMs: 30,
+    });
+    const turn = await chat.ask(DEMO_VAULT, "Move it now", { move: true });
+    await chat.settled();
+    assert.equal(chat.turn(DEMO_VAULT, turn.id)?.status, "failed");
+    end(record);
+    await new Promise((r) => setImmediate(r));
+    const late = chat.turn(DEMO_VAULT, turn.id);
+    assert.deepEqual([late?.status, late?.meetingId], ["answered", record.id]);
+  });
+
   it("reads a turn running at a restart as failed, and a turn kept before DES-1011 as a question", async () => {
     const { model } = chatModel(() => ({ statement: "Yes." }));
     const t = setup({ model });
@@ -408,7 +434,8 @@ describe('"Move it now" from the chat (DES-1011)', () => {
     const turn = await t.agent.chat.ask(DEMO_VAULT, "Move it now", { move: true });
     const saved = JSON.parse(JSON.stringify(t.agent.store.dump()));
     delete saved.chats[0][1][0].kind;
-    const back = new AgentStore();
+    t.clock.advance(1);
+    const back = new AgentStore(t.clock);
     back.restore(saved);
     const [question, move] = back.chats.get(DEMO_VAULT) ?? [];
     assert.equal(question?.kind, "question");
@@ -416,7 +443,7 @@ describe('"Move it now" from the chat (DES-1011)', () => {
       [move?.id, move?.kind, move?.status, move?.answer, move?.model],
       [turn.id, "move", "failed", MOVE_CUT, "rules"],
     );
-    assert.notEqual(move?.updatedAt, turn.updatedAt, "it ended at the restart");
+    assert.equal(move?.updatedAt, t.clock.now(), "it ended at the restart, on the agent's clock");
     saved.chats[0][1][0].updatedAt = 5;
     const odd = new AgentStore();
     odd.restore(saved);

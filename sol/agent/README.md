@@ -195,7 +195,8 @@ goal. A meeting takes minutes with Claude, longer than the web waits, so the res
 that meeting and then what came of each job in words ("LP range: move the range, done on chain"; Kit speaks before the
 executor acts, so only this says whether a move ran, failed or waits for the owner's signature, which the answer then
 asks for), or `failed` (the meeting did not run, a woken one got there first, or it did not end within ten minutes:
-the chat then takes lines again while the council's own lock still holds the meeting). While it runs every other line
+the chat then takes lines again while the council's own lock still holds the meeting; if that meeting ends after all,
+the turn turns `answered` with what it did). While it runs every other line
 for the vault gets 409 with the running turn's id in `turn`; a move while a woken meeting runs gets 409 too (a
 question still goes: it only reads). `move: false` is a question. A turn still `running` when the agent stops reads
 back `failed`, telling the owner to check the meetings list and the vault first: the meeting may have acted before it

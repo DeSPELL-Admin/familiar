@@ -77,7 +77,7 @@ export const LIST_MIN_GAP_MS = 15_000;
 const RECENT_READS = 5;
 
 export class Agent {
-  readonly store = new AgentStore();
+  readonly store: AgentStore;
   readonly memo: MemoLog;
   readonly executor: Executor;
   readonly scorer: Scorer;
@@ -94,6 +94,7 @@ export class Agent {
   #listing: Promise<void> | null = null;
 
   constructor(options: AgentOptions) {
+    this.store = new AgentStore(options.clock);
     // Every read, the council's and the page's, sees the owner's saved goal (DES-1000).
     options = { ...options, program: new OwnerGoals(options.program, this.store.goals) };
     this.#o = options;

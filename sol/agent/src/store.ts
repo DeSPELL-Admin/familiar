@@ -5,6 +5,7 @@
  */
 
 import { parseOwnerGoal } from "./goal.ts";
+import type { Clock } from "./ports.ts";
 import type {
   ChatKind,
   ChatTurn,
@@ -49,6 +50,13 @@ export interface SavedStore {
 }
 
 export class AgentStore {
+  /** The agent's clock, for the time a restored turn ended; the wall clock without one. */
+  readonly #now: () => string;
+
+  constructor(clock?: Clock) {
+    this.#now = clock ? () => clock.now() : () => new Date().toISOString();
+  }
+
   readonly meetings: MeetingRecord[] = [];
   readonly results: ScoredResult[] = [];
   readonly tierChanges: TierChange[] = [];
@@ -125,7 +133,7 @@ export class AgentStore {
     for (const entry of Array.isArray(saved.chats) ? saved.chats : []) {
       const [k, v] = Array.isArray(entry) ? entry : [];
       if (typeof k !== "string" || !Array.isArray(v)) continue;
-      const turns = v.filter(isChatTurn).map(restoredTurn);
+      const turns = v.filter(isChatTurn).map((t) => restoredTurn(t, this.#now()));
       if (turns.length < v.length) console.warn(`[state] ${v.length - turns.length} chat turn(s) for ${k} left out`);
       if (turns.length > 0) this.chats.set(k, turns.slice(-CHAT_KEEP_TURNS));
     }
@@ -215,9 +223,9 @@ export const MOVE_CUT =
   "The agent restarted while this meeting ran. Check the meetings list and the vault before asking again.";
 
 /** A kept turn as the chat reads it: one from before DES-1011 is a question; one still running ended with a restart. */
-function restoredTurn(t: ChatTurn): ChatTurn {
+function restoredTurn(t: ChatTurn, now: string): ChatTurn {
   const turn = { ...t, kind: t.kind ?? "question" };
   if (turn.status !== "running") return turn;
   // It ended with the restart: when is not known, so it is the moment the state file is read back.
-  return { ...turn, status: "failed", answer: MOVE_CUT, model: "rules", updatedAt: new Date().toISOString() };
+  return { ...turn, status: "failed", answer: MOVE_CUT, model: "rules", updatedAt: now };
 }

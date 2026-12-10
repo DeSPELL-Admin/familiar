@@ -209,13 +209,22 @@ export class VaultChat {
     };
     this.#keep(turn);
     const meet = this.#o.meet;
+    let meeting: Promise<MeetingRecord> | null = null;
     const done = (async () => {
       let ended: Partial<ChatTurn>;
       try {
         if (!meet) throw new Error("no council to call");
-        const meeting = meet(vault, { reason: "owner", detail: MOVE_DETAIL });
+        meeting = meet(vault, { reason: "owner", detail: MOVE_DETAIL });
         ended = moved(await within(meeting, this.#o.moveDeadlineMs ?? MOVE_DEADLINE_MS, "the meeting"));
       } catch (error) {
+        if (error instanceof SlowError && meeting) {
+          // Past the wait the turn fails, but a meeting that ends after all still shows what it did.
+          // Not waited for (settled() included): it may never end.
+          void meeting.then(
+            (record) => this.#update({ ...turn, ...moved(record), updatedAt: this.#o.clock.now() }),
+            () => {},
+          );
+        }
         console.warn(
           `[chat] ${vault.slice(0, 8)} move: the meeting did not end: ${error instanceof Error ? error.message : error}`,
         );
