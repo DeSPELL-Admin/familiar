@@ -67,8 +67,10 @@ export function isAmount(text: string): boolean {
  * have no `depositSource`, keep "since deposit".
  */
 export function gainBasis(
-  view: Pick<VaultView, "depositSource">,
+  view: Pick<VaultView, "depositSource" | "gainValueUsd">,
 ): { label: string; devnet: boolean; title: string } | null {
+  // DES-1031: the agent had no read to pair the deposit record with (the page just opened, an add seconds ago).
+  if (view.gainValueUsd === null) return null;
   switch (view.depositSource) {
     case "chain":
       return {
@@ -87,4 +89,16 @@ export function gainBasis(
     default:
       return { label: "since deposit", devnet: false, title: "Against the sample deposit" };
   }
+}
+
+/**
+ * The position card's gain (DES-1031): the agent's value at the read its deposit record covers against the deposit up
+ * to that read, so an Add or Remove it has not read yet is not a gain or a loss. null when the line is hidden.
+ */
+export function gainOf(
+  view: Pick<VaultView, "depositSource" | "gainValueUsd" | "valueUsd" | "depositUsd">,
+): { usd: number; pct: number } | null {
+  if (!gainBasis(view)) return null;
+  const usd = (view.gainValueUsd ?? view.valueUsd) - view.depositUsd;
+  return { usd, pct: view.depositUsd ? usd / view.depositUsd : 0 };
 }

@@ -589,7 +589,7 @@ export class VaultChat {
       lines.push(
         `The last meeting woke on: ${meeting.wake.reason}. Its decisions:`,
         ...meeting.decisions.map(
-          (d) => `- ${d.job} (Tier ${d.tier}): chose ${d.choice.kind}, ${d.outcome.status}; Nyx ${d.nyx}`,
+          (d) => `- ${d.job} (Tier ${d.tier}): chose ${d.choice.kind}, ${statusLine(d.outcome)}; Nyx ${d.nyx}`,
         ),
         said ? `Kit told the owner then: ${said}` : "Kit did not explain that meeting.",
       );
@@ -682,7 +682,7 @@ const CHOICE_WORDS: Record<string, string> = {
   set_tier: "change the tier",
 };
 
-/** What came of each choice, for the owner. */
+/** What came of each choice, for the owner. A paper move (the hedge's short) has no transaction: see `outcomeWords`. */
 const OUTCOME_WORDS: Record<JobDecision["outcome"]["status"], string> = {
   held: "held",
   executed: "done on chain",
@@ -691,6 +691,19 @@ const OUTCOME_WORDS: Record<JobDecision["outcome"]["status"], string> = {
   failed: "failed",
   blocked: "stopped by a check",
 };
+
+/** The outcome for the model's table: a paper move says it sent no transaction, so the answer does not say it did. */
+function statusLine(outcome: JobDecision["outcome"]): string {
+  return outcome.status === "executed" && outcome.source === "paper"
+    ? "executed on paper, no transaction"
+    : outcome.status;
+}
+
+/** An executed paper move (DES-1030: the hedge's paper short) changed the agent's record only, never the chain. */
+function outcomeWords(outcome: JobDecision["outcome"]): string {
+  if (outcome.status === "executed" && outcome.source === "paper") return "done on paper, no transaction";
+  return OUTCOME_WORDS[outcome.status] ?? outcome.status;
+}
 
 /**
  * The owner's meeting as its turn ends: Kit's statement to the owner from that meeting (already checked and filled
@@ -702,7 +715,7 @@ export function moved(meeting: MeetingRecord): Partial<ChatTurn> {
   const ids = new Set([...(kit?.template ?? "").matchAll(/\{(F\d+)\}/g)].map((m) => m[1]));
   const each = meeting.decisions.map((d) => {
     const name = JOB_NAMES[d.job] ?? d.job;
-    const outcome = OUTCOME_WORDS[d.outcome.status] ?? d.outcome.status;
+    const outcome = outcomeWords(d.outcome);
     if (d.choice.kind === "hold") return `${name}: ${d.outcome.status === "held" ? "held" : outcome}`;
     return `${name}: ${CHOICE_WORDS[d.choice.kind] ?? d.choice.kind}, ${outcome}`;
   });
