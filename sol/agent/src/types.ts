@@ -530,9 +530,11 @@ export interface VaultView {
    * The value the gain line ("since deposit") holds against `depositUsd` (DES-1031). With the chain's record, the
    * vault's value at the newest read that record is complete through, and `depositUsd` counts the flows up to that
    * read: a deposit or withdrawal the record has not read yet (it lists at most once a minute) is neither a gain nor a
-   * loss. Else `valueUsd`. Optional so the demo views and an older agent still type-check; absent reads as `valueUsd`.
+   * loss. null with the record but no such read yet (the page just opened, the agent just restarted, an add seconds
+   * ago): the gain is not known and the line is hidden. Else `valueUsd`. Optional so the demo views and an older agent
+   * still type-check; absent reads as `valueUsd`.
    */
-  gainValueUsd?: number;
+  gainValueUsd?: number | null;
   feesUsd: number;
   /** After the position was closed (`positionOpen: false`), the last range. */
   range: { lower: number; upper: number };

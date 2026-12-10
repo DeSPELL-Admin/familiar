@@ -80,6 +80,13 @@ const RECENT_READS = 5;
  * whole seconds on the chain's clock, confirmation takes about a second, and the two clocks may differ by a few.
  */
 const FLOW_CLOCK_SLACK_MS = 10_000;
+/**
+ * The oldest read the gain line pairs with (DES-1031): the record lists once a minute and a page reads every 30 s at
+ * most, so a read this old means the page was closed or the agent restarted; the line then waits for a newer one.
+ */
+const GAIN_READ_MAX_AGE_MS = 150_000;
+/** The gain line's reads are kept this far apart, so a page read every second keeps a few minutes, not seconds. */
+const GAIN_READ_SPACING_MS = 5_000;
 
 export class Agent {
   readonly store: AgentStore;
@@ -94,8 +101,11 @@ export class Agent {
   readonly #o: AgentOptions;
   /** The last few vault reads per vault: the goal uses the newest one the deposit reader is complete through. */
   readonly #recentReads = new Map<string, VaultState[]>();
-  /** The read the gain line last paired with, per vault (DES-1031): `#recentReads` keeps one covered read only. */
-  readonly #gainReads = new Map<string, { readAt: string; valueUsd: number }>();
+  /**
+   * The vault page's reads per vault the gain line may pair with (DES-1031), `GAIN_READ_SPACING_MS` apart and none
+   * older than `GAIN_READ_MAX_AGE_MS`: `#recentReads` keeps only one the record covers, often too near its listing.
+   */
+  readonly #gainReads = new Map<string, { readAt: string; valueUsd: number }[]>();
   #vaults: string[];
   #listedAtMs = Number.NEGATIVE_INFINITY;
   #listing: Promise<void> | null = null;
@@ -207,39 +217,43 @@ export class Agent {
   }
 
   /**
-   * The read the gain line ("since deposit") is measured at (DES-1031): the newest read or meeting snapshot the
-   * chain's deposit record is complete through, the read now first among them. The record lists at most once a minute,
-   * so the read now may already hold a deposit or withdrawal it has not read; the gain pairs the read it picks with
-   * the flows up to that read's time (`flowsUpTo`), so a flow is counted on both sides or on neither. A flow's time is
-   * its block's (whole seconds, the chain's clock) and a read's is this machine's, so a read within `FLOW_CLOCK_SLACK_MS`
-   * of a flow may or may not hold it, and one that close before the listing may hold a flow the listing did not see
-   * yet: neither is picked. A read worth 0 (everything taken out) is a read like
-   * any other. null without a record or a read it covers: the gain is then the value now against every flow read.
+   * The read the gain line ("since deposit") is measured at (DES-1031): the newest page read or meeting snapshot the
+   * chain's deposit record is complete through. The record lists at most once a minute, so the read now may already
+   * hold a deposit or withdrawal it has not read; the gain pairs the read it picks with the flows up to that read's
+   * time (`flowsUpTo`), so a flow is counted on both sides or on neither. A flow's time is its block's (whole seconds,
+   * the chain's clock) and a read's is this machine's, so a read within `FLOW_CLOCK_SLACK_MS` of a flow may or may not
+   * hold it, and one that close before the listing may hold a flow the listing did not see yet: neither is picked.
+   * A read worth 0 (everything taken out) is a read like any other. null when no read qualifies, or the newest is
+   * older than `GAIN_READ_MAX_AGE_MS` (the page was closed, the agent restarted): the line is hidden until one does.
    */
   #gainRead(vault: VaultState, flows: readonly Flow[]): { readAt: string; valueUsd: number } | null {
+    const nowMs = Date.parse(this.#o.clock.now());
+    const kept = (this.#gainReads.get(vault.address) ?? []).filter(
+      (r) => nowMs - Date.parse(r.readAt) <= GAIN_READ_MAX_AGE_MS,
+    );
+    const newest = kept.at(-1);
+    if (!newest || Date.parse(vault.readAt) - Date.parse(newest.readAt) >= GAIN_READ_SPACING_MS) {
+      kept.push({ readAt: vault.readAt, valueUsd: vault.valueUsd });
+    }
+    this.#gainReads.set(vault.address, kept);
     const through = this.#o.deposits?.through(vault.address) ?? null;
     if (through === null) return null;
     const throughMs = Date.parse(through);
     const flowTimes = flows.map((f) => Date.parse(f.at));
     const clear = (r: { readAt: string }) => {
       const t = Date.parse(r.readAt);
-      return t <= throughMs - FLOW_CLOCK_SLACK_MS && flowTimes.every((f) => Math.abs(f - t) > FLOW_CLOCK_SLACK_MS);
+      return (
+        nowMs - t <= GAIN_READ_MAX_AGE_MS &&
+        t <= throughMs - FLOW_CLOCK_SLACK_MS &&
+        flowTimes.every((f) => Math.abs(f - t) > FLOW_CLOCK_SLACK_MS)
+      );
     };
-    const last = this.#gainReads.get(vault.address);
-    const picked = clear(vault)
-      ? vault
-      : [
-          ...(last ? [last] : []),
-          ...(this.#recentReads.get(vault.address) ?? []),
-          ...this.store.meetingsOf(vault.address).map((m) => m.state),
-        ]
-          .filter(clear)
-          .reduce<{ readAt: string; valueUsd: number } | null>(
-            (best, r) => (best === null || Date.parse(r.readAt) > Date.parse(best.readAt) ? r : best),
-            null,
-          );
-    if (picked) this.#gainReads.set(vault.address, { readAt: picked.readAt, valueUsd: picked.valueUsd });
-    return picked;
+    return [...kept, ...this.store.meetingsOf(vault.address).map((m) => m.state)]
+      .filter(clear)
+      .reduce<{ readAt: string; valueUsd: number } | null>(
+        (best, r) => (best === null || Date.parse(r.readAt) > Date.parse(best.readAt) ? r : best),
+        null,
+      );
   }
 
   /**
@@ -380,7 +394,8 @@ export class Agent {
       valueUsd: vault.valueUsd,
       depositUsd: deposit.usd,
       depositSource: deposit.source,
-      gainValueUsd: deposit.source === "chain" && at ? at.valueUsd : vault.valueUsd,
+      // DES-1031: with the chain's record and no read to pair with, the line is hidden rather than guessed.
+      gainValueUsd: deposit.source !== "chain" ? vault.valueUsd : at ? at.valueUsd : null,
       feesUsd: vault.feesUsd,
       range: vault.range,
       // A vault with no range yet has no position either.

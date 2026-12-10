@@ -481,8 +481,10 @@ describe("deposits (since deposit)", () => {
     });
     const vault = program.vaults.get(VAULT);
     assert.ok(vault);
-    const gain = (v: { gainValueUsd?: number; valueUsd: number; depositUsd: number }) =>
-      (v.gainValueUsd ?? v.valueUsd) - v.depositUsd;
+    const gain = (v: { gainValueUsd?: number | null; depositUsd: number }) => {
+      assert.equal(typeof v.gainValueUsd, "number", "the gain line is shown");
+      return (v.gainValueUsd ?? 0) - v.depositUsd;
+    };
     const at = (s: number) => clock.set(new Date((T0 + s) * 1000).toISOString());
     await deposits.refresh(VAULT);
     at(20);
@@ -566,6 +568,41 @@ describe("deposits (since deposit)", () => {
       assert.ok(Math.abs(gain(view) - before) < 1e-9, `${gain(view)}`);
     });
   }
+
+  it("hides the gain after the page was closed, until a fresh read is paired, and never guesses (DES-1031)", async () => {
+    const { at, deposits, agent, vault, gain, add } = await recordSetup();
+    // An hour later the page opens again: the vault is worth less, and an add of 20 the record has not listed is in it.
+    at(3661);
+    vault.valueUsd = 10.9 + 20;
+    add(3661, 20_000_000n);
+    at(3670);
+    const reopened = await agent.vaultView(VAULT);
+    assert.equal(reopened.gainValueUsd, null);
+    // The page reads every 30 s; once the record lists past a read, that read is paired.
+    at(3700);
+    await agent.vaultView(VAULT);
+    at(3730);
+    await deposits.refresh(VAULT);
+    at(3731);
+    const view = await agent.vaultView(VAULT);
+    assert.equal(view.gainValueUsd, 30.9);
+    assert.ok(Math.abs(gain(view) - (30.9 - 31.5)) < 1e-9, `${gain(view)}`);
+  });
+
+  it("keeps reads spaced, so a page read every 2 s pairs with one 10 to 20 s before the listing (DES-1031)", async () => {
+    const { at, deposits, agent, vault } = await recordSetup();
+    // The price drifts, so each read is worth 11 + s/100: which read was paired shows in the value.
+    for (let s = 62; s <= 120; s += 2) {
+      at(s);
+      vault.valueUsd = 11 + s / 100;
+      await agent.vaultView(VAULT);
+    }
+    await deposits.refresh(VAULT);
+    at(122);
+    const view = await agent.vaultView(VAULT);
+    const paired = view.gainValueUsd ?? 0;
+    assert.ok(paired >= 11 + 100 / 100 && paired <= 11 + 110 / 100, `${paired}`);
+  });
 
   it("measures a vault emptied by a withdrawal at 0, not at an older read's value (DES-1031)", async () => {
     const { at, txs, deposits, agent, vault, gain } = await recordSetup();

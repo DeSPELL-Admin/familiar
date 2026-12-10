@@ -1,7 +1,7 @@
 "use client";
 
 import type { Job as JobKey, SignalsView, Tier, VaultView } from "../lib/api-types.ts";
-import { gainBasis } from "../lib/deposit.ts";
+import { gainBasis, gainOf } from "../lib/deposit.ts";
 import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import { goalSourceNote, VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
@@ -133,11 +133,9 @@ export function VaultPanel(p: PanelProps) {
   const closed = !fresh && outOfPool(view);
   const inRange = px >= lo && px <= hi;
   const nearEdge = inRange && Math.min(px - lo, hi - px) < (hi - lo) * 0.1;
-  // DES-1031: the agent's value at the read its deposit record covers, so an Add or Remove it has not read yet is not
-  // a gain or a loss; the headline stays the value now.
-  const gain = (view.gainValueUsd ?? view.valueUsd) - view.depositUsd;
-  const gainPct = view.depositUsd ? gain / view.depositUsd : 0;
+  // DES-1031: measured at the read the agent's deposit record covers; the headline stays the value now.
   const basis = gainBasis(view);
+  const { usd: gain, pct: gainPct } = gainOf(view) ?? { usd: 0, pct: 0 };
   const vsHold = vsHoldView(view.goal.vsHold);
   // Under a cent shows as $0.00: no sign and no colour, like every zero on these screens.
   const gainZero = Math.abs(gain) < 0.005;
