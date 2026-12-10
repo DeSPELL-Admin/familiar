@@ -81,12 +81,27 @@ export function wakeLabel(wake: MeetingSummary["wake"]): string | null {
  * (OverTierLimit, WidthNeedsOwner …) keep their names, as the program says them. A paper hedge asks for an approval,
  * not a signature.
  */
-export function requestReasonText(reason: SignatureRequest["reason"], paper = false): string {
+export function requestReasonText(
+  reason: SignatureRequest["reason"],
+  paper = false,
+  choice?: SignatureRequest["choice"],
+): string {
   const ask = paper ? "needs your approval" : "needs your signature";
+  if (reason === "OwnerRaise" && choice?.kind === "set_tier") {
+    return `You asked to raise ${RAISE_JOB[choice.job]} from Tier ${choice.from} to Tier ${choice.tier} — ${ask}`;
+  }
   if (reason === "GoalLimit") return `At your goal limit — ${ask}`;
   if (reason === "Depeg") return `JitoSOL is off its pool ratio — ${ask}`;
   return reason;
 }
+
+/** A job as the owner's raise names it (DES-1014). */
+const RAISE_JOB: Record<SignatureRequest["job"], string> = {
+  lp: "LP",
+  rebalance: "Rebalance",
+  hedge: "Hedge",
+  lst: "LST",
+};
 
 /** A distance in range widths: one decimal at most ("2.5 widths", "1 width"). */
 function widths(n: number): string {
@@ -99,10 +114,15 @@ function widths(n: number): string {
  * An LP move without a swap has size $0: it is held back by how far it shifts the range (`shift`), so the note says that.
  */
 export function requestLimitNote(
-  r: Pick<SignatureRequest, "reason" | "sizeUsd" | "limitUsd" | "shift">,
+  r: Pick<SignatureRequest, "reason" | "sizeUsd" | "limitUsd" | "shift"> & { choice?: SignatureRequest["choice"] },
   usd: (n: number) => string,
   paper = false,
 ): string {
+  // The owner's own raise moves no money (size and limit are 0): it gives the agent more room on that job.
+  if (r.reason === "OwnerRaise") {
+    const job = r.choice?.kind === "set_tier" ? RAISE_JOB[r.choice.job] : "this job";
+    return `Gives the agent more room on ${job} · only the vault’s owner can raise a tier`;
+  }
   const size = r.shift ? `Shifts the range ${widths(r.shift.widths)}` : `Size ${usd(r.sizeUsd)}`;
   if (r.reason === "GoalLimit")
     return paper

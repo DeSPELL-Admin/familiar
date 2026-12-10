@@ -29,8 +29,8 @@ export async function getAgent<T>(path: string, fetchImpl: typeof fetch = fetch)
 
 /**
  * `path` null waits. `reload` reads again (after a write). With `every` (ms), it keeps reading: again `every` ms after
- * each answer, paused while the tab is hidden and read at once when it shows again; a read again that can't reach the
- * agent keeps what is shown (lib/agent-refresh.ts).
+ * each answer, paused while the tab is hidden and read at once when it shows again. Any read of the same path that
+ * can't reach the agent, on the timer or after `reload`, keeps what is shown (lib/agent-refresh.ts).
  */
 export function useAgent<T>(path: string | null, every: number | null = null): AgentAnswer<T> & { reload(): void } {
   // The answer is kept with its path, so a new path starts from "loading", not from the last path's answer.
@@ -48,8 +48,7 @@ export function useAgent<T>(path: string | null, every: number | null = null): A
     if (path === null) return;
     return pollAgent({
       read: () => getAgent<T>(path),
-      onAnswer: (a, again) =>
-        setShown((s) => ({ path, answer: again && s.path === path ? keepShown(s.answer, a) : a })),
+      onAnswer: (a) => setShown((s) => ({ path, answer: s.path === path ? keepShown(s.answer, a) : a })),
       every: () => pace.current,
       page: polls && typeof document !== "undefined" ? document : null,
     });
