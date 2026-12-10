@@ -589,7 +589,7 @@ export class VaultChat {
       lines.push(
         `The last meeting woke on: ${meeting.wake.reason}. Its decisions:`,
         ...meeting.decisions.map(
-          (d) => `- ${d.job} (Tier ${d.tier}): chose ${d.choice.kind}, ${d.outcome.status}; Nyx ${d.nyx}`,
+          (d) => `- ${d.job} (Tier ${d.tier}): chose ${d.choice.kind}, ${statusLine(d.outcome)}; Nyx ${d.nyx}`,
         ),
         said ? `Kit told the owner then: ${said}` : "Kit did not explain that meeting.",
       );
@@ -691,6 +691,11 @@ const OUTCOME_WORDS: Record<JobDecision["outcome"]["status"], string> = {
   failed: "failed",
   blocked: "stopped by a check",
 };
+
+/** The outcome for the model's table: a paper move says it sent no transaction, so the answer does not say it did. */
+function statusLine(outcome: JobDecision["outcome"]): string {
+  return outcome.status === "executed" && outcome.source === "paper" ? "executed on paper, no transaction" : outcome.status;
+}
 
 /** An executed paper move (DES-1030: the hedge's paper short) changed the agent's record only, never the chain. */
 function outcomeWords(outcome: JobDecision["outcome"]): string {

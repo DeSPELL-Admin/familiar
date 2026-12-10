@@ -89,6 +89,10 @@ describe("the vault page's chat (DES-1010)", () => {
     const prompt = calls[0]?.prompt ?? "";
     assert.ok(prompt.includes(`${fact.id}\t${fact.label} = `), "the meeting's fact keeps its id");
     assert.match(prompt, /- lp \(Tier \d\): chose \w+, executed; Nyx pass/);
+    // DES-1030: the paper hedge's short reads as paper in the table too, so the answer does not put it on chain.
+    const paper = meeting.decisions.filter((d) => d.outcome.status === "executed" && d.outcome.source === "paper");
+    assert.ok(paper.length > 0, "the demo meeting resizes the paper hedge");
+    for (const d of paper) assert.ok(prompt.includes(`- ${d.job} (Tier ${d.tier}): chose ${d.choice.kind}, executed on paper, no transaction;`));
     // Kit's statement then, as it wrote it: citations, no digits for Kit to repeat.
     const kit = meeting.turns.find((x) => x.agent === "kit" && x.job === null);
     assert.ok(kit);
