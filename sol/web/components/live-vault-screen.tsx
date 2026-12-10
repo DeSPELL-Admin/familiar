@@ -20,7 +20,7 @@ import { FORCED_TEXT } from "../lib/ledger.ts";
 import { type PoolOption, poolForVault, withPrice } from "../lib/pools.ts";
 import { choiceWords } from "../lib/position.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
-import { goalChoiceOf, requestStates } from "../lib/vault-chat.ts";
+import { requestStates, vaultGoalOf } from "../lib/vault-chat.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { PendingGoalCard } from "./pending-goal-card.tsx";
@@ -72,7 +72,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
   const [panelOpen, setPanelOpen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   // The tier sheet (DES-1012): the job and tier picked; Apply sends it as the owner's chat line.
-  const [sheet, setSheet] = useState<{ job: Job; pick: Tier } | null>(null);
+  const [sheet, setSheet] = useState<{ job: Job; pick: Tier; problem?: string } | null>(null);
   const chat = useVaultChat({
     vault: id,
     owner: known ? view.data.owner : null,
@@ -84,7 +84,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
       meetings.reload();
       view.reload();
     },
-    goalNow: known ? goalChoiceOf(view.data.goal) : null,
+    goalNow: known ? vaultGoalOf(view.data.goal) : null,
     base: known ? poolFor(view.data).token0 : "SOL",
   });
   const [funds, setFunds] = useState<FundsMode | null>(null);
@@ -220,13 +220,15 @@ export function LiveVaultScreen({ id }: { id: string }) {
           job={sheet.job}
           pick={sheet.pick}
           onJob={(j) => setSheet({ job: j, pick: v.tiers[j].tier })}
-          onPick={(t) => setSheet((s) => (s ? { ...s, pick: t } : s))}
+          onPick={(t) => setSheet((s) => (s ? { job: s.job, pick: t } : s))}
           onClose={() => setSheet(null)}
+          raiseLabel="Ask to raise"
+          problem={sheet.problem ?? null}
           onApply={() => {
             // A lower goes from the agent at once; a raise comes back as a signature card. Both show in the chat.
+            // A line that can't go keeps the sheet open with the reason.
             const why = chat.askTier(sheet.job, v.tiers[sheet.job].tier, sheet.pick);
-            setSheet(null);
-            setNote(why);
+            setSheet(why ? { ...sheet, problem: why } : null);
           }}
         />
       )}

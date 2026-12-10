@@ -383,6 +383,8 @@ export function TierSheet({
   onTarget,
   onClose,
   onApply,
+  raiseLabel = "Raise in Phantom",
+  problem = null,
 }: {
   view: VaultView;
   pool: PoolOption;
@@ -396,6 +398,10 @@ export function TierSheet({
   onTarget?(x: number): void;
   onClose(): void;
   onApply(): void;
+  /** The raise button's words: the live vault asks in the chat first, then the owner signs on the request's card. */
+  raiseLabel?: string;
+  /** Why Apply didn't go (the sheet stays open). */
+  problem?: string | null;
 }) {
   const cur = tiers[job];
   const cap = view.tiers[job].cap;
@@ -473,13 +479,18 @@ export function TierSheet({
             </div>
           </>
         )}
+        {problem && (
+          <p className="chat-hint" role="alert" data-testid="tier-problem">
+            {problem}
+          </p>
+        )}
         <div className="acts">
           <button type="button" className="btn ghost sm" onClick={onClose}>
             Close
           </button>
           <button type="button" className={`btn sm${same ? "" : " primary"}`} disabled={same} onClick={onApply}>
             {up && <Icon.lock />}
-            {up ? "Raise in Phantom" : same ? "No change" : "Lower now"}
+            {up ? raiseLabel : same ? "No change" : "Lower now"}
           </button>
         </div>
       </div>

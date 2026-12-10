@@ -199,11 +199,6 @@ export function tierAsk(
   return to < from ? { text, lower: { job, tier: to } } : { text };
 }
 
-/** A lower's transaction, on the Solana explorer (devnet). */
-export function lowerTxUrl(tx: string): string {
-  return `https://explorer.solana.com/tx/${encodeURIComponent(tx)}?cluster=devnet`;
-}
-
 /** A goal as the agent proposes and saves it (POST /vaults/<vault>/goal). */
 export interface GoalChoice {
   maxBehindHold: -0.01 | -0.03 | -0.05;
@@ -223,6 +218,35 @@ export function goalChoiceOf(x: unknown): GoalChoice | null {
   const move = MOVES.find((m) => m === g.move);
   const end = ENDS.find((e) => e === g.end);
   return limit !== undefined && move && end ? { maxBehindHold: limit, move, end } : null;
+}
+
+/** The agent's goal when the owner never chose one (sol/agent route.ts DEFAULT_GOAL). */
+export const DEFAULT_GOAL: GoalChoice = { maxBehindHold: -0.03, move: "normal", end: "any" };
+
+/**
+ * The vault's goal now, from the vault read (`goal` is `{maxBehindHold, vsHold, source, chosen}`): the owner's choice in
+ * `chosen`, or the agent's default when there is none. Null when the read has no goal.
+ */
+export function vaultGoalOf(goal: unknown): GoalChoice | null {
+  if (typeof goal !== "object" || goal === null) return null;
+  const chosen = (goal as { chosen?: unknown }).chosen;
+  return chosen == null ? DEFAULT_GOAL : goalChoiceOf(chosen);
+}
+
+/**
+ * What Apply on a goal card saves: the picks the card changed (its proposal against the goal it was proposed from),
+ * on top of the goal now, so an older card never undoes a later one. A chat proposal only tightens or names an end
+ * token, and so does this: the limit and the pace never come out looser than now.
+ */
+export function goalToApply(proposal: GoalChoice, from: GoalChoice, now: GoalChoice): GoalChoice {
+  return {
+    maxBehindHold:
+      proposal.maxBehindHold === from.maxBehindHold
+        ? now.maxBehindHold
+        : (Math.max(now.maxBehindHold, proposal.maxBehindHold) as GoalChoice["maxBehindHold"]),
+    move: proposal.move !== from.move && proposal.move === "calm" ? "calm" : now.move,
+    end: proposal.end === from.end ? now.end : proposal.end,
+  };
 }
 
 export function sameGoal(a: GoalChoice, b: GoalChoice): boolean {

@@ -12,6 +12,7 @@ import {
   lineLength,
   waitForTurn,
 } from "../lib/council-chat.ts";
+import { explorerTx, isRejection } from "../lib/devnet-vault-client.ts";
 import { ownerPost } from "../lib/owner-sign.ts";
 import { useFollowBottom } from "../lib/use-follow-bottom.ts";
 import {
@@ -20,13 +21,14 @@ import {
   type ChatTier,
   chatRefreshMs,
   chatRows,
+  DEFAULT_GOAL,
   endedTurns,
   type GoalChoice,
   goalChoiceOf,
   goalRows,
+  goalToApply,
   LOST_TEXT,
   lineProblem,
-  lowerTxUrl,
   type MissedLine,
   mergeTurns,
   opensMeeting,
@@ -35,8 +37,9 @@ import {
   type RequestState,
   sameGoal,
   tierAsk,
+  vaultGoalOf,
 } from "../lib/vault-chat.ts";
-import { shortAddress, usePhantom } from "../lib/wallet.tsx";
+import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { AGENTS } from "./characters.tsx";
 import { AgentMessage, CouncilDivider, Typing } from "./chat.tsx";
 import { Composer } from "./composer.tsx";
@@ -87,8 +90,14 @@ export function useVaultChat({
   // Why the chat box kept the owner's line instead of sending it.
   const [hint, setHint] = useState<string | null>(null);
   const [pace, setPace] = useState(every);
-  // Goal cards being applied (by turn id): Phantom asked, saved, or why it didn't save.
+  // Goal cards being applied (by turn id): Phantom asked, or why it didn't save.
   const [goals, setGoals] = useState<ReadonlyMap<string, GoalStep>>(new Map());
+  // The goal the agent answered a save with, until the vault is read again (then the read is the goal now).
+  const [saved, setSaved] = useState<GoalChoice | null>(null);
+  const nowKey = goalNow ? `${goalNow.maxBehindHold}/${goalNow.move}/${goalNow.end}` : "";
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new vault read replaces the saved answer
+  useEffect(() => setSaved(null), [nowKey]);
+  const goalIs = saved ?? goalNow;
   const chat = useAgent<unknown[]>(owner ? `/vaults/${encodeURIComponent(vault)}/chat` : null, pace);
   // A read that fails, even right after a send, keeps the last good one on screen (useAgent).
   const read = chat.state === "ok" && Array.isArray(chat.data) ? chat.data.flatMap((x) => chatTurnOf(x) ?? []) : [];
@@ -189,23 +198,45 @@ export function useVaultChat({
     return null;
   }
 
-  /** Apply on a goal card: one Phantom message signature saves the proposal with the agent (no transaction). */
-  async function applyGoal(id: string, proposal: GoalChoice) {
+  /**
+   * Apply on a goal card: one Phantom message signature saves the goal with the agent (no transaction). `goal` is the
+   * card's change on top of the goal now (goalToApply), never the proposal as it was when the card was made.
+   */
+  async function applyGoal(id: string, goal: GoalChoice) {
     const signMessage = wallet.signMessage;
     const address = wallet.address;
-    const set = (step: GoalStep) => setGoals((m) => new Map(m).set(id, step));
+    const set = (step: GoalStep | null) =>
+      setGoals((m) => {
+        const next = new Map(m);
+        if (step) next.set(id, step);
+        else next.delete(id);
+        return next;
+      });
     if (!signMessage || !address) {
       set({ state: "failed", text: "Phantom can’t sign a message right now. Reconnect it and try again." });
       return;
     }
     set({ state: "signing" });
     const signal = stop.current?.signal;
+    // Only Phantom's own answer counts as the owner turning it down; a failure after the signature is the agent's.
+    let signed = false;
     let res: Response;
     try {
-      res = await ownerPost(`/vaults/${encodeURIComponent(vault)}/goal`, proposal, address, signMessage);
-    } catch {
+      res = await ownerPost(`/vaults/${encodeURIComponent(vault)}/goal`, goal, address, async (m) => {
+        const sig = await signMessage(m);
+        signed = true;
+        return sig;
+      });
+    } catch (error) {
       if (signal?.aborted) return;
-      set({ state: "failed", text: "No message signed, so the goal isn’t saved." });
+      set({
+        state: "failed",
+        text: signed
+          ? "The goal didn’t reach the agent. Try again."
+          : isRejection(error)
+            ? "No message signed, so the goal isn’t saved."
+            : "Phantom couldn’t sign the message. Try again.",
+      });
       return;
     }
     if (signal?.aborted) return;
@@ -215,7 +246,8 @@ export function useVaultChat({
       set({ state: "failed", text: `The goal didn’t save (${why}).` });
       return;
     }
-    set({ state: "saved" });
+    set(null);
+    setSaved(vaultGoalOf(json) ?? goal);
     settled();
   }
 
@@ -274,7 +306,7 @@ export function useVaultChat({
             turn={turn}
             requests={requests}
             goal={{
-              now: goalNow,
+              now: goalIs,
               base,
               owner: isOwner,
               step: goals.get(turn.id) ?? null,
@@ -332,7 +364,7 @@ export function useVaultChat({
   return { rows, composer, askTier };
 }
 
-type GoalStep = { state: "signing" } | { state: "saved" } | { state: "failed"; text: string };
+type GoalStep = { state: "signing" } | { state: "failed"; text: string };
 
 /** The id of a signature request's card on the vault screen, which a raise asked in the chat links to (DES-1014). */
 export function requestAnchor(id: string): string {
@@ -367,7 +399,7 @@ function TurnRows({
   const raise = turn.raise;
   const lower = turn.status === "answered" ? turn.lower : undefined;
   const proposal = turn.status === "answered" ? goalChoiceOf(turn.goal?.proposal) : null;
-  const before = goalChoiceOf(turn.goal?.current);
+  const from = goalChoiceOf(turn.goal?.current) ?? DEFAULT_GOAL;
   return (
     <div className="chat-turn" data-chat="turn" data-status={turn.status}>
       <OwnerLine text={turn.question} to={turn.to} />
@@ -385,7 +417,7 @@ function TurnRows({
           answering={turn.to !== null && turn.to === turn.agent}
           card={
             proposal ? (
-              <GoalCard proposal={proposal} before={before ?? goal.now ?? proposal} {...goal} />
+              <GoalCard proposal={proposal} from={from} {...goal} />
             ) : turn.status === "answered" && (turn.cites.length > 0 || raise || lower) ? (
               <div className="chat-cites">
                 {lower && (
@@ -394,7 +426,7 @@ function TurnRows({
                     {lower.tx && (
                       <>
                         {" · "}
-                        <a href={lowerTxUrl(lower.tx)} target="_blank" rel="noreferrer">
+                        <a href={explorerTx(lower.tx, ENDPOINT)} target="_blank" rel="noreferrer">
                           Transaction ↗
                         </a>
                       </>
@@ -423,12 +455,14 @@ function TurnRows({
 }
 
 /**
- * A goal the council proposes (DES-1012): each pick before and after, and Apply, which saves it with one Phantom message
- * signature. A goal only makes the council more careful; what a job may do alone still comes from its tier.
+ * A goal the council proposes (DES-1012): each pick now and after Apply, which saves it with one Phantom message
+ * signature. What Apply saves is the card's change on top of the goal now (an older card never undoes a later one), and
+ * "the vault's goal now" comes only from the vault's goal, read again after a save. A goal only makes the council more
+ * careful; what a job may do alone still comes from its tier.
  */
 function GoalCard({
   proposal,
-  before,
+  from,
   now,
   base,
   owner,
@@ -436,17 +470,20 @@ function GoalCard({
   apply,
 }: {
   proposal: GoalChoice;
-  before: GoalChoice;
+  /** The goal the card was proposed from (the turn's `goal.current`). */
+  from: GoalChoice;
+  /** The vault's goal now; null before the vault is read. */
   now: GoalChoice | null;
   base: string;
   owner: boolean;
   step: GoalStep | null;
-  apply(proposal: GoalChoice): void;
+  apply(goal: GoalChoice): void;
 }) {
-  const inUse = step?.state === "saved" || (now !== null && sameGoal(now, proposal));
+  const next = now ? goalToApply(proposal, from, now) : proposal;
+  const inUse = now !== null && sameGoal(now, next);
   return (
     <div className="chat-goal" data-chat="goal">
-      {goalRows(proposal, before, base).map((r) => (
+      {goalRows(next, now ?? from, base).map((r) => (
         <div key={r.label} className="kv">
           <span className="k">{r.label}</span>
           <span className="v">
@@ -457,13 +494,17 @@ function GoalCard({
       <div className="chat-goal-act">
         {inUse ? (
           <span data-chat="goal-saved">This is the vault’s goal now. The council meets by it.</span>
-        ) : owner ? (
+        ) : !owner ? (
+          <span className="chat-dim">Only the vault’s owner applies a goal.</span>
+        ) : now === null ? (
+          <span className="chat-dim">Reading the vault’s goal…</span>
+        ) : (
           <>
             <button
               type="button"
               className="btn sm primary"
               disabled={step?.state === "signing"}
-              onClick={() => apply(proposal)}
+              onClick={() => apply(next)}
             >
               {step?.state === "signing" ? "Sign in Phantom…" : "Apply goal"}
             </button>
@@ -471,8 +512,6 @@ function GoalCard({
               {step?.state === "failed" ? step.text : "One message signature, no transaction."}
             </span>
           </>
-        ) : (
-          <span className="chat-dim">Only the vault’s owner applies a goal.</span>
         )}
       </div>
     </div>

@@ -9,8 +9,8 @@ import {
   endedTurns,
   goalChoiceOf,
   goalRows,
+  goalToApply,
   lineProblem,
-  lowerTxUrl,
   MOVE_NOW,
   mergeTurns,
   opensMeeting,
@@ -19,6 +19,7 @@ import {
   requestStates,
   sameGoal,
   tierAsk,
+  vaultGoalOf,
 } from "./vault-chat.ts";
 
 const turn = (id: string, over: Partial<ChatTurn> = {}): ChatTurn => ({
@@ -213,9 +214,6 @@ describe("the tier sheet's line", () => {
   it("sends nothing when the tier stays", () => {
     assert.equal(tierAsk("lp", 2, 2), null);
   });
-  it("links a lower's transaction on devnet", () => {
-    assert.equal(lowerTxUrl("5abc"), "https://explorer.solana.com/tx/5abc?cluster=devnet");
-  });
 });
 
 describe("a goal the council proposes", () => {
@@ -237,5 +235,38 @@ describe("a goal the council proposes", () => {
   it("knows a goal already in use", () => {
     assert.equal(sameGoal(careful, { ...careful }), true);
     assert.equal(sameGoal(careful, usual), false);
+  });
+});
+
+describe("the goal a card applies", () => {
+  const CAREFUL_FROM_5 = { maxBehindHold: -0.03, move: "calm", end: "any" } as const;
+  it("reads the owner's goal from chosen in the vault read, the default when there is none", () => {
+    const read = {
+      maxBehindHold: -0.01,
+      vsHold: 0.002,
+      source: "owner",
+      chosen: { maxBehindHold: -0.01, move: "calm", end: "base", setAt: "2026-12-10T09:00:00Z" },
+    };
+    assert.deepEqual(vaultGoalOf(read), { maxBehindHold: -0.01, move: "calm", end: "base" });
+    assert.deepEqual(vaultGoalOf({ maxBehindHold: -0.03, vsHold: null, source: "default", chosen: null }), {
+      maxBehindHold: -0.03,
+      move: "normal",
+      end: "any",
+    });
+    assert.equal(vaultGoalOf(undefined), null);
+  });
+  it("puts a card's own change on top of the goal now", () => {
+    const now = { maxBehindHold: -0.05, move: "normal", end: "any" } as const;
+    assert.deepEqual(goalToApply(CAREFUL_FROM_5, now, now), CAREFUL_FROM_5);
+  });
+  it("never lets an older card loosen a goal tightened after it", () => {
+    // Proposed at −5% ("Stack JUP"); a careful card then took the vault to −3% and calm.
+    const stack = { maxBehindHold: -0.05, move: "normal", end: "base" } as const;
+    const from = { maxBehindHold: -0.05, move: "normal", end: "any" } as const;
+    const now = { maxBehindHold: -0.03, move: "calm", end: "any" } as const;
+    assert.deepEqual(goalToApply(stack, from, now), { maxBehindHold: -0.03, move: "calm", end: "base" });
+    // An older careful card (−5% → −3%) after the owner went to −1%: stays at −1%.
+    const tight = { maxBehindHold: -0.01, move: "calm", end: "base" } as const;
+    assert.deepEqual(goalToApply(CAREFUL_FROM_5, from, tight), tight);
   });
 });
