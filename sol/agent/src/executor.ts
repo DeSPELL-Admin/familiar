@@ -15,7 +15,17 @@ import { checkLimits, LP_SHIFT_WIDTHS } from "./jobs.ts";
 import type { Clock, PreparedTx, ProgramAction, ReferenceQuote, VaultProgram, VaultState } from "./ports.ts";
 import { shiftWidths } from "./scoring.ts";
 import type { AgentStore } from "./store.ts";
-import type { Job, JobChoice, Outcome, OwnerOnlyReason, ProgramErrorName, SignatureRequest, Source } from "./types.ts";
+import type {
+  Job,
+  JobChoice,
+  Outcome,
+  OwnerOnlyReason,
+  OwnerTierChoice,
+  ProgramErrorName,
+  SignatureRequest,
+  Source,
+  Tier,
+} from "./types.ts";
 
 export interface ActInput {
   vault: string;
@@ -57,6 +67,12 @@ export class Executor {
   readonly #clock: Clock;
   readonly #explorer: (signature: string) => string;
   #requestSeq = 0;
+  /**
+   * Per vault and job: how many raises the owner asked, and which ask last became a request (DES-1014). An ask that
+   * finishes after a newer one was filed is dropped; a newer ask that fails does not drop an older one.
+   */
+  readonly #raiseAsks = new Map<string, number>();
+  readonly #raiseFiled = new Map<string, number>();
 
   constructor(options: {
     program: VaultProgram;
@@ -96,7 +112,14 @@ export class Executor {
     if (outcome.status === "executed" || outcome.status === "needs-signature") {
       const keep = outcome.status === "needs-signature" ? outcome.request : null;
       for (const s of this.#store.signatures) {
-        if (s.vault === input.vault && s.job === input.job && s.status === "pending" && s.id !== keep) {
+        // The owner's own tier raise (DES-1014) is no council request: a move of the same job leaves it pending.
+        if (
+          s.vault === input.vault &&
+          s.job === input.job &&
+          s.status === "pending" &&
+          s.id !== keep &&
+          !isOwnerTier(s)
+        ) {
           s.status = "expired";
         }
       }
@@ -238,16 +261,100 @@ export class Executor {
     const request = this.#store.signature(id);
     if (!request) throw new ResolveError(404, `no signature request ${id}`);
     if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
-    if (request.job === "hedge" || request.choice.kind === "hold" || request.choice.kind === "hedge_resize") {
-      throw new ResolveError(409, `request ${id} is a paper hedge: it has no transaction`);
-    }
-    const owner = await this.#ownerTx(request.vault, toAction(request.choice));
+    if (isPaper(request)) throw new ResolveError(409, `request ${id} is a paper hedge: it has no transaction`);
+    if (request.choice.kind === "set_tier") await this.#expireStaleRaise(request, request.choice);
+    const owner = await this.#ownerTx(
+      request.vault,
+      toAction(request.choice as Exclude<SignatureRequest["choice"], { kind: "hold" }>),
+    );
     if ("error" in owner) throw new ResolveError(502, `the owner's transaction could not be built: ${owner.error}`);
     // Re-checked after the await: an answer may have landed meanwhile.
     if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
     request.transaction = owner.base64;
     request.transactionExpiresAt = owner.expiresAt ?? null;
     return request;
+  }
+
+  /**
+   * A tier raise the owner asked for in the chat (DES-1014): a signature request carrying the owner's set_tier, shown
+   * and answered like any other (POST /signatures/:id/tx for a fresh transaction, then the signed answer, confirmed on
+   * chain). The program lets the owner set any tier up to 3, above the cap too. A newer raise for the same job replaces
+   * a pending one. ResolveError 409 when the job is already at that tier or above, 502 when the transaction cannot
+   * be built (nothing is kept then).
+   */
+  async requestOwnerTier(input: {
+    vault: string;
+    job: Job;
+    tier: Tier;
+    meeting?: string | null;
+  }): Promise<SignatureRequest> {
+    // The latest ask wins even when an earlier one's reads finish after it.
+    const key = `${input.vault}:${input.job}`;
+    const ask = (this.#raiseAsks.get(key) ?? 0) + 1;
+    this.#raiseAsks.set(key, ask);
+    const vault = await this.#readVault(input.vault);
+    const from = vault.tiers[input.job].tier;
+    if (input.tier <= from) {
+      throw new ResolveError(
+        409,
+        `${input.job} is already at Tier ${from}; a raise must go above it (asked Tier ${input.tier})`,
+      );
+    }
+    const choice: OwnerTierChoice = { kind: "set_tier", job: input.job, from, tier: input.tier };
+    const owner = await this.#ownerTx(input.vault, toAction(choice));
+    if ("error" in owner) throw new ResolveError(502, `the owner's transaction could not be built: ${owner.error}`);
+    if ((this.#raiseFiled.get(key) ?? 0) > ask) {
+      throw new ResolveError(409, `a newer raise for ${input.job} replaced this one`);
+    }
+    this.#raiseFiled.set(key, ask);
+    for (const s of this.#store.signatures) {
+      if (s.vault === input.vault && s.job === input.job && s.status === "pending" && isOwnerTier(s))
+        s.status = "expired";
+    }
+    const request: SignatureRequest = {
+      id: `sig-${vault.address.slice(0, 6)}-${++this.#requestSeq}-${input.job}`,
+      vault: vault.address,
+      meeting: input.meeting ?? "",
+      job: input.job,
+      choice,
+      reason: "OwnerRaise",
+      detail: `The owner asked to raise ${input.job} from Tier ${from} to Tier ${input.tier}: only the owner's signature does that`,
+      sizeUsd: 0,
+      limitUsd: 0,
+      transaction: owner.base64,
+      transactionExpiresAt: owner.expiresAt ?? null,
+      status: "pending",
+      createdAt: this.#clock.now(),
+      signature: null,
+    };
+    this.#store.signatures.push(request);
+    return request;
+  }
+
+  /**
+   * The sign screen gets a raise's transaction only while the job is at the tier it was asked at. Since then the agent
+   * may have stepped the job up or down, or the owner set it from the wallet: signing then could lower the tier, or jump
+   * it further than the owner asked (Tier 1 → 2 asked, the job dropped to 0, signing jumps 0 → 2). Such a request
+   * expires (409); the owner asks again. set_tier is absolute and the program does not check the tier it starts from,
+   * so a change in the minute between this check and the owner's signature is not caught.
+   */
+  async #expireStaleRaise(request: SignatureRequest, choice: OwnerTierChoice): Promise<void> {
+    const now = (await this.#readVault(request.vault)).tiers[choice.job].tier;
+    if (now === choice.from) return;
+    if (request.status === "pending") request.status = "expired";
+    throw new ResolveError(
+      409,
+      `${choice.job} is at Tier ${now} now, not Tier ${choice.from} as when the raise to Tier ${choice.tier} was asked: ask again`,
+    );
+  }
+
+  /** The vault for an owner request: a read that fails is a 502, like a transaction that cannot be built. */
+  async #readVault(address: string): Promise<VaultState> {
+    try {
+      return await this.#program.read(address);
+    } catch (error) {
+      throw new ResolveError(502, `the vault could not be read: ${message(error)}`);
+    }
   }
 
   #request(
@@ -293,7 +400,7 @@ export class Executor {
     if (!request) throw new ResolveError(404, `no signature request ${id}`);
     // An expired request still takes the owner's transaction once it is confirmed on chain: the move happened (the
     // request may have expired while the owner signed), so the record says so. Any other answer needs it pending.
-    const late = request.status === "expired" && answer.status === "signed" && request.job !== "hedge";
+    const late = request.status === "expired" && answer.status === "signed" && !isPaper(request);
     if (request.status !== "pending" && !late) {
       throw new ResolveError(409, `request ${id} is already ${request.status}`);
     }
@@ -301,7 +408,7 @@ export class Executor {
       request.status = "rejected";
       return request;
     }
-    if (request.job === "hedge") {
+    if (isPaper(request)) {
       if (request.choice.kind === "hedge_resize") {
         const hedge = this.#store.hedge(request.vault);
         hedge.shortSol = request.choice.toSol;
@@ -321,7 +428,7 @@ export class Executor {
     const status = await this.#program.confirmOwnerTx(signature, {
       vault: request.vault,
       owner: vault.owner,
-      action: toAction(request.choice as Exclude<JobChoice, { kind: "hold" }>),
+      action: toAction(request.choice as Exclude<SignatureRequest["choice"], { kind: "hold" }>),
       // An owner's older transaction with the same instruction cannot answer a newer request.
       after: request.createdAt,
     });
@@ -343,6 +450,17 @@ export class Executor {
   }
 }
 
+/** The owner's own tier raise from the chat (DES-1014), not a council request. */
+function isOwnerTier(request: Pick<SignatureRequest, "choice">): boolean {
+  return request.choice.kind === "set_tier";
+}
+
+/** A paper hedge request: applied as signed, no transaction. A hedge tier raise is a real set_tier. */
+function isPaper(request: Pick<SignatureRequest, "job" | "choice">): boolean {
+  if (isOwnerTier(request)) return false;
+  return request.job === "hedge" || request.choice.kind === "hold" || request.choice.kind === "hedge_resize";
+}
+
 export class ResolveError extends Error {
   readonly status: number;
 
@@ -352,8 +470,10 @@ export class ResolveError extends Error {
   }
 }
 
-export function toAction(choice: Exclude<JobChoice, { kind: "hold" }>): ProgramAction {
+export function toAction(choice: Exclude<JobChoice, { kind: "hold" }> | OwnerTierChoice): ProgramAction {
   switch (choice.kind) {
+    case "set_tier":
+      return { kind: "set_tier", job: choice.job, tier: choice.tier };
     case "move_range":
       return {
         kind: "move_range",

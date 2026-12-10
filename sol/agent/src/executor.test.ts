@@ -442,4 +442,185 @@ describe("executor", () => {
     await t.agent.executor.resolve(request.id, { status: "rejected" });
     await assert.rejects(t.agent.executor.refreshTransaction(request.id), /already rejected/);
   });
+
+  describe("owner tier raise from the chat (DES-1014)", () => {
+    it("files the owner's set_tier as a signature request and confirms it on chain like any other", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 0;
+      const request = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 3 });
+      assert.equal(request.status, "pending");
+      assert.equal(request.reason, "OwnerRaise");
+      assert.deepEqual(request.choice, { kind: "set_tier", job: "lp", from: 0, tier: 3 });
+      assert.ok(request.transaction, "the sign screen gets the owner's transaction");
+      assert.match(request.id, /^sig-.+-lp$/);
+      // The sign screen rebuilds it when it opens.
+      const fresh = await t.agent.executor.refreshTransaction(request.id);
+      assert.ok(fresh.transaction);
+      const owner = t.vault().owner;
+      // A transaction that set another tier does not answer it.
+      t.program.ownerTxs.set("Other", { vault: DEMO_VAULT, owner, action: { kind: "set_tier", job: "lp", tier: 2 } });
+      await assert.rejects(t.agent.executor.resolve(request.id, { status: "signed", signature: "Other" }), /mismatch/);
+      t.program.ownerTxs.set("Raise", { vault: DEMO_VAULT, owner, action: { kind: "set_tier", job: "lp", tier: 3 } });
+      const signed = await t.agent.executor.resolve(request.id, { status: "signed", signature: "Raise" });
+      assert.equal(signed.status, "signed");
+      assert.equal(signed.signature, "Raise");
+    });
+
+    it("treats a hedge raise as a real set_tier, not a paper hedge", async () => {
+      const t = setup();
+      t.vault().tiers.hedge.tier = 1;
+      const request = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "hedge", tier: 2 });
+      assert.ok(request.transaction);
+      await t.agent.executor.refreshTransaction(request.id);
+      // Not applied as signed without a transaction: the chain has to show it.
+      await assert.rejects(
+        t.agent.executor.resolve(request.id, { status: "signed", signature: "Nothing" }),
+        /not-found/,
+      );
+      const owner = t.vault().owner;
+      t.program.ownerTxs.set("Hedge2", {
+        vault: DEMO_VAULT,
+        owner,
+        action: { kind: "set_tier", job: "hedge", tier: 2 },
+      });
+      assert.equal(
+        (await t.agent.executor.resolve(request.id, { status: "signed", signature: "Hedge2" })).status,
+        "signed",
+      );
+    });
+
+    it("refuses a raise to the current tier or below, and keeps nothing", async () => {
+      const t = setup();
+      t.vault().tiers.rebalance.tier = 2;
+      for (const tier of [2, 1] as const) {
+        await assert.rejects(
+          t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "rebalance", tier }),
+          (e: unknown) =>
+            e instanceof Error &&
+            "status" in e &&
+            e.status === 409 &&
+            /already at Tier 2; a raise must go above it/.test(e.message),
+        );
+      }
+      assert.equal(t.agent.store.signatures.length, 0);
+    });
+
+    it("keeps nothing when the owner's transaction cannot be built", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 0;
+      t.program.prepare = async () => {
+        throw new Error("rpc down");
+      };
+      await assert.rejects(
+        t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 1 }),
+        (e: unknown) => e instanceof Error && "status" in e && e.status === 502,
+      );
+      assert.equal(t.agent.store.signatures.length, 0);
+    });
+
+    it("expires a raise the job has already reached, so signing it never lowers the tier", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 1;
+      const request = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 2 });
+      // The agent stepped LP up to 3 meanwhile: the sign screen asks for a fresh transaction.
+      t.vault().tiers.lp.tier = 3;
+      await assert.rejects(
+        t.agent.executor.refreshTransaction(request.id),
+        (e: unknown) =>
+          e instanceof Error && "status" in e && e.status === 409 && /at Tier 3 now, not Tier 1/.test(e.message),
+      );
+      assert.equal(request.status, "expired");
+    });
+
+    it("expires a raise whose job dropped since it was asked, so signing never jumps further than the owner asked", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 1;
+      const request = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 2 });
+      // The scorer dropped LP to 0 on bad results: signing set_tier lp=2 now would jump 0 → 2.
+      t.vault().tiers.lp.tier = 0;
+      await assert.rejects(t.agent.executor.refreshTransaction(request.id), /at Tier 0 now, not Tier 1/);
+      assert.equal(request.status, "expired");
+    });
+
+    it("answers 502 when the vault cannot be read for an owner raise", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 0;
+      const request = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 1 });
+      t.program.read = async () => {
+        throw new Error("rpc down");
+      };
+      const is502 = (e: unknown) => e instanceof Error && "status" in e && e.status === 502;
+      await assert.rejects(t.agent.executor.refreshTransaction(request.id), is502);
+      assert.equal(request.status, "pending");
+      await assert.rejects(t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 2 }), is502);
+    });
+
+    it("does not drop an earlier raise when a newer ask fails", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 1;
+      const read = t.program.read.bind(t.program);
+      let first = true;
+      t.program.read = async (vault) => {
+        if (first) {
+          first = false;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        return read(vault);
+      };
+      const slow = t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 2 });
+      // The newer ask is refused (LP is already at 1): the earlier one still becomes a request.
+      await assert.rejects(
+        t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 1 }),
+        /already at Tier 1/,
+      );
+      assert.equal((await slow).status, "pending");
+    });
+
+    it("keeps only the latest raise when an earlier one's reads finish after it", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 0;
+      const read = t.program.read.bind(t.program);
+      let first = true;
+      t.program.read = async (vault) => {
+        if (first) {
+          first = false;
+          // The first ask's read is slow: the second ask finishes before it.
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        return read(vault);
+      };
+      const slow = t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 2 });
+      const latest = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 3 });
+      await assert.rejects(slow, /a newer raise for lp replaced this one/);
+      assert.equal(latest.status, "pending");
+      assert.deepEqual(
+        t.agent.store.signatures.map((r) => r.choice),
+        [{ kind: "set_tier", job: "lp", from: 0, tier: 3 }],
+      );
+    });
+
+    it("stays pending when a later meeting holds that job: the council did not ask for it", async () => {
+      const t = setup();
+      t.vault().tiers.rebalance.tier = 0;
+      const raise = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "rebalance", tier: 2 });
+      t.data.rebalance = { ...t.data.rebalance, swapUsd: 0, gainUsd: 0, costUsd: 0 };
+      const m = await t.meet();
+      assert.equal(m.decisions.find((d) => d.job === "rebalance")?.outcome.status, "held");
+      assert.equal(raise.status, "pending");
+    });
+
+    it("replaces a pending raise of the same job; a council request of that job leaves it pending", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 0;
+      t.vault().tiers.rebalance.tier = 0;
+      const first = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 2 });
+      const other = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "rebalance", tier: 1 });
+      const second = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 3 });
+      assert.deepEqual([first.status, other.status, second.status], ["expired", "pending", "pending"]);
+      // A Tier 0 rebalance swap files its own request and does not expire the owner's raise.
+      const swap = await fileSwap(t);
+      assert.notEqual(swap.id, other.id);
+      assert.equal(other.status, "pending");
+    });
+  });
 });

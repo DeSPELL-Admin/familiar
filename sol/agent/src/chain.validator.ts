@@ -783,6 +783,47 @@ describe("the vault program on a local validator", { timeout: 600_000, skip: !ex
     };
     record("jupPair", evidence);
   });
+
+  it("files the owner's chat tier raise, which the owner signs and the chain confirms; a raise whose tier moved expires", async () => {
+    // DES-1014: the hedge job, so a raise is shown to be a real set_tier and not a paper approval.
+    const before = (await adapter.read(vaultAddress)).tiers.hedge.tier;
+    await ownerDoes({ kind: "set_tier", job: "hedge", tier: 0 });
+    const agent = new Agent({
+      data: new FakeData(systemClock),
+      stakePool: new FakeData(systemClock),
+      program: adapter,
+      model: demoModel(),
+      memoWriter: null,
+      cluster: { custom: HTTP },
+      clock: systemClock,
+      vaults: [vaultAddress],
+    });
+
+    const request = await agent.executor.requestOwnerTier({ vault: vaultAddress, job: "hedge", tier: 2 });
+    assert.equal(request.reason, "OwnerRaise");
+    assert.deepEqual(request.choice, { kind: "set_tier", job: "hedge", from: 0, tier: 2 });
+    // The sign screen opens: a fresh transaction, which the owner's wallet signs and sends.
+    const fresh = await agent.executor.refreshTransaction(request.id);
+    assert.ok(fresh.transaction && fresh.transactionExpiresAt);
+    const signature = await ownerSends(fresh.transaction);
+    // An owner set_tier of another job (its tier unchanged) does not answer it.
+    const rebalance = (await adapter.read(vaultAddress)).tiers.rebalance.tier;
+    const other = await ownerDoes({ kind: "set_tier", job: "rebalance", tier: rebalance });
+    await assert.rejects(agent.executor.resolve(request.id, { status: "signed", signature: other }), /mismatch/);
+    const signed = await agent.executor.resolve(request.id, { status: "signed", signature });
+    assert.equal(signed.status, "signed");
+    assert.equal((await adapter.read(vaultAddress)).tiers.hedge.tier, 2);
+
+    // A raise 2 → 3, then the owner sets Tier 1 from the wallet: the sign screen gets no transaction, nothing changes.
+    const stale = await agent.executor.requestOwnerTier({ vault: vaultAddress, job: "hedge", tier: 3 });
+    await ownerDoes({ kind: "set_tier", job: "hedge", tier: 1 });
+    await assert.rejects(agent.executor.refreshTransaction(stale.id), /at Tier 1 now, not Tier 2/);
+    assert.equal(stale.status, "expired");
+    assert.equal((await adapter.read(vaultAddress)).tiers.hedge.tier, 1);
+
+    await ownerDoes({ kind: "set_tier", job: "hedge", tier: before });
+    record("ownerRaise", { vault: vaultAddress, request: request.id, ownerSignature: signature, stale: stale.id });
+  });
 });
 
 /** The program instructions a transaction ran, from its logs ("Program log: Instruction: X"). */
