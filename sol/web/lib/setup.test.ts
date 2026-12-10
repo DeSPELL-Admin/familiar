@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { exceedsBalance, fitToBalance, gainBasis, splitValue } from "./deposit.ts";
+import { exceedsBalance, fitToBalance, gainBasis, gainOf, splitValue } from "./deposit.ts";
 import { compactCount, compactUsd } from "./format.ts";
 import { DEFAULT_GOAL, goalLine, requestLimitNote, requestReasonText, vsHoldView, wakeLabel } from "./goal.ts";
 import {
@@ -324,6 +324,18 @@ describe("gainBasis", () => {
     assert.equal(gainBasis({ depositSource: "current-value" }), null);
     assert.equal(gainBasis({})?.label, "since deposit");
     assert.equal(gainBasis({ depositSource: "demo" })?.devnet, false);
+  });
+
+  it("measures the gain at the agent's paired read, and hides it without one (DES-1031)", () => {
+    // Just after an Add of 20: the value now holds it, the paired read and the deposit do not.
+    const added = { depositSource: "chain", valueUsd: 31.7651, gainValueUsd: 11.7651, depositUsd: 11.5 } as const;
+    const g = gainOf(added);
+    assert.ok(g && Math.abs(g.usd - 0.2651) < 1e-9 && Math.abs(g.pct - 0.2651 / 11.5) < 1e-9);
+    assert.equal(gainBasis({ ...added, gainValueUsd: null }), null);
+    assert.equal(gainOf({ ...added, gainValueUsd: null }), null);
+    // An older agent without the field: the value now, as before.
+    assert.ok(Math.abs((gainOf({ depositSource: "chain", valueUsd: 12, depositUsd: 11.5 })?.usd ?? 0) - 0.5) < 1e-9);
+    assert.equal(gainOf({ depositSource: "current-value", valueUsd: 12, depositUsd: 12 }), null);
   });
 });
 

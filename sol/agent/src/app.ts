@@ -5,7 +5,7 @@
 
 import { VaultChat } from "./chat.ts";
 import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
-import { type DepositReader, depositValueOf, flowValuesOf } from "./deposits.ts";
+import { type DepositReader, depositValueOf, type Flow, flowsUpTo, flowValuesOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
 import { type GoalReading, type GoalStatus, goalStatusOf, OwnerGoals, parseOwnerGoal } from "./goal.ts";
 import { shareAt } from "./jobs.ts";
@@ -75,6 +75,18 @@ export const LIST_MIN_GAP_MS = 15_000;
 
 /** How many recent vault reads the goal keeps per vault. */
 const RECENT_READS = 5;
+/**
+ * How far apart a vault read and a deposit or withdrawal must be to say which came first (DES-1031): a block's time is
+ * whole seconds on the chain's clock, confirmation takes about a second, and the two clocks may differ by a few.
+ */
+const FLOW_CLOCK_SLACK_MS = 10_000;
+/**
+ * The oldest read the gain line pairs with (DES-1031): the record lists once a minute and a page reads every 30 s at
+ * most, so a read this old means the page was closed or the agent restarted; the line then waits for a newer one.
+ */
+const GAIN_READ_MAX_AGE_MS = 150_000;
+/** The gain line's reads are kept this far apart, so a page read every second keeps a few minutes, not seconds. */
+const GAIN_READ_SPACING_MS = 5_000;
 
 export class Agent {
   readonly store: AgentStore;
@@ -89,6 +101,11 @@ export class Agent {
   readonly #o: AgentOptions;
   /** The last few vault reads per vault: the goal uses the newest one the deposit reader is complete through. */
   readonly #recentReads = new Map<string, VaultState[]>();
+  /**
+   * The vault page's reads per vault the gain line may pair with (DES-1031), `GAIN_READ_SPACING_MS` apart and none
+   * older than `GAIN_READ_MAX_AGE_MS`: `#recentReads` keeps only one the record covers, often too near its listing.
+   */
+  readonly #gainReads = new Map<string, { readAt: string; valueUsd: number }[]>();
   #vaults: string[];
   #listedAtMs = Number.NEGATIVE_INFINITY;
   #listing: Promise<void> | null = null;
@@ -200,6 +217,46 @@ export class Agent {
   }
 
   /**
+   * The read the gain line ("since deposit") is measured at (DES-1031): the newest page read or meeting snapshot the
+   * chain's deposit record is complete through. The record lists at most once a minute, so the read now may already
+   * hold a deposit or withdrawal it has not read; the gain pairs the read it picks with the flows up to that read's
+   * time (`flowsUpTo`), so a flow is counted on both sides or on neither. A flow's time is its block's (whole seconds,
+   * the chain's clock) and a read's is this machine's, so a read within `FLOW_CLOCK_SLACK_MS` of a flow may or may not
+   * hold it, and one that close before the listing may hold a flow the listing did not see yet: neither is picked.
+   * A read worth 0 (everything taken out) is a read like any other. null when no read qualifies, or the newest is
+   * older than `GAIN_READ_MAX_AGE_MS` (the page was closed, the agent restarted): the line is hidden until one does.
+   */
+  #gainRead(vault: VaultState, flows: readonly Flow[]): { readAt: string; valueUsd: number } | null {
+    const nowMs = Date.parse(this.#o.clock.now());
+    const kept = (this.#gainReads.get(vault.address) ?? []).filter(
+      (r) => nowMs - Date.parse(r.readAt) <= GAIN_READ_MAX_AGE_MS,
+    );
+    const newest = kept.at(-1);
+    if (!newest || Date.parse(vault.readAt) - Date.parse(newest.readAt) >= GAIN_READ_SPACING_MS) {
+      kept.push({ readAt: vault.readAt, valueUsd: vault.valueUsd });
+    }
+    this.#gainReads.set(vault.address, kept);
+    const through = this.#o.deposits?.through(vault.address) ?? null;
+    if (through === null) return null;
+    const throughMs = Date.parse(through);
+    const flowTimes = flows.map((f) => Date.parse(f.at));
+    const clear = (r: { readAt: string }) => {
+      const t = Date.parse(r.readAt);
+      return (
+        nowMs - t <= GAIN_READ_MAX_AGE_MS &&
+        t <= throughMs - FLOW_CLOCK_SLACK_MS &&
+        flowTimes.every((f) => Math.abs(f - t) > FLOW_CLOCK_SLACK_MS)
+      );
+    };
+    return [...kept, ...this.store.meetingsOf(vault.address).map((m) => m.state)]
+      .filter(clear)
+      .reduce<{ readAt: string; valueUsd: number } | null>(
+        (best, r) => (best === null || Date.parse(r.readAt) > Date.parse(best.readAt) ? r : best),
+        null,
+      );
+  }
+
+  /**
    * Saves the owner's goal for a vault (DES-1000). The caller checked that the owner asked: the web's proxy takes
    * only a write the vault's owner signed (sol/web lib/owner-check.ts), and that signature is good once, so the save
    * depends on nothing that can fail: not on a meeting running (a meeting reads the limit once, at its start, and
@@ -307,9 +364,11 @@ export class Agent {
     // Answered from what was read; the read runs behind, at most once a minute per vault.
     void this.#o.deposits?.refresh(address);
     const meetings = this.store.meetingsOf(address);
+    const flows = this.#o.deposits?.flows(address) ?? null;
+    const at = flows ? this.#gainRead(vault, flows) : null;
     const deposit = depositValueOf(
       vault,
-      this.#o.deposits?.flows(address) ?? null,
+      flows && at ? flowsUpTo(flows, at.readAt) : flows,
       (mint) => this.#o.deposits?.decimals(mint) ?? null,
       meetings.map((m) => m.state),
       // The Track record's startUsd: the first meeting with a price and a value (an empty new vault's is skipped).
@@ -335,6 +394,8 @@ export class Agent {
       valueUsd: vault.valueUsd,
       depositUsd: deposit.usd,
       depositSource: deposit.source,
+      // DES-1031: with the chain's record and no read to pair with, the line is hidden rather than guessed.
+      gainValueUsd: deposit.source !== "chain" ? vault.valueUsd : at ? at.valueUsd : null,
       feesUsd: vault.feesUsd,
       range: vault.range,
       // A vault with no range yet has no position either.

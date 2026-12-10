@@ -89,6 +89,13 @@ describe("the vault page's chat (DES-1010)", () => {
     const prompt = calls[0]?.prompt ?? "";
     assert.ok(prompt.includes(`${fact.id}\t${fact.label} = `), "the meeting's fact keeps its id");
     assert.match(prompt, /- lp \(Tier \d\): chose \w+, executed; Nyx pass/);
+    // DES-1030: the paper hedge's short reads as paper in the table too, so the answer does not put it on chain.
+    const paper = meeting.decisions.filter((d) => d.outcome.status === "executed" && d.outcome.source === "paper");
+    assert.ok(paper.length > 0, "the demo meeting resizes the paper hedge");
+    for (const d of paper)
+      assert.ok(
+        prompt.includes(`- ${d.job} (Tier ${d.tier}): chose ${d.choice.kind}, executed on paper, no transaction;`),
+      );
     // Kit's statement then, as it wrote it: citations, no digits for Kit to repeat.
     const kit = meeting.turns.find((x) => x.agent === "kit" && x.job === null);
     assert.ok(kit);
@@ -386,6 +393,35 @@ describe('"Move it now" from the chat (DES-1011)', () => {
         "Hedge: stopped by a check. Your signature is needed on the vault page before that move runs.",
     );
     assert.deepEqual([ended.model, ended.meetingId, ended.status], ["rules", "m9", "answered"]);
+  });
+
+  it("says a paper hedge resize was done on paper, and a devnet move on chain (DES-1030)", () => {
+    const base = { tier: 2, options: [], sizeUsd: 0, limitUsd: 0, nyx: "pass", facts: [] } as const;
+    const meeting = {
+      id: "m56",
+      number: 56,
+      facts: [],
+      turns: [],
+      decisions: [
+        {
+          ...base,
+          job: "hedge",
+          choice: { kind: "hedge_resize", fromSol: 0, toSol: 0.0181, trigger: "drift" },
+          outcome: { status: "executed", source: "paper", signature: null, explorer: null },
+        },
+        {
+          ...base,
+          job: "rebalance",
+          choice: { kind: "swap", side: "sell_sol", amountUsd: 1 },
+          outcome: { status: "executed", source: "devnet", signature: "sig", explorer: "https://x" },
+        },
+      ],
+    } as unknown as Parameters<typeof moved>[0];
+    assert.equal(
+      moved(meeting).answer,
+      "The council met. What happened: Hedge: resize the hedge, done on paper, no transaction; " +
+        "Rebalance: swap, done on chain.",
+    );
   });
 
   it("stops waiting for a meeting that does not end, and frees the vault's chat", async () => {
