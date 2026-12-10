@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import { useOwnerVaults } from "../lib/owner-vaults.ts";
 import { poolById } from "../lib/pools.ts";
 import { DEMO_VAULTS } from "../lib/vault-demo.ts";
-import { type StoredVault, useVaults } from "../lib/vault-store.ts";
+import type { StoredVault } from "../lib/vault-store.ts";
 import { shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { BrandMark } from "./brand-mark.tsx";
 import { Icon, Pips } from "./icons.tsx";
@@ -16,7 +17,8 @@ import { PairIcon, SolanaLogo } from "./tokens.tsx";
 export function Side({ active, demo = false }: { active: "new" | string | null; demo?: boolean }) {
   const wallet = usePhantom();
   const connected = wallet.status === "connected";
-  const stored = useVaults(wallet.address);
+  // This browser's vaults and the wallet's vaults on chain, wherever they were made (DES-1026).
+  const { vaults: stored } = useOwnerVaults(wallet.address, wallet.connection);
   const vaults: StoredVault[] = demo ? withDemo(stored, wallet.address ?? "") : stored;
 
   return (
