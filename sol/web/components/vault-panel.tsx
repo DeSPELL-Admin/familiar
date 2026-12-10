@@ -6,7 +6,7 @@ import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import { goalSourceNote, VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, pairOf, shortKey, type TokenSymbol } from "../lib/pools.ts";
-import { outOfPool, tokenRows } from "../lib/position.ts";
+import { emptyVault, outOfPool, tokenRows } from "../lib/position.ts";
 import type { VaultExtras } from "../lib/vault-demo.ts";
 import { Avatar } from "./characters.tsx";
 import { Icon, Pips } from "./icons.tsx";
@@ -119,13 +119,16 @@ const TONE = { neutral: "var(--text)", pos: "var(--mint)", neg: "var(--coral)" }
 export function VaultPanel(p: PanelProps) {
   const { view, pool, extras } = p;
   const rows = tokenRows(view, pool);
-  const total = rows.reduce((a, r) => a + r.usd, 0) || 1;
-  const pcts = rows.map((r) => Math.round((r.usd / total) * 100));
+  const total = rows.reduce((a, r) => a + r.usd, 0);
+  // A share of nothing is no number: an empty vault shows a dash (DES-1023).
+  const pcts = rows.map((r) => (total > 0 ? `${Math.round((r.usd / total) * 100)}%` : DASH));
   const lo = view.range.lower;
   const hi = view.range.upper;
   const px = view.price;
+  // Before the first deposit there is no position and no range, only the pool's price.
+  const empty = emptyVault(view);
   // Out of the pool (DES-991): the range shown is the last one, kept only for reference.
-  const closed = outOfPool(view);
+  const closed = !empty && outOfPool(view);
   const inRange = px >= lo && px <= hi;
   const nearEdge = inRange && Math.min(px - lo, hi - px) < (hi - lo) * 0.1;
   const gain = view.valueUsd - view.depositUsd;
@@ -149,7 +152,11 @@ export function VaultPanel(p: PanelProps) {
       </div>
       <div className="rtitle" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         POSITION
-        {closed ? (
+        {empty ? (
+          <span className="pill" data-testid="pool-state" title="Nothing is in the vault yet">
+            No deposit yet
+          </span>
+        ) : closed ? (
           <span
             className="pill"
             data-testid="pool-state"
@@ -192,12 +199,21 @@ export function VaultPanel(p: PanelProps) {
             Remove
           </button>
         </div>
+        {empty && (
+          <p className="pos-empty" data-testid="pos-empty">
+            Nothing deposited yet ·{" "}
+            <button type="button" className="link" onClick={() => p.onFunds("add")}>
+              Add liquidity
+            </button>
+          </p>
+        )}
         <div className="split-bar">
-          {rows.map((r, i) => (
+          {/* An empty vault's bar stays an empty track: no split to draw. */}
+          {(empty ? [] : rows).map((r, i) => (
             <i
               key={`${r.sym}-${r.note ?? i}`}
               style={{
-                ...(i === rows.length - 1 ? { flex: 1 } : { width: `${pcts[i]}%` }),
+                ...(i === rows.length - 1 ? { flex: 1 } : { width: pcts[i] }),
                 background: COLORS[r.sym],
                 ...(r.sym === "USDC" ? { opacity: 0.6 } : {}),
               }}
@@ -214,7 +230,7 @@ export function VaultPanel(p: PanelProps) {
             <span className="a">
               {r.amount} · {usd(r.usd)}
             </span>
-            <span className="p">{pcts[i]}%</span>
+            <span className="p">{pcts[i]}</span>
           </div>
         ))}
         <div className="sep" />
@@ -249,7 +265,7 @@ export function VaultPanel(p: PanelProps) {
         <div className="prange">
           <div>
             <small>{closed ? "Last min" : "Min"}</small>
-            <b>{fmt(lo, dp)}</b>
+            <b>{empty ? DASH : fmt(lo, dp)}</b>
           </div>
           <div style={{ borderColor: "var(--line2)" }}>
             <small>Current</small>
@@ -257,10 +273,10 @@ export function VaultPanel(p: PanelProps) {
           </div>
           <div>
             <small>{closed ? "Last max" : "Max"}</small>
-            <b>{fmt(hi, dp)}</b>
+            <b>{empty ? DASH : fmt(hi, dp)}</b>
           </div>
         </div>
-        <RangeDot lo={lo} px={px} hi={hi} closed={closed} />
+        {!empty && <RangeDot lo={lo} px={px} hi={hi} closed={closed} />}
         <div className="kv">
           <span className="k">vs. just holding</span>
           <span className="v num">

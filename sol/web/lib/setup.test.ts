@@ -25,7 +25,7 @@ import {
   START_VALUE_USD,
   withStats,
 } from "./pools.ts";
-import { choiceWords, outOfPool, segmentOut, tokenRows } from "./position.ts";
+import { choiceWords, emptyVault, outOfPool, segmentOut, tokenRows } from "./position.ts";
 import { DEVNET_JUP_MINT, DEVNET_USDC_MINT, tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
 import { createSimulatedVaultClient, runSteps, signSteps, type VaultDraft } from "./vault-client.ts";
 import { JUP_VAULT } from "./vault-demo.ts";
@@ -425,6 +425,35 @@ describe("a JUP vault's screens", () => {
     assert.equal(exceedsBalance(fitToBalance(solStart, sol.sampleBalances), sol.sampleBalances), false);
     const small: [number, number] = [1, 1];
     assert.deepEqual(fitToBalance(small, jup.sampleBalances), small);
+  });
+});
+
+describe("a vault before its first deposit (DES-1023)", () => {
+  // What the agent sends for a JUP vault made but not funded (devnet 2FFRBoJE…, 12-10).
+  const holdings = { lpSol: 0, usdc: 0, lpUsdc: 0, jitoSol: 0, jitoSolInSol: 0, idleSol: 0 };
+  const empty = {
+    ...JUP_VAULT,
+    holdings,
+    valueUsd: 0,
+    depositUsd: 0,
+    range: { lower: 0, upper: 0 },
+    positionOpen: false,
+    price: 0.1989,
+  };
+
+  it("lists the pair's tokens at zero, never NaN", () => {
+    assert.equal(emptyVault(empty), true);
+    const rows = tokenRows(empty, poolById("jup-usdc"));
+    assert.deepEqual(
+      rows.map((r) => `${r.sym} ${r.amount} ${r.usd}`),
+      ["JUP 0.00 0", "USDC 0.00 0"],
+    );
+  });
+
+  it("still splits a vault with a value by its range, and reads holdings as funded", () => {
+    assert.equal(emptyVault(JUP_VAULT), false);
+    assert.equal(emptyVault({ ...empty, holdings: { ...holdings, idleSol: 5 } }), false);
+    for (const r of tokenRows(JUP_VAULT, poolById("jup-usdc"))) assert.ok(Number.isFinite(r.usd) && r.usd > 0);
   });
 });
 
