@@ -245,7 +245,8 @@ over the compose network (the vault's chat, `vaults/<vault>/chat[/<id>]`, is pub
 (`POST vaults/<vault>/meetings`, `vaults/<vault>/goal`, `vaults/<vault>/ask`, `signatures/<id>`) with
 `SOL_AGENT_ADMIN_TOKEN` added on the server, so the token never reaches the browser. A write first has to pass the
 owner check ([`web/lib/owner-check.ts`](web/lib/owner-check.ts)): a Phantom signature over that one write, or for a
-chat line (`ask`) the owner's chat session, one Phantom signature good for an hour on this site and vault (DES-1015,
+chat line (`ask`) the owner's chat session, one Phantom signature good for an hour on this site and vault (DES-1015;
+the site must be one of `SOL_SITE_HOSTS`, never taken from the request's Host header, DES-1019;
 401 without one so the page signs it, 403 when refused, 503 `owner_unavailable` when the agent could not say who owns
 the vault). Without an owner check every write is refused with 501, whatever the env holds. A meeting may take minutes
 with Claude, so the web waits up to 5 minutes for it. The agent is not exposed to the internet. In front, the Ethereum
@@ -299,6 +300,7 @@ then the VM's secret files, which win. Names only below; values never go in the 
 | `SOL_AGENT_MEETING_EVERY_MINUTES` | agent | Every vault meets at least this often, signal or not; 0 = off | `60` |
 | `COINGECKO_API_KEY`, `COINGECKO_PLAN` | agent, bot | CoinGecko key and plan (`demo` for a Demo key; a key without a plan is taken as paid) | unset = keyless public API |
 | `SOL_AGENT_URL` | web | Where `/api/agent` sends requests | `http://sol-agent:3431` (compose) |
+| `SOL_SITE_HOSTS` | web | The hosts the site is served at, comma-separated; a chat session signed on any other site is refused. A host without a port matches any port | unset = `sol.familiar.despell.io`, `sol.localhost`, `localhost`, `127.0.0.1` |
 | `NEXT_PUBLIC_SOLANA_RPC` | web | Browser RPC. Read at build time (Next inlines it), so set it when building | public devnet |
 | `SOL_BOT_DRY_RUN` | bot | `true` reads only; `false` swaps | `true` (settings file) |
 | `SOLANA_PRIVATE_KEY` | bot | Bot key (base58, 64 bytes); the pool authority in `devnet/deployments/devnet.json` | unset (dry run needs none) |
