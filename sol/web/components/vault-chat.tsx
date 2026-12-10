@@ -264,7 +264,9 @@ export function useVaultChat({
       set({
         state: "failed",
         text: signed
-          ? "The agent didn’t answer in time. If the goal saved, this card says so once the vault is read again."
+          ? error instanceof DOMException && error.name === "TimeoutError"
+            ? "The agent didn’t answer in time. If the goal saved, this card says so once the vault is read again."
+            : "The goal didn’t reach the agent. Try again."
           : error instanceof TimedOut
             ? "Phantom didn’t answer in time, so the goal isn’t saved. Try again."
             : isRejection(error)
@@ -514,7 +516,7 @@ function GoalCard({
   base: string;
   owner: boolean;
   step: GoalStep | null;
-  /** A goal card is waiting on Phantom: the others wait too. */
+  /** A goal card is being applied (Phantom, then the agent): the others wait too. */
   busy: boolean;
   apply(goal: GoalChoice): void;
 }) {
@@ -546,11 +548,11 @@ function GoalCard({
             <button type="button" className="btn sm primary" disabled={busy} onClick={() => apply(next)}>
               {step?.state === "signing" ? "Sign in Phantom…" : "Apply goal"}
             </button>
-            <span className={step?.state === "failed" ? "chat-hint" : "chat-dim"}>
-              {step?.state === "failed"
-                ? step.text
-                : busy && step?.state !== "signing"
-                  ? "Another goal card is waiting on Phantom."
+            <span className={step?.state === "failed" && !busy ? "chat-hint" : "chat-dim"}>
+              {busy && step?.state !== "signing"
+                ? "Another goal card is being applied."
+                : step?.state === "failed"
+                  ? step.text
                   : "One message signature, no transaction."}
             </span>
           </>
