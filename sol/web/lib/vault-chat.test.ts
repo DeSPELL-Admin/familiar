@@ -18,8 +18,10 @@ import {
   RUNNING_MS,
   requestStates,
   sameGoal,
+  TimedOut,
   tierAsk,
   vaultGoalOf,
+  withTimeout,
 } from "./vault-chat.ts";
 
 const turn = (id: string, over: Partial<ChatTurn> = {}): ChatTurn => ({
@@ -268,5 +270,15 @@ describe("the goal a card applies", () => {
     // An older careful card (−5% → −3%) after the owner went to −1%: stays at −1%.
     const tight = { maxBehindHold: -0.01, move: "calm", end: "base" } as const;
     assert.deepEqual(goalToApply(CAREFUL_FROM_5, from, tight), tight);
+  });
+});
+
+describe("a wait that ends", () => {
+  it("passes on the answer that comes in time", async () => {
+    assert.equal(await withTimeout(Promise.resolve(7), 50), 7);
+    await assert.rejects(withTimeout(Promise.reject(new Error("closed")), 50), /closed/);
+  });
+  it("gives up with TimedOut when no answer comes", async () => {
+    await assert.rejects(withTimeout(new Promise(() => {}), 10), TimedOut);
   });
 });
