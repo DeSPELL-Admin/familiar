@@ -25,6 +25,10 @@ test("only the agent's read routes pass", () => {
   assert.equal(agentReadPath(["pools"]), "/pools");
   assert.equal(agentReadPath(["pools", "sol-usdc"]), null);
   assert.equal(agentReadPath(["admin"]), null);
+  assert.equal(agentReadPath(["vaults", vault, "chat"]), `/vaults/${vault}/chat`);
+  assert.equal(agentReadPath(["vaults", vault, "chat", "chat_0b5e"]), `/vaults/${vault}/chat/chat_0b5e`);
+  assert.equal(agentReadPath(["vaults", vault, "chat", "chat_0b5e", "x"]), null);
+  assert.equal(agentReadPath(["vaults", vault, "ask"]), null);
   assert.equal(agentReadPath(["vaults", ".."]), null);
   assert.equal(agentReadPath(["vaults", "a?b"]), null);
 });
@@ -50,6 +54,9 @@ test("writes: only the agent's two POSTs, with the admin token added on the serv
   assert.equal(agentWritePath(["signatures", "s-1"]), "/signatures/s-1");
   assert.equal(agentWritePath(["vaults", vault]), null);
   assert.equal(agentWritePath(["vaults", vault, "tiers"]), null);
+  assert.equal(agentWritePath(["vaults", vault, "ask"]), `/vaults/${vault}/ask`);
+  assert.equal(agentWritePath(["vaults", vault, "ask", "x"]), null);
+  assert.equal(agentWritePath(["vaults", vault, "chat"]), null);
   assert.equal(agentWritePath(["health"]), null);
 
   const page = (headers: Record<string, string>, body = "{}") =>

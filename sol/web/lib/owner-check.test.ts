@@ -3,8 +3,18 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import { describe, it } from "node:test";
 import bs58 from "bs58";
 import { forwardWrite } from "./agent-proxy.ts";
-import { bodyHash, walletOwnerCheck } from "./owner-check.ts";
-import { OWNER_HEADER, ownerMessage, SIGNATURE_HEADER, SIGNED_AT_HEADER } from "./owner-message.ts";
+import { bodyHash, sessionOwnerCheck, vaultOwnerCheck, walletOwnerCheck } from "./owner-check.ts";
+import {
+  encodeSession,
+  OWNER_HEADER,
+  type OwnerSession,
+  ownerMessage,
+  SESSION_HEADER,
+  SESSION_SECONDS,
+  SIGNATURE_HEADER,
+  SIGNED_AT_HEADER,
+  sessionMessage,
+} from "./owner-message.ts";
 
 function wallet() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -110,5 +120,107 @@ describe("forwardWrite with the owner check", () => {
     assert.equal(ok.status, 200);
     const no = await forwardWrite(meetings, request(meetings, BODY, { by: stranger }), env, agent, check());
     assert.equal(no.status, 403);
+  });
+});
+
+describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
+  const ask = `/vaults/${VAULT}/ask`;
+  const issued = Math.floor(NOW / 1000) - 60;
+  const signed = (o: Partial<OwnerSession> & { by?: ReturnType<typeof wallet> } = {}) => {
+    const by = o.by ?? owner;
+    const session: OwnerSession = {
+      site: "web.test",
+      vault: VAULT,
+      owner: by.address,
+      issuedAt: issued,
+      expiresAt: issued + SESSION_SECONDS,
+      ...o,
+    };
+    delete (session as { by?: unknown }).by;
+    return { ...session, signature: by.sign(sessionMessage(session)) };
+  };
+  const chat = (header: string | null, host = "web.test") =>
+    new Request(`http://${host}/api/agent${ask}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: `http://${host}`,
+        host,
+        ...(header === null ? {} : { [SESSION_HEADER]: header }),
+      },
+      body: "{}",
+    });
+  const check = sessionOwnerCheck(lookups.ownerOf, () => NOW);
+
+  it("lets the owner's session for this site and vault through, line after line", async () => {
+    const header = encodeSession(signed());
+    assert.equal(await check(chat(header), ask, "{}"), true);
+    assert.equal(await check(chat(header), ask, '{"text":"and again"}'), true);
+  });
+
+  it("asks for a session when there is none, or the header is not one", async () => {
+    assert.equal(await check(chat(null), ask, "{}"), "unsigned");
+    assert.equal(await check(chat("not!base64"), ask, "{}"), "unsigned");
+    assert.equal(await check(chat(btoa('{"site":"web.test"}')), ask, "{}"), "unsigned");
+  });
+
+  it("refuses a stranger, another vault's or site's session, and a changed field", async () => {
+    // Signed by a stranger as itself: valid, but not the vault's owner.
+    assert.equal(await check(chat(encodeSession(signed({ by: stranger }))), ask, "{}"), false);
+    // Signed by a stranger, claiming to be the owner.
+    const claimed = { ...signed({ by: stranger }), owner: owner.address };
+    assert.equal(await check(chat(encodeSession(claimed)), ask, "{}"), false);
+    const other = "Anothervau1t111111111111111111111111111111";
+    assert.equal(await check(chat(encodeSession(signed({ vault: other }))), ask, "{}"), false);
+    assert.equal(await check(chat(encodeSession(signed()), "evil.test"), ask, "{}"), false);
+    // A session stretched past its signed end.
+    const stretched = { ...signed(), expiresAt: issued + SESSION_SECONDS - 1 };
+    assert.equal(await check(chat(encodeSession(stretched)), ask, "{}"), false);
+  });
+
+  it("refuses a session that ended, starts later, or runs past an hour", async () => {
+    const ended = signed({ issuedAt: issued - SESSION_SECONDS, expiresAt: Math.floor(NOW / 1000) - 1 });
+    assert.equal(await check(chat(encodeSession(ended)), ask, "{}"), false);
+    const later = signed({ issuedAt: Math.floor(NOW / 1000) + 600, expiresAt: Math.floor(NOW / 1000) + 1200 });
+    assert.equal(await check(chat(encodeSession(later)), ask, "{}"), false);
+    const long = signed({ expiresAt: issued + SESSION_SECONDS + 1 });
+    assert.equal(await check(chat(encodeSession(long)), ask, "{}"), false);
+  });
+
+  it("opens only the chat: other writes still need a signature over that one write", async () => {
+    const both = vaultOwnerCheck(lookups, () => NOW);
+    const header = encodeSession(signed());
+    assert.equal(await both(chat(header), ask, "{}"), true);
+    const withSession = new Request(`http://web.test/api/agent${meetings}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://web.test",
+        host: "web.test",
+        [SESSION_HEADER]: header,
+      },
+      body: BODY,
+    });
+    assert.equal(await both(withSession, meetings, BODY), false);
+    assert.equal(await both(request(meetings, BODY), meetings, BODY), true);
+    // A per-write signature does not open the chat.
+    assert.equal(await both(request(ask, "{}"), ask, "{}"), "unsigned");
+  });
+
+  it("through the proxy: 401 without a session, 403 for a refused one, the agent never sees the header", async () => {
+    const env = { SOL_AGENT_ADMIN_TOKEN: "t0k3n", SOL_AGENT_URL: "http://sol-agent:3431" };
+    const seen: Array<string | null> = [];
+    const agent = (async (_url: string, init: RequestInit) => {
+      seen.push(new Headers(init.headers).get(SESSION_HEADER));
+      return Response.json({ id: "chat_1", status: "answered" });
+    }) as unknown as typeof fetch;
+    assert.equal((await forwardWrite(ask, chat(null), env, agent, check)).status, 401);
+    assert.equal(
+      (await forwardWrite(ask, chat(encodeSession(signed({ by: stranger }))), env, agent, check)).status,
+      403,
+    );
+    assert.equal(seen.length, 0);
+    assert.equal((await forwardWrite(ask, chat(encodeSession(signed())), env, agent, check)).status, 200);
+    assert.deepEqual(seen, [null]);
   });
 });

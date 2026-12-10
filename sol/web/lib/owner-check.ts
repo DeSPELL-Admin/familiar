@@ -1,12 +1,24 @@
 import { createHash, createPublicKey, verify } from "node:crypto";
 import bs58 from "bs58";
 import { agentUrl, type OwnerCheck } from "./agent-proxy.ts";
-import { OWNER_HEADER, ownerMessage, SIGNATURE_HEADER, SIGNED_AT_HEADER } from "./owner-message.ts";
+import {
+  decodeSession,
+  OWNER_HEADER,
+  ownerMessage,
+  SESSION_CLOCK_SKEW_SECONDS,
+  SESSION_HEADER,
+  SESSION_SECONDS,
+  SIGNATURE_HEADER,
+  SIGNED_AT_HEADER,
+  sessionMessage,
+} from "./owner-message.ts";
 
 /**
- * The owner check on the agent's two writes (lib/agent-proxy.ts): the page signs a short message in Phantom
- * (lib/owner-sign.ts) and sends it in three headers. The Next server verifies the Ed25519 signature, that it is fresh
- * and not used before, and that the signer is the vault's owner as the agent reports it (GET /vaults/<vault>).
+ * The owner check on the agent's writes (lib/agent-proxy.ts). Goal, meetings and signature answers: the page signs a
+ * short message for that one write in Phantom (lib/owner-sign.ts) and sends it in three headers; the Next server
+ * verifies the Ed25519 signature, that it is fresh and not used before, and that the signer is the vault's owner as
+ * the agent reports it (GET /vaults/<vault>). The chat's way in (POST /vaults/<vault>/ask, DES-1015) takes the owner's
+ * chat session instead (one signature for an hour, lib/owner-session.ts), so a chat line needs no prompt of its own.
  */
 
 /** How long a signed write stays good, and how far the page's clock may run ahead. */
@@ -109,4 +121,43 @@ export function walletOwnerCheck(
     if (!vault) return false;
     return (await lookups.ownerOf(vault)) === owner;
   };
+}
+
+/** The vault of the chat's way in, POST /vaults/<vault>/ask; null for any other path. */
+export function askVault(path: string): string | null {
+  return /^\/vaults\/([^/]+)\/ask$/.exec(path)?.[1] ?? null;
+}
+
+/**
+ * The chat session check (DES-1015): the `x-familiar-session` header holds a session for this site (the Host header,
+ * as the same-origin guard reads it) and this vault, begun no later than a few minutes from now, not ended, at most
+ * SESSION_SECONDS long, signed by its owner, who is the vault's owner as the agent reads it. "unsigned" without a
+ * session or with one that is not one (the page signs one); false for a session that is refused.
+ */
+export function sessionOwnerCheck(ownerOf: OwnerOf = agentLookups().ownerOf, now: () => number = Date.now): OwnerCheck {
+  return async (req, path) => {
+    const vault = askVault(path);
+    if (!vault) return false;
+    const s = decodeSession(req.headers.get(SESSION_HEADER));
+    if (s === "missing" || s === "malformed") return "unsigned";
+    if (s.site !== req.headers.get("host")?.toLowerCase() || s.vault !== vault) return false;
+    const t = now() / 1000;
+    if (s.issuedAt > t + SESSION_CLOCK_SKEW_SECONDS || !(s.expiresAt > t)) return false;
+    if (!(s.expiresAt > s.issuedAt) || s.expiresAt - s.issuedAt > SESSION_SECONDS) return false;
+    const key = decode58(s.owner);
+    const signature = decode58(s.signature);
+    if (!key || !signature) return false;
+    if (!verifyEd25519(new TextEncoder().encode(sessionMessage(s)), signature, key)) return false;
+    return (await ownerOf(vault)) === s.owner;
+  };
+}
+
+/** The check the proxy uses: the chat session on the chat's way in, a signature for that one write everywhere else. */
+export function vaultOwnerCheck(
+  lookups: { vaultOf: VaultOf; ownerOf: OwnerOf } = agentLookups(),
+  now: () => number = Date.now,
+): OwnerCheck {
+  const wallet = walletOwnerCheck(lookups, now);
+  const session = sessionOwnerCheck(lookups.ownerOf, now);
+  return (req, path, body) => (askVault(path) ? session(req, path, body) : wallet(req, path, body));
 }

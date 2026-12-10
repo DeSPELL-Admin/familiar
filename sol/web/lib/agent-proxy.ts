@@ -3,10 +3,11 @@
  * `/api/agent/...`, and the Next server passes reads on to the agent at `SOL_AGENT_URL` (in Docker compose
  * `http://sol-agent:3431`; default the agent's local dev address). The agent itself is never exposed to the internet.
  *
- * Writes are the agent's two POSTs (open a meeting, answer a signature request). The Next server adds the agent's
- * admin token (`SOL_AGENT_ADMIN_TOKEN`, server env only) so the browser never sees it. Each write must first pass an
- * owner check: the caller proves it is the vault's owner (a wallet signature, DES-972). Until that check exists every
- * write is refused (501), whatever the env holds, so a token on the web server alone never opens writes to the site.
+ * Writes are the agent's POSTs (open a meeting, save the goal, answer a signature request, a chat line). The Next
+ * server adds the agent's admin token (`SOL_AGENT_ADMIN_TOKEN`, server env only) so the browser never sees it. Each
+ * write must first pass an owner check: the caller proves it is the vault's owner (a wallet signature, DES-972; the
+ * chat session for a chat line, DES-1015). Until that check exists every write is refused (501), whatever the env
+ * holds, so a token on the web server alone never opens writes to the site.
  * The same-origin test is only a CSRF guard, not authentication. JSON only, at most 4 KiB; no token = writes off (503).
  */
 
@@ -22,7 +23,8 @@ const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
  * The agent path for `/api/agent/<segments>`, or null when it is not one of the agent's reads: /health,
- * /pools, /vaults[/<vault>[/meetings[/<id>]|/tiers|/record|/signals|/signatures]] and /signatures/<id>.
+ * /pools, /vaults[/<vault>[/meetings[/<id>]|/chat[/<id>]|/tiers|/record|/signals|/signatures]] and /signatures/<id>.
+ * The chat is public: anyone who can open the vault's screen reads its questions and answers.
  */
 export function agentReadPath(segments: readonly string[]): string | null {
   if (!segments.every((s) => SEGMENT.test(s))) return null;
@@ -36,17 +38,22 @@ export function agentReadPath(segments: readonly string[]): string | null {
       (id === undefined ||
         sub === undefined ||
         sub === "meetings" ||
+        sub === "chat" ||
         (["tiers", "record", "signals", "signatures"].includes(sub) && subId === undefined)));
   return ok ? `/${segments.join("/")}` : null;
 }
 
-/** `/api/agent/<segments>` for a POST: /vaults/<vault>/meetings, /vaults/<vault>/goal or /signatures/<id>; null otherwise. */
+/**
+ * `/api/agent/<segments>` for a POST: /vaults/<vault>/meetings, /vaults/<vault>/goal, /vaults/<vault>/ask (a chat line)
+ * or /signatures/<id>; null otherwise.
+ */
 export function agentWritePath(segments: readonly string[]): string | null {
   if (!segments.every((s) => SEGMENT.test(s))) return null;
   const [head, id, sub, ...rest] = segments;
   if (rest.length > 0 || id === undefined) return null;
   const ok =
-    (head === "vaults" && (sub === "meetings" || sub === "goal")) || (head === "signatures" && sub === undefined);
+    (head === "vaults" && (sub === "meetings" || sub === "goal" || sub === "ask")) ||
+    (head === "signatures" && sub === undefined);
   return ok ? `/${segments.join("/")}` : null;
 }
 
@@ -111,9 +118,10 @@ export function sameOrigin(req: Request): boolean {
 
 /**
  * Decides whether this caller may write to the vault behind `path` (POST /vaults/<vault>/meetings, or the vault of
- * /signatures/<id>). `body` is the request body as sent. True only for the vault's owner.
+ * /signatures/<id>). `body` is the request body as sent. True only for the vault's owner; "unsigned" when the caller
+ * has not signed in at all (no chat session: 401, so the page signs one), false when it is refused (403).
  */
-export type OwnerCheck = (req: Request, path: string, body: string) => Promise<boolean>;
+export type OwnerCheck = (req: Request, path: string, body: string) => Promise<boolean | "unsigned">;
 
 /** The owner check until DES-972 brings one: nobody is the owner yet, so every write is refused. */
 export const OWNER_CHECK_MISSING: OwnerCheck = async () => false;
@@ -126,8 +134,8 @@ export function useOwnerCheck(check: OwnerCheck): void {
 
 /**
  * POSTs the page's JSON body to the agent at `path` with the admin token added here, and passes the answer through.
- * 403 from another origin or a caller who is not the vault's owner, 415 for a non-JSON body, 413 over 4 KiB, 501 while
- * there is no owner check, 503 when writes are off (no token).
+ * 403 from another origin or a caller who is not the vault's owner, 401 from a caller with no chat session, 415 for a
+ * non-JSON body, 413 over 4 KiB, 501 while there is no owner check, 503 when writes are off (no token).
  */
 export async function forwardWrite(
   path: string,
@@ -155,7 +163,11 @@ export async function forwardWrite(
       { status: 501 },
     );
   }
-  if (!(await ownerCheck(req, path, body))) return Response.json({ error: "not_owner" }, { status: 403 });
+  const verdict = await ownerCheck(req, path, body);
+  if (verdict === "unsigned") {
+    return Response.json({ error: "sign_in", reason: "sign a chat session as the vault's owner" }, { status: 401 });
+  }
+  if (!verdict) return Response.json({ error: "not_owner" }, { status: 403 });
   return send(
     path,
     { method: "POST", body, headers: { "content-type": "application/json", authorization: `Bearer ${token}` } },

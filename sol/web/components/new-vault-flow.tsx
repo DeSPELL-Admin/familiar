@@ -24,12 +24,18 @@ import { hasSol, POOLS, type PoolId, poolById, START_VALUE_USD, withPrice, withS
 import { sampleHistorySource } from "../lib/price-history.ts";
 import {
   DEFAULT_RANGE_MODE,
+  MAX_HALF_WIDTH,
+  MIN_HALF_WIDTH,
+  modeOf,
   type PriceRange,
   RANGE_PRESETS,
   type RangeMode,
   rangeAround,
+  rangeCentre,
   rangeStats,
+  relativeHalfWidth,
 } from "../lib/range.ts";
+import { parseRangeIntent } from "../lib/range-intent.ts";
 import { tokenCheckPassed, tokenCheckRows } from "../lib/token-check.ts";
 import { useFollowBottom } from "../lib/use-follow-bottom.ts";
 import { readPoolPrice, useVaultProgram } from "../lib/use-vault-program.ts";
@@ -115,6 +121,12 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   const [goalSave, setGoalSave] = useState<"waiting" | "saving" | "saved" | "failed" | null>(null);
   const [confirming, setConfirming] = useState<{ step: SignStep; answer(ok: boolean): void } | null>(null);
   const talking = useRef(false);
+  /** The same as `talking`, for the composer: its send button waits while the council is still talking. */
+  const [talkingNow, setTalkingNow] = useState(false);
+  const talk = (on: boolean) => {
+    talking.current = on;
+    setTalkingNow(on);
+  };
   const started = useRef(false);
   /** The account that signed "Create vault". */
   const signer = useRef<string | null>(null);
@@ -187,11 +199,11 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   }, [walletRead]);
 
   const run = async (list: ChatItem[]) => {
-    talking.current = true;
+    talk(true);
     try {
       await say(list);
     } finally {
-      talking.current = false;
+      talk(false);
     }
   };
 
@@ -239,7 +251,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
 
   const pickPool = async (id: PoolId) => {
     if (step !== STEP.pool || talking.current) return;
-    talking.current = true;
+    talk(true);
     const live = program.mode === "devnet" ? await readPoolPrice(wallet, poolById(id)) : null;
     const p = withPrice(poolById(id), live);
     setLivePrice(live);
@@ -251,7 +263,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     try {
       history = await sampleHistorySource.last30Days(p);
     } finally {
-      talking.current = false;
+      talk(false);
     }
     setPrices(history);
     setStep(STEP.range);
@@ -288,6 +300,82 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
         agent: "kit",
         text: "How much goes in? Like any Orca position you deposit both tokens. Type either one and I’ll balance the other. These are devnet test tokens, so nothing here has real value.",
         card: "deposit",
+      },
+    ]);
+  };
+
+  /**
+   * The owner's own line (DES-1015). Before the vault exists there is no council to ask, so fixed rules answer, as in
+   * the Ethereum app: on the range card a line like "a bit narrower" or "±4%" changes the range; anything else gets a
+   * pointer to the card. False while the council is still talking, so the line stays in the box.
+   */
+  const send = (line: string): boolean => {
+    if (talking.current) return false;
+    void answer(line);
+    return true;
+  };
+
+  const answer = async (t: string) => {
+    if (step === STEP.range && pool && range && prices) {
+      const intent = parseRangeIntent(t, relativeHalfWidth(range, pool.price, mode));
+      if (intent.kind === "limit") {
+        await run([
+          { kind: "user", text: t },
+          {
+            kind: "agent",
+            agent: "lumen",
+            text:
+              intent.edge === "min"
+                ? `That’s as narrow as it goes: ±${MIN_HALF_WIDTH * 100}%. Any tighter and we’d be moving it all day.`
+                : `That’s as wide as it goes: ±${MAX_HALF_WIDTH * 100}%.`,
+          },
+        ]);
+        return;
+      }
+      if (intent.kind !== "none") {
+        // "narrower"/"wider" keep where the range sits; a preset or an explicit "±N%" centres on the price.
+        const centre = intent.kind === "resize" ? rangeCentre(range, pool.price, mode) : pool.price;
+        const r = rangeAround(centre, intent.halfWidth, pool.priceDecimals);
+        const m = modeOf(r, pool.price, pool.priceDecimals);
+        setRange(r);
+        setMode(m);
+        const s = rangeStats(prices, pool.price, r, pool.priceDecimals);
+        const width = relativeHalfWidth(r, pool.price, m);
+        await run([
+          { kind: "user", text: t },
+          {
+            kind: "agent",
+            agent: "lumen",
+            text: (
+              <>
+                Done: ±{(width * 100).toFixed(1)}%, {rangeLabel(r, pool)}. Over the last 30 days {pool.token0} stayed in
+                that range {pct(s.timeInRange)} of the time, earning about ×{s.feeMultiplier.toFixed(1)} the fees of
+                Wide
+                <Tool name="backtest_range" />.
+              </>
+            ),
+          },
+        ]);
+        return;
+      }
+      await run([
+        { kind: "user", text: t },
+        {
+          kind: "agent",
+          agent: "lumen",
+          text: "I can change the width for you. Try “a bit narrower”, “wider” or “±4%”.",
+        },
+      ]);
+      return;
+    }
+    await run([
+      { kind: "user", text: t },
+      {
+        kind: "agent",
+        agent: "kit",
+        text: created
+          ? "Open the vault and the whole council will pick this up there."
+          : "Let’s finish setting up first. Pick on the card above and I’ll take it from there.",
       },
     ]);
   };
@@ -697,7 +785,12 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
           </span>
         </header>
         <Thread items={items} typing={typing} renderCard={renderCard} />
-        <Composer />
+        <Composer
+          onSend={send}
+          disabled={talkingNow}
+          quick={step === STEP.range ? ["A bit narrower", "A bit wider", "±4%"] : []}
+          placeholder={step === STEP.range ? "Tell Lumen how wide, e.g. “a bit narrower”" : "Ask the council anything"}
+        />
       </main>
       <NewVaultRight
         p={{
