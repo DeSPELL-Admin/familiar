@@ -519,15 +519,18 @@ export interface VaultView {
   /** `price` and `at` are null when CoinGecko could not be read; the chip then says so and counts as stale. */
   reference: { price: number | null; at: string | null; stale: boolean; ageSec: number | null; label: string } & Stamp;
   valueUsd: number;
-  /** What the owner put in, net of withdrawals, USD; `depositSource` says how it was worked out. */
+  /**
+   * What the owner put in, net of withdrawals, USD; `depositSource` says how it was worked out. From the chain's record,
+   * the flows up to the read `gainValueUsd` is (DES-1031).
+   */
   depositUsd: number;
   /** Optional only so the web's demo views compile without it; the agent always sends it. */
   depositSource?: DepositBasis;
   /**
-   * The value the gain line ("since deposit") holds against `depositUsd` (DES-1031): with the chain's record, the
-   * vault's value at the newest read that record is complete through, so a deposit or withdrawal it has not read yet
-   * (it lists at most once a minute) is neither a gain nor a loss; else `valueUsd`. Optional so the demo views and an
-   * older agent still type-check; absent reads as `valueUsd`.
+   * The value the gain line ("since deposit") holds against `depositUsd` (DES-1031). With the chain's record, the
+   * vault's value at the newest read that record is complete through, and `depositUsd` counts the flows up to that
+   * read: a deposit or withdrawal the record has not read yet (it lists at most once a minute) is neither a gain nor a
+   * loss. Else `valueUsd`. Optional so the demo views and an older agent still type-check; absent reads as `valueUsd`.
    */
   gainValueUsd?: number;
   feesUsd: number;

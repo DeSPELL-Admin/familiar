@@ -503,4 +503,81 @@ describe("deposits (since deposit)", () => {
     assert.ok(Math.abs(read.depositUsd - (0.05 * 130 + 25)) < 1e-9);
     assert.ok(Math.abs(gain(read) - before) < 1e-9);
   });
+
+  /** A devnet vault with the deposit record, read through the agent; `txs` is the chain the record lists. */
+  function recordSetup() {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    const demo = new FakeData(clock);
+    const txs = [
+      {
+        signature: "sig0",
+        blockTime: T0 - 600,
+        logs: call(PROGRAM, [deposited(VAULT, SOL, 50_000_000n), deposited(VAULT, USDC, 5_000_000n)]),
+      },
+    ];
+    const deposits = new ChainDeposits(fakeRpc(txs).rpc, PROGRAM, clock, () => {});
+    const program = new FakeProgram(clock, [chainVault()]);
+    const agent = new Agent({
+      data: demo,
+      stakePool: demo,
+      program,
+      model: demoModel(),
+      memoWriter: null,
+      cluster: "devnet",
+      clock,
+      vaults: [VAULT],
+      deposits,
+    });
+    const vault = program.vaults.get(VAULT);
+    assert.ok(vault);
+    const gain = (v: { gainValueUsd?: number; valueUsd: number; depositUsd: number }) =>
+      (v.gainValueUsd ?? v.valueUsd) - v.depositUsd;
+    return { clock, txs, deposits, agent, vault, gain };
+  }
+
+  it("does not count an add the record listed after the read it pairs with as a loss (DES-1031)", async () => {
+    const { clock, txs, deposits, agent, vault, gain } = recordSetup();
+    await deposits.refresh(VAULT);
+    const before = gain(await agent.vaultView(VAULT));
+    // 20 USDC added, and no vault read until the record has listed it: the newest read it covers is from before the add.
+    clock.advance(0.5);
+    vault.valueUsd += 20;
+    txs.push({ signature: "sig1", blockTime: T0 + 30, logs: call(PROGRAM, [deposited(VAULT, USDC, 20_000_000n)]) });
+    clock.advance(1);
+    await deposits.refresh(VAULT);
+    clock.advance(0.1);
+    const view = await agent.vaultView(VAULT);
+    assert.equal(view.valueUsd, 31.7651);
+    // Paired with the read from before the add, the deposit is the one that read held: not 20 short.
+    assert.equal(view.gainValueUsd, 11.7651);
+    assert.ok(Math.abs(view.depositUsd - (0.05 * 130 + 5)) < 1e-9);
+    assert.ok(Math.abs(gain(view) - before) < 1e-9);
+  });
+
+  it("measures a vault emptied by a withdrawal at 0, not at an older meeting's value (DES-1031)", async () => {
+    const { clock, txs, deposits, agent, vault, gain } = recordSetup();
+    await deposits.refresh(VAULT);
+    const record = await agent.council.meet(VAULT, { reason: "owner", detail: "test" });
+    const stored = agent.store.meeting(record.id);
+    assert.ok(stored);
+    stored.state = { ...chainVault(), readAt: clock.now() };
+    // Everything taken out, at a small loss: 0.05 SOL and 4.8 USDC back, so 0.20 USD net stays put in.
+    clock.advance(0.5);
+    Object.assign(vault, { valueUsd: 0, holdings: { ...vault.holdings, lpSol: 0, idleSol: 0, jitoSolInSol: 0, usdc: 0 } });
+    txs.push({
+      signature: "sig1",
+      blockTime: T0 + 30,
+      logs: call(PROGRAM, [withdrawn(VAULT, USDC, 4_800_000n, 50_000_000n)]),
+    });
+    clock.advance(0.1);
+    await agent.vaultView(VAULT);
+    clock.advance(1);
+    await deposits.refresh(VAULT);
+    clock.advance(0.1);
+    const view = await agent.vaultView(VAULT);
+    assert.equal(view.valueUsd, 0);
+    assert.equal(view.gainValueUsd, 0);
+    assert.equal(view.depositSource, "chain");
+    assert.ok(Math.abs(gain(view) + 0.2) < 1e-9, `${gain(view)}`);
+  });
 });

@@ -5,7 +5,7 @@
 
 import { VaultChat } from "./chat.ts";
 import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
-import { type DepositReader, depositValueOf, flowValuesOf } from "./deposits.ts";
+import { type DepositReader, depositValueOf, flowsUpTo, flowValuesOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
 import { type GoalReading, type GoalStatus, goalStatusOf, OwnerGoals, parseOwnerGoal } from "./goal.ts";
 import { shareAt } from "./jobs.ts";
@@ -200,25 +200,26 @@ export class Agent {
   }
 
   /**
-   * The vault's value at the newest read the chain's deposit record is complete through (DES-1031), for the gain line
-   * "since deposit": the read now may already hold a deposit or withdrawal the record has not read yet (it lists at
-   * most once a minute), and that is neither a gain nor a loss. The same pairing as `measureVsHold`. The read now when
-   * the record covers it, or when no earlier read or meeting is left to pair with.
+   * The read the gain line ("since deposit") is measured at (DES-1031): the read now when the chain's deposit record
+   * is complete through it, else the newest earlier read or meeting snapshot it is complete through. The record lists
+   * at most once a minute, so the read now may already hold a deposit or withdrawal it has not read; the gain pairs
+   * that older read with the flows up to its own time (`flowsUpTo`), so a flow on either side of it is never counted
+   * on one side only. A read worth 0 (everything taken out) is a read like any other. null without a record or a read
+   * it covers: the gain is then the value now against every flow read so far.
    */
-  #valueThrough(vault: VaultState): number {
+  #gainRead(vault: VaultState): { readAt: string; valueUsd: number } | null {
     const through = this.#o.deposits?.through(vault.address) ?? null;
-    if (through === null) return vault.valueUsd;
+    if (through === null) return null;
     const throughMs = Date.parse(through);
-    if (Date.parse(vault.readAt) <= throughMs) return vault.valueUsd;
+    if (Date.parse(vault.readAt) <= throughMs) return vault;
     const seen = [
       ...(this.#recentReads.get(vault.address) ?? []),
       ...this.store.meetingsOf(vault.address).map((m) => m.state),
-    ].filter((r) => r.valueUsd > 0 && Date.parse(r.readAt) <= throughMs);
-    const newest = seen.reduce<(typeof seen)[number] | null>(
+    ].filter((r) => Date.parse(r.readAt) <= throughMs);
+    return seen.reduce<{ readAt: string; valueUsd: number } | null>(
       (best, r) => (best === null || Date.parse(r.readAt) > Date.parse(best.readAt) ? r : best),
       null,
     );
-    return newest?.valueUsd ?? vault.valueUsd;
   }
 
   /**
@@ -329,9 +330,11 @@ export class Agent {
     // Answered from what was read; the read runs behind, at most once a minute per vault.
     void this.#o.deposits?.refresh(address);
     const meetings = this.store.meetingsOf(address);
+    const flows = this.#o.deposits?.flows(address) ?? null;
+    const at = flows ? this.#gainRead(vault) : null;
     const deposit = depositValueOf(
       vault,
-      this.#o.deposits?.flows(address) ?? null,
+      flows && at ? flowsUpTo(flows, at.readAt) : flows,
       (mint) => this.#o.deposits?.decimals(mint) ?? null,
       meetings.map((m) => m.state),
       // The Track record's startUsd: the first meeting with a price and a value (an empty new vault's is skipped).
@@ -357,7 +360,7 @@ export class Agent {
       valueUsd: vault.valueUsd,
       depositUsd: deposit.usd,
       depositSource: deposit.source,
-      gainValueUsd: deposit.source === "chain" ? this.#valueThrough(vault) : vault.valueUsd,
+      gainValueUsd: deposit.source === "chain" && at ? at.valueUsd : vault.valueUsd,
       feesUsd: vault.feesUsd,
       range: vault.range,
       // A vault with no range yet has no position either.
