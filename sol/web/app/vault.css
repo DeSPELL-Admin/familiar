@@ -564,6 +564,20 @@
 .pos .chg .srctag {
   margin-left: 6px;
 }
+.pos-empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.pos-empty .link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--text);
+  text-decoration: underline;
+  cursor: pointer;
+}
 .posbtns {
   display: grid;
   grid-template-columns: 1fr 1fr;

@@ -6,7 +6,7 @@ import { fmt, pct, signedPct, usd } from "../lib/format.ts";
 import { goalSourceNote, VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, pairOf, shortKey, type TokenSymbol } from "../lib/pools.ts";
-import { outOfPool, tokenRows } from "../lib/position.ts";
+import { emptyVault, hasRange, outOfPool, tokenRows } from "../lib/position.ts";
 import type { VaultExtras } from "../lib/vault-demo.ts";
 import { Avatar } from "./characters.tsx";
 import { Icon, Pips } from "./icons.tsx";
@@ -119,13 +119,18 @@ const TONE = { neutral: "var(--text)", pos: "var(--mint)", neg: "var(--coral)" }
 export function VaultPanel(p: PanelProps) {
   const { view, pool, extras } = p;
   const rows = tokenRows(view, pool);
-  const total = rows.reduce((a, r) => a + r.usd, 0) || 1;
-  const pcts = rows.map((r) => Math.round((r.usd / total) * 100));
+  const total = rows.reduce((a, r) => a + r.usd, 0);
+  const pcts = rows.map((r) => (total > 0 ? Math.round((r.usd / total) * 100) : 0));
   const lo = view.range.lower;
   const hi = view.range.upper;
   const px = view.price;
+  // DES-1023: a vault holding nothing has no shares to show. With no range either it was never funded ("No deposit
+  // yet"); with one it was emptied and keeps its last range. A funded vault not placed in the pool has no range yet.
+  const empty = emptyVault(view);
+  const ranged = hasRange(view);
+  const fresh = empty && !ranged;
   // Out of the pool (DES-991): the range shown is the last one, kept only for reference.
-  const closed = outOfPool(view);
+  const closed = !fresh && outOfPool(view);
   const inRange = px >= lo && px <= hi;
   const nearEdge = inRange && Math.min(px - lo, hi - px) < (hi - lo) * 0.1;
   const gain = view.valueUsd - view.depositUsd;
@@ -149,7 +154,11 @@ export function VaultPanel(p: PanelProps) {
       </div>
       <div className="rtitle" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         POSITION
-        {closed ? (
+        {fresh ? (
+          <span className="pill" data-testid="pool-state" title="Nothing is in the vault yet">
+            No deposit yet
+          </span>
+        ) : closed ? (
           <span
             className="pill"
             data-testid="pool-state"
@@ -192,8 +201,17 @@ export function VaultPanel(p: PanelProps) {
             Remove
           </button>
         </div>
+        {empty && (
+          <p className="pos-empty" data-testid="pos-empty">
+            {fresh ? "Nothing deposited yet" : "Nothing in the vault now"} ·{" "}
+            <button type="button" className="link" onClick={() => p.onFunds("add")}>
+              Add liquidity
+            </button>
+          </p>
+        )}
         <div className="split-bar">
-          {rows.map((r, i) => (
+          {/* An empty vault's bar stays an empty track: no split to draw. */}
+          {(empty ? [] : rows).map((r, i) => (
             <i
               key={`${r.sym}-${r.note ?? i}`}
               style={{
@@ -214,7 +232,7 @@ export function VaultPanel(p: PanelProps) {
             <span className="a">
               {r.amount} · {usd(r.usd)}
             </span>
-            <span className="p">{pcts[i]}%</span>
+            <span className="p">{total > 0 ? `${pcts[i]}%` : DASH}</span>
           </div>
         ))}
         <div className="sep" />
@@ -248,19 +266,19 @@ export function VaultPanel(p: PanelProps) {
         </div>
         <div className="prange">
           <div>
-            <small>{closed ? "Last min" : "Min"}</small>
-            <b>{fmt(lo, dp)}</b>
+            <small>{closed && ranged ? "Last min" : "Min"}</small>
+            <b>{ranged ? fmt(lo, dp) : DASH}</b>
           </div>
           <div style={{ borderColor: "var(--line2)" }}>
             <small>Current</small>
             <b>{fmt(px, dp)}</b>
           </div>
           <div>
-            <small>{closed ? "Last max" : "Max"}</small>
-            <b>{fmt(hi, dp)}</b>
+            <small>{closed && ranged ? "Last max" : "Max"}</small>
+            <b>{ranged ? fmt(hi, dp) : DASH}</b>
           </div>
         </div>
-        <RangeDot lo={lo} px={px} hi={hi} closed={closed} />
+        {ranged && <RangeDot lo={lo} px={px} hi={hi} closed={closed} />}
         <div className="kv">
           <span className="k">vs. just holding</span>
           <span className="v num">

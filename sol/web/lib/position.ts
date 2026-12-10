@@ -16,6 +16,13 @@ export interface TokenRow {
  */
 export function tokenRows(view: VaultView, pool: PoolOption): TokenRow[] {
   const h = view.holdings;
+  if (emptyVault(view)) {
+    // Nothing to split: the range is 0–0 before the first deposit, and dividing by it gave NaN (DES-1023).
+    return [
+      { sym: pool.token0, amount: fmt(0, pool.amountDecimals), usd: 0 },
+      { sym: pool.token1, amount: fmt(0, 2), usd: 0 },
+    ];
+  }
   const sym = pool.token0;
   const dp = pool.amountDecimals;
   if (h.lpSol + h.idleSol + h.jitoSol + h.usdc > 0 && outOfPool(view)) {
@@ -42,6 +49,23 @@ export function tokenRows(view: VaultView, pool: PoolOption): TokenRow[] {
     { sym: pool.token0, amount: fmt(x * l, pool.amountDecimals), usd: x * l * view.price },
     { sym: pool.token1, amount: fmt(y * l, 2), usd: y * l },
   ];
+}
+
+/**
+ * A vault made but not funded yet (DES-1023): it holds nothing and the agent values it at 0, so there is no LP split or
+ * range to show. A demo view with a value but no holdings still splits by its range.
+ */
+export function emptyVault(view: Pick<VaultView, "holdings" | "valueUsd">): boolean {
+  const h = view.holdings;
+  return h.lpSol + h.idleSol + h.jitoSol + h.usdc <= 0 && !(view.valueUsd > 0);
+}
+
+/**
+ * The vault has a range to show: an empty vault, and one funded but not placed in the pool yet, send 0–0 (DES-1023).
+ * A vault that left the pool or was emptied keeps its last range.
+ */
+export function hasRange(view: { range: { lower: number; upper: number } }): boolean {
+  return view.range.lower > 0 && view.range.upper > view.range.lower;
 }
 
 /**
