@@ -89,17 +89,22 @@ export function format(value: number, unit: FactUnit, token = "SOL"): string {
 }
 
 /**
- * Dollars to the cent. An amount under a cent keeps two significant digits ("$0.0044", "−$0.001"), so a rebalance's
- * gain and its bar don't both read $0.00 (DES-1028); under a millionth of a dollar it says so instead.
+ * Dollars: from $1 to the cent; under $1 to two significant digits, never fewer than two decimals ("$0.019", "$0.10",
+ * "$0.0044", "−$0.001"), so amounts a meeting weighs against each other (fees vs. LVR, a gain vs. its bar) don't
+ * round to the same text (DES-1028, DES-1032). Under a millionth of a dollar it says so instead.
  */
 function usdText(value: number): string {
   const abs = Math.abs(value);
   const sign = value < 0 ? "−" : "";
-  if (abs === 0 || abs >= 0.01) {
-    return `${sign}$${abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  if (abs !== 0 && abs < 0.000_001) return value < 0 ? "a loss under $0.000001" : "under $0.000001";
+  if (abs !== 0 && abs < 1) {
+    // The same rounding as dollars below (toLocaleString, not toFixed), so a value on a half rounds the same way.
+    const digits = Math.max(2, 1 - Math.floor(Math.log10(abs)));
+    const text = abs.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    // Past two decimals, trailing zeros go ("0.0010" → "0.001"); a value that rounds up to $1 reads as dollars below.
+    if (Number(text) < 1) return `${sign}$${text.replace(/(\.\d\d\d*?)0+$/, "$1")}`;
   }
-  if (abs < 0.000_001) return value < 0 ? "a loss under $0.000001" : "under $0.000001";
-  return `${sign}$${trim(abs.toFixed(1 - Math.floor(Math.log10(abs))))}`;
+  return `${sign}$${abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 function trim(text: string): string {
