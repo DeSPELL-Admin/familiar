@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { FactTable, fillStatement, format } from "./facts.ts";
+import { CITATION_JOINED, FactTable, fillStatement, format } from "./facts.ts";
 
 describe("facts", () => {
   const table = new FactTable();
@@ -56,9 +56,14 @@ describe("facts", () => {
       "Fees over 48 hours are {F1}.",
       "Fees of {F1} over 24 hours are up 5%.",
       "Funding is {F3} its 8-day average.",
+      "Funding is {F6} over 5 hours.",
+    ]) {
+      assert.deepEqual(fillStatement(said, windows), { ok: false, error: "statement writes a digit itself" }, said);
+    }
+    // A digit joined to a citation, even an allowed one ("{F1}/24h", "Tier 2({F3})"): refused, saying what to change.
+    for (const said of [
       "Fees 2{F1}4 hours.",
       "Tier {F1}2 now.",
-      "Funding is {F6} over 5 hours.",
       "Fees {F1}24 hours.",
       "Tier 2{F5}.",
       "Fees {F1}.24 hours.",
@@ -66,9 +71,12 @@ describe("facts", () => {
       "Fees {F1}/24 hours.",
       "Fees {F1}-24 hours.",
       "At {F1}:24.",
+      "Fees {F1}/24h.",
+      "At Tier 2({F3}).",
     ]) {
-      assert.deepEqual(fillStatement(said, windows), { ok: false, error: "statement writes a digit itself" }, said);
+      assert.deepEqual(fillStatement(said, windows), { ok: false, error: CITATION_JOINED }, said);
     }
+    assert.equal(fillStatement("At Tier 2 ({F3}).", windows).ok, true, "a space between them passes");
   });
   it("tags every fact with who supplied it and when", () => {
     assert.equal(table.get("F2").provider, "coingecko");

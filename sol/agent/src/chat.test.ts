@@ -520,7 +520,7 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     const waiting = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 0");
     assert.deepEqual([waiting.status, waiting.answer, t.vault().tiers.lp.tier], ["failed", LOWER_WAITING, 2]);
     t.program.simulate = async () => ({ ok: false, error: "nope", logs: [] }) as never;
-    t.clock.advance(PENDING_TIER_MS);
+    t.clock.advance(PENDING_TIER_MS / 60_000 - 1); // (the clock moves in minutes) the lost one's two minutes are up
     const refused = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
     assert.deepEqual([refused.status, refused.answer], ["failed", TIER_FAILED]);
   });
@@ -622,12 +622,12 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     assert.equal((await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier")).answer, LOWER_MAYBE);
     t.program.send = send;
     t.vault().tiers.lp.tier = 1; // it landed
-    t.clock.advance(60_000);
+    t.clock.advance(1);
     await t.meet(); // the meeting records it first
     const landing = t.agent.store.tierChanges.filter((c) => c.job === "lp" && c.reason === OWNER_CHAT_REASON);
     assert.equal(landing.length, 1);
     assert.ok(landing[0]?.memo);
-    t.clock.advance(1);
+    t.clock.advance(LANDED_TELL_MS / 60_000 - 1); // a minute before it is let go
     const again = await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
     assert.equal(again.answer, "LP range is at Tier 1 now: your earlier lower went through.");
     assert.equal(t.vault().tiers.lp.tier, 1, "no second step");
@@ -648,9 +648,9 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
     t.program.send = send;
     t.vault().tiers.lp.tier = 1;
-    t.clock.advance(60_000);
+    t.clock.advance(1);
     await t.meet();
-    t.clock.advance(LANDED_TELL_MS);
+    t.clock.advance(LANDED_TELL_MS / 60_000); // just let go
     const later = await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
     assert.deepEqual([later.lower?.from, later.lower?.to], [1, 0]);
   });
@@ -680,7 +680,7 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     assert.ok(lst > 0);
     await t.agent.chat.ask(DEMO_VAULT, "lower the LST tier");
     t.program.send = send;
-    t.clock.advance(PENDING_TIER_MS);
+    t.clock.advance(PENDING_TIER_MS / 60_000);
     await t.meet();
     t.vault().tiers.lst.tier = (lst - 1) as Tier; // the tier the lost one asked for, but too late to be it
     t.clock.advance(1);

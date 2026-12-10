@@ -123,6 +123,9 @@ function withoutWindows(text: string, cited: readonly Fact[]): string {
 export type StatementCheck = { ok: true; text: string } | { ok: false; error: string };
 
 /** Checks an agent's statement and fills its citations with the formatted values. */
+/** Why a statement with a digit joined to a citation is refused: it says what to change (a retry shows it). */
+export const CITATION_JOINED = "statement joins a digit to a citation: put a space between them";
+
 export function fillStatement(template: string, table: FactTable): StatementCheck {
   if (typeof template !== "string" || template.trim() === "") return { ok: false, error: "empty statement" };
   if (template.length > 600) return { ok: false, error: "statement longer than 600 characters" };
@@ -138,7 +141,7 @@ export function fillStatement(template: string, table: FactTable): StatementChec
   // A digit against a citation reads as part of its value once filled ("{F1}24 hours" → "$1.6324 hours"), also across
   // anything but a space ("{F1}.24", "{F1}/24", "3,{F1}").
   if (/\p{Nd}[^\s{}]*\{F\d+\}|\{F\d+\}[^\s{}]*\p{Nd}/u.test(template.normalize("NFKC"))) {
-    return { ok: false, error: "statement writes a digit itself" };
+    return { ok: false, error: CITATION_JOINED };
   }
   const bare = withoutWindows(plain.replace(/Tier \d/g, ""), cited);
   if (/\p{Nd}/u.test(bare)) return { ok: false, error: "statement writes a digit itself" };
