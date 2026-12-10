@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
+import { SOON_MS, vaultRefreshMs } from "../lib/agent-refresh.ts";
 import type {
   Job,
   MeetingRecord,
@@ -51,10 +52,19 @@ function poolFor(view: VaultView): PoolOption {
 
 export function LiveVaultScreen({ id }: { id: string }) {
   const base = `/vaults/${encodeURIComponent(id)}`;
-  const view = useAgent<VaultView>(base);
-  const signals = useAgent<SignalsView>(`${base}/signals`);
-  const requests = useAgent<SignatureRequest[]>(`${base}/signatures`);
-  const meetings = useAgent<MeetingSummary[]>(`${base}/meetings`);
+  // Read again on a timer (DES-1009): a vault opened right after it is made gets its first meeting a little later.
+  const [every, setEvery] = useState(SOON_MS);
+  const view = useAgent<VaultView>(base, every);
+  // The rest wait until the agent knows the vault: nothing shows them before.
+  const known = view.state === "ok";
+  const signals = useAgent<SignalsView>(known ? `${base}/signals` : null, every);
+  const requests = useAgent<SignatureRequest[]>(known ? `${base}/signatures` : null, every);
+  const meetings = useAgent<MeetingSummary[]>(known ? `${base}/meetings` : null, every);
+  // A card the owner is signing stays up until Phantom answers, even if a read again no longer lists it as pending.
+  const [signing, setSigning] = useState<ReadonlySet<string>>(new Set());
+  const seen = useRef(new Map<string, SignatureRequest>());
+  const want = vaultRefreshMs(view, meetings);
+  useEffect(() => setEvery(want), [want]);
   const [panelOpen, setPanelOpen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
 
@@ -70,8 +80,8 @@ export function LiveVaultScreen({ id }: { id: string }) {
                 {view.state === "loading"
                   ? "Reading this vault from the agent…"
                   : view.state === "missing"
-                    ? "The agent doesn’t follow this vault yet. Its council starts once the agent indexes vaults from the program."
-                    : "The agent can’t be reached right now, so there is nothing to show. Try again in a moment."}
+                    ? "The agent doesn’t follow this vault yet. Its council starts once the agent indexes vaults from the program; this page updates on its own."
+                    : "The agent can’t be reached right now, so there is nothing to show. This page tries again on its own."}
               </span>
               <Links>
                 <ExplorerLink
@@ -88,7 +98,13 @@ export function LiveVaultScreen({ id }: { id: string }) {
 
   const v = view.data;
   const pool = poolFor(v);
-  const pending = requests.state === "ok" ? requests.data.filter((r) => r.status === "pending") : [];
+  const fresh = requests.state === "ok" ? requests.data.filter((r) => r.status === "pending") : [];
+  for (const r of fresh) seen.current.set(r.id, r);
+  const held = [...signing].flatMap((rid) => {
+    const r = seen.current.get(rid);
+    return r && !fresh.some((f) => f.id === rid) ? [r] : [];
+  });
+  const pending = [...fresh, ...held];
 
   return (
     <div className="app">
@@ -106,6 +122,15 @@ export function LiveVaultScreen({ id }: { id: string }) {
             <RequestCard
               key={r.id}
               request={r}
+              onBusy={(busy) =>
+                setSigning((s) => {
+                  if (s.has(r.id) === busy) return s;
+                  const next = new Set(s);
+                  if (busy) next.add(r.id);
+                  else next.delete(r.id);
+                  return next;
+                })
+              }
               onDone={(text) => {
                 setNote(text);
                 requests.reload();
@@ -128,7 +153,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
             <div className="card cardpad" data-card="no-meetings">
               <span className="note">
                 {meetings.state === "ok"
-                  ? "No council meetings yet. The first one runs when the agent next checks this vault."
+                  ? "No council meetings yet. The first one runs when the agent next checks this vault, and shows here on its own."
                   : meetings.state === "loading"
                     ? "Reading meetings…"
                     : "Meetings can’t be read right now."}
@@ -184,6 +209,13 @@ function MeetingRow({
   const shown = latest ? EXPLAINED_LATEST : EXPLAINED;
   const explain = meeting.lines.some((l) => shown.has(l.status));
   const record = useAgent<MeetingRecord>(explain ? `${base}/meetings/${encodeURIComponent(meeting.id)}` : null);
+  // The summaries are read again on a timer: when a line's status changes, read its reasons again too.
+  const statuses = meeting.lines.map((l) => l.status).join(",");
+  const reload = record.reload;
+  const firstStatuses = useRef(statuses);
+  useEffect(() => {
+    if (statuses !== firstStatuses.current) reload();
+  }, [statuses, reload]);
   const reasons = outcomeReasons(record.state === "ok" ? record.data : null);
   return (
     <div className="card cardpad" data-card="meeting">
@@ -267,9 +299,24 @@ function useSecondsLeft(at: string | null): number | null {
 const isPaper = (r: SignatureRequest) =>
   r.job === "hedge" || r.choice.kind === "hold" || r.choice.kind === "hedge_resize";
 
-function RequestCard({ request, onDone }: { request: SignatureRequest; onDone(text: string): void }) {
+function RequestCard({
+  request,
+  onBusy,
+  onDone,
+}: {
+  request: SignatureRequest;
+  onBusy(busy: boolean): void;
+  onDone(text: string): void;
+}) {
   const wallet = usePhantom();
   const [busy, setBusy] = useState<"sign" | "reject" | null>(null);
+  const working = busy !== null;
+  const tell = useRef(onBusy);
+  tell.current = onBusy;
+  useEffect(() => {
+    tell.current(working);
+  }, [working]);
+  useEffect(() => () => tell.current(false), []);
   const [error, setError] = useState<string | null>(null);
   // The rebuilt transaction's expiry while Phantom is open.
   const [expiresAt, setExpiresAt] = useState<string | null>(null);

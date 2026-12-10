@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { keepShown, pollAgent } from "./agent-refresh.ts";
 
 /**
  * Reads from the agent API through this site's proxy (`/api/agent/...`, lib/agent-proxy.ts). A screen uses the API's
@@ -26,21 +27,34 @@ export async function getAgent<T>(path: string, fetchImpl: typeof fetch = fetch)
   }
 }
 
-/** `path` null waits. `reload` reads again (after a write). */
-export function useAgent<T>(path: string | null): AgentAnswer<T> & { reload(): void } {
-  const [answer, setAnswer] = useState<AgentAnswer<T>>({ state: "loading" });
+/**
+ * `path` null waits. `reload` reads again (after a write). With `every` (ms), it keeps reading: again `every` ms after
+ * each answer, paused while the tab is hidden and read at once when it shows again; a read again that can't reach the
+ * agent keeps what is shown (lib/agent-refresh.ts).
+ */
+export function useAgent<T>(path: string | null, every: number | null = null): AgentAnswer<T> & { reload(): void } {
+  // The answer is kept with its path, so a new path starts from "loading", not from the last path's answer.
+  const [shown, setShown] = useState<{ path: string | null; answer: AgentAnswer<T> }>({
+    path,
+    answer: { state: "loading" },
+  });
   const [n, setN] = useState(0);
+  // The pace is read on each turn, so 5 s → 30 s goes on without reading everything again at once.
+  const pace = useRef(every);
+  pace.current = every;
+  const polls = every !== null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: `n` is the reload counter
   useEffect(() => {
     if (path === null) return;
-    let live = true;
-    getAgent<T>(path).then((a) => {
-      if (live) setAnswer(a);
+    return pollAgent({
+      read: () => getAgent<T>(path),
+      onAnswer: (a, again) =>
+        setShown((s) => ({ path, answer: again && s.path === path ? keepShown(s.answer, a) : a })),
+      every: () => pace.current,
+      page: polls && typeof document !== "undefined" ? document : null,
     });
-    return () => {
-      live = false;
-    };
-  }, [path, n]);
+  }, [path, n, polls]);
   const reload = useCallback(() => setN((x) => x + 1), []);
+  const answer: AgentAnswer<T> = shown.path === path ? shown.answer : { state: "loading" };
   return { ...answer, reload };
 }
