@@ -124,6 +124,10 @@ export class Agent {
       // The council is made just below: these run only once a line asks to move.
       meet: (vault, wake) => this.council.meet(vault, wake),
       meeting: (vault) => this.council.running(vault),
+      // Read again inside the hold: a meeting that ran since the chat's read may have changed the tier.
+      lower: (vault, job, tier) =>
+        this.council.hold(vault, async () => this.scorer.lowerForOwner(await options.program.read(vault), job, tier)),
+      raise: (input) => this.executor.requestOwnerTier(input),
     });
     this.council = new Council({
       data: options.data,

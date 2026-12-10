@@ -195,6 +195,23 @@ describe("http api", () => {
     }
   });
 
+  it("takes the tier sheet's lower and sends it with the agent's key (DES-1012)", async () => {
+    t.clock.advance(2);
+    const path = `/vaults/${DEMO_VAULT}/ask`;
+    for (const lower of [{ job: "lp" }, { job: "nope", tier: 1 }, { job: "lp", tier: 4 }, "lp", null]) {
+      assert.equal((await post(path, { text: "Lower", lower })).status, 400, JSON.stringify(lower));
+    }
+    const both = await post(path, { text: "Lower", move: true, lower: { job: "lp", tier: 0 } });
+    assert.equal(both.status, 400, "move or lower, not both");
+    const from = t.vault().tiers.rebalance.tier;
+    assert.ok(from > 0);
+    const res = await post(path, { text: "Rebalance down a tier", lower: { job: "rebalance", tier: from - 1 } });
+    assert.equal(res.status, 200);
+    const turn = res.body as ChatTurn;
+    assert.deepEqual([turn.kind, turn.lower?.from, turn.lower?.to], ["lower", from, from - 1]);
+    assert.equal(t.vault().tiers.rebalance.tier, from - 1);
+  });
+
   it("answers unknown paths and vaults with 404", async () => {
     assert.equal((await get("/vaults/unknown")).status, 404);
     assert.equal((await get("/nothing")).status, 404);

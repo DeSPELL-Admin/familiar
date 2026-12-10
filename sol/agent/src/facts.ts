@@ -98,7 +98,7 @@ const CITATION = /\{(F\d+)\}/g;
  * The time windows a label names: "24 h" in "Hold: fees, 24 h", "1h" in "Center on 1h TWAP", "8-hour" in
  * "Funding vs its 8-hour average", "7-day" in "Funding vs its 7-day average".
  */
-const LABEL_WINDOW = /\b(\d+)(?:\s?h\b|-hour\b|-day\b)/g;
+const LABEL_WINDOW = /(?<![\d.])(\d+)(?:\s?h\b|-hour\b|-day\b)/g;
 const HOURS = "h|hr|hrs|hour|hours";
 const DAYS = "d|day|days";
 
@@ -129,12 +129,16 @@ export function fillStatement(template: string, table: FactTable): StatementChec
   const cited = [...template.matchAll(CITATION)].flatMap((m) => table.facts.filter((f) => f.id === m[1]));
   // The citations come out first, as they are filled; the rest is checked as plain text: a full-width brace is no
   // citation, a full-width or any other script's digit is a digit, and a non-breaking hyphen or space joins a window
-  // as an ASCII one does ("24‑hour", "24 h").
+  // as an ASCII one does ("24‑hour", "24 h"). A citation leaves a space, so digits around it never join ("2{F7}4 h").
   const plain = template
-    .replace(CITATION, "")
+    .replace(CITATION, " ")
     .normalize("NFKC")
     .replace(/[\u2010-\u2015\u2212]/g, "-")
     .replace(/[\u00a0\u2007\u2009\u202f]/g, " ");
+  // A digit against a citation reads as part of its value once filled ("{F1}24 hours" → "$1.6324 hours").
+  if (/\p{Nd}\{F\d+\}|\{F\d+\}\p{Nd}/u.test(template.normalize("NFKC"))) {
+    return { ok: false, error: "statement writes a digit itself" };
+  }
   const bare = withoutWindows(plain.replace(/Tier \d/g, ""), cited);
   if (/\p{Nd}/u.test(bare)) return { ok: false, error: "statement writes a digit itself" };
   let missing: string | null = null;

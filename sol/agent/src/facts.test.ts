@@ -27,6 +27,7 @@ describe("facts", () => {
     windows.add("Funding vs its 8-hour average", 3.1, "multiple", "outside_signals", "mainnet-data");
     windows.add("Funding vs its 7-day average", 2.2, "multiple", "outside_signals", "mainnet-data");
     windows.add("Vault value", 200, "usd", "move_economics", "mainnet-data");
+    windows.add("Funding, 1.5 h", 0.1, "multiple", "outside_signals", "mainnet-data");
     for (const said of [
       "Estimated 24-hour fees of {F1} trail the LVR.",
       "Holding keeps the 24 h fees at {F1}.",
@@ -55,6 +56,11 @@ describe("facts", () => {
       "Fees over 48 hours are {F1}.",
       "Fees of {F1} over 24 hours are up 5%.",
       "Funding is {F3} its 8-day average.",
+      "Fees 2{F1}4 hours.",
+      "Tier {F1}2 now.",
+      "Funding is {F6} over 5 hours.",
+      "Fees {F1}24 hours.",
+      "Tier 2{F5}.",
     ]) {
       assert.deepEqual(fillStatement(said, windows), { ok: false, error: "statement writes a digit itself" }, said);
     }

@@ -13,8 +13,9 @@
  *   GET  /vaults/:vault/signatures               SignatureRequest[]
  *   GET  /signatures/:id                         SignatureRequest
  *   POST /vaults/:vault/meetings                 { reason?, detail? } -> MeetingRecord       (admin token)
- *   POST /vaults/:vault/ask                      { text, move? } -> ChatTurn: Kit's read-only answer (200), or with
- *                                                move: true a meeting, `running` (202) (admin token)
+ *   POST /vaults/:vault/ask                      { text, move?, lower? } -> ChatTurn (admin token): a question's
+ *                                                read-only answer, a tier or goal line's (200), or with move: true
+ *                                                or a typed "Move now" a meeting, `running` (202)
  *   GET  /vaults/:vault/chat                     ChatTurn[] (oldest first, the last 50)
  *   GET  /vaults/:vault/chat/:id                 ChatTurn (ask again while it is `running`)
  *   POST /vaults/:vault/goal                     { maxBehindHold, move, end } -> VaultView["goal"] (admin token)
@@ -31,7 +32,7 @@ import { ChatBusyError, ChatRateError, questionOf } from "./chat.ts";
 import { MeetingBusyError } from "./council.ts";
 import { ResolveError } from "./executor.ts";
 import { NoReadingYetError } from "./signals.ts";
-import type { WakeReason } from "./types.ts";
+import { JOBS, type Job, type Tier, type WakeReason } from "./types.ts";
 
 const MAX_BODY = 4096;
 const WAKES: readonly WakeReason[] = [
@@ -145,15 +146,22 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       return send(res, 200, saved.goal);
     }
     if (a === "vaults" && b && c === "ask" && parts.length === 3) {
-      // The owner's question (DES-1010): the web's proxy passes only a write the vault's owner signed. Read-only.
+      // The owner's chat line (DES-1010): the web's proxy passes only the vault's owner (their chat session). A
+      // question is read-only; a move, a lower, a raise request or a goal proposal is not (DES-1011, DES-1012).
       if (!(await agent.knows(b))) return send(res, 404, { error: "no such vault" });
       const question = questionOf(body);
       if (!question.text) return send(res, 400, { error: question.error });
       if (body.move !== undefined && typeof body.move !== "boolean") {
         return send(res, 400, { error: "move must be true or false when sent" });
       }
+      const lower = lowerOf(body.lower);
+      if (lower === "bad") return send(res, 400, { error: "lower must be { job, tier } with a job and a tier 0 to 3" });
+      if (lower && body.move === true) return send(res, 400, { error: "send move or lower, not both" });
       try {
-        const turn = await agent.chat.ask(b, question.text, { move: body.move === true });
+        const turn = await agent.chat.ask(b, question.text, {
+          move: body.move === true,
+          ...(lower ? { lower } : {}),
+        });
         return send(res, turn.status === "running" ? 202 : 200, turn);
       } catch (error) {
         if (error instanceof ChatBusyError) {
@@ -243,4 +251,13 @@ function cors(): Record<string, string> {
 function send(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", ...cors() });
   res.end(JSON.stringify(body));
+}
+
+/** The tier sheet's lower, `{ job, tier }`; undefined when not sent. */
+function lowerOf(value: unknown): { job: Job; tier: Tier } | undefined | "bad" {
+  if (value === undefined) return undefined;
+  const v = value as { job?: unknown; tier?: unknown } | null;
+  if (v === null || typeof v !== "object") return "bad";
+  if (!JOBS.includes(v.job as Job) || ![0, 1, 2, 3].includes(v.tier as number)) return "bad";
+  return { job: v.job as Job, tier: v.tier as Tier };
 }

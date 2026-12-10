@@ -179,8 +179,9 @@ reading the table cannot take). Everything the owner wrote reaches the model as 
 question reads as part of the message. Before the first meeting Kit answers from the vault now and says no meeting has
 run; when the vault cannot be read it answers from the last meeting.
 
-Read-only: an answer never trades, moves a range, changes a tier or wakes a meeting. Asked to act, Kit says it cannot
-from the chat and that the council acts in its meetings and asks for the owner's signature. Like the goal, the write
+A question is read-only: Kit's answer never trades, moves a range, changes a tier or wakes a meeting. Asked to act, Kit
+says it cannot from the chat and that the council acts in its meetings and asks for the owner's signature. Only a
+whole line that is a plain instruction acts (sorted without a model by `routeMessage`, DES-1014; see below). Like the goal, the write
 takes the admin token and the web's proxy passes it only when the vault's owner signed it in their wallet. One
 question at a time per vault (409 while one is answered), at most five a minute per vault (429 with `retryAfterSec`;
 the count is in memory). `GET /vaults/:v/chat` gives the turns oldest first (`ChatTurn`: question, answer, the labels
@@ -200,7 +201,27 @@ the turn turns `answered` with what it did). While it runs every other line
 for the vault gets 409 with the running turn's id in `turn`; a move while a woken meeting runs gets 409 too (a
 question still goes: it only reads). `move: false` is a question. A turn still `running` when the agent stops reads
 back `failed`, telling the owner to check the meetings list and the vault first: the meeting may have acted before it
-stopped. Turns kept before DES-1011 have no `kind` and read back as questions.
+stopped. Turns kept before DES-1011 have no `kind` and read back as questions. A typed "Move now." is the same move.
+
+Tier and goal lines (DES-1012) answer in fixed words (`model: "rules"`), never a model's:
+- Lower ("Lower the hedge tier to 1", "헤지 단계 내려", or the tier sheet's `{ text, lower: { job, tier } }`): sent at
+  once with the agent's key, as the program allows the agent at any time, and the turn carries `lower: { job, from,
+  to, tx }`. It holds the vault like a meeting (409 while one runs; a meeting woken meanwhile waits for it, up to two
+  minutes, then runs) and reads the vault again inside, so it is measured against the chain's tier (one step down is
+  from that tier). Changes made outside a meeting since the last one (the owner's wallet, a lost set_tier that landed)
+  are recorded first, as a meeting would. Recorded in the tier history as the owner's (`by: "owner"`, "The owner
+  lowered it in the chat") with its own Memo, and it restarts that job's count. A target at or above the tier sends
+  nothing and says a raise is a card. A send whose answer was lost says so; the next read (a meeting's, or the next
+  lower's) records it as the owner's with its Memo once it lands, and "one step" asked again then says the earlier
+  lower went through instead of stepping twice. Past 40 s (under the web's 60 s wait) the turn says it is still going,
+  and becomes what it did when it ends. A digit written against a citation ("{F1}24 hours") is refused like any other.
+  `move` and `lower` together are 400.
+- Raise ("Raise the LP tier to 3"): never sent by the agent. A signature request for the owner's own set_tier (the
+  executor's `requestOwnerTier`, DES-1014), `raise: { job, from, to, signatureId }`; the page shows it like any other, under no meeting.
+- Goal ("Be careful", "Stack SOL"): a proposal for the goal card, `goal: { proposal, current }`, one step more careful
+  and/or a new end token; nothing is saved until the owner applies it (`POST /vaults/:v/goal`).
+- A tier line that names no job is asked back ("Which job's tier?"). Questions about tiers ("Why did my LP tier go
+  down?") are questions.
 
 The chat is as public as the rest of the vault page: `GET /vaults/:v/chat` takes no token, like the meetings and the
 signature requests, so anyone who opens the vault page reads the owner's questions with the answers (the web's
