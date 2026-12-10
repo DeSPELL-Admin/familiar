@@ -52,6 +52,10 @@ test("questions stay questions", () => {
     "reduce liquidity to 0",
     "lower the range to 1",
     "헤지 0으로 내려",
+    // "level" may mean a size or an amount.
+    "Reduce the hedge level",
+    "reduce liquidity level to 1",
+    "lower the range level",
   ]) {
     assert.deepEqual(routeMessage(text), { kind: "question" }, text);
   }
@@ -87,6 +91,8 @@ test("tier lines read the job and the target; a line without a job asks which", 
   assert.deepEqual(routeMessage("lower the hedge tier"), lower("hedge", null));
   assert.deepEqual(routeMessage("drop my LST tier to zero"), lower("lst", 0));
   assert.deepEqual(routeMessage("Lower LP tier, please"), lower("lp", null));
+  assert.deepEqual(routeMessage("Lower hedge to tier 1"), lower("hedge", 1));
+  assert.deepEqual(routeMessage("lower the hedge to tier 0"), lower("hedge", 0));
   assert.deepEqual(routeMessage("Lower my tier."), lower(null, null));
   assert.deepEqual(routeMessage("raise the tier to Tier 3"), raise(null, 3));
   assert.deepEqual(routeMessage("LP 티어를 3으로 올려 줘"), raise("lp", 3));

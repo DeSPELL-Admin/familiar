@@ -332,9 +332,11 @@ export class Executor {
   }
 
   /**
-   * A raise is only signed from the tier it was asked at. Since then the agent may have stepped the job up or down, or
-   * the owner set it from the wallet: signing then could lower the tier, or jump it further than the owner asked (Tier
-   * 1 → 2 asked, the job dropped to 0, signing jumps 0 → 2). Such a request expires (409); the owner asks again.
+   * The sign screen gets a raise's transaction only while the job is at the tier it was asked at. Since then the agent
+   * may have stepped the job up or down, or the owner set it from the wallet: signing then could lower the tier, or jump
+   * it further than the owner asked (Tier 1 → 2 asked, the job dropped to 0, signing jumps 0 → 2). Such a request
+   * expires (409); the owner asks again. set_tier is absolute and the program does not check the tier it starts from,
+   * so a change in the minute between this check and the owner's signature is not caught.
    */
   async #expireStaleRaise(request: SignatureRequest, choice: OwnerTierChoice): Promise<void> {
     const now = (await this.#readVault(request.vault)).tiers[choice.job].tier;

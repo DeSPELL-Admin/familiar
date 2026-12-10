@@ -76,10 +76,11 @@ function tierPatterns(en: string, enDirection: string, ko: string): RegExp[] {
   return [
     // "raise my LP tier to 3", "lower the hedge tier", "raise the tier for LP to 2", "raise hedge to 2", "lower my tier".
     new RegExp(
-      String.raw`^(?:please\s+)?(?:${en})\s+(?:my\s+|the\s+)?(?:${job}(?:'s)?\s*)?(?<word>tier|level)?(?:\s+(?:for|of)\s+(?:the\s+)?(?<job2>${ANY_JOB}))?(?:\s+(?:${enDirection}\s+)?to\s+(?:tier\s+)?${TIER_WORD})?(?:,?\s+please)?${END}`,
+      String.raw`^(?:please\s+)?(?:${en})\s+(?:my\s+|the\s+)?(?:${job}(?:'s)?\s*)?(?<word>tier)?(?:\s+(?:for|of)\s+(?:the\s+)?(?<job2>${ANY_JOB}))?(?:\s+(?:${enDirection}\s+)?to\s+(?:(?<word2>tier)\s+)?${TIER_WORD})?(?:,?\s+please)?${END}`,
       "i",
     ),
-    // "LP 티어를 3으로 올려 줘", "헤지 단계 내려", "리밸런스를 1단계로 낮춰", "티어 올려".
+    // "LP 티어를 3으로 올려 줘", "헤지 단계 내려", "리밸런스를 1단계로 낮춰", "티어 올려". ("level" is not read: "reduce
+    // the hedge level" may mean its size.)
     new RegExp(
       String.raw`^(?:${job}\s*(?:의|는|은|을|를)?\s*)?(?:(?<word>단계|티어)\s*(?:를|을)?\s*)?(?:(?<n>[0-3])\s*(?<word2>단계|티어)?\s*(?:으로|로)\s*)?(?:${ko})${KO_PLEASE}${END}`,
       "i",
