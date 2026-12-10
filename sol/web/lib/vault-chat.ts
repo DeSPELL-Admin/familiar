@@ -14,7 +14,12 @@ export const RUNNING_MS = 3000;
 /** The quick reply that asks the council to meet now and decide a move (DES-1011): sent with `move: true`. */
 export const MOVE_NOW = "Move it now";
 
-const NAMED: Readonly<Record<string, ChatAgent>> = { lumen: "lumen", nyx: "nyx", kit: "kit" };
+/** The names a line can start with; a Map, so "@constructor" or any other key an object carries names nobody. */
+const NAMED: ReadonlyMap<string, ChatAgent> = new Map([
+  ["lumen", "lumen"],
+  ["nyx", "nyx"],
+  ["kit", "kit"],
+]);
 
 /**
  * Who a line is for (DES-1013): "@Nyx why…" (any case, a comma or colon after the name allowed) goes to Nyx as `to`,
@@ -22,7 +27,7 @@ const NAMED: Readonly<Record<string, ChatAgent>> = { lumen: "lumen", nyx: "nyx",
  */
 export function addressOf(line: string): { to: ChatAgent | null; text: string } {
   const m = /^\s*@([a-zA-Z]+)(?:[\s,:]+([\s\S]*))?$/.exec(line);
-  const to = m ? NAMED[(m[1] ?? "").toLowerCase()] : undefined;
+  const to = m ? NAMED.get((m[1] ?? "").toLowerCase()) : undefined;
   return to ? { to, text: (m?.[2] ?? "").trim() } : { to: null, text: line.trim() };
 }
 
@@ -138,7 +143,6 @@ export function chatRows(
   ];
 }
 
-/** Where a signature request stands on the vault screen: its card is up, it was answered, or it isn't read yet. */
 /**
  * Turns that can change the vault (anything but a question) this screen saw running and now sees ended, not yet read
  * for: the screen reads its cards and meetings again once for each, whoever sent the line and however it was read.
@@ -153,6 +157,7 @@ export function endedTurns(
   );
 }
 
+/** Where a signature request stands on the vault screen: its card is up, it was answered, or it isn't read yet. */
 export type RequestState = "waiting" | "gone";
 
 /**

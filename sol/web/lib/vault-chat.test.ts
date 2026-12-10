@@ -191,5 +191,7 @@ describe("who a line is for", () => {
     assert.deepEqual(addressOf("@Bob why?"), { to: null, text: "@Bob why?" });
     assert.deepEqual(addressOf("Ask @Nyx why"), { to: null, text: "Ask @Nyx why" });
     assert.deepEqual(addressOf("@Nyxx why"), { to: null, text: "@Nyxx why" });
+    assert.deepEqual(addressOf("@constructor why"), { to: null, text: "@constructor why" });
+    assert.deepEqual(addressOf("@toString"), { to: null, text: "@toString" });
   });
 });

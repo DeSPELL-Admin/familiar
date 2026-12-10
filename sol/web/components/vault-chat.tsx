@@ -47,7 +47,7 @@ export function useVaultChat({
    */
   requests: ReadonlyMap<string, RequestState> | null;
   recheck(): void;
-  /** A turn the owner sent that can change the vault (anything but a question) ended: read its cards and meetings. */
+  /** A turn that can change the vault (anything but a question) ended, sent here or seen running: read its cards. */
   settled(): void;
 }): {
   rows: ReactNode;
@@ -57,7 +57,8 @@ export function useVaultChat({
   const [mine, setMine] = useState<ChatTurn[]>([]);
   // Lines that didn't reach the council, kept on this page only. The line being sent shows until the agent answers.
   const [missed, setMissed] = useState<MissedLine[]>([]);
-  const [asking, setAsking] = useState<string | null>(null);
+  /** The line on its way, as typed, and who it names (that agent is shown typing). */
+  const [asking, setAsking] = useState<{ question: string; to: ChatAgent | null } | null>(null);
   // Why the chat box kept the owner's line instead of sending it.
   const [hint, setHint] = useState<string | null>(null);
   const [pace, setPace] = useState(every);
@@ -87,8 +88,8 @@ export function useVaultChat({
     for (const id of fresh) rechecked.current.add(id);
     recheck();
   }, [unreadKey, recheck]);
-  // A meeting (or lower, or raise) that ends, read on this screen or from another tab or a reload while it ran, reads
-  // the cards and meetings again at once, not at the next pace.
+  // A meeting the owner opened (a move: the only turn the agent leaves running) that ends, seen running on this screen,
+  // from another tab or after a reload, reads the cards and meetings again at once, not at the next pace.
   const seenRunning = useRef(new Set<string>());
   const settledFor = useRef(new Set<string>());
   const settledNow = useRef(settled);
@@ -156,13 +157,13 @@ export function useVaultChat({
     const miss = (text: string, turn: string | null = null) =>
       setMissed((xs) => [...xs, { key: keys.current++, after, question, text, turn }]);
     follow();
-    setAsking(question);
+    setAsking({ question, to });
     const r = await askCouncil({
       vault,
       owner: address,
       signMessage,
-      // "Move it now" opens a meeting for the whole council; a name goes with a question only.
-      body: { text, ...(opensMeeting(text) ? { move: true } : to ? { to } : {}) },
+      // "Move it now" opens a meeting; a name goes with any line, as the owner wrote it (the agent answers commands as Kit).
+      body: { text, ...(opensMeeting(text) ? { move: true } : {}), ...(to ? { to } : {}) },
     });
     if (signal?.aborted) return;
     setAsking(null);
@@ -210,8 +211,8 @@ export function useVaultChat({
       )}
       {asking && (
         <div className="chat-turn" data-chat="asking">
-          <OwnerLine text={asking} to={null} />
-          <Typing agent="kit" />
+          <OwnerLine text={asking.question} to={null} />
+          <Typing agent={asking.to ?? "kit"} />
         </div>
       )}
     </>
