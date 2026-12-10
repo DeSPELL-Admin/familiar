@@ -118,6 +118,48 @@ describe("askCouncil", () => {
     assert.equal(p.sent.length, 5);
   });
 
+  it("keeps the session on a 401/403 that is not the web server's refusal, and on 503 owner_unavailable", async () => {
+    const w = owner();
+    const store = memory();
+    const p = proxy([
+      { status: 200, body: turn() },
+      { status: 401, body: { error: "unauthorized" } }, // the agent's own 401 (its admin token), passed on
+      { status: 403, body: { error: "forbidden" } }, // a proxy in front, not ours
+      { status: 503, body: { error: "owner_unavailable" } },
+      { status: 200, body: turn({ id: "chat_4" }) },
+    ]);
+    const o = {
+      vault: VAULT,
+      owner: w.address,
+      signMessage: w.signMessage,
+      site: "web.test",
+      fetchImpl: p.fetchImpl,
+      now: () => NOW,
+      store,
+    };
+    await askCouncil({ ...o, body: { text: "one" } });
+    assert.deepEqual(await askCouncil({ ...o, body: { text: "two" } }), {
+      ok: false,
+      status: 401,
+      error: "unauthorized",
+    });
+    assert.deepEqual(await askCouncil({ ...o, body: { text: "three" } }), {
+      ok: false,
+      status: 403,
+      error: "forbidden",
+    });
+    assert.deepEqual(await askCouncil({ ...o, body: { text: "four" } }), {
+      ok: false,
+      status: 503,
+      error: "owner_unavailable",
+    });
+    assert.ok((await askCouncil({ ...o, body: { text: "five" } })).ok);
+    // One signature for all five, sent once each: nothing was forgotten or retried.
+    assert.equal(w.prompts, 1);
+    assert.equal(p.sent.length, 5);
+    assert.ok(p.sent.every((x) => x.session === p.sent[0]?.session));
+  });
+
   it("passes on busy and too-many with what to do next", async () => {
     const w = owner();
     const p = proxy([

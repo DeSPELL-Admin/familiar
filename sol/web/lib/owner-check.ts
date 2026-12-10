@@ -53,22 +53,35 @@ function decode58(value: string | null): Uint8Array | null {
 
 /** The vault a write is for: /vaults/<vault>/meetings directly, /signatures/<id> through the agent's request. */
 export type VaultOf = (path: string) => Promise<string | null>;
-/** The vault's owner as the agent reads it. */
-export type OwnerOf = (vault: string) => Promise<string | null>;
+/**
+ * The vault's owner as the agent reads it; null when the agent has no such vault, "unavailable" when the agent could
+ * not be read (down, slow, an error), so a good signature or session is not taken for a stranger's.
+ */
+export type OwnerOf = (vault: string) => Promise<string | null | "unavailable">;
 
-async function agentJson(path: string, fetchImpl: typeof fetch): Promise<Record<string, unknown> | null> {
+async function agentJson(
+  path: string,
+  fetchImpl: typeof fetch,
+): Promise<Record<string, unknown> | null | "unavailable"> {
   try {
     const res = await fetchImpl(`${agentUrl()}${path}`, {
       cache: "no-store",
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) return null;
+    if (res.status === 404) return null;
+    if (!res.ok) return "unavailable";
     const body: unknown = await res.json();
-    return typeof body === "object" && body !== null ? (body as Record<string, unknown>) : null;
+    return typeof body === "object" && body !== null ? (body as Record<string, unknown>) : "unavailable";
   } catch {
-    return null;
+    return "unavailable";
   }
+}
+
+/** True for the owner, false for anyone else, "unavailable" when the agent could not say. */
+async function isOwner(ownerOf: OwnerOf, vault: string, claimed: string): Promise<boolean | "unavailable"> {
+  const owner = await ownerOf(vault);
+  return owner === "unavailable" ? owner : owner === claimed;
 }
 
 export function agentLookups(fetchImpl: typeof fetch = fetch): { vaultOf: VaultOf; ownerOf: OwnerOf } {
@@ -79,10 +92,11 @@ export function agentLookups(fetchImpl: typeof fetch = fetch): { vaultOf: VaultO
       const request = /^\/signatures\/([^/]+)$/.exec(path);
       if (!request) return null;
       const r = await agentJson(path, fetchImpl);
-      return typeof r?.vault === "string" ? r.vault : null;
+      return typeof r === "object" && r !== null && typeof r.vault === "string" ? r.vault : null;
     },
     async ownerOf(vault) {
       const v = await agentJson(`/vaults/${encodeURIComponent(vault)}`, fetchImpl);
+      if (v === "unavailable") return v;
       return typeof v?.owner === "string" ? v.owner : null;
     },
   };
@@ -119,7 +133,7 @@ export function walletOwnerCheck(
     seen.set(signatureText, at + MAX_AGE_MS);
     const vault = await lookups.vaultOf(path);
     if (!vault) return false;
-    return (await lookups.ownerOf(vault)) === owner;
+    return isOwner(lookups.ownerOf, vault, owner);
   };
 }
 
@@ -132,7 +146,8 @@ export function askVault(path: string): string | null {
  * The chat session check (DES-1015): the `x-familiar-session` header holds a session for this site (the Host header,
  * as the same-origin guard reads it) and this vault, begun no later than a few minutes from now, not ended, at most
  * SESSION_SECONDS long, signed by its owner, who is the vault's owner as the agent reads it. "unsigned" without a
- * session or with one that is not one (the page signs one); false for a session that is refused.
+ * session or with one that is not one (the page signs one); false for a session that is refused; "unavailable" when
+ * the agent could not be read.
  */
 export function sessionOwnerCheck(ownerOf: OwnerOf = agentLookups().ownerOf, now: () => number = Date.now): OwnerCheck {
   return async (req, path) => {
@@ -148,7 +163,7 @@ export function sessionOwnerCheck(ownerOf: OwnerOf = agentLookups().ownerOf, now
     const signature = decode58(s.signature);
     if (!key || !signature) return false;
     if (!verifyEd25519(new TextEncoder().encode(sessionMessage(s)), signature, key)) return false;
-    return (await ownerOf(vault)) === s.owner;
+    return isOwner(ownerOf, vault, s.owner);
   };
 }
 

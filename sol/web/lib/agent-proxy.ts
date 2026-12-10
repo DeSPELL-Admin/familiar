@@ -119,9 +119,10 @@ export function sameOrigin(req: Request): boolean {
 /**
  * Decides whether this caller may write to the vault behind `path` (POST /vaults/<vault>/meetings, or the vault of
  * /signatures/<id>). `body` is the request body as sent. True only for the vault's owner; "unsigned" when the caller
- * has not signed in at all (no chat session: 401, so the page signs one), false when it is refused (403).
+ * has not signed in at all (no chat session: 401, so the page signs one), false when it is refused (403),
+ * "unavailable" when the agent could not say who owns the vault (503, nothing is refused or forgotten).
  */
-export type OwnerCheck = (req: Request, path: string, body: string) => Promise<boolean | "unsigned">;
+export type OwnerCheck = (req: Request, path: string, body: string) => Promise<boolean | "unsigned" | "unavailable">;
 
 /** The owner check until DES-972 brings one: nobody is the owner yet, so every write is refused. */
 export const OWNER_CHECK_MISSING: OwnerCheck = async () => false;
@@ -166,6 +167,12 @@ export async function forwardWrite(
   const verdict = await ownerCheck(req, path, body);
   if (verdict === "unsigned") {
     return Response.json({ error: "sign_in", reason: "sign a chat session as the vault's owner" }, { status: 401 });
+  }
+  if (verdict === "unavailable") {
+    return Response.json(
+      { error: "owner_unavailable", reason: "could not read the vault's owner, try again" },
+      { status: 503 },
+    );
   }
   if (!verdict) return Response.json({ error: "not_owner" }, { status: 403 });
   return send(

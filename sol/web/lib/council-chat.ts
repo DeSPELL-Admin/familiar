@@ -107,10 +107,16 @@ async function json(res: Response): Promise<Record<string, unknown>> {
   }
 }
 
+/** The web server's own refusal of the session (agent-proxy.ts forwardWrite), not a 401/403 from further on. */
+function sessionRefused(res: Response, answer: Record<string, unknown>): boolean {
+  return (res.status === 401 && answer.error === "sign_in") || (res.status === 403 && answer.error === "not_owner");
+}
+
 /**
  * Sends the owner's line to the council. Phantom signs a chat session first when there is none for this vault (or it
- * is about to end); a session the server refuses (401/403) is forgotten, and a kept one is signed afresh once and the
- * line sent again (the server's clock may have ended it early). A line that is empty or too long is not sent.
+ * is about to end); a session the web server refuses (401 sign_in, 403 not_owner) is forgotten, and a kept one is
+ * signed afresh once and the line sent again (the server's clock may have ended it early). Any other 401/403 (the
+ * agent's, a proxy's) and a 503 owner_unavailable keep the session. A line that is empty or too long is not sent.
  */
 export async function askCouncil(o: {
   vault: string;
@@ -137,7 +143,7 @@ export async function askCouncil(o: {
     ...(o.now ? { now: o.now } : {}),
     ...(o.store !== undefined ? { store: o.store } : {}),
   };
-  const post = async (): Promise<{ res: Response; fresh: boolean } | AskResult> => {
+  const post = async (): Promise<{ res: Response; answer: Record<string, unknown>; fresh: boolean } | AskResult> => {
     let header: string;
     let fresh: boolean;
     try {
@@ -151,7 +157,7 @@ export async function askCouncil(o: {
         headers: { "content-type": "application/json", [SESSION_HEADER]: header },
         body,
       });
-      return { res, fresh };
+      return { res, answer: await json(res), fresh };
     } catch {
       return { ok: false, status: 0, error: "unreachable" };
     }
@@ -159,16 +165,15 @@ export async function askCouncil(o: {
 
   let sent = await post();
   if (!("res" in sent)) return sent;
-  if (sent.res.status === 401 || sent.res.status === 403) {
+  if (sessionRefused(sent.res, sent.answer)) {
     clearSession(o.vault, o.store);
     if (!sent.fresh) {
       sent = await post();
       if (!("res" in sent)) return sent;
-      if (sent.res.status === 401 || sent.res.status === 403) clearSession(o.vault, o.store);
+      if (sessionRefused(sent.res, sent.answer)) clearSession(o.vault, o.store);
     }
   }
-  const { res } = sent;
-  const answer = await json(res);
+  const { res, answer } = sent;
   if (res.status === 200 || res.status === 202) {
     const turn = chatTurnOf(answer);
     return turn ? { ok: true, turn } : { ok: false, status: res.status, error: "not_a_turn" };

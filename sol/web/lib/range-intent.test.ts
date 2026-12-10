@@ -8,9 +8,9 @@ test("a width in percent centres on the price, and a preset's width reads as tha
   assert.deepEqual(parseRangeIntent("make it +/- 2.5 percent", 0.05), { kind: "width", halfWidth: 0.025 });
   assert.deepEqual(parseRangeIntent("10%", 0.05), { kind: "preset", mode: "wide", halfWidth: 0.1 });
   assert.deepEqual(parseRangeIntent("3프로", 0.05), { kind: "preset", mode: "narrow", halfWidth: 0.03 });
-  // Past the card's limits it is held at them; the reply says the width it got.
-  assert.deepEqual(parseRangeIntent("±0.1%", 0.05), { kind: "width", halfWidth: MIN_HALF_WIDTH });
-  assert.deepEqual(parseRangeIntent("±80%", 0.05), { kind: "width", halfWidth: MAX_HALF_WIDTH });
+  // The limits themselves are widths like any other.
+  assert.deepEqual(parseRangeIntent("±0.5%", 0.05), { kind: "width", halfWidth: MIN_HALF_WIDTH });
+  assert.deepEqual(parseRangeIntent("±50%", 0.05), { kind: "width", halfWidth: MAX_HALF_WIDTH });
 });
 
 test("narrower and wider step along the presets, a bit of either by one point", () => {
@@ -28,6 +28,11 @@ test("narrower and wider step along the presets, a bit of either by one point", 
 test("at a limit it says so instead of changing anything", () => {
   assert.deepEqual(parseRangeIntent("narrower", MIN_HALF_WIDTH), { kind: "limit", edge: "min" });
   assert.deepEqual(parseRangeIntent("a bit wider", MAX_HALF_WIDTH), { kind: "limit", edge: "max" });
+  // A width past a limit is not quietly held at it: the reply names the limit and the range stays (DES-1015 review).
+  assert.deepEqual(parseRangeIntent("±0.3%", 0.05), { kind: "limit", edge: "min", asked: 0.003 });
+  assert.deepEqual(parseRangeIntent("0%", 0.05), { kind: "limit", edge: "min", asked: 0 });
+  assert.deepEqual(parseRangeIntent("±80%", 0.05), { kind: "limit", edge: "max", asked: 0.8 });
+  assert.deepEqual(parseRangeIntent("0.4프로", 0.05), { kind: "limit", edge: "min", asked: 0.004 });
 });
 
 test("preset words, and anything else is not a range change", () => {

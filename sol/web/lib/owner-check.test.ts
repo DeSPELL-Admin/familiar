@@ -3,7 +3,7 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import { describe, it } from "node:test";
 import bs58 from "bs58";
 import { forwardWrite } from "./agent-proxy.ts";
-import { bodyHash, sessionOwnerCheck, vaultOwnerCheck, walletOwnerCheck } from "./owner-check.ts";
+import { agentLookups, bodyHash, sessionOwnerCheck, vaultOwnerCheck, walletOwnerCheck } from "./owner-check.ts";
 import {
   encodeSession,
   OWNER_HEADER,
@@ -139,7 +139,7 @@ describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
     delete (session as { by?: unknown }).by;
     return { ...session, signature: by.sign(sessionMessage(session)) };
   };
-  const chat = (header: string | null, host = "web.test") =>
+  const chat = (header: string | null, host = "web.test", body = "{}") =>
     new Request(`http://${host}/api/agent${ask}`, {
       method: "POST",
       headers: {
@@ -148,7 +148,7 @@ describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
         host,
         ...(header === null ? {} : { [SESSION_HEADER]: header }),
       },
-      body: "{}",
+      body,
     });
   const check = sessionOwnerCheck(lookups.ownerOf, () => NOW);
 
@@ -222,5 +222,70 @@ describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
     assert.equal(seen.length, 0);
     assert.equal((await forwardWrite(ask, chat(encodeSession(signed())), env, agent, check)).status, 200);
     assert.deepEqual(seen, [null]);
+  });
+
+  it("a session opens every chat line, the ones the agent acts on too (move, lower), with the body unchanged", async () => {
+    // As asked of DES-1015: one signature, then no Phantom window per chat line until the session ends. The agent
+    // sorts the line (DES-1014): a move opens a meeting within the vault's tiers and limits, a lower only takes
+    // autonomy away, a raise only files a request for the owner to sign. Meetings, goals and signature answers on
+    // their own paths still need a signature over that one write (above).
+    const env = { SOL_AGENT_ADMIN_TOKEN: "t0k3n", SOL_AGENT_URL: "http://sol-agent:3431" };
+    const bodies: string[] = [];
+    const agent = (async (_url: string, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return Response.json({ id: "chat_2", status: "running" }, { status: 202 });
+    }) as unknown as typeof fetch;
+    const header = encodeSession(signed());
+    const lines = [
+      JSON.stringify({ text: "Move it now", move: true }),
+      JSON.stringify({ text: "Lower the hedge tier", lower: { job: "hedge", tier: 0 } }),
+    ];
+    for (const body of lines) {
+      const res = await forwardWrite(ask, chat(header, "web.test", body), env, agent, check);
+      assert.equal(res.status, 202);
+    }
+    assert.deepEqual(bodies, lines);
+  });
+
+  it("503 when the agent cannot say who owns the vault: the session is not refused and nothing is sent", async () => {
+    const down = sessionOwnerCheck(
+      async () => "unavailable",
+      () => NOW,
+    );
+    const header = encodeSession(signed());
+    assert.equal(await down(chat(header), ask, "{}"), "unavailable");
+    // The per-write signature check says the same, so a good signature is not spent as a stranger's.
+    const wallets = walletOwnerCheck({ ...lookups, ownerOf: async () => "unavailable" }, () => NOW);
+    assert.equal(await wallets(request(meetings, BODY), meetings, BODY), "unavailable");
+    const env = { SOL_AGENT_ADMIN_TOKEN: "t0k3n", SOL_AGENT_URL: "http://sol-agent:3431" };
+    let calls = 0;
+    const agent = (async () => {
+      calls += 1;
+      return Response.json({});
+    }) as unknown as typeof fetch;
+    const res = await forwardWrite(ask, chat(header), env, agent, down);
+    assert.equal(res.status, 503);
+    assert.equal(((await res.json()) as { error: string }).error, "owner_unavailable");
+    assert.equal(calls, 0);
+  });
+});
+
+describe("agentLookups.ownerOf", () => {
+  const answering = (r: Response | Error) =>
+    (async () => {
+      if (r instanceof Error) throw r;
+      return r;
+    }) as unknown as typeof fetch;
+
+  it("reads the owner, null for no such vault, unavailable when the agent cannot be read", async () => {
+    assert.equal(await agentLookups(answering(Response.json({ owner: owner.address }))).ownerOf(VAULT), owner.address);
+    assert.equal(await agentLookups(answering(Response.json({ owner: null }))).ownerOf(VAULT), null);
+    assert.equal(
+      await agentLookups(answering(Response.json({ error: "no such vault" }, { status: 404 }))).ownerOf(VAULT),
+      null,
+    );
+    assert.equal(await agentLookups(answering(Response.json({}, { status: 500 }))).ownerOf(VAULT), "unavailable");
+    assert.equal(await agentLookups(answering(new Response("<html>", { status: 200 }))).ownerOf(VAULT), "unavailable");
+    assert.equal(await agentLookups(answering(new Error("ECONNREFUSED"))).ownerOf(VAULT), "unavailable");
   });
 });

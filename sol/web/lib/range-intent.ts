@@ -11,8 +11,11 @@ export type RangeIntent =
   | { kind: "width"; halfWidth: number }
   /** "narrower" / "wider": the new half-width around the range's own centre (a custom range keeps its centre). */
   | { kind: "resize"; halfWidth: number }
-  /** Already as narrow (or wide) as a range can be. */
-  | { kind: "limit"; edge: "min" | "max" }
+  /**
+   * Already as narrow (or wide) as a range can be, or `asked` an explicit width past that edge ("±0.3%", "±80%"): the
+   * range stays as it is and Lumen says where the edge is.
+   */
+  | { kind: "limit"; edge: "min" | "max"; asked?: number }
   | { kind: "none" };
 
 const SMALL_STEP = 0.01;
@@ -68,7 +71,12 @@ export function parseRangeIntent(text: string, currentHalfWidth: number): RangeI
   if (!t) return { kind: "none" };
 
   const pct = re.percent.exec(t);
-  if (pct?.[1]) return asIntent(Number(pct[1]) / 100);
+  if (pct?.[1]) {
+    const asked = Number(pct[1]) / 100;
+    if (asked < MIN_HALF_WIDTH - 1e-9) return { kind: "limit", edge: "min", asked };
+    if (asked > MAX_HALF_WIDTH + 1e-9) return { kind: "limit", edge: "max", asked };
+    return asIntent(asked);
+  }
 
   const small = re.aBit.test(t);
   if (re.narrower.test(t)) {

@@ -84,6 +84,9 @@ import { OrcaChip, SolanaChip } from "./tokens.tsx";
 /** Steps of the new-vault chat (the right column numbers them the same way). */
 const STEP = { pool: 1, range: 2, deposit: 3, safety: 4, goal: 5, auto: 6, sign: 7 } as const;
 
+/** A half-width as the owner wrote it: 0.003 → "0.3%", 0.8 → "80%". */
+const pctText = (halfWidth: number) => `${Number((halfWidth * 100).toFixed(2))}%`;
+
 /** `agentKey`: the agent's public key from the server (`SOL_AGENT_ADDRESS`); null keeps signing simulated. */
 export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentKey?: string | null }) {
   const wallet = usePhantom();
@@ -307,10 +310,11 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   /**
    * The owner's own line (DES-1015). Before the vault exists there is no council to ask, so fixed rules answer, as in
    * the Ethereum app: on the range card a line like "a bit narrower" or "±4%" changes the range; anything else gets a
-   * pointer to the card. False while the council is still talking, so the line stays in the box.
+   * pointer to the card. False while the council is still talking or Phantom is open for the vault, so the line stays in
+   * the box.
    */
   const send = (line: string): boolean => {
-    if (talking.current) return false;
+    if (talking.current || busy) return false;
     void answer(line);
     return true;
   };
@@ -325,9 +329,13 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
             kind: "agent",
             agent: "lumen",
             text:
-              intent.edge === "min"
-                ? `That’s as narrow as it goes: ±${MIN_HALF_WIDTH * 100}%. Any tighter and we’d be moving it all day.`
-                : `That’s as wide as it goes: ±${MAX_HALF_WIDTH * 100}%.`,
+              intent.asked !== undefined
+                ? intent.edge === "min"
+                  ? `±${pctText(intent.asked)} is tighter than a range goes here: ±${MIN_HALF_WIDTH * 100}% is the narrowest. Any tighter and we’d be moving it all day. I’ve left the range as it was.`
+                  : `±${pctText(intent.asked)} is wider than a range goes here: ±${MAX_HALF_WIDTH * 100}% is the widest. I’ve left the range as it was.`
+                : intent.edge === "min"
+                  ? `That’s as narrow as it goes: ±${MIN_HALF_WIDTH * 100}%. Any tighter and we’d be moving it all day.`
+                  : `That’s as wide as it goes: ±${MAX_HALF_WIDTH * 100}%.`,
           },
         ]);
         return;
@@ -787,7 +795,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
         <Thread items={items} typing={typing} renderCard={renderCard} />
         <Composer
           onSend={send}
-          disabled={talkingNow}
+          disabled={talkingNow || busy}
           quick={step === STEP.range ? ["A bit narrower", "A bit wider", "±4%"] : []}
           placeholder={step === STEP.range ? "Tell Lumen how wide, e.g. “a bit narrower”" : "Ask the council anything"}
         />
