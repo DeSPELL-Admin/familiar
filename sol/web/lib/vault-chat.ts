@@ -11,8 +11,12 @@ export const PUBLIC_NOTE = "Questions and answers show on this vault’s page fo
 /** How often the chat is read while a turn is running (a meeting the owner opened takes minutes). */
 export const RUNNING_MS = 3000;
 
-/** The quick questions above the input: each is sent as the line it says. */
+/** The quick reply that asks the council to meet now and decide a move (DES-1011): sent with `move: true`. */
+export const MOVE_NOW = "Move it now";
+
+/** The quick replies above the input: each is sent as the line it says, "Move it now" as a meeting the owner opens. */
 export const QUICK_QUESTIONS: readonly string[] = [
+  MOVE_NOW,
   "Why this range?",
   "Is the hedge worth it?",
   "When does the hedge move?",
@@ -94,6 +98,8 @@ export interface MissedLine {
   after: string | null;
   question: string;
   text: string;
+  /** A turn this screen let go of (LOST_TEXT): the line goes once the chat shows that turn again. */
+  turn: string | null;
 }
 
 /** The chat's rows in order: the turns oldest first, each followed by the lines that failed right after it. */
@@ -102,10 +108,27 @@ export function chatRows(
   missed: readonly MissedLine[],
 ): ({ turn: ChatTurn; missed: null } | { turn: null; missed: MissedLine })[] {
   const ids = new Set(turns.map((t) => t.id));
+  const shown = missed.filter((m) => m.turn === null || !ids.has(m.turn));
   const after = (id: string | null) =>
-    missed.filter((m) => (id === null ? m.after === null || !ids.has(m.after) : m.after === id));
+    shown.filter((m) => (id === null ? m.after === null || !ids.has(m.after) : m.after === id));
   return [
     ...after(null).map((m) => ({ turn: null, missed: m })),
     ...turns.flatMap((t) => [{ turn: t, missed: null }, ...after(t.id).map((m) => ({ turn: null, missed: m }))]),
   ];
+}
+
+/** Where a signature request stands on the vault screen: its card is up, it was answered, or it isn't read yet. */
+export type RequestState = "waiting" | "gone";
+
+/**
+ * Each signature request the screen has read, waiting (pending, or held on screen while the owner signs) or gone
+ * (signed, turned down, expired or replaced). A request missing here isn't read yet: a raise asked a moment ago.
+ */
+export function requestStates(
+  read: readonly { id: string; status: string }[],
+  held: Iterable<string>,
+): Map<string, RequestState> {
+  const states = new Map<string, RequestState>(read.map((r) => [r.id, r.status === "pending" ? "waiting" : "gone"]));
+  for (const id of held) states.set(id, "waiting");
+  return states;
 }

@@ -11,9 +11,11 @@ import {
   LOST_TEXT,
   lineProblem,
   type MissedLine,
+  MOVE_NOW,
   mergeTurns,
   PUBLIC_NOTE,
   QUICK_QUESTIONS,
+  type RequestState,
 } from "../lib/vault-chat.ts";
 import { shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { AGENTS } from "./characters.tsx";
@@ -29,17 +31,19 @@ export function useVaultChat({
   vault,
   owner,
   every,
-  waiting,
+  requests,
+  recheck,
 }: {
   vault: string;
   /** The vault's owner; null until the agent knows the vault (the chat is not read before). */
   owner: string | null;
   every: number;
   /**
-   * The signature requests with a card on the screen now, or null before they are read: a raise asked in the chat
-   * links to its card while it's up (or might be).
+   * Where each signature request the screen has read stands, or null before they are read. A raise asked in the chat
+   * links to its card unless the request is gone; one the screen hasn't read yet asks `recheck` to read them again.
    */
-  waiting: ReadonlySet<string> | null;
+  requests: ReadonlyMap<string, RequestState> | null;
+  recheck(): void;
 }): {
   rows: ReactNode;
   composer: ReactNode;
@@ -53,10 +57,34 @@ export function useVaultChat({
   const [hint, setHint] = useState<string | null>(null);
   const [pace, setPace] = useState(every);
   const chat = useAgent<unknown[]>(owner ? `/vaults/${encodeURIComponent(vault)}/chat` : null, pace);
-  const read = chat.state === "ok" && Array.isArray(chat.data) ? chat.data.flatMap((x) => chatTurnOf(x) ?? []) : [];
+  // The chat as last read well: a read that fails keeps it on screen rather than emptying it.
+  const lastRead = useRef<{ vault: string; turns: ChatTurn[] }>({ vault, turns: [] });
+  if (chat.state === "ok" && Array.isArray(chat.data))
+    lastRead.current = { vault, turns: chat.data.flatMap((x) => chatTurnOf(x) ?? []) };
+  const read = lastRead.current.vault === vault ? lastRead.current.turns : [];
   const turns = mergeTurns(read, mine);
   const want = chatRefreshMs(turns, every);
-  useEffect(() => setPace(want), [want]);
+  // A turn that starts running is read every 3 s from now, not after the wait already set at the slower pace.
+  const lastWant = useRef(want);
+  useEffect(() => {
+    const before = lastWant.current;
+    lastWant.current = want;
+    setPace(want);
+    if (want < before) chat.reload();
+  }, [want, chat.reload]);
+  // A raise asked in the chat names a request the screen may not have read yet: read the requests again, once each.
+  const rechecked = useRef(new Set<string>());
+  const unread = turns.flatMap((t) =>
+    t.raise && requests !== null && !requests.has(t.raise.signatureId) ? [t.raise.signatureId] : [],
+  );
+  const unreadKey = unread.join(" ");
+  useEffect(() => {
+    if (!unreadKey) return;
+    const fresh = unreadKey.split(" ").filter((id) => !rechecked.current.has(id));
+    if (fresh.length === 0) return;
+    for (const id of fresh) rechecked.current.add(id);
+    recheck();
+  }, [unreadKey, recheck]);
   const keys = useRef(0);
   // An answer that lands after the owner left the vault is dropped, and waiting on a running turn stops.
   const stop = useRef<AbortController | null>(null);
@@ -88,25 +116,38 @@ export function useVaultChat({
       return false;
     }
     setHint(null);
-    void send(line.trim(), address, signMessage);
+    const question = line.trim();
+    void send(question, question === MOVE_NOW, address, signMessage);
     return true;
   }
 
-  async function send(question: string, address: string, signMessage: (m: Uint8Array) => Promise<Uint8Array>) {
+  async function send(
+    question: string,
+    move: boolean,
+    address: string,
+    signMessage: (m: Uint8Array) => Promise<Uint8Array>,
+  ) {
     const signal = stop.current?.signal;
     const after = turns.at(-1)?.id ?? null;
-    const miss = (text: string) => setMissed((xs) => [...xs, { key: keys.current++, after, question, text }]);
+    const miss = (text: string, turn: string | null = null) =>
+      setMissed((xs) => [...xs, { key: keys.current++, after, question, text, turn }]);
     follow();
     setAsking(question);
-    const r = await askCouncil({ vault, owner: address, signMessage, body: { text: question } });
+    const r = await askCouncil({
+      vault,
+      owner: address,
+      signMessage,
+      body: { text: question, ...(move ? { move } : {}) },
+    });
     if (signal?.aborted) return;
     setAsking(null);
-    chat.reload();
     if (!r.ok) {
-      // 409: the turn already running shows from the read above.
+      // 409: the turn already running shows from a read now. Any other refusal changed nothing to read.
+      if (r.status === 409) chat.reload();
       miss(askProblemText(r));
       return;
     }
+    chat.reload();
     const keep = (t: ChatTurn) => setMine((xs) => [...xs.filter((x) => x.id !== t.id), t]);
     keep(r.turn);
     if (r.turn.status !== "running") return;
@@ -116,7 +157,8 @@ export function useVaultChat({
     if (signal?.aborted) return;
     if (!done || done.status === "running") {
       setMine((xs) => xs.filter((x) => x.id !== r.turn.id));
-      miss(LOST_TEXT);
+      // The line goes again if the chat shows that turn later (the agent came back and finished it).
+      miss(LOST_TEXT, r.turn.id);
     }
   }
 
@@ -127,7 +169,7 @@ export function useVaultChat({
       {(items.length > 0 || asking) && <CouncilDivider text="Chat with the council" />}
       {items.map(({ turn, missed: m }) =>
         turn ? (
-          <TurnRows key={turn.id} turn={turn} waiting={waiting} />
+          <TurnRows key={turn.id} turn={turn} requests={requests} />
         ) : m ? (
           <div key={`m${m.key}`} className="chat-turn" data-chat="missed">
             <OwnerLine text={m.question} to={null} />
@@ -194,7 +236,7 @@ function OwnerLine({ text, to }: { text: string; to: ChatAgent | null }) {
 }
 
 /** One turn: the owner's line, then the answer, the agent typing while it runs, or the line it failed with. */
-function TurnRows({ turn, waiting }: { turn: ChatTurn; waiting: ReadonlySet<string> | null }) {
+function TurnRows({ turn, requests }: { turn: ChatTurn; requests: ReadonlyMap<string, RequestState> | null }) {
   const raise = turn.raise;
   return (
     <div className="chat-turn" data-chat="turn" data-status={turn.status}>
@@ -215,7 +257,7 @@ function TurnRows({ turn, waiting }: { turn: ChatTurn; waiting: ReadonlySet<stri
             turn.status === "answered" && (turn.cites.length > 0 || raise) ? (
               <div className="chat-cites">
                 {raise &&
-                  (waiting === null || waiting.has(raise.signatureId) ? (
+                  (requests?.get(raise.signatureId) !== "gone" ? (
                     <a href={`#${requestAnchor(raise.signatureId)}`} data-chat="raise">
                       Sign the raise on its card ↑
                     </a>

@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ChatTurn } from "./council-chat.ts";
-import { askProblemText, chatRefreshMs, chatRows, lineProblem, mergeTurns, RUNNING_MS } from "./vault-chat.ts";
+import {
+  askProblemText,
+  chatRefreshMs,
+  chatRows,
+  lineProblem,
+  MOVE_NOW,
+  mergeTurns,
+  QUICK_QUESTIONS,
+  RUNNING_MS,
+  requestStates,
+} from "./vault-chat.ts";
 
 const turn = (id: string, over: Partial<ChatTurn> = {}): ChatTurn => ({
   id,
@@ -81,12 +91,24 @@ describe("what Kit says about a line that didn't go through", () => {
 });
 
 describe("where a line that didn't go through shows", () => {
-  const miss = (key: number, after: string | null) => ({ key, after, question: `q${key}`, text: "no" });
+  const miss = (key: number, after: string | null, lost: string | null = null) => ({
+    key,
+    after,
+    question: `q${key}`,
+    text: "no",
+    turn: lost,
+  });
   const ids = (rows: ReturnType<typeof chatRows>) => rows.map((r) => (r.turn ? r.turn.id : `m${r.missed.key}`));
 
   it("goes after the last turn known when it was sent, whatever the clocks say", () => {
     const rows = chatRows([turn("t1"), turn("t2")], [miss(0, null), miss(1, "t1"), miss(2, "t2"), miss(3, "t1")]);
     assert.deepEqual(ids(rows), ["m0", "t1", "m1", "m3", "t2", "m2"]);
+  });
+
+  it("goes away once the turn the screen let go of shows in the chat again", () => {
+    // The meeting the owner opened couldn't be read for a while; then the agent answered it.
+    assert.deepEqual(ids(chatRows([turn("t1")], [miss(0, null, "t2")])), ["m0", "t1"]);
+    assert.deepEqual(ids(chatRows([turn("t1"), turn("t2")], [miss(0, null, "t2")])), ["t1", "t2"]);
   });
 
   it("goes first when the turn it followed is no longer read", () => {
@@ -99,5 +121,33 @@ describe("a line the chat box keeps", () => {
     assert.equal(lineProblem("a".repeat(500)), null);
     assert.equal(lineProblem(`  ${"a".repeat(500)}  `), null);
     assert.equal(lineProblem("a".repeat(501)), "The council takes up to 500 characters; this line has 501.");
+  });
+});
+
+describe("the quick replies", () => {
+  it("start with Move it now, the one that opens a meeting", () => {
+    assert.equal(QUICK_QUESTIONS[0], MOVE_NOW);
+    assert.equal(MOVE_NOW, "Move it now");
+  });
+});
+
+describe("where a raise's signature request stands", () => {
+  it("is waiting while pending or held on screen, gone once answered, and unread when not listed", () => {
+    const states = requestStates(
+      [
+        { id: "a", status: "pending" },
+        { id: "b", status: "signed" },
+        { id: "c", status: "expired" },
+        { id: "d", status: "rejected" },
+      ],
+      ["c"],
+    );
+    assert.equal(states.get("a"), "waiting");
+    assert.equal(states.get("b"), "gone");
+    // The owner is signing it: the card stays up though the agent already moved on.
+    assert.equal(states.get("c"), "waiting");
+    assert.equal(states.get("d"), "gone");
+    // Asked a moment ago, not read yet: no word on it, so the chat keeps its link and has the requests read again.
+    assert.equal(states.get("e"), undefined);
   });
 });

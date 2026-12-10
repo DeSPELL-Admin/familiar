@@ -20,6 +20,7 @@ import { FORCED_TEXT } from "../lib/ledger.ts";
 import { type PoolOption, poolForVault, withPrice } from "../lib/pools.ts";
 import { choiceWords } from "../lib/position.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
+import { requestStates } from "../lib/vault-chat.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { PendingGoalCard } from "./pending-goal-card.tsx";
@@ -73,10 +74,8 @@ export function LiveVaultScreen({ id }: { id: string }) {
     vault: id,
     owner: known ? view.data.owner : null,
     every,
-    waiting:
-      requests.state === "ok"
-        ? new Set([...requests.data.filter((r) => r.status === "pending").map((r) => r.id), ...signing])
-        : null,
+    requests: requests.state === "ok" ? requestStates(requests.data, signing) : null,
+    recheck: requests.reload,
   });
 
   if (view.state !== "ok") {
@@ -148,6 +147,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
                 requests.reload();
                 view.reload();
               }}
+              onFailed={requests.reload}
             />
           ))}
           {signals.state === "ok" && <OutsideCard signals={signals.data} view={v} pool={pool} extras={NO_EXTRAS} />}
@@ -321,6 +321,7 @@ function RequestCard({
   gone,
   onBusy,
   onDone,
+  onFailed,
 }: {
   request: SignatureRequest;
   /** The last read no longer lists the request as pending: the card stays only while it is busy or shows an error. */
@@ -328,6 +329,8 @@ function RequestCard({
   /** True while the card must stay up: Phantom is open, or the card shows why it didn't go through. */
   onBusy(busy: boolean): void;
   onDone(text: string): void;
+  /** The answer didn't go through: the requests are read again (the agent may have answered or replaced this one). */
+  onFailed(): void;
 }) {
   const wallet = usePhantom();
   const [busy, setBusy] = useState<"sign" | "reject" | null>(null);
@@ -375,6 +378,7 @@ function RequestCard({
       setError(
         stale ? text.replace(/: ask again\.?$/, ". Ask for the raise again in the chat if you still want it.") : text,
       );
+      onFailed();
     } finally {
       setBusy(null);
       setExpiresAt(null);
@@ -390,6 +394,7 @@ function RequestCard({
       onDone("Turned down. Nothing was sent on chain.");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      onFailed();
     } finally {
       setBusy(null);
     }
@@ -412,7 +417,8 @@ function RequestCard({
       )}
       <span style={{ color: "var(--coral)" }}>
         {requestReasonText(request.reason, paper, request.choice)}
-        {request.detail ? ` · ${request.detail}` : ""}
+        {/* The owner's raise already says what was asked; the agent's detail says it again. */}
+        {request.detail && request.reason !== "OwnerRaise" ? ` · ${request.detail}` : ""}
       </span>
       <span className="note">{requestLimitNote(request, (n) => usd(n, 0), paper)}</span>
       <span className="note" data-testid="tx-note">
