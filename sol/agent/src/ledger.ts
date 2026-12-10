@@ -211,7 +211,8 @@ function stretchGrowth(
 /**
  * Each point's value with the owner's deposits and withdrawals taken out (DES-1029): the first clear point's value
  * grown by the vault's own return, chained as in `vsHoldOf` over the points no flow lands near. A point a flow lands
- * near between two clear ones takes the value in between them (by time). Points before the first clear one or after
+ * near between two clear ones takes the gap to just holding in between theirs (by time), at its own price, so the
+ * stretches around it add no gap the vault did not have. Points before the first clear one or after
  * the last are left out (null), as `vsHoldOf` leaves them out, so the record starts and ends where the card does. Null
  * when a flow cannot be valued or placed, or no point is clear.
  */
@@ -219,7 +220,10 @@ function flowFreeValues(points: readonly Point[], flows: readonly ValuedFlow[]):
   const flowAt = flows.map((f) => Date.parse(f.at));
   const clear = points.flatMap((p, i) => (clearOfFlows(p, flowAt) ? [i] : []));
   if (clear.length === 0) return null;
-  const start = (points[clear[0] as number] as Point).valueUsd;
+  const p0 = points[clear[0] as number] as Point;
+  const start = p0.valueUsd;
+  // Just holding the first clear point's mix, as `trackLedger` measures it.
+  const hold = (p: Point) => start * (p0.solShare * (p.price / p0.price) + (1 - p0.solShare));
   const index = new Map<number, number>([[clear[0] as number, 1]]);
   for (let k = 1; k < clear.length; k++) {
     const a = clear[k - 1] as number;
@@ -235,9 +239,11 @@ function flowFreeValues(points: readonly Point[], flows: readonly ValuedFlow[]):
     const after = clear.find((c) => c > i);
     if (before === undefined || after === undefined) return null;
     const from = index.get(before) as number;
-    const a = (points[before] as Point).at;
-    const b = (points[after] as Point).at;
-    return start * (from + ((index.get(after) as number) - from) * ((p.at - a) / (b - a)));
+    const pa = points[before] as Point;
+    const pb = points[after] as Point;
+    const gapA = start * from - hold(pa);
+    const gapB = start * (index.get(after) as number) - hold(pb);
+    return hold(p) + gapA + (gapB - gapA) * ((p.at - pa.at) / (pb.at - pa.at));
   });
 }
 
@@ -344,8 +350,9 @@ function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p
       lvr: gap - fees - lstYield - costs - swaps,
       lvr24hUsd: lvr24hUsd * from.scale,
       shortSol,
-      hedgePrice: -shortSol * (to.price - from.price),
-      hedgeFunding: -shortSol * from.price * fundingDaily * days,
+      // The short's P&L at the flow-free size, as the rest of the stretch (the short itself is shown as it was).
+      hedgePrice: -shortSol * (to.price - from.price) * from.scale,
+      hedgeFunding: -shortSol * from.price * fundingDaily * days * from.scale,
     });
   }
   return stretches;

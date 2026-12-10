@@ -568,6 +568,35 @@ describe("track record ledger with the owner's deposits and withdrawals (DES-102
     assert.ok(Math.abs(total(l) - gapAtEnd(l)) < 1e-9);
   });
 
+  it("gives a point a flow lands near the gap between its neighbours' at its own price", () => {
+    // SOL spikes at the read 30 s after a deposit; the reads either side are clear of it.
+    const spiked = snaps.map((x, i) => meeting(i, x.h === 3 ? { ...x, price: 152 } : x));
+    const at3 = new Date(Date.parse(iso(3)) - 30_000).toISOString();
+    const l = trackLedger(spiked, [], null, [], [{ at: at3, usd: 100 }]);
+    const s = l.series?.data;
+    assert.ok(s);
+    const gap = (i: number) =>
+      (s.vaultUsd[i] as number) -
+      (s.vaultUsd[0] as number) *
+        (s.startSolShare * ((s.price[i] as number) / (s.price[0] as number)) + 1 - s.startSolShare);
+    assert.ok(Math.abs(gap(3) - (gap(2) + gap(4)) / 2) < 1e-6, `${gap(2)} ${gap(3)} ${gap(4)}`);
+  });
+
+  it("weighs the paper short's P&L at the flow-free size", () => {
+    const resize = executed("hedge", { kind: "hedge_resize", fromSol: 0, toSol: 1, trigger: "drift" }, 0);
+    // SOL rises to 150 after the withdrawal, so the short loses there.
+    const hedged = snaps.map((x, i) => {
+      const m = meeting(i, { ...x, price: x.h >= 4 ? 150 : x.price, facts: [["Paper short now", 1]] });
+      return i === 0 ? { ...m, decisions: [resize] } : m;
+    });
+    const withFlows = trackLedger(hedged, [], null, [], flows).hedgePnl?.data ?? [];
+    const raw = trackLedger(hedged, [], null).hedgePnl?.data ?? [];
+    const sum = (d: typeof raw) => d.reduce((a, x) => a + x.price + x.funding, 0);
+    assert.ok(raw.length > 0);
+    // After the half withdrawal the flow-free vault is about twice the real one, so the short counts about twice.
+    assert.ok(Math.abs(sum(withFlows)) > Math.abs(sum(raw)) * 1.2, `${sum(withFlows)} vs ${sum(raw)}`);
+  });
+
   it("keeps the real values when a flow cannot be valued", () => {
     const l = trackLedger(meetings, [], null, [], [{ at: iso(2.5), usd: null }]);
     assert.deepEqual(l.series?.data.vaultUsd, trackLedger(meetings, [], null).series?.data.vaultUsd);

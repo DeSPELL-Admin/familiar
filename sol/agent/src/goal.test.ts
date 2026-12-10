@@ -230,6 +230,31 @@ describe("the vault page's goal with the chain's flow reader", () => {
     assert.ok(near0(offline), String(offline));
   });
 
+  it("lets the Track record opened on its own end at the read it took once the flows are read through it", async () => {
+    let through = "2026-12-09T02:00:00.000Z";
+    const reader: DepositReader = {
+      flows: () => [{ at: "2026-12-09T02:30:00.000Z", mint: USDC, amount: -1_000_000_000n }],
+      through: () => through,
+      refresh: async () => {},
+      decimals: (mint) => (mint === USDC ? 6 : 9),
+    };
+    const { agent, program } = chainAgent(
+      () => ({ ...start, valueUsd: 1000, holdings: { ...CASH, usdc: 1000 } }),
+      reader,
+    );
+    await firstMeeting(agent);
+    // The page reads the vault now (03:00), newer than the listing: the record ends at the first meeting.
+    assert.equal((await agent.record(VAULT)).ledger?.series, null);
+    // The listing catches up, and the next visit can't read the vault: it ends at the read the first visit took.
+    through = "2026-12-09T03:00:00.000Z";
+    program.read = async () => {
+      throw new Error("RPC down");
+    };
+    const v = (await agent.record(VAULT)).ledger?.series?.data.vaultUsd ?? [];
+    assert.ok(v.length >= 2, String(v));
+    assert.ok(Math.abs((v.at(-1) as number) / (v[0] as number) - 1) < 0.001, String(v));
+  });
+
   it("is not known before the flows are read", async () => {
     const reader: DepositReader = {
       flows: () => null,

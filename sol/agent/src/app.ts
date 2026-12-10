@@ -455,6 +455,9 @@ export class Agent {
     const results = this.store.resultsOf(vault);
     // The vault's last read ends the history; without it (an RPC outage) the history ends at the last meeting.
     const last = await this.#o.program.read(vault, { view: true }).catch(() => null);
+    // Kept among the recent reads as the card keeps it, so a later visit can end at it once the flows are read through
+    // it (a read now is nearly always newer than the flow listing).
+    if (last) this.measureVsHold(last);
     const history = this.#flowFreeHistory(vault, last);
     const byJob = Object.fromEntries(
       JOBS.map((job) => {
@@ -490,7 +493,8 @@ export class Agent {
     // What the flows are valued against (its mints and price): the read now, else the latest this run (a meeting's
     // snapshot has no mints).
     const basis = last ?? [...reads].sort(byTime).at(-1) ?? null;
-    if (!deposits || !basis) return { meetings, last, flows: null };
+    // A demo vault keeps its scripted figure on the card, so its record takes no flows out either.
+    if (!deposits || !basis || basis.provider === "demo") return { meetings, last, flows: null };
     void deposits.refresh(vault);
     const flows = deposits.flows(vault);
     const through = deposits.through(vault);
