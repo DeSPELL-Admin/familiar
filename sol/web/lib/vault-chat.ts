@@ -1,9 +1,9 @@
 /**
  * The vault screen's chat with the council (DES-1016), on top of the agent's chat (lib/council-chat.ts): which turns
- * show, how often the chat is read again, the "@" the owner types, and what Kit says when a line could not be sent.
+ * show and in what order, how often the chat is read again, and what Kit says when a line could not be sent.
  * The chat is public: anyone who opens the vault reads it; only the vault's owner writes.
  */
-import type { AskResult, ChatAgent, ChatTurn } from "./council-chat.ts";
+import { type AskResult, type ChatTurn, lineLength, MAX_LINE } from "./council-chat.ts";
 
 /** Under the input: the chat is not private. */
 export const PUBLIC_NOTE = "Questions and answers show on this vault’s page for anyone who opens it.";
@@ -53,7 +53,10 @@ export function askProblemText(r: Extract<AskResult, { ok: false }>): string {
       return `I couldn’t take that line: ${r.error}.`;
     case 401:
     case 403:
-      return "Only this vault’s owner can talk to the council. Nothing was sent; the next line asks Phantom to sign in again.";
+      // This site forgot the chat session only for its own refusals (sign_in, not_owner): then the next line signs again.
+      return r.error === "sign_in" || r.error === "not_owner"
+        ? "Only this vault’s owner can talk to the council. Nothing was sent; the next line asks Phantom to sign in again."
+        : `Only this vault’s owner can talk to the council. Nothing was sent (${r.error}).`;
     case 404:
       return "The agent doesn’t follow this vault yet, so the council can’t answer here.";
     case 409:
@@ -71,4 +74,38 @@ function waitText(sec: number | undefined): string {
   if (sec === undefined || !Number.isFinite(sec) || sec <= 0) return "a minute";
   if (sec < 90) return `${Math.ceil(sec)} s`;
   return `${Math.ceil(sec / 60)} min`;
+}
+
+/** What Kit says when a turn that was running can no longer be read (the agent restarted, or it left the last 50). */
+export const LOST_TEXT = "I lost track of that one. If it opened a meeting, its decision shows with the meetings.";
+
+/** Why the chat box keeps a line instead of sending it, or null when it can go. */
+export function lineProblem(line: string): string | null {
+  const n = lineLength(line);
+  return n > MAX_LINE ? `The council takes up to ${MAX_LINE} characters; this line has ${n}.` : null;
+}
+
+/**
+ * A line that did not reach the council, shown after the last turn the screen knew when it was sent (`after`, a turn
+ * id, or null before any): its place does not depend on this browser's clock against the agent's.
+ */
+export interface MissedLine {
+  key: number;
+  after: string | null;
+  question: string;
+  text: string;
+}
+
+/** The chat's rows in order: the turns oldest first, each followed by the lines that failed right after it. */
+export function chatRows(
+  turns: readonly ChatTurn[],
+  missed: readonly MissedLine[],
+): ({ turn: ChatTurn; missed: null } | { turn: null; missed: MissedLine })[] {
+  const ids = new Set(turns.map((t) => t.id));
+  const after = (id: string | null) =>
+    missed.filter((m) => (id === null ? m.after === null || !ids.has(m.after) : m.after === id));
+  return [
+    ...after(null).map((m) => ({ turn: null, missed: m })),
+    ...turns.flatMap((t) => [{ turn: t, missed: null }, ...after(t.id).map((m) => ({ turn: null, missed: m }))]),
+  ];
 }

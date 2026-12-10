@@ -1001,6 +1001,10 @@
 .vault-chat .qr button {
   flex: none;
 }
+.chat-hint {
+  color: var(--coral);
+}
+
 .vault-chat .qr button:disabled {
   opacity: 0.5;
   cursor: default;

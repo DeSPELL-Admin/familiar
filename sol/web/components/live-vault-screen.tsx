@@ -69,7 +69,15 @@ export function LiveVaultScreen({ id }: { id: string }) {
   useEffect(() => setEvery(want), [want]);
   const [panelOpen, setPanelOpen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const chat = useVaultChat({ vault: id, owner: known ? view.data.owner : null, every });
+  const chat = useVaultChat({
+    vault: id,
+    owner: known ? view.data.owner : null,
+    every,
+    waiting:
+      requests.state === "ok"
+        ? new Set([...requests.data.filter((r) => r.status === "pending").map((r) => r.id), ...signing])
+        : null,
+  });
 
   if (view.state !== "ok") {
     return (
@@ -362,8 +370,11 @@ function RequestCard({
     } catch (e) {
       const text = e instanceof Error ? e.message : String(e);
       // A raise the agent no longer offers (the tier changed after it was asked): the owner asks again in the chat.
-      const again = request.choice.kind === "set_tier" && text.startsWith("Nothing to sign");
-      setError(again ? `${text} Ask for the raise again in the chat if you still want it.` : text);
+      // The agent says ": ask again" only for that case; an already signed raise is left as it is.
+      const stale = request.choice.kind === "set_tier" && /: ask again\.?$/.test(text);
+      setError(
+        stale ? text.replace(/: ask again\.?$/, ". Ask for the raise again in the chat if you still want it.") : text,
+      );
     } finally {
       setBusy(null);
       setExpiresAt(null);
