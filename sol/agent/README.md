@@ -188,6 +188,15 @@ of the facts it cites, the meeting it read, the model); each vault keeps its las
 rejected for its records drops the chat with them: it cites those meetings. A turn the state file holds in another
 shape (a hand edit) is left out.
 
+"Move it now" (DES-1011): `{ text, move: true }` calls a meeting for the vault, the one a wake runs (`reason:
+"owner"`, detail "The owner asked in the chat to move now"), so it acts only within the vault's tiers, checks and
+goal. A meeting takes minutes with Claude, longer than the web waits, so the response is 202 with the turn
+`running`; the page asks `GET /vaults/:v/chat/:id` until it is `answered`, with Kit's statement from that meeting and
+its `meetingId`, or `failed` (the meeting did not run, or a woken one got there first). While it runs every other line
+for the vault gets 409 with the running turn's id in `turn`; a move while a woken meeting runs gets 409 too (a
+question still goes: it only reads). A turn still `running` when the agent stops reads back `failed`: its meeting
+stopped with it. Turns kept before DES-1011 have no `kind` and read back as questions.
+
 The chat is as public as the rest of the vault page: `GET /vaults/:v/chat` takes no token, like the meetings and the
 signature requests, so anyone who opens the vault page reads the owner's questions with the answers (the web's
 read-only "watch a vault" needs no wallet). Only asking is the owner's. The page says so under the input; a question
