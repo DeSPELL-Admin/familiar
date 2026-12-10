@@ -98,6 +98,10 @@ export function useVaultChat({
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new vault read replaces the saved answer
   useEffect(() => setSaved(null), [nowKey]);
   const goalIs = saved ?? goalNow;
+  // One goal save at a time: a second card applied before the first is signed would be worked out from the old goal.
+  const goalBusy = [...goals.values()].some((g) => g.state === "signing");
+  // The same, before the next render shows it (two clicks in one frame).
+  const goalSaving = useRef(false);
   const chat = useAgent<unknown[]>(owner ? `/vaults/${encodeURIComponent(vault)}/chat` : null, pace);
   // A read that fails, even right after a send, keeps the last good one on screen (useAgent).
   const read = chat.state === "ok" && Array.isArray(chat.data) ? chat.data.flatMap((x) => chatTurnOf(x) ?? []) : [];
@@ -216,6 +220,21 @@ export function useVaultChat({
       set({ state: "failed", text: "Phantom can’t sign a message right now. Reconnect it and try again." });
       return;
     }
+    if (goalSaving.current) return;
+    goalSaving.current = true;
+    try {
+      await saveGoal(goal, signMessage, address, set);
+    } finally {
+      goalSaving.current = false;
+    }
+  }
+
+  async function saveGoal(
+    goal: GoalChoice,
+    signMessage: (message: Uint8Array) => Promise<Uint8Array>,
+    address: string,
+    set: (step: GoalStep | null) => void,
+  ) {
     set({ state: "signing" });
     const signal = stop.current?.signal;
     // Only Phantom's own answer counts as the owner turning it down; a failure after the signature is the agent's.
@@ -310,6 +329,7 @@ export function useVaultChat({
               base,
               owner: isOwner,
               step: goals.get(turn.id) ?? null,
+              busy: goalBusy,
               apply: (p) => void applyGoal(turn.id, p),
             }}
           />
@@ -393,6 +413,7 @@ function TurnRows({
     base: string;
     owner: boolean;
     step: GoalStep | null;
+    busy: boolean;
     apply(proposal: GoalChoice): void;
   };
 }) {
@@ -467,6 +488,7 @@ function GoalCard({
   base,
   owner,
   step,
+  busy,
   apply,
 }: {
   proposal: GoalChoice;
@@ -477,6 +499,8 @@ function GoalCard({
   base: string;
   owner: boolean;
   step: GoalStep | null;
+  /** A goal card is waiting on Phantom: the others wait too. */
+  busy: boolean;
   apply(goal: GoalChoice): void;
 }) {
   const next = now ? goalToApply(proposal, from, now) : proposal;
@@ -493,19 +517,18 @@ function GoalCard({
       ))}
       <div className="chat-goal-act">
         {inUse ? (
-          <span data-chat="goal-saved">This is the vault’s goal now. The council meets by it.</span>
+          <span data-chat="goal-saved">
+            {sameGoal(now, proposal)
+              ? "This is the vault’s goal now. The council meets by it."
+              : "The vault’s goal covers this now, with its other picks. The council meets by it."}
+          </span>
         ) : !owner ? (
           <span className="chat-dim">Only the vault’s owner applies a goal.</span>
         ) : now === null ? (
           <span className="chat-dim">Reading the vault’s goal…</span>
         ) : (
           <>
-            <button
-              type="button"
-              className="btn sm primary"
-              disabled={step?.state === "signing"}
-              onClick={() => apply(next)}
-            >
+            <button type="button" className="btn sm primary" disabled={busy} onClick={() => apply(next)}>
               {step?.state === "signing" ? "Sign in Phantom…" : "Apply goal"}
             </button>
             <span className={step?.state === "failed" ? "chat-hint" : "chat-dim"}>
