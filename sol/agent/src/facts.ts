@@ -69,7 +69,7 @@ export class FactTable {
 export function format(value: number, unit: FactUnit, token = "SOL"): string {
   switch (unit) {
     case "usd":
-      return `${value < 0 ? "−" : ""}$${Math.abs(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      return usdText(value);
     case "price":
       // Under $1 (JUP) two places would hide a 2% gap: 0.2008 and 0.2045 both read 0.20.
       return value.toFixed(Math.abs(value) < 1 ? 4 : 2);
@@ -86,6 +86,20 @@ export function format(value: number, unit: FactUnit, token = "SOL"): string {
     case "multiple":
       return `${trim(value.toFixed(2))}×`;
   }
+}
+
+/**
+ * Dollars to the cent. An amount under a cent keeps two significant digits ("$0.0044", "−$0.001"), so a rebalance's
+ * gain and its bar don't both read $0.00 (DES-1028); under a millionth of a dollar it says so instead.
+ */
+function usdText(value: number): string {
+  const abs = Math.abs(value);
+  const sign = value < 0 ? "−" : "";
+  if (abs === 0 || abs >= 0.01) {
+    return `${sign}$${abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  if (abs < 0.000_001) return value < 0 ? "a loss under $0.000001" : "under $0.000001";
+  return `${sign}$${trim(abs.toFixed(1 - Math.floor(Math.log10(abs))))}`;
 }
 
 function trim(text: string): string {

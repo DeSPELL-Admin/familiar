@@ -88,6 +88,16 @@ describe("facts", () => {
     assert.equal(format(0.2045, "price"), "0.2045");
     assert.equal(format(142.385, "price"), "142.38");
   });
+  it("keeps an amount under a cent, so a rebalance's gain and bar don't read $0.00 (DES-1028)", () => {
+    assert.equal(format(0.0044, "usd"), "$0.0044");
+    assert.equal(format(-0.001, "usd"), "−$0.001");
+    assert.equal(format(0.00999, "usd"), "$0.01");
+    assert.equal(format(0.0000004, "usd"), "under $0.000001");
+    assert.equal(format(-0.0000004, "usd"), "a loss under $0.000001");
+    assert.equal(format(0, "usd"), "$0.00");
+    assert.equal(format(0.51, "usd"), "$0.51");
+    assert.equal(format(-1234.5, "usd"), "−$1,234.50");
+  });
   it("refuses a non-finite number from a tool", () => {
     assert.throws(() => table.add("Bad", Number.NaN, "usd", "move_economics", "mainnet-data"), /not a finite number/);
   });

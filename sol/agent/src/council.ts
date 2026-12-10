@@ -740,7 +740,7 @@ export class Council {
     const extra = c.rehearsal
       ? [
           facts.add(`${c.label}: cost`, c.costUsd, "usd", "move_economics", "mainnet-data", { forced: true }),
-          facts.add(`${c.label}: swap`, c.swapUsd, "usd", "move_economics", "mainnet-data", { forced: true }),
+          facts.add(`${c.label}: amount to swap`, c.swapUsd, "usd", "move_economics", "mainnet-data", { forced: true }),
         ]
       : [];
     const mark = facts.add(
@@ -819,9 +819,10 @@ export class Council {
     const ids = [
       facts.add(`${base} share of the vault`, rb.solShare, "ratio", "rebalance_economics", "mainnet-data"),
       facts.add(`Target ${base} share`, rb.targetSolShare, "ratio", "rebalance_economics", "mainnet-data"),
-      facts.add("Rebalancing swap", rb.swapUsd, "usd", "rebalance_economics", "mainnet-data"),
+      // The swap's size, not what it costs (DES-1028: Kit read "Rebalancing swap" as a cost).
+      facts.add("Rebalance: amount to swap", rb.swapUsd, "usd", "rebalance_economics", "mainnet-data"),
       facts.add("Rebalance: gain over not swapping", rb.gainUsd, "usd", "rebalance_economics", "mainnet-data"),
-      facts.add("Rebalance: cost", rb.costUsd, "usd", "rebalance_economics", "mainnet-data"),
+      facts.add("Rebalance: cost of the swap", rb.costUsd, "usd", "rebalance_economics", "mainnet-data"),
       facts.add("Rebalance: bar to clear", bar, "usd", "rebalance_economics", "mainnet-data"),
     ];
     const go = rb.swapUsd > 0 && rb.gainUsd > bar;
