@@ -174,6 +174,11 @@ export function useVaultChat({
   return { rows, composer };
 }
 
+/** The id of a signature request's card on the vault screen, which a raise asked in the chat links to (DES-1014). */
+export function requestAnchor(id: string): string {
+  return `request-${id}`;
+}
+
 function OwnerLine({ text, to }: { text: string; to: ChatAgent | null }) {
   return (
     <div className="msg-u in">
@@ -201,8 +206,16 @@ function TurnRows({ turn }: { turn: ChatTurn }) {
           mood={turn.status === "failed" ? "alert" : undefined}
           answering={turn.to !== null && turn.to === turn.agent}
           card={
-            turn.status === "answered" && turn.cites.length > 0 ? (
-              <div className="chat-cites">Read: {turn.cites.join(" · ")}</div>
+            turn.status === "answered" && (turn.cites.length > 0 || turn.raise) ? (
+              <div className="chat-cites">
+                {turn.raise && (
+                  <a href={`#${requestAnchor(turn.raise.signatureId)}`} data-chat="raise">
+                    Sign the raise on its card ↑
+                  </a>
+                )}
+                {turn.raise && turn.cites.length > 0 && " · "}
+                {turn.cites.length > 0 && `Read: ${turn.cites.join(" · ")}`}
+              </div>
             ) : undefined
           }
         >

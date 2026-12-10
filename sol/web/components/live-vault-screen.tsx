@@ -26,7 +26,7 @@ import { PendingGoalCard } from "./pending-goal-card.tsx";
 import { Side } from "./side.tsx";
 import { SourceTag } from "./sources.tsx";
 import { ExplorerLink, Links, MemoLink, OutsideCard } from "./vault-cards.tsx";
-import { useVaultChat } from "./vault-chat.tsx";
+import { requestAnchor, useVaultChat } from "./vault-chat.tsx";
 import { VaultPanel } from "./vault-panel.tsx";
 import { VaultTop } from "./vault-top.tsx";
 
@@ -385,7 +385,7 @@ function RequestCard({
   };
 
   return (
-    <div className="card cardpad" data-card="request">
+    <div className="card cardpad" data-card="request" id={requestAnchor(request.id)}>
       <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
         <b>
           {JOB_LABEL[request.job]} · {paper ? "needs your approval" : "needs your signature"}
