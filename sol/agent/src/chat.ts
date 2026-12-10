@@ -64,6 +64,10 @@ const STALE_READ_MS = 5 * 60_000;
 const CHAT_MAX_TOKENS = 2_000;
 
 export const CHAT_FAILED = "Kit could not answer just now. Try again in a minute.";
+/** The failed answer under the asked agent's name (DES-1013). */
+export function chatFailed(agent: AgentName): string {
+  return CHAT_FAILED.replace("Kit", AGENT_LABELS[agent]);
+}
 export const MOVE_FAILED = "The council could not meet just now. Try again in a minute.";
 export const MOVE_BUSY = "A meeting for this vault was already running. Its result is in the meetings list.";
 export const TIER_FAILED = "That could not be done just now. Try again in a minute.";
@@ -442,7 +446,7 @@ export class VaultChat {
       agent,
       meetingId: meeting?.id ?? null,
     };
-    const failed: ChatTurn = { ...base, answer: CHAT_FAILED, cites: [], model: "rules", status: "failed" };
+    const failed: ChatTurn = { ...base, answer: chatFailed(agent), cites: [], model: "rules", status: "failed" };
     const requested = this.#o.models[agent];
     const who = `[chat] ${address.slice(0, 8)} ${agent} (${requested})`;
     let facts: FactTable;
@@ -580,12 +584,14 @@ export class VaultChat {
           own.length > 0
             ? `You (${name}) said in that meeting:`
             : `You (${name}) said nothing in that meeting (no action was on the table for you).`,
-          ...own.map((t) => `- ${t.job ?? "whole meeting"}: ${t.template ?? t.text}`),
+          // A line from the rules (not the model) has its figures written out: they are not this table's facts.
+          ...own.map((t) => `- ${t.job ?? "whole meeting"}: ${withoutFigures(t.template ?? t.text)}`),
         );
         if (agent === "nyx") {
           lines.push(
             "The safety checks it ran first:",
-            ...meeting.checks.map((c) => `- ${c.name} ${c.subject}: ${c.ok ? "ok" : "failed"} (${c.detail})`),
+            // Without their details: those carry figures that are not in the facts table.
+            ...meeting.checks.map((c) => `- ${c.name} ${withoutFigures(c.subject)}: ${c.ok ? "ok" : "failed"}`),
           );
         }
       }
@@ -608,6 +614,14 @@ export class VaultChat {
 }
 
 const AGENT_LABELS: Record<AgentName, string> = { lumen: "Lumen", nyx: "Nyx", kit: "Kit" };
+
+/**
+ * A line shown to the asked agent with its figures replaced: an agent copies what it is shown, and a figure it writes
+ * itself is refused. Citations ({F3}) and Tier names stay.
+ */
+export function withoutFigures(text: string): string {
+  return text.replace(/(?<!\{F\d*)(?<!Tier )\p{Nd}[\p{Nd}.,]*%?/gu, "[a figure]");
+}
 
 /** What `within` throws when the promise did not settle in time. */
 class SlowError extends Error {}

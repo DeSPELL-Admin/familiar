@@ -5,6 +5,7 @@ import {
   CHAT_FAILED,
   ChatBusyError,
   ChatRateError,
+  chatFailed,
   KEEP_TURNS,
   LOWER_MAYBE,
   MOVE_BUSY,
@@ -16,6 +17,7 @@ import {
   TIER_FAILED,
   TIER_SLOW,
   VaultChat,
+  withoutFigures,
 } from "./chat.ts";
 import { MeetingBusyError } from "./council.ts";
 import { format } from "./facts.ts";
@@ -706,6 +708,25 @@ describe("the owner's @ in the chat (DES-1013)", () => {
     const lowered = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1", { to: "nyx" });
     assert.deepEqual([lowered.kind, lowered.agent, lowered.lower?.to], ["lower", "kit", 1]);
     assert.equal(calls.length, 1);
+  });
+
+  it("shows Nyx its checks and its rule lines without figures, and fails under the asked agent's name", async () => {
+    assert.equal(
+      withoutFigures("Pool price is 0.31% off CoinGecko (over 1%); {F12} at Tier 2, 1,200 USDC."),
+      "Pool price is [a figure] off CoinGecko (over [a figure]); {F12} at Tier 2, [a figure] USDC.",
+    );
+    const { model, calls } = chatModel(() => ({ statement: "It is 5% off." }));
+    const t = setup({ model });
+    await t.meet();
+    const record = t.agent.store.meetings.at(-1);
+    assert.ok(record && record.checks.length > 0);
+    const turn = await t.agent.chat.ask(DEMO_VAULT, "Is it safe?", { to: "nyx" });
+    assert.deepEqual([turn.agent, turn.status, turn.answer], ["nyx", "failed", chatFailed("nyx")]);
+    assert.equal(chatFailed("nyx"), "Nyx could not answer just now. Try again in a minute.");
+    const checks = (calls[0]?.prompt ?? "")
+      .split("The safety checks it ran first:\n")[1]
+      ?.split("\nThe chat so far")[0];
+    for (const c of record.checks) assert.ok(!checks?.includes(c.detail), `no detail: ${c.detail}`);
   });
 
   it("keeps Lumen's and Nyx's turns in the state file", async () => {

@@ -53,7 +53,6 @@ export const SYSTEM = {
   ].join(" "),
 } as const;
 
-/** Kit in the vault page's chat (DES-1010): answers the owner from what it is shown, and never acts. */
 /** Who answers in the chat (DES-1013): the owner picks Lumen, Nyx or Kit with @; Kit by default. */
 const CHAT_ROLES: Record<AgentName, string> = {
   kit: "You are Kit, the decision agent of a three-agent council (Lumen analyses, Nyx checks risk, Kit decides).",
@@ -74,6 +73,7 @@ export function chatSystem(agent: AgentName): string {
   return [CHAT_ROLES[agent], CHAT_RULES].join(" ");
 }
 
+/** The chat's rules for any agent (DES-1010): answer from what it is shown, never act. */
 const CHAT_RULES = [
   VAULT,
   "The vault's owner asks you a question in the vault page's chat. Answer it from what the message gives you and",
