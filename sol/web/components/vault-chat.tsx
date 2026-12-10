@@ -1,14 +1,14 @@
 "use client";
 
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
-import { askCouncil, type ChatAgent, type ChatTurn, chatTurnOf, lineLength, MAX_LINE } from "../lib/council-chat.ts";
+import { askCouncil, type ChatAgent, type ChatTurn, chatTurnOf, lineLength } from "../lib/council-chat.ts";
 import { useFollowBottom } from "../lib/use-follow-bottom.ts";
 import { askProblemText, chatRefreshMs, mergeTurns, PUBLIC_NOTE, QUICK_QUESTIONS } from "../lib/vault-chat.ts";
 import { shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { AGENTS } from "./characters.tsx";
 import { AgentMessage, CouncilDivider, Typing } from "./chat.tsx";
-import { Icon } from "./icons.tsx";
+import { Composer } from "./composer.tsx";
 
 /** A line that did not reach the council: the owner's words and what Kit says about them. Kept on this page only. */
 interface Missed {
@@ -47,7 +47,6 @@ export function useVaultChat({
   const [mine, setMine] = useState<ChatTurn[]>([]);
   const [missed, setMissed] = useState<Missed[]>([]);
   const [asking, setAsking] = useState<Asking | null>(null);
-  const [text, setText] = useState("");
   const [pace, setPace] = useState(every);
   const chat = useAgent<unknown[]>(owner ? `/vaults/${encodeURIComponent(vault)}/chat` : null, pace);
   const read = chat.state === "ok" && Array.isArray(chat.data) ? chat.data.flatMap((x) => chatTurnOf(x) ?? []) : [];
@@ -93,14 +92,6 @@ export function useVaultChat({
     chat.reload();
   }
 
-  function onSubmit(e: FormEvent) {
-    e.preventDefault();
-    if (busy || !text.trim()) return;
-    const line = text;
-    setText("");
-    void send(line, null);
-  }
-
   const items = [
     ...turns.map((turn) => ({ at: turn.askedAt, turn, missed: null })),
     ...missed.map((m) => ({ at: m.at, turn: null, missed: m })),
@@ -130,40 +121,33 @@ export function useVaultChat({
     </>
   );
 
-  const composer = (
-    <div className="composer vc vault-chat" data-chat="composer">
-      {isOwner ? (
-        <>
-          <div className="qr">
-            {QUICK_QUESTIONS.map((q) => (
-              <button key={q} type="button" disabled={busy} onClick={() => void send(q, null)}>
-                {q}
-              </button>
-            ))}
-          </div>
-          <form onSubmit={onSubmit}>
-            <input
-              aria-label="Talk to the council"
-              placeholder={busy ? "The council is answering…" : "Ask the council about this vault"}
-              maxLength={MAX_LINE}
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-            />
-            <button type="submit" className="send" aria-label="Send" disabled={busy || !text.trim()}>
-              <Icon.up />
-            </button>
-          </form>
-          <div className="chat-note">{PUBLIC_NOTE}</div>
-        </>
-      ) : wallet.address === null ? (
-        <div className="chat-note">
+  // The owner writes through the site's chat box; anyone else reads the chat and sees who can write.
+  const composer = isOwner ? (
+    <div className="vault-chat" data-chat="composer">
+      <Composer
+        label="Talk to the council"
+        placeholder={busy ? "The council is answering…" : "Ask the council about this vault"}
+        quick={QUICK_QUESTIONS}
+        disabled={busy}
+        note={PUBLIC_NOTE}
+        onSend={(line) => {
+          if (busy) return false;
+          void send(line, null);
+          return true;
+        }}
+      />
+    </div>
+  ) : (
+    <div className="composer" data-chat="composer">
+      {wallet.address === null ? (
+        <div className="composer-note">
           <button type="button" className="btn sm" onClick={wallet.connect}>
             Connect Phantom
           </button>{" "}
           on {shortAddress(owner ?? "")} to talk to the council. {PUBLIC_NOTE}
         </div>
       ) : (
-        <div className="chat-note" data-chat="watching">
+        <div className="composer-note" data-chat="watching">
           You’re watching this vault. Only its owner, {shortAddress(owner ?? "")}, talks to the council; the chat shows
           here for anyone.
         </div>

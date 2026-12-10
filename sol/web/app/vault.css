@@ -986,26 +986,22 @@
   padding-left: 48px;
   margin-top: -6px;
 }
-.chat-note {
-  max-width: 860px;
-  margin: 8px auto 0;
-  font-size: 12px;
-  color: var(--muted);
-  text-align: center;
-}
-.composer .qr button:disabled {
-  opacity: 0.5;
-  cursor: default;
+.vault-chat {
+  display: contents;
 }
 /* One row of quick questions that scrolls sideways, so the thread keeps its room. */
-.composer.vault-chat .qr {
+.vault-chat .qr {
   flex-wrap: nowrap;
   overflow-x: auto;
   scrollbar-width: none;
 }
-.composer.vault-chat .qr::-webkit-scrollbar {
+.vault-chat .qr::-webkit-scrollbar {
   display: none;
 }
-.composer.vault-chat .qr button {
+.vault-chat .qr button {
   flex: none;
+}
+.vault-chat .qr button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
