@@ -47,6 +47,11 @@ test("questions stay questions", () => {
     "lower my LP tier to 3",
     "Raise the hedge tier to 0",
     "LP 티어를 0으로 올려",
+    // A lower without "tier" may mean closing the position: it is sent at once, so it must say "tier".
+    "Reduce hedge to 0.",
+    "reduce liquidity to 0",
+    "lower the range to 1",
+    "헤지 0으로 내려",
   ]) {
     assert.deepEqual(routeMessage(text), { kind: "question" }, text);
   }

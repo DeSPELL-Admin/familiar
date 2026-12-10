@@ -6,7 +6,8 @@
  * Only a whole line that is a plain instruction acts. "Move now." acts; "I might move now.", "Don't move now.", "We
  * should move now" or a line quoting "move now" are questions Kit answers, and change nothing.
  *
- * Unlike the ETH vault, each job has its own tier here, so a tier line names the job ("LP tier to 3", "헤지 단계 내려").
+ * Unlike the ETH vault, each job has its own tier here, so a tier line names the job ("Raise the LP tier to 3", "헤지 단계
+ * 내려").
  * Without one, `job` is null and the route asks which job the owner means.
  */
 import type { Job, OwnerGoal, Tier } from "./types.ts";
@@ -141,17 +142,23 @@ function jobOf(name: string | undefined): Job | null {
 }
 
 /**
- * A tier line: it names the tier ("tier", "단계", "티어") or, with a job, the target ("raise hedge to 2", "헤지 3으로
- * 올려"). "Raise LP." or "LP 올려" alone could mean adding liquidity, so it is a question.
+ * A tier line names the tier ("tier", "단계", "티어"). A raise may instead name a job and a target ("raise hedge to 2",
+ * "헤지 3으로 올려"): it only asks for the owner's signature. A lower is sent with the agent key at once, so it must say
+ * "tier": "Reduce hedge to 0" or "헤지 0으로 내려" may mean closing the hedge, and is a question. "Raise LP." or "LP
+ * 올려" alone could mean adding liquidity, so it is a question too.
  */
-function matchTier(text: string, patterns: RegExp[]): { job: Job | null; toTier: Tier | null } | null {
+function matchTier(
+  text: string,
+  patterns: RegExp[],
+  needsWord: boolean,
+): { job: Job | null; toTier: Tier | null } | null {
   for (const re of patterns) {
     const g = re.exec(text)?.groups;
     if (!g) continue;
     const named = g.job ?? g.job2;
     if (g.job && g.job2) return null;
     const word = g.word ?? g.word2;
-    if (!word && !(named && g.n !== undefined)) return null;
+    if (!word && (needsWord || !(named && g.n !== undefined))) return null;
     const n = g.n?.toLowerCase();
     return { job: jobOf(named), toTier: n === undefined ? null : (WORDS[n] ?? null) };
   }
@@ -165,11 +172,11 @@ function symbolOf(token: string): BaseSymbol {
 export function routeMessage(raw: string): ChatRoute {
   const text = normalize(raw);
   if (QUESTION.some((re) => re.test(text)) || NOT_AN_ORDER.some((re) => re.test(text))) return { kind: "question" };
-  const lower = matchTier(text, LOWER);
+  const lower = matchTier(text, LOWER, true);
   // A target the direction cannot reach ("lower … to 3", "raise … to 0") is no clear instruction. The ask route still
   // compares the target with the job's current tier: a lower never goes up, a raise never down.
   if (lower) return lower.toTier === 3 ? { kind: "question" } : { kind: "lower", ...lower };
-  const raise = matchTier(text, RAISE);
+  const raise = matchTier(text, RAISE, false);
   if (raise) return raise.toTier === 0 ? { kind: "question" } : { kind: "raise", ...raise };
   if (MOVE.some((re) => re.test(text))) return { kind: "move" };
   if (!WISH.some((re) => re.test(text)) || LOOSER.some((re) => re.test(text))) return { kind: "question" };

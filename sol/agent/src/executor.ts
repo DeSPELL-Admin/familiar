@@ -67,8 +67,12 @@ export class Executor {
   readonly #clock: Clock;
   readonly #explorer: (signature: string) => string;
   #requestSeq = 0;
-  /** How many raises the owner asked per vault and job, so only the latest becomes a request (DES-1014). */
+  /**
+   * Per vault and job: how many raises the owner asked, and which ask last became a request (DES-1014). An ask that
+   * finishes after a newer one was filed is dropped; a newer ask that fails does not drop an older one.
+   */
   readonly #raiseAsks = new Map<string, number>();
+  readonly #raiseFiled = new Map<string, number>();
 
   constructor(options: {
     program: VaultProgram;
@@ -258,7 +262,7 @@ export class Executor {
     if (!request) throw new ResolveError(404, `no signature request ${id}`);
     if (request.status !== "pending") throw new ResolveError(409, `request ${id} is already ${request.status}`);
     if (isPaper(request)) throw new ResolveError(409, `request ${id} is a paper hedge: it has no transaction`);
-    if (request.choice.kind === "set_tier") await this.#expireReachedRaise(request, request.choice);
+    if (request.choice.kind === "set_tier") await this.#expireStaleRaise(request, request.choice);
     const owner = await this.#ownerTx(
       request.vault,
       toAction(request.choice as Exclude<SignatureRequest["choice"], { kind: "hold" }>),
@@ -288,7 +292,7 @@ export class Executor {
     const key = `${input.vault}:${input.job}`;
     const ask = (this.#raiseAsks.get(key) ?? 0) + 1;
     this.#raiseAsks.set(key, ask);
-    const vault = await this.#program.read(input.vault);
+    const vault = await this.#readVault(input.vault);
     const from = vault.tiers[input.job].tier;
     if (input.tier <= from) {
       throw new ResolveError(
@@ -299,9 +303,10 @@ export class Executor {
     const choice: OwnerTierChoice = { kind: "set_tier", job: input.job, from, tier: input.tier };
     const owner = await this.#ownerTx(input.vault, toAction(choice));
     if ("error" in owner) throw new ResolveError(502, `the owner's transaction could not be built: ${owner.error}`);
-    if (this.#raiseAsks.get(key) !== ask) {
+    if ((this.#raiseFiled.get(key) ?? 0) > ask) {
       throw new ResolveError(409, `a newer raise for ${input.job} replaced this one`);
     }
+    this.#raiseFiled.set(key, ask);
     for (const s of this.#store.signatures) {
       if (s.vault === input.vault && s.job === input.job && s.status === "pending" && isOwnerTier(s))
         s.status = "expired";
@@ -327,17 +332,27 @@ export class Executor {
   }
 
   /**
-   * A raise is only worth signing while the job is below its target: the agent may have stepped up since, or the owner
-   * set it from the wallet, and signing then would lower the tier. Such a request expires (409).
+   * A raise is only signed from the tier it was asked at. Since then the agent may have stepped the job up or down, or
+   * the owner set it from the wallet: signing then could lower the tier, or jump it further than the owner asked (Tier
+   * 1 → 2 asked, the job dropped to 0, signing jumps 0 → 2). Such a request expires (409); the owner asks again.
    */
-  async #expireReachedRaise(request: SignatureRequest, choice: OwnerTierChoice): Promise<void> {
-    const now = (await this.#program.read(request.vault)).tiers[choice.job].tier;
-    if (now < choice.tier) return;
+  async #expireStaleRaise(request: SignatureRequest, choice: OwnerTierChoice): Promise<void> {
+    const now = (await this.#readVault(request.vault)).tiers[choice.job].tier;
+    if (now === choice.from) return;
     if (request.status === "pending") request.status = "expired";
     throw new ResolveError(
       409,
-      `${choice.job} is already at Tier ${now}: the raise to Tier ${choice.tier} is no longer needed`,
+      `${choice.job} is at Tier ${now} now, not Tier ${choice.from} as when the raise to Tier ${choice.tier} was asked: ask again`,
     );
+  }
+
+  /** The vault for an owner request: a read that fails is a 502, like a transaction that cannot be built. */
+  async #readVault(address: string): Promise<VaultState> {
+    try {
+      return await this.#program.read(address);
+    } catch (error) {
+      throw new ResolveError(502, `the vault could not be read: ${message(error)}`);
+    }
   }
 
   #request(

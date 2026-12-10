@@ -526,9 +526,54 @@ describe("executor", () => {
       t.vault().tiers.lp.tier = 3;
       await assert.rejects(
         t.agent.executor.refreshTransaction(request.id),
-        (e: unknown) => e instanceof Error && "status" in e && e.status === 409 && /no longer needed/.test(e.message),
+        (e: unknown) =>
+          e instanceof Error && "status" in e && e.status === 409 && /at Tier 3 now, not Tier 1/.test(e.message),
       );
       assert.equal(request.status, "expired");
+    });
+
+    it("expires a raise whose job dropped since it was asked, so signing never jumps further than the owner asked", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 1;
+      const request = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 2 });
+      // The scorer dropped LP to 0 on bad results: signing set_tier lp=2 now would jump 0 → 2.
+      t.vault().tiers.lp.tier = 0;
+      await assert.rejects(t.agent.executor.refreshTransaction(request.id), /at Tier 0 now, not Tier 1/);
+      assert.equal(request.status, "expired");
+    });
+
+    it("answers 502 when the vault cannot be read for an owner raise", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 0;
+      const request = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 1 });
+      t.program.read = async () => {
+        throw new Error("rpc down");
+      };
+      const is502 = (e: unknown) => e instanceof Error && "status" in e && e.status === 502;
+      await assert.rejects(t.agent.executor.refreshTransaction(request.id), is502);
+      assert.equal(request.status, "pending");
+      await assert.rejects(t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 2 }), is502);
+    });
+
+    it("does not drop an earlier raise when a newer ask fails", async () => {
+      const t = setup();
+      t.vault().tiers.lp.tier = 1;
+      const read = t.program.read.bind(t.program);
+      let first = true;
+      t.program.read = async (vault) => {
+        if (first) {
+          first = false;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        return read(vault);
+      };
+      const slow = t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 2 });
+      // The newer ask is refused (LP is already at 1): the earlier one still becomes a request.
+      await assert.rejects(
+        t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 1 }),
+        /already at Tier 1/,
+      );
+      assert.equal((await slow).status, "pending");
     });
 
     it("keeps only the latest raise when an earlier one's reads finish after it", async () => {
