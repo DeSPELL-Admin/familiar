@@ -5,7 +5,7 @@
 
 import { VaultChat } from "./chat.ts";
 import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
-import { type DepositReader, depositValueOf, flowsUpTo, flowValuesOf } from "./deposits.ts";
+import { type DepositReader, depositValueOf, type Flow, flowsUpTo, flowValuesOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
 import { type GoalReading, type GoalStatus, goalStatusOf, OwnerGoals, parseOwnerGoal } from "./goal.ts";
 import { shareAt } from "./jobs.ts";
@@ -75,6 +75,11 @@ export const LIST_MIN_GAP_MS = 15_000;
 
 /** How many recent vault reads the goal keeps per vault. */
 const RECENT_READS = 5;
+/**
+ * How far apart a vault read and a deposit or withdrawal must be to say which came first (DES-1031): a block's time is
+ * whole seconds on the chain's clock, confirmation takes about a second, and the two clocks may differ by a few.
+ */
+const FLOW_CLOCK_SLACK_MS = 10_000;
 
 export class Agent {
   readonly store: AgentStore;
@@ -89,6 +94,8 @@ export class Agent {
   readonly #o: AgentOptions;
   /** The last few vault reads per vault: the goal uses the newest one the deposit reader is complete through. */
   readonly #recentReads = new Map<string, VaultState[]>();
+  /** The read the gain line last paired with, per vault (DES-1031): `#recentReads` keeps one covered read only. */
+  readonly #gainReads = new Map<string, { readAt: string; valueUsd: number }>();
   #vaults: string[];
   #listedAtMs = Number.NEGATIVE_INFINITY;
   #listing: Promise<void> | null = null;
@@ -200,26 +207,39 @@ export class Agent {
   }
 
   /**
-   * The read the gain line ("since deposit") is measured at (DES-1031): the read now when the chain's deposit record
-   * is complete through it, else the newest earlier read or meeting snapshot it is complete through. The record lists
-   * at most once a minute, so the read now may already hold a deposit or withdrawal it has not read; the gain pairs
-   * that older read with the flows up to its own time (`flowsUpTo`), so a flow on either side of it is never counted
-   * on one side only. A read worth 0 (everything taken out) is a read like any other. null without a record or a read
-   * it covers: the gain is then the value now against every flow read so far.
+   * The read the gain line ("since deposit") is measured at (DES-1031): the newest read or meeting snapshot the
+   * chain's deposit record is complete through, the read now first among them. The record lists at most once a minute,
+   * so the read now may already hold a deposit or withdrawal it has not read; the gain pairs the read it picks with
+   * the flows up to that read's time (`flowsUpTo`), so a flow is counted on both sides or on neither. A flow's time is
+   * its block's (whole seconds, the chain's clock) and a read's is this machine's, so a read within `FLOW_CLOCK_SLACK_MS`
+   * of a flow may or may not hold it, and one that close before the listing may hold a flow the listing did not see
+   * yet: neither is picked. A read worth 0 (everything taken out) is a read like
+   * any other. null without a record or a read it covers: the gain is then the value now against every flow read.
    */
-  #gainRead(vault: VaultState): { readAt: string; valueUsd: number } | null {
+  #gainRead(vault: VaultState, flows: readonly Flow[]): { readAt: string; valueUsd: number } | null {
     const through = this.#o.deposits?.through(vault.address) ?? null;
     if (through === null) return null;
     const throughMs = Date.parse(through);
-    if (Date.parse(vault.readAt) <= throughMs) return vault;
-    const seen = [
-      ...(this.#recentReads.get(vault.address) ?? []),
-      ...this.store.meetingsOf(vault.address).map((m) => m.state),
-    ].filter((r) => Date.parse(r.readAt) <= throughMs);
-    return seen.reduce<{ readAt: string; valueUsd: number } | null>(
-      (best, r) => (best === null || Date.parse(r.readAt) > Date.parse(best.readAt) ? r : best),
-      null,
-    );
+    const flowTimes = flows.map((f) => Date.parse(f.at));
+    const clear = (r: { readAt: string }) => {
+      const t = Date.parse(r.readAt);
+      return t <= throughMs - FLOW_CLOCK_SLACK_MS && flowTimes.every((f) => Math.abs(f - t) > FLOW_CLOCK_SLACK_MS);
+    };
+    const last = this.#gainReads.get(vault.address);
+    const picked = clear(vault)
+      ? vault
+      : [
+          ...(last ? [last] : []),
+          ...(this.#recentReads.get(vault.address) ?? []),
+          ...this.store.meetingsOf(vault.address).map((m) => m.state),
+        ]
+          .filter(clear)
+          .reduce<{ readAt: string; valueUsd: number } | null>(
+            (best, r) => (best === null || Date.parse(r.readAt) > Date.parse(best.readAt) ? r : best),
+            null,
+          );
+    if (picked) this.#gainReads.set(vault.address, { readAt: picked.readAt, valueUsd: picked.valueUsd });
+    return picked;
   }
 
   /**
@@ -331,7 +351,7 @@ export class Agent {
     void this.#o.deposits?.refresh(address);
     const meetings = this.store.meetingsOf(address);
     const flows = this.#o.deposits?.flows(address) ?? null;
-    const at = flows ? this.#gainRead(vault) : null;
+    const at = flows ? this.#gainRead(vault, flows) : null;
     const deposit = depositValueOf(
       vault,
       flows && at ? flowsUpTo(flows, at.readAt) : flows,
