@@ -158,6 +158,15 @@ export function VaultPanel(p: PanelProps) {
           <span className="pill" data-testid="pool-state" title="Nothing is in the vault yet">
             No deposit yet
           </span>
+        ) : !ranged ? (
+          // Funded but no range placed yet (DES-1023): nothing was closed, the tokens just wait for the first range.
+          <span
+            className="pill"
+            data-testid="pool-state"
+            title="The tokens are in the vault; no range is placed in the pool yet"
+          >
+            Not in the pool yet
+          </span>
         ) : closed ? (
           <span
             className="pill"
