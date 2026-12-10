@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
+import { SOON_MS, vaultRefreshMs } from "../lib/agent-refresh.ts";
 import type {
   Job,
   MeetingRecord,
@@ -51,10 +52,14 @@ function poolFor(view: VaultView): PoolOption {
 
 export function LiveVaultScreen({ id }: { id: string }) {
   const base = `/vaults/${encodeURIComponent(id)}`;
-  const view = useAgent<VaultView>(base);
-  const signals = useAgent<SignalsView>(`${base}/signals`);
-  const requests = useAgent<SignatureRequest[]>(`${base}/signatures`);
-  const meetings = useAgent<MeetingSummary[]>(`${base}/meetings`);
+  // Read again on a timer (DES-1009): a vault opened right after it is made gets its first meeting a little later.
+  const [every, setEvery] = useState(SOON_MS);
+  const view = useAgent<VaultView>(base, every);
+  const signals = useAgent<SignalsView>(`${base}/signals`, every);
+  const requests = useAgent<SignatureRequest[]>(`${base}/signatures`, every);
+  const meetings = useAgent<MeetingSummary[]>(`${base}/meetings`, every);
+  const want = vaultRefreshMs(view, meetings);
+  useEffect(() => setEvery(want), [want]);
   const [panelOpen, setPanelOpen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
 
@@ -70,7 +75,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
                 {view.state === "loading"
                   ? "Reading this vault from the agent…"
                   : view.state === "missing"
-                    ? "The agent doesn’t follow this vault yet. Its council starts once the agent indexes vaults from the program."
+                    ? "The agent doesn’t follow this vault yet. Its council starts once the agent indexes vaults from the program; this page updates on its own."
                     : "The agent can’t be reached right now, so there is nothing to show. Try again in a moment."}
               </span>
               <Links>
@@ -128,7 +133,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
             <div className="card cardpad" data-card="no-meetings">
               <span className="note">
                 {meetings.state === "ok"
-                  ? "No council meetings yet. The first one runs when the agent next checks this vault."
+                  ? "No council meetings yet. The first one runs when the agent next checks this vault, and shows here on its own."
                   : meetings.state === "loading"
                     ? "Reading meetings…"
                     : "Meetings can’t be read right now."}
