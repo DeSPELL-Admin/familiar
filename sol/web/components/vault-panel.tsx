@@ -383,18 +383,25 @@ export function TierSheet({
   onTarget,
   onClose,
   onApply,
+  raiseLabel = "Raise in Phantom",
+  problem = null,
 }: {
   view: VaultView;
   pool: PoolOption;
   tiers: Record<JobKey, Tier>;
   job: JobKey;
   pick: Tier;
-  hedgeTarget: number;
+  /** The demo's hedge target; the live vault leaves it out (the agent sizes the hedge, the sheet only sets tiers). */
+  hedgeTarget?: number;
   onJob(j: JobKey): void;
   onPick(t: Tier): void;
-  onTarget(x: number): void;
+  onTarget?(x: number): void;
   onClose(): void;
   onApply(): void;
+  /** The raise button's words: the live vault asks in the chat first, then the owner signs on the request's card. */
+  raiseLabel?: string;
+  /** Why Apply didn't go (the sheet stays open). */
+  problem?: string | null;
 }) {
   const cur = tiers[job];
   const cap = view.tiers[job].cap;
@@ -449,15 +456,19 @@ export function TierSheet({
         ))}
         {job === "hedge" && (
           <>
-            <div className="rtitle">TARGET · SHARE OF THE {pairOf(view, pool).base} IN YOUR LP</div>
-            <div className="seg3 four">
-              {[0, 0.25, 0.5, 0.75].map((x) => (
-                <button key={x} type="button" className={hedgeTarget === x ? "on" : ""} onClick={() => onTarget(x)}>
-                  <b>{pct(x)}</b>
-                  {x === 0 ? "Off" : x <= hedgeShare ? "Alone" : "You sign"}
-                </button>
-              ))}
-            </div>
+            {onTarget && (
+              <>
+                <div className="rtitle">TARGET · SHARE OF THE {pairOf(view, pool).base} IN YOUR LP</div>
+                <div className="seg3 four">
+                  {[0, 0.25, 0.5, 0.75].map((x) => (
+                    <button key={x} type="button" className={hedgeTarget === x ? "on" : ""} onClick={() => onTarget(x)}>
+                      <b>{pct(x)}</b>
+                      {x === 0 ? "Off" : x <= hedgeShare ? "Alone" : "You sign"}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
             <div className="rtitle">RE-HEDGES ON ITS OWN WHEN ({hedgeTriggers(pairOf(view, pool).base).length})</div>
             <TriggerList base={pairOf(view, pool).base} />
             <div className="note">
@@ -468,13 +479,18 @@ export function TierSheet({
             </div>
           </>
         )}
+        {problem && (
+          <p className="chat-hint" role="alert" data-testid="tier-problem">
+            {problem}
+          </p>
+        )}
         <div className="acts">
           <button type="button" className="btn ghost sm" onClick={onClose}>
             Close
           </button>
           <button type="button" className={`btn sm${same ? "" : " primary"}`} disabled={same} onClick={onApply}>
             {up && <Icon.lock />}
-            {up ? "Raise in Phantom" : same ? "No change" : "Lower now"}
+            {up ? raiseLabel : same ? "No change" : "Lower now"}
           </button>
         </div>
       </div>
