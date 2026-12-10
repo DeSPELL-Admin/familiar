@@ -44,7 +44,8 @@ const stored = (id: string, over: Partial<StoredVault> = {}): StoredVault => ({
 
 describe("the owner's vaults from the chain (DES-1026)", () => {
   it("lists a vault the chain shows with the agent's value, tiers, caps and requests to sign", () => {
-    const v = listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, view());
+    const { vault: v, known } = listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, view());
+    assert.equal(known, true);
     assert.equal(v.id, SOL_VAULT);
     assert.equal(v.owner, OWNER);
     assert.equal(v.poolId, "sol-usdc");
@@ -57,7 +58,8 @@ describe("the owner's vaults from the chain (DES-1026)", () => {
 
   it("still lists it when the agent can't say anything about it", () => {
     for (const answer of [{ state: "offline" }, { state: "missing" }] as const) {
-      const v = listedVault(OWNER, poolById("jup-usdc"), JUP_VAULT, answer);
+      const { vault: v, known } = listedVault(OWNER, poolById("jup-usdc"), JUP_VAULT, answer);
+      assert.equal(known, false);
       assert.equal(v.id, JUP_VAULT);
       assert.equal(v.name, "JUP/USDC");
       assert.deepEqual(v.tiers, { lp: 0, rebalance: 0, hedge: 0, lst: 0 });
@@ -76,7 +78,7 @@ describe("the owner's vaults from the chain (DES-1026)", () => {
       },
     );
     assert.deepEqual(
-      got.map((v) => [v.poolId, v.id]),
+      got.map(({ vault: v }) => [v.poolId, v.id]),
       [
         ["sol-usdc", SOL_VAULT],
         ["jup-usdc", JUP_VAULT],
@@ -96,5 +98,27 @@ describe("the owner's vaults from the chain (DES-1026)", () => {
     );
     assert.equal(merged[0]?.valueUsd, 187.6, "the chain's entry, not the stale one this browser saved");
     assert.deepEqual(mergeVaults([], [simulated]), [simulated], "a failed chain read keeps this browser's list");
+  });
+
+  it("keeps what this browser saved for a vault the agent said nothing about", () => {
+    const saved = stored(SOL_VAULT, {
+      valueUsd: 42,
+      tiers: { lp: 1, rebalance: 0, hedge: 0, lst: 0 },
+      caps: { lp: 2, rebalance: 1, hedge: 0, lst: 0 },
+    });
+    const unknown = listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, { state: "offline" });
+    assert.deepEqual(mergeVaults([unknown], [saved]), [saved]);
+    assert.deepEqual(mergeVaults([unknown], []), [unknown.vault], "listed with placeholders when nothing was saved");
+  });
+
+  it("lists a vault whose agent answer has no tiers instead of failing the whole read", () => {
+    const { vault, known } = listedVault(
+      OWNER,
+      poolById("sol-usdc"),
+      SOL_VAULT,
+      view({ tiers: undefined } as unknown as Partial<VaultView>),
+    );
+    assert.equal(known, true);
+    assert.deepEqual(vault.tiers, { lp: 0, rebalance: 0, hedge: 0, lst: 0 });
   });
 });
