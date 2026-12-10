@@ -92,6 +92,7 @@ export function requestReasonText(
   }
   if (reason === "GoalLimit") return `At your goal limit — ${ask}`;
   if (reason === "Depeg") return `JitoSOL is off its pool ratio — ${ask}`;
+  if (reason === "AgentPaused") return `The council is paused — ${ask}`;
   return reason;
 }
 
@@ -130,5 +131,8 @@ export function requestLimitNote(
       : `${size} · at your goal limit every on-chain move waits for you, whatever the tier`;
   if (r.reason === "Depeg")
     return `${size} · while JitoSOL is off its pool ratio this waits for you, whatever the tier`;
+  // Paused (DES-1027): the program refuses every agent-signed move, so the tier allows nothing alone.
+  if (r.reason === "AgentPaused")
+    return `${size} · while the council is paused every move waits for you, whatever the tier`;
   return `${size} · the tier allows ${r.shift ? widths(r.shift.allowed) : usd(r.limitUsd)} alone`;
 }

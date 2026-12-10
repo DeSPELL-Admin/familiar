@@ -1,5 +1,6 @@
 "use client";
 
+import { PublicKey } from "@solana/web3.js";
 import { useEffect, useRef, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
 import { SOON_MS, vaultRefreshMs } from "../lib/agent-refresh.ts";
@@ -13,7 +14,7 @@ import type {
   VaultView,
 } from "../lib/api-types.ts";
 import { DEMO_STAMP } from "../lib/demo.ts";
-import { explorerTx } from "../lib/devnet-vault-client.ts";
+import { explorerTx, sendVaultTransaction } from "../lib/devnet-vault-client.ts";
 import { usd } from "../lib/format.ts";
 import { requestLimitNote, requestReasonText, wakeLabel } from "../lib/goal.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
@@ -22,6 +23,18 @@ import { choiceWords } from "../lib/position.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
 import { requestStates, vaultGoalOf } from "../lib/vault-chat.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
+import {
+  LOCAL_PAUSE_MS,
+  type LocalPause,
+  landedAfterAll,
+  PAUSED_LINE,
+  type PauseNote,
+  pausedOnChain,
+  pauseLine,
+  pauseNoteFits,
+  setPausedInstruction,
+  shownPaused,
+} from "../lib/vault-pause.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { PendingGoalCard } from "./pending-goal-card.tsx";
 import { Side } from "./side.tsx";
@@ -88,6 +101,19 @@ export function LiveVaultScreen({ id }: { id: string }) {
     base: known ? poolFor(view.data).token0 : "SOL",
   });
   const [funds, setFunds] = useState<FundsMode | null>(null);
+  // Pause council (DES-1027): the owner signs set_paused. The line it says, and the state that landed, held until the
+  // agent's read of the vault agrees or a minute passes.
+  const wallet = usePhantom();
+  const [pauseNote, setPauseNote] = useState<(PauseNote & { detail?: string }) | null>(null);
+  const [pausing, setPausing] = useState(false);
+  const [localPause, setLocalPause] = useState<LocalPause | null>(null);
+  const agentPaused = known ? view.data.paused : null;
+  useEffect(() => {
+    if (!localPause) return;
+    if (agentPaused === localPause.paused) return setLocalPause(null);
+    const t = setTimeout(() => setLocalPause(null), Math.max(0, LOCAL_PAUSE_MS - (Date.now() - localPause.at)));
+    return () => clearTimeout(t);
+  }, [agentPaused, localPause]);
 
   if (view.state !== "ok") {
     return (
@@ -126,6 +152,46 @@ export function LiveVaultScreen({ id }: { id: string }) {
     return r && !fresh.some((f) => f.id === rid) ? [r] : [];
   });
   const pending = [...fresh, ...held];
+  const paused = shownPaused(v.paused, localPause, Date.now());
+  const note1 = pauseNote && pauseNoteFits(pauseNote, paused) ? pauseNote : null;
+  const pauseText = note1 && pauseLine(note1.next, note1.step, note1.detail);
+  // A landed pause's transaction goes on the Paused card; every other line shows on its own.
+  const pauseTx = note1?.step === "done" ? note1.tx : undefined;
+
+  const togglePause = async () => {
+    if (pausing) return;
+    const next = !paused;
+    const owner = wallet.publicKey;
+    const sendTransaction = wallet.sendTransaction;
+    if (!owner || !sendTransaction) return setPauseNote({ next, step: "no-wallet" });
+    if (owner.toBase58() !== v.owner) return setPauseNote({ next, step: "not-owner" });
+    setPausing(true);
+    setPauseNote({ next, step: "signing" });
+    const vault = new PublicKey(v.id);
+    const landed = (tx?: string) => {
+      setLocalPause({ paused: next, at: Date.now() });
+      setPauseNote({ next, step: "done", ...(tx ? { tx } : {}) });
+      view.reload();
+    };
+    try {
+      const tx = await sendVaultTransaction({ connection: wallet.connection, owner, sendTransaction }, [
+        setPausedInstruction(owner, vault, next),
+      ]);
+      if (tx === "rejected") return setPauseNote(null);
+      landed(tx);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      // Sent, but its confirmation failed: it may have landed, so the vault account says which (DES-1027 review).
+      if ((error as { landedUnknown?: boolean } | null)?.landedUnknown === true) {
+        setPauseNote({ next, step: "checking" });
+        if (await landedAfterAll(() => pausedOnChain(wallet.connection, vault), next)) return landed();
+        view.reload();
+      }
+      setPauseNote({ next, step: "failed", detail });
+    } finally {
+      setPausing(false);
+    }
+  };
 
   return (
     <div className="app">
@@ -136,6 +202,35 @@ export function LiveVaultScreen({ id }: { id: string }) {
           {note && (
             <div className="card cardpad" role="status">
               <span>{note}</span>
+            </div>
+          )}
+          {/* A landed pause shows on the Paused card below; every other line shows here. */}
+          {pauseText && !(note1?.step === "done" && paused) && (
+            <div className="card cardpad" role="status" data-card="pause-note">
+              <span>{pauseText}</span>
+              {pauseTx && (
+                <Links>
+                  <ExplorerLink url={explorerTx(pauseTx, ENDPOINT)} label="set_paused on Solana Explorer" />
+                </Links>
+              )}
+            </div>
+          )}
+          {paused && (
+            <div className="card cardpad" data-card="paused">
+              <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                <span className="pill amber">Paused</span>
+                <span>{PAUSED_LINE}</span>
+              </div>
+              {pauseTx && (
+                <Links>
+                  <ExplorerLink url={explorerTx(pauseTx, ENDPOINT)} label="set_paused on Solana Explorer" />
+                </Links>
+              )}
+              <div>
+                <button type="button" className="btn sm primary" disabled={pausing} onClick={() => void togglePause()}>
+                  Resume council
+                </button>
+              </div>
             </div>
           )}
           <PendingGoalCard vault={id} view={v} pool={pool} onSaved={() => view.reload()} />
@@ -193,14 +288,14 @@ export function LiveVaultScreen({ id }: { id: string }) {
         extras={NO_EXTRAS}
         signals={signals.state === "ok" ? signals.data : null}
         tiers={tiersOf(v)}
-        paused={v.paused}
+        paused={paused}
         open={panelOpen}
         onClose={() => setPanelOpen(false)}
         onChangeTier={() => {
           setPanelOpen(false);
           setSheet({ job: "lp", pick: v.tiers.lp.tier });
         }}
-        onPause={() => setNote("Pausing the council from this screen comes with the next change.")}
+        onPause={() => void togglePause()}
         onFunds={setFunds}
       />
       {funds && (
@@ -461,7 +556,9 @@ function RequestCard({
       <span style={{ color: "var(--coral)" }}>
         {requestReasonText(request.reason, paper, request.choice)}
         {/* The owner's raise already says what was asked; the agent's detail says it again. */}
-        {request.detail && request.reason !== "OwnerRaise" ? ` · ${request.detail}` : ""}
+        {request.detail && request.reason !== "OwnerRaise" && request.reason !== "AgentPaused"
+          ? ` · ${request.detail}`
+          : ""}
       </span>
       <span className="note">{requestLimitNote(request, (n) => usd(n, 0), paper)}</span>
       <span className="note" data-testid="tx-note">
