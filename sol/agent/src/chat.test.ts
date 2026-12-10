@@ -388,6 +388,35 @@ describe('"Move it now" from the chat (DES-1011)', () => {
     assert.deepEqual([ended.model, ended.meetingId, ended.status], ["rules", "m9", "answered"]);
   });
 
+  it("says a paper hedge resize was done on paper, and a devnet move on chain (DES-1030)", () => {
+    const base = { tier: 2, options: [], sizeUsd: 0, limitUsd: 0, nyx: "pass", facts: [] } as const;
+    const meeting = {
+      id: "m56",
+      number: 56,
+      facts: [],
+      turns: [],
+      decisions: [
+        {
+          ...base,
+          job: "hedge",
+          choice: { kind: "hedge_resize", fromSol: 0, toSol: 0.0181, trigger: "drift" },
+          outcome: { status: "executed", source: "paper", signature: null, explorer: null },
+        },
+        {
+          ...base,
+          job: "rebalance",
+          choice: { kind: "swap", side: "sell_sol", amountUsd: 1 },
+          outcome: { status: "executed", source: "devnet", signature: "sig", explorer: "https://x" },
+        },
+      ],
+    } as unknown as Parameters<typeof moved>[0];
+    assert.equal(
+      moved(meeting).answer,
+      "The council met. What happened: Hedge: resize the hedge, done on paper, no transaction; " +
+        "Rebalance: swap, done on chain.",
+    );
+  });
+
   it("stops waiting for a meeting that does not end, and frees the vault's chat", async () => {
     const t = setup();
     const chat = new VaultChat({
