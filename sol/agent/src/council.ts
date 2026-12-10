@@ -740,7 +740,7 @@ export class Council {
     const extra = c.rehearsal
       ? [
           facts.add(`${c.label}: cost`, c.costUsd, "usd", "move_economics", "mainnet-data", { forced: true }),
-          facts.add(`${c.label}: swap`, c.swapUsd, "usd", "move_economics", "mainnet-data", { forced: true }),
+          facts.add(`${c.label}: amount to swap`, c.swapUsd, "usd", "move_economics", "mainnet-data", { forced: true }),
         ]
       : [];
     const mark = facts.add(
