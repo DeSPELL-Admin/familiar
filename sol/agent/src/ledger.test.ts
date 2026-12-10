@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DEMO_VAULT } from "./fake.ts";
-import { trackLedger } from "./ledger.ts";
+import { trackLedger, vsHoldOf } from "./ledger.ts";
 import { setup } from "./test-helpers.ts";
 import type { Fact, JobDecision, MeetingRecord, ScoredResult, TrackLedger } from "./types.ts";
 
@@ -488,5 +488,72 @@ describe("track record ledger", () => {
       { ...asked, status: "pending", createdAt: iso(1), signedAt: null },
     ]);
     assert.ok(!(pending.range?.data.ranges ?? []).some((r) => r.forced));
+  });
+});
+
+describe("track record ledger with the owner's deposits and withdrawals (DES-1029)", () => {
+  // A vault 30% SOL at 140 that earns a little each hour; the owner takes half out at 2.5 h and puts ~142 back at 4.5 h.
+  const snaps: Snap[] = [
+    { h: 0, price: 140, sol: 2.142857, usdc: 700, fees: 0 },
+    { h: 1, price: 141, sol: 2.142857, usdc: 702, fees: 2 },
+    { h: 2, price: 139, sol: 2.142857, usdc: 704, fees: 4 },
+    { h: 3, price: 140, sol: 1.0714285, usdc: 353, fees: 5 },
+    { h: 4, price: 142, sol: 1.0714285, usdc: 354, fees: 6 },
+    { h: 5, price: 141, sol: 1.3714285, usdc: 455, fees: 7 },
+    { h: 6, price: 140, sol: 1.3714285, usdc: 456, fees: 8 },
+  ];
+  const meetings = snaps.map((s, i) => meeting(i, s));
+  const flows = [
+    { at: iso(2.5), usd: -(1.0714285 * 140 + 352) },
+    { at: iso(4.5), usd: 0.3 * 141.5 + 100 },
+  ];
+
+  it("counts neither as a loss or gain: the end gap is the position card's vs. just holding", () => {
+    const raw = trackLedger(meetings, [], null);
+    const l = trackLedger(meetings, [], null, [], flows);
+    const card = vsHoldOf(meetings, null, flows).value;
+    assert.ok(card !== null);
+    const start = l.startUsd?.data as number;
+    assert.ok(gapAtEnd(raw) / start < -0.3, "without flows the withdrawal looks like a loss");
+    assert.ok(Math.abs(gapAtEnd(l) / start - card) < 1e-9, `${gapAtEnd(l) / start} vs ${card}`);
+    assert.ok(Math.abs(card) < 0.02, "the vault itself only drifted");
+  });
+
+  it("draws no jump at a flow, and the breakdown still adds up to the gap", () => {
+    const l = trackLedger(meetings, [], null, [], flows);
+    const v = l.series?.data.vaultUsd ?? [];
+    for (let i = 1; i < v.length; i++) {
+      assert.ok(Math.abs((v[i] as number) / (v[i - 1] as number) - 1) < 0.03, `step ${i}: ${v[i - 1]} → ${v[i]}`);
+    }
+    assert.ok(Math.abs(total(l) - gapAtEnd(l)) < 1e-9);
+    // Fees after the withdrawal are counted at the flow-free size: about twice what the half-size vault took in.
+    const fees = l.breakdown?.data.fees as number;
+    assert.ok(fees > 8, `fees ${fees}`);
+  });
+
+  it("takes a point a flow lands near as the value between its clear neighbours", () => {
+    const near = snaps.map((s, i) => meeting(i, s));
+    const l = trackLedger(
+      near,
+      [],
+      null,
+      [],
+      [{ at: new Date(Date.parse(iso(3)) - 30_000).toISOString(), usd: flows[0]?.usd as number }],
+    );
+    const v = l.series?.data.vaultUsd ?? [];
+    const card = vsHoldOf(near, null, [
+      { at: new Date(Date.parse(iso(3)) - 30_000).toISOString(), usd: flows[0]?.usd as number },
+    ]).value;
+    assert.ok(card !== null);
+    assert.ok(Math.abs(gapAtEnd(l) / (l.startUsd?.data as number) - card) < 1e-9);
+    assert.ok(
+      v.every((x) => x > 900),
+      "no point drops to the half-size vault",
+    );
+  });
+
+  it("keeps the real values when a flow cannot be valued", () => {
+    const l = trackLedger(meetings, [], null, [], [{ at: iso(2.5), usd: null }]);
+    assert.deepEqual(l.series?.data.vaultUsd, trackLedger(meetings, [], null).series?.data.vaultUsd);
   });
 });

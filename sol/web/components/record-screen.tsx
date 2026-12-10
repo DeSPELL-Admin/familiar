@@ -443,8 +443,9 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
         {unit === "USD"
           ? `In dollars. ${ledger.base} ${Math.round(solMove * 1000) === 0 ? "barely moved," : solMove < 0 ? "fell" : "rose"} ${Math.abs(solMove * 100).toFixed(1)}% over ${spanText(s.days)}, so the lines follow it; the vault’s gap to just holding is ${signedPct(gap)}.`
           : `In ${ledger.base}. All ${ledger.base} is the flat line here; above it means the vault holds more ${ledger.base}-worth than if you had kept only ${ledger.base}.`}{" "}
-        The breakdown adds up to the {signedUsd(total)} gap to just holding. The paper hedge is shown but not added: it
-        never traded.{" "}
+        Your deposits and withdrawals are taken out, so they are no gain or loss: the vault line is the start value
+        grown by the vault’s own return, the same measure as the position card’s vs. just holding. The breakdown adds up
+        to the {signedUsd(total)} gap to just holding. The paper hedge is shown but not added: it never traded.{" "}
         {ledger.tags.breakdown?.source === "devnet" ? (
           `Fees are what the vault’s LP earned on devnet; LVR is what is left once the other parts are counted, when it is a loss${Math.round((b.other ?? 0) * 100) !== 0 ? ", and Other when it came out as a gain (price noise over a short stretch, the devnet pool against mainnet prices, a deposit)" : ""}.`
         ) : (

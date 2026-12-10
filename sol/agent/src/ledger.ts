@@ -10,7 +10,11 @@
  * shown as `other` and LVR as 0. Per day the left-over loss is the realized side of the LVR chart (a day that came out
  * as a gain shows 0), so the two agree whenever every day is a loss.
  *
- * Limits: an owner's deposit or withdrawal shows as a jump in the gap (in `lvr` or `other`); fees counted before an
+ * The owner's deposits and withdrawals (`flows`) are no gain or loss (DES-1029): the values are taken flow-free, the
+ * start value grown by the vault's own return as `vsHoldOf` chains it, so the series' end gap is the position card's
+ * vs. just holding, and USD read off the vault (fees, yield, costs) is counted at that flow-free size.
+ *
+ * Limits: a flow that cannot be valued shows as a jump in the gap (in `lvr` or `other`); fees counted before an
  * agent restart are lost (the fee total restarts, and a drop is counted as no fees); values between snapshots are
  * drawn as straight lines.
  */
@@ -55,6 +59,11 @@ interface Point {
   provider: Provider;
   /** The meeting this snapshot is from; null for the vault's last read. */
   meeting: MeetingRecord | null;
+  /**
+   * `valueUsd` over what the vault held then: 1, or with the owner's flows taken out (DES-1029) the flow-free value
+   * over the real one, so the USD read off the vault (fees, yield, costs) is counted at the flow-free size.
+   */
+  scale: number;
 }
 
 /** One stretch between two snapshots, and what its gap change is made of (USD). */
@@ -84,8 +93,9 @@ export function trackLedger(
   results: readonly ScoredResult[],
   last: VaultState | null,
   requests: readonly SignedRequest[] = [],
+  flows: readonly ValuedFlow[] | null = null,
 ): TrackLedger {
-  const points = pointsOf(meetings, last);
+  const points = withoutFlows(pointsOf(meetings, last), flows);
   const empty: TrackLedger = {
     startUsd: null,
     series: null,
@@ -136,45 +146,99 @@ export const NOT_TWO_POINTS = "fewer than two snapshots yet";
 
 export type VsHold = { value: number; why: null } | { value: null; why: string };
 
+/** An owner's deposit (+) or withdrawal (−), USD at its time; null when it cannot be valued. */
+export type ValuedFlow = { at: string; usd: number | null };
+
 /**
  * The vault against just holding its start mix, as a share of the start value: vault change − start SOL share × price
  * change, as at the end of the Track record's value series. Deposits and withdrawals (`flows`, USD at their time) are
  * no gain or loss here: the vault's change is chained from one point to the next with each flow taken out of the
- * point after it (a time-weighted return, Modified Dietz within a stretch). Without flows this is the Track record's figure; the Track record still
- * shows a flow as a jump. A point within FLOW_MARGIN_MS of a flow is left out, since it may or may not hold it.
+ * point after it (a time-weighted return, Modified Dietz within a stretch). The Track record takes the flows out the
+ * same way (`trackLedger`, DES-1029). A point within FLOW_MARGIN_MS of a flow is left out, since it may or may not
+ * hold it.
  */
 export function vsHoldOf(
   meetings: readonly MeetingRecord[],
   last: VaultState | null,
-  flows: readonly { at: string; usd: number | null }[] = [],
+  flows: readonly ValuedFlow[] = [],
 ): VsHold {
   const flowAt = flows.map((f) => Date.parse(f.at));
-  const points = pointsOf(meetings, last).filter((p) => !flowAt.some((t) => Math.abs(p.at - t) < FLOW_MARGIN_MS));
+  const points = pointsOf(meetings, last).filter((p) => clearOfFlows(p, flowAt));
   const first = points[0];
   const end = points.at(-1);
   if (!first || !end || points.length < 2) return { value: null, why: NOT_TWO_POINTS };
   let growth = 1;
   for (let i = 1; i < points.length; i++) {
-    const before = points[i - 1] as Point;
-    const after = points[i] as Point;
-    // Modified Dietz: a flow counts in the stretch's base for the share of the stretch it was in the vault, so a large
-    // deposit early in a stretch does not make a small loss on it look large.
-    let flowUsd = 0;
-    let weighted = 0;
-    for (const [j, flow] of flows.entries()) {
-      const at = flowAt[j] as number;
-      if (!(at > before.at && at <= after.at)) continue;
-      if (flow.usd === null) return { value: null, why: "a deposit or withdrawal it cannot value" };
-      flowUsd += flow.usd;
-      weighted += flow.usd * ((after.at - at) / (after.at - before.at));
-    }
-    const base = before.valueUsd + weighted;
-    const factor = (after.valueUsd - flowUsd + weighted) / base;
-    if (!(base > 0 && factor > 0)) return { value: null, why: "a deposit or withdrawal it cannot place between reads" };
+    const factor = stretchGrowth(points[i - 1] as Point, points[i] as Point, flows, flowAt);
+    if (typeof factor === "string") return { value: null, why: factor };
     growth *= factor;
   }
   const value = growth - 1 - first.solShare * (end.price / first.price - 1);
   return Number.isFinite(value) ? { value, why: null } : { value: null, why: "no finite figure" };
+}
+
+/** A point no flow lands near: it surely holds every flow before it and none after. */
+function clearOfFlows(p: Point, flowAt: readonly number[]): boolean {
+  return !flowAt.some((t) => Math.abs(p.at - t) < FLOW_MARGIN_MS);
+}
+
+/**
+ * The vault's growth from `before` to `after` with the flows between them taken out (Modified Dietz: a flow counts in
+ * the stretch's base for the share of the stretch it was in the vault, so a large deposit early in a stretch does not
+ * make a small loss on it look large). A string says why it cannot be worked out.
+ */
+function stretchGrowth(
+  before: Point,
+  after: Point,
+  flows: readonly ValuedFlow[],
+  flowAt: readonly number[],
+): number | string {
+  let flowUsd = 0;
+  let weighted = 0;
+  for (const [j, flow] of flows.entries()) {
+    const at = flowAt[j] as number;
+    if (!(at > before.at && at <= after.at)) continue;
+    if (flow.usd === null) return "a deposit or withdrawal it cannot value";
+    flowUsd += flow.usd;
+    weighted += flow.usd * ((after.at - at) / (after.at - before.at));
+  }
+  const base = before.valueUsd + weighted;
+  const factor = (after.valueUsd - flowUsd + weighted) / base;
+  if (!(base > 0 && factor > 0)) return "a deposit or withdrawal it cannot place between reads";
+  return factor;
+}
+
+/**
+ * Each point's value with the owner's deposits and withdrawals taken out (DES-1029): the start value grown by the
+ * vault's own return, chained as in `vsHoldOf` over the points no flow lands near. A point a flow lands near takes the
+ * value in between its clear neighbours (by time), or the last clear one's after the last; points before the first
+ * clear one take the start value. Null when a flow cannot be valued or placed, or no point is clear.
+ */
+function flowFreeValues(points: readonly Point[], flows: readonly ValuedFlow[]): number[] | null {
+  const flowAt = flows.map((f) => Date.parse(f.at));
+  const clear = points.flatMap((p, i) => (clearOfFlows(p, flowAt) ? [i] : []));
+  if (clear.length === 0) return null;
+  const start = (points[0] as Point).valueUsd;
+  const index = new Map<number, number>([[clear[0] as number, 1]]);
+  for (let k = 1; k < clear.length; k++) {
+    const a = clear[k - 1] as number;
+    const b = clear[k] as number;
+    const factor = stretchGrowth(points[a] as Point, points[b] as Point, flows, flowAt);
+    if (typeof factor === "string") return null;
+    index.set(b, (index.get(a) as number) * factor);
+  }
+  return points.map((p, i) => {
+    const own = index.get(i);
+    if (own !== undefined) return start * own;
+    const before = clear.filter((c) => c < i).at(-1);
+    const after = clear.find((c) => c > i);
+    if (before === undefined) return start;
+    const from = index.get(before) as number;
+    if (after === undefined) return start * from;
+    const a = (points[before] as Point).at;
+    const b = (points[after] as Point).at;
+    return start * (from + ((index.get(after) as number) - from) * ((p.at - a) / (b - a)));
+  });
 }
 
 // ------------------------------------------------------------------------------------------------------ points
@@ -194,6 +258,7 @@ function pointsOf(meetings: readonly MeetingRecord[], last: VaultState | null): 
       out: s.positionOpen === false,
       provider: s.provider ?? last?.provider ?? "solana",
       meeting: m,
+      scale: 1,
     });
   }
   // The last read only extends the history: a view read older than the newest meeting (an RPC outage returns the last
@@ -211,6 +276,7 @@ function pointsOf(meetings: readonly MeetingRecord[], last: VaultState | null): 
       out: positionClosed(last),
       provider: last.provider,
       meeting: null,
+      scale: 1,
     });
   }
   const usable = points
@@ -218,6 +284,21 @@ function pointsOf(meetings: readonly MeetingRecord[], last: VaultState | null): 
     .sort((a, b) => a.at - b.at);
   // Two reads at the same moment: keep the meeting's (it carries the actions taken from it).
   return usable.filter((p, i) => i === 0 || p.at > (usable[i - 1] as Point).at);
+}
+
+/**
+ * The points with the owner's deposits and withdrawals taken out of their value (DES-1029), so the value series and
+ * the gap to just holding move only with what the vault did. Unchanged without flows, or when one cannot be valued or
+ * placed (then a flow shows as a jump, as before).
+ */
+function withoutFlows(points: Point[], flows: readonly ValuedFlow[] | null): Point[] {
+  if (!flows || flows.length === 0) return points;
+  const values = flowFreeValues(points, flows);
+  if (!values) return points;
+  return points.map((p, i) => {
+    const valueUsd = values[i] as number;
+    return { ...p, valueUsd, scale: valueUsd / p.valueUsd };
+  });
 }
 
 function solShareOf(h: MeetingRecord["state"]["holdings"], price: number, valueUsd: number): number {
@@ -241,13 +322,13 @@ function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p
     apy = factOf(m, "Staking yield, per year") ?? apy;
     const gap = to.valueUsd - hold(to) - (from.valueUsd - hold(from));
     // A fee total that drops restarted (an agent restart): those fees are not known, so none are counted.
-    const fees = Math.max(0, to.feesUsd - from.feesUsd);
-    const lstYield = from.jitoSolInSol * from.price * (apy > 0 ? Math.log1p(apy) / 365 : 0) * days;
+    const fees = Math.max(0, to.feesUsd - from.feesUsd) * from.scale;
+    const lstYield = from.jitoSolInSol * from.price * (apy > 0 ? Math.log1p(apy) / 365 : 0) * days * from.scale;
     let costs = 0;
     for (const d of m?.decisions ?? []) {
       if (d.outcome.status !== "executed" || d.outcome.source === "paper") continue;
       // A rebalancing swap's cost is inside its scored result.
-      if (d.job === "lp" || d.job === "lst") costs -= d.costUsd ?? 0;
+      if (d.job === "lp" || d.job === "lst") costs -= (d.costUsd ?? 0) * from.scale;
     }
     const swaps = rebalance[i] ?? 0;
     const { shortSol, fundingDaily, lvr24hUsd } = carried[i] as Carried;
@@ -261,7 +342,7 @@ function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p
       costs,
       rebalance: swaps,
       lvr: gap - fees - lstYield - costs - swaps,
-      lvr24hUsd,
+      lvr24hUsd: lvr24hUsd * from.scale,
       shortSol,
       hedgePrice: -shortSol * (to.price - from.price),
       hedgeFunding: -shortSol * from.price * fundingDaily * days,
