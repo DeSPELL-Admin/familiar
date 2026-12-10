@@ -389,10 +389,11 @@ export function TierSheet({
   tiers: Record<JobKey, Tier>;
   job: JobKey;
   pick: Tier;
-  hedgeTarget: number;
+  /** The demo's hedge target; the live vault leaves it out (the agent sizes the hedge, the sheet only sets tiers). */
+  hedgeTarget?: number;
   onJob(j: JobKey): void;
   onPick(t: Tier): void;
-  onTarget(x: number): void;
+  onTarget?(x: number): void;
   onClose(): void;
   onApply(): void;
 }) {
@@ -449,15 +450,19 @@ export function TierSheet({
         ))}
         {job === "hedge" && (
           <>
-            <div className="rtitle">TARGET · SHARE OF THE {pairOf(view, pool).base} IN YOUR LP</div>
-            <div className="seg3 four">
-              {[0, 0.25, 0.5, 0.75].map((x) => (
-                <button key={x} type="button" className={hedgeTarget === x ? "on" : ""} onClick={() => onTarget(x)}>
-                  <b>{pct(x)}</b>
-                  {x === 0 ? "Off" : x <= hedgeShare ? "Alone" : "You sign"}
-                </button>
-              ))}
-            </div>
+            {onTarget && (
+              <>
+                <div className="rtitle">TARGET · SHARE OF THE {pairOf(view, pool).base} IN YOUR LP</div>
+                <div className="seg3 four">
+                  {[0, 0.25, 0.5, 0.75].map((x) => (
+                    <button key={x} type="button" className={hedgeTarget === x ? "on" : ""} onClick={() => onTarget(x)}>
+                      <b>{pct(x)}</b>
+                      {x === 0 ? "Off" : x <= hedgeShare ? "Alone" : "You sign"}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
             <div className="rtitle">RE-HEDGES ON ITS OWN WHEN ({hedgeTriggers(pairOf(view, pool).base).length})</div>
             <TriggerList base={pairOf(view, pool).base} />
             <div className="note">

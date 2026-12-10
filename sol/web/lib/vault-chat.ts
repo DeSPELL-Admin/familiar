@@ -3,7 +3,7 @@
  * show and in what order, how often the chat is read again, and what Kit says when a line could not be sent.
  * The chat is public: anyone who opens the vault reads it; only the vault's owner writes.
  */
-import { type AskResult, type ChatAgent, type ChatTurn, lineLength, MAX_LINE } from "./council-chat.ts";
+import { type AskResult, type ChatAgent, type ChatJob, type ChatTurn, lineLength, MAX_LINE } from "./council-chat.ts";
 
 /** Under the input: the chat is not private. */
 export const PUBLIC_NOTE = "Questions and answers show on this vault’s page for anyone who opens it.";
@@ -171,4 +171,76 @@ export function requestStates(
   const states = new Map<string, RequestState>(read.map((r) => [r.id, r.status === "pending" ? "waiting" : "gone"]));
   for (const id of held) states.set(id, "waiting");
   return states;
+}
+
+/* ── Tiers and the goal from the chat (DES-1012 web) ── */
+
+/** A job as the owner's line names it: the words the agent reads ("Lower the LP tier to 1"). */
+export const JOB_WORD: Readonly<Record<ChatJob, string>> = {
+  lp: "LP",
+  rebalance: "Rebalance",
+  hedge: "Hedge",
+  lst: "LST",
+};
+
+export type ChatTier = 0 | 1 | 2 | 3;
+
+/**
+ * The line the tier sheet sends for one job: a lower goes with `lower` (the agent sends it with its own key at once), a
+ * raise as words the agent reads as one (it puts a signature card up for the owner). Null when the tier stays.
+ */
+export function tierAsk(
+  job: ChatJob,
+  from: ChatTier,
+  to: ChatTier,
+): { text: string; lower?: { job: ChatJob; tier: ChatTier } } | null {
+  if (to === from) return null;
+  const text = `${to < from ? "Lower" : "Raise"} the ${JOB_WORD[job]} tier to ${to}`;
+  return to < from ? { text, lower: { job, tier: to } } : { text };
+}
+
+/** A lower's transaction, on the Solana explorer (devnet). */
+export function lowerTxUrl(tx: string): string {
+  return `https://explorer.solana.com/tx/${encodeURIComponent(tx)}?cluster=devnet`;
+}
+
+/** A goal as the agent proposes and saves it (POST /vaults/<vault>/goal). */
+export interface GoalChoice {
+  maxBehindHold: -0.01 | -0.03 | -0.05;
+  move: "normal" | "calm";
+  end: "any" | "base" | "usd";
+}
+
+const LIMITS = [-0.01, -0.03, -0.05] as const;
+const MOVES = ["normal", "calm"] as const;
+const ENDS = ["any", "base", "usd"] as const;
+
+/** A goal from the agent's turn (`goal.proposal`, `goal.current`), or null when it isn't one the agent saves. */
+export function goalChoiceOf(x: unknown): GoalChoice | null {
+  if (typeof x !== "object" || x === null) return null;
+  const g = x as Record<string, unknown>;
+  const limit = LIMITS.find((l) => l === g.maxBehindHold);
+  const move = MOVES.find((m) => m === g.move);
+  const end = ENDS.find((e) => e === g.end);
+  return limit !== undefined && move && end ? { maxBehindHold: limit, move, end } : null;
+}
+
+export function sameGoal(a: GoalChoice, b: GoalChoice): boolean {
+  return a.maxBehindHold === b.maxBehindHold && a.move === b.move && a.end === b.end;
+}
+
+/** The goal card's rows: each pick now and as proposed, in the words of the new vault's goal step. */
+export function goalRows(
+  proposal: GoalChoice,
+  current: GoalChoice,
+  base: string,
+): { label: string; now: string; next: string }[] {
+  const limit = (g: GoalChoice) => `−${Math.round(Math.abs(g.maxBehindHold) * 100)}% vs. just holding`;
+  const move = (g: GoalChoice) => (g.move === "calm" ? "Calm: fewer, wider moves" : "Normal: move when it pays");
+  const end = (g: GoalChoice) => (g.end === "base" ? `Stack ${base}` : g.end === "usd" ? "Keep dollars" : "Don’t mind");
+  return [
+    { label: "Limit", now: limit(current), next: limit(proposal) },
+    { label: "Pace", now: move(current), next: move(proposal) },
+    { label: "End with", now: end(current), next: end(proposal) },
+  ];
 }

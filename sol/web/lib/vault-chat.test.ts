@@ -7,13 +7,18 @@ import {
   chatRefreshMs,
   chatRows,
   endedTurns,
+  goalChoiceOf,
+  goalRows,
   lineProblem,
+  lowerTxUrl,
   MOVE_NOW,
   mergeTurns,
   opensMeeting,
   QUICK_QUESTIONS,
   RUNNING_MS,
   requestStates,
+  sameGoal,
+  tierAsk,
 } from "./vault-chat.ts";
 
 const turn = (id: string, over: Partial<ChatTurn> = {}): ChatTurn => ({
@@ -193,5 +198,44 @@ describe("who a line is for", () => {
     assert.deepEqual(addressOf("@Nyxx why"), { to: null, text: "@Nyxx why" });
     assert.deepEqual(addressOf("@constructor why"), { to: null, text: "@constructor why" });
     assert.deepEqual(addressOf("@toString"), { to: null, text: "@toString" });
+  });
+});
+
+describe("the tier sheet's line", () => {
+  it("sends a lower with `lower`, so the agent lowers it at once", () => {
+    assert.deepEqual(tierAsk("lp", 2, 1), { text: "Lower the LP tier to 1", lower: { job: "lp", tier: 1 } });
+    assert.deepEqual(tierAsk("hedge", 3, 0), { text: "Lower the Hedge tier to 0", lower: { job: "hedge", tier: 0 } });
+  });
+  it("sends a raise as words the agent reads as one (a card for the owner to sign)", () => {
+    assert.deepEqual(tierAsk("lst", 1, 3), { text: "Raise the LST tier to 3" });
+    assert.deepEqual(tierAsk("rebalance", 0, 1), { text: "Raise the Rebalance tier to 1" });
+  });
+  it("sends nothing when the tier stays", () => {
+    assert.equal(tierAsk("lp", 2, 2), null);
+  });
+  it("links a lower's transaction on devnet", () => {
+    assert.equal(lowerTxUrl("5abc"), "https://explorer.solana.com/tx/5abc?cluster=devnet");
+  });
+});
+
+describe("a goal the council proposes", () => {
+  const careful = { maxBehindHold: -0.01, move: "calm", end: "base" } as const;
+  const usual = { maxBehindHold: -0.03, move: "normal", end: "any" } as const;
+  it("reads only goals the agent saves", () => {
+    assert.deepEqual(goalChoiceOf({ ...careful, setAt: "x", source: "owner" }), careful);
+    assert.equal(goalChoiceOf({ ...careful, maxBehindHold: -0.02 }), null);
+    assert.equal(goalChoiceOf({ ...careful, move: "fast" }), null);
+    assert.equal(goalChoiceOf(null), null);
+  });
+  it("shows each pick before and after", () => {
+    assert.deepEqual(goalRows(careful, usual, "JUP"), [
+      { label: "Limit", now: "−3% vs. just holding", next: "−1% vs. just holding" },
+      { label: "Pace", now: "Normal: move when it pays", next: "Calm: fewer, wider moves" },
+      { label: "End with", now: "Don’t mind", next: "Stack JUP" },
+    ]);
+  });
+  it("knows a goal already in use", () => {
+    assert.equal(sameGoal(careful, { ...careful }), true);
+    assert.equal(sameGoal(careful, usual), false);
   });
 });
