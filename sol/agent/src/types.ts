@@ -73,10 +73,11 @@ export type AgentName = (typeof AGENTS)[number];
 export type WakeReason = "near-edge" | "out-of-range" | "outside" | "scheduled" | "new-vault" | "owner" | "goal";
 
 /**
- * Why a request goes to the owner whatever the tier says: JitoSOL off its pool ratio ("Depeg"), or the vault at its
- * limit against just holding ("GoalLimit": every on-chain move waits for the owner).
+ * Why a request goes to the owner whatever the tier says: JitoSOL off its pool ratio ("Depeg"), the vault at its
+ * limit against just holding ("GoalLimit": every on-chain move waits for the owner), or a tier the owner asked to raise
+ * in the chat ("OwnerRaise": only the owner's set_tier gives the agent more room, DES-1014).
  */
-export type OwnerOnlyReason = "Depeg" | "GoalLimit";
+export type OwnerOnlyReason = "Depeg" | "GoalLimit" | "OwnerRaise";
 
 /** Errors the vault program can return; the executor maps a failed simulation onto these. */
 /**
@@ -220,6 +221,17 @@ export type JobChoice =
   | { kind: "stake"; sol: number }
   | { kind: "unstake"; sol: number };
 
+/**
+ * A tier raise the owner asked for in the chat (DES-1014): the owner's own set_tier, sent from the sign screen like any
+ * request. Never a council decision.
+ */
+export interface OwnerTierChoice {
+  kind: "set_tier";
+  job: Job;
+  from: Tier;
+  tier: Tier;
+}
+
 export type HedgeTrigger = "after-move" | "drift" | "out-of-range" | "funding" | "risk-signal" | "unwind";
 
 /** What became of a choice. */
@@ -360,7 +372,8 @@ export interface SignatureRequest {
   vault: string;
   meeting: string;
   job: Job;
-  choice: JobChoice;
+  /** The council's choice, or a tier raise the owner asked for in the chat (`set_tier`). */
+  choice: JobChoice | OwnerTierChoice;
   /** Why the agent cannot do it alone, in program terms (shown as the red line on the sign screen). */
   reason: ProgramErrorName | OwnerOnlyReason;
   detail: string;

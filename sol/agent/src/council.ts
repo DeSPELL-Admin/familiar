@@ -1182,13 +1182,21 @@ export class Council {
    * owner is not left a move the council has dropped to sign (a later move it wants asks again). Blocked meetings never
    * get here; a job waiting out its clock is not held, and one held because Kit did not answer was not decided, so
    * their requests stay. A rehearsal's forced request stays too: the formula never wanted that move, and the forced
-   * choice is spent, so it would not come back.
+   * choice is spent, so it would not come back. The owner's own tier raise from the chat (DES-1014) is no council
+   * request, so a hold leaves it too.
    */
   #expireDropped(vault: string, meeting: string, decisions: readonly JobDecision[], undecided: ReadonlySet<Job>): void {
     for (const d of decisions) {
       if (d.choice.kind !== "hold" || d.outcome.status !== "held" || undecided.has(d.job)) continue;
       for (const s of this.#o.store.signatures) {
-        if (s.vault === vault && s.job === d.job && s.status === "pending" && s.meeting !== meeting && !s.forced) {
+        if (
+          s.vault === vault &&
+          s.job === d.job &&
+          s.status === "pending" &&
+          s.meeting !== meeting &&
+          !s.forced &&
+          s.choice.kind !== "set_tier"
+        ) {
           s.status = "expired";
         }
       }
