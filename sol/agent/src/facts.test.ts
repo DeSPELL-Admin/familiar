@@ -88,10 +88,17 @@ describe("facts", () => {
     assert.equal(format(0.2045, "price"), "0.2045");
     assert.equal(format(142.385, "price"), "142.38");
   });
-  it("keeps an amount under a cent, so a rebalance's gain and bar don't read $0.00 (DES-1028)", () => {
+  it("keeps an amount under a dollar to two significant digits, so a gain and its bar, or fees and LVR, don't read alike (DES-1028, DES-1032)", () => {
     assert.equal(format(0.0044, "usd"), "$0.0044");
     assert.equal(format(-0.001, "usd"), "−$0.001");
     assert.equal(format(0.00999, "usd"), "$0.01");
+    assert.equal(format(0.01896, "usd"), "$0.019");
+    assert.equal(format(0.02282, "usd"), "$0.023");
+    assert.equal(format(-0.0505, "usd"), "−$0.051");
+    assert.equal(format(0.1, "usd"), "$0.10");
+    assert.equal(format(0.996, "usd"), "$1.00");
+    assert.equal(format(1, "usd"), "$1.00");
+    assert.equal(format(3.314, "usd"), "$3.31");
     assert.equal(format(0.0000004, "usd"), "under $0.000001");
     assert.equal(format(-0.0000004, "usd"), "a loss under $0.000001");
     assert.equal(format(0, "usd"), "$0.00");
