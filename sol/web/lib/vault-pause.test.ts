@@ -62,6 +62,8 @@ describe("pausing the council (DES-1027)", () => {
     assert.equal(pauseNoteFits({ next: true, step: "done" }, false), false);
     assert.equal(pauseNoteFits({ next: false, step: "done" }, true), false);
     assert.equal(pauseNoteFits({ next: true, step: "failed" }, false), true);
+    assert.equal(pauseNoteFits({ next: true, step: "failed" }, true), false);
+    assert.equal(pauseNoteFits({ next: false, step: "failed" }, false), false);
     assert.equal(pauseNoteFits({ next: true, step: "signing" }, true), true);
   });
 

@@ -46,10 +46,14 @@ export interface PauseNote {
 
 /**
  * Whether a line still fits the vault (DES-1027 review): a landed pause or resume speaks only while the vault is in
- * that state, so a resume from another tab doesn't leave "Council paused" on a running vault, nor the reverse.
+ * that state, so a resume from another tab doesn't leave "Council paused" on a running vault, nor the reverse; a
+ * failed one only while the vault is not, so a send that landed after all (or a pause from another tab) doesn't leave
+ * "didn't pause" beside the Paused card.
  */
 export function pauseNoteFits(note: PauseNote, paused: boolean): boolean {
-  return note.step !== "done" || note.next === paused;
+  if (note.step === "done") return note.next === paused;
+  if (note.step === "failed") return note.next !== paused;
+  return true;
 }
 
 /** A pause or resume this tab saw land, held over the agent's read of the vault until that read agrees. */
