@@ -357,6 +357,15 @@ export function depositValueOf(
   return { usd: vault.valueUsd, source: "current-value" };
 }
 
+/**
+ * The flows up to `at` (DES-1031): what a read taken then already held. A flow's time is its block's second, so one in
+ * the same second as the read counts as held.
+ */
+export function flowsUpTo(flows: readonly Flow[], at: string): Flow[] {
+  const t = Date.parse(at);
+  return flows.filter((f) => Date.parse(f.at) <= t);
+}
+
 /** Each flow in USD at its time (+ in, − out), valued at the snapshot nearest to it; null for one it cannot value. */
 export function flowValuesOf(
   vault: VaultState,
