@@ -7,6 +7,7 @@ import {
   Transaction,
   type TransactionInstruction,
 } from "@solana/web3.js";
+import { vaultStanding } from "./existing-vaults.ts";
 import { hasSol } from "./pools.ts";
 import type { CreatedVault, SignStep, StepResult, VaultClient, VaultDraft } from "./vault-client.ts";
 import {
@@ -45,6 +46,20 @@ export class VaultTxError extends Error {
     super(message);
     this.name = "VaultTxError";
     this.program = program;
+  }
+}
+
+/**
+ * Thrown before anything is sent when the owner already has a vault holding a position on the chosen pool (DES-1022):
+ * one vault per wallet and pool, so a new one can't start there and its deposit would fail (PositionAlreadyOpen).
+ */
+export class VaultExistsError extends VaultTxError {
+  /** The vault that is already there, for its screen (/vaults/<address>). */
+  readonly address: string;
+  constructor(address: string) {
+    super(`this wallet already has a vault on this pool (${shortAddress(address)}), with a position open`, null);
+    this.name = "VaultExistsError";
+    this.address = address;
   }
 }
 
@@ -211,10 +226,14 @@ export function createDevnetVaultClient(o: {
       const plan = await planFor(draft);
       vault = vaultAccounts(plan).vault;
       if (step.kind === "create") {
-        // The vault is one per owner and pool: an earlier "Create vault" that went through is not sent again. A vault
-        // made before the stake pool step, with an LST cap, is offered set_stake_pool so its LST job can act; turning
-        // that down or a failure leaves the vault as it was (LST holds) and the flow goes on to the deposit.
-        const existing = await o.connection.getAccountInfo(vault, "confirmed");
+        // The vault is one per owner and pool: an earlier "Create vault" that went through is not sent again, and the
+        // flow deposits into it while it is empty. One holding a position stops here, before anything is signed
+        // (DES-1022). A vault made before the stake pool step, with an LST cap, is offered set_stake_pool so its LST
+        // job can act; turning that down or a failure leaves the vault as it was (LST holds) and the flow goes on.
+        const info = await o.connection.getAccountInfo(vault, "confirmed");
+        const standing = vaultStanding(vault, info);
+        if (standing?.open) throw new VaultExistsError(standing.address);
+        const existing = standing ? info : null;
         if (existing) {
           if (!plan.stake || !needsStakePool(existing.data)) return { signature: null };
           try {
