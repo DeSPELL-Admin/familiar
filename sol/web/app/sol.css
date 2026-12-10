@@ -170,6 +170,9 @@
 .choice.pool.taken {
   cursor: default;
 }
+.choice.pool.taken:not(.on):hover {
+  border-color: var(--line);
+}
 .choice.pool.taken > :not(.runs) {
   opacity: 0.55;
 }
@@ -184,6 +187,10 @@
 .choice.pool .runs .link {
   margin-left: auto;
   font-size: 12px;
+}
+/* The card dims with the rest once the pool step is done, and its link still opens that vault. */
+.locked .choice.pool.taken .link {
+  pointer-events: auto;
 }
 /* A link in a council message reads as a link in the running text, not as a small meta link. */
 .bub a {

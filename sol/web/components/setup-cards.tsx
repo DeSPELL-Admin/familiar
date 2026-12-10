@@ -71,18 +71,23 @@ export function PoolCard({
     <div className={`pools${locked ? " locked" : ""}`} data-card="pool">
       {pools.map((p) => {
         const vault = vaults[p.id];
-        const about = <PoolAbout p={p} />;
         // One vault per wallet and pool, and none can be closed: a pool where this wallet's vault holds a position
-        // can't start another, so its card sends the owner to that vault instead of being pickable.
+        // can't start another, so its card sends the owner to that vault instead of being pickable. A pool picked
+        // before the wallet was known keeps its selection, and the link works after the step is done too.
         if (vault?.open) {
+          const on = selected === p.id;
           return (
-            <div key={p.id} className="choice pool taken" data-taken={vault.address}>
-              {about}
+            <div key={p.id} className={`choice pool taken${on ? " on" : ""}`} data-taken={vault.address}>
+              <PoolAbout p={p} radio={on} />
               <div className="runs">
                 <span className="chip taken">Your vault is here</span>
                 <span>A wallet has one vault per pool, and yours here holds a position.</span>
-                <a className="link" href={`/vaults/${vault.address}`}>
-                  Open it →
+                <a
+                  className="link"
+                  href={`/vaults/${vault.address}`}
+                  aria-label={`Open your vault on ${p.token0} / ${p.token1}`}
+                >
+                  Open your vault →
                 </a>
               </div>
             </div>
@@ -98,7 +103,7 @@ export function PoolCard({
             disabled={locked || !p.devnetPool}
             onClick={() => onPick(p.id)}
           >
-            {about}
+            <PoolAbout p={p} />
             {p.devnetPool ? (
               <div className="runs">
                 <SourceTag source="devnet" />
@@ -129,8 +134,8 @@ export function PoolCard({
   );
 }
 
-/** A pool card's pair, mainnet line and numbers: the same whether it can be picked or not. */
-function PoolAbout({ p }: { p: PoolOption }) {
+/** A pool card's pair, mainnet line and numbers: the same whether it can be picked or not (then without the radio). */
+function PoolAbout({ p, radio = true }: { p: PoolOption; radio?: boolean }) {
   return (
     <>
       <div className="hd">
@@ -144,7 +149,7 @@ function PoolAbout({ p }: { p: PoolOption }) {
             Orca Whirlpool
           </div>
         </div>
-        <span className="radio" />
+        {radio && <span className="radio" />}
       </div>
       <div className="srcline">
         <SourceTag source="mainnet-data" stamp={p.mainnet.stamp} />

@@ -67,3 +67,36 @@ export async function existingVaults(
   });
   return found;
 }
+
+/** The vaults read for a wallet, with the account they were read for. */
+export interface FoundVaults {
+  owner: string;
+  vaults: ExistingVaults;
+}
+
+/**
+ * The vaults `found` holds when they were read for `owner`, else none: a read that lands after the wallet changed, or
+ * one for another wallet, never shows on this one.
+ */
+export function vaultsOf(found: FoundVaults | null, owner: string | null): ExistingVaults {
+  return owner !== null && found?.owner === owner ? found.vaults : {};
+}
+
+/** `found` with `owner`'s vault `address` on `pool` marked as holding a position, keeping what was read for `owner`. */
+export function withOpenVault(found: FoundVaults | null, owner: string, pool: PoolId, address: string): FoundVaults {
+  return { owner, vaults: { ...vaultsOf(found, owner), [pool]: { address, open: true } } };
+}
+
+/**
+ * Whether signing reads the pool's vault before anything else: on devnet, for a run that starts at "Create vault" or a
+ * wallet other than the one that signed the steps before. A run going on after this wallet's "Create vault" went
+ * through doesn't: that vault is the one it just made, still empty.
+ */
+export function readsVaultFirst(o: {
+  simulated: boolean;
+  signDone: number;
+  signer: string | null;
+  owner: string;
+}): boolean {
+  return !o.simulated && (o.signDone === 0 || o.signer !== o.owner);
+}

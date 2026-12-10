@@ -5,7 +5,14 @@ import { useAgent } from "../lib/agent-api.ts";
 import type { PoolStats } from "../lib/api-types.ts";
 import { type Amounts, depositValue, splitValue, startAmounts } from "../lib/deposit.ts";
 import { agentAddress, createDevnetVaultClient, VaultExistsError, VaultTxError } from "../lib/devnet-vault-client.ts";
-import { type ExistingVaults, existingVaults, vaultOn } from "../lib/existing-vaults.ts";
+import {
+  existingVaults,
+  type FoundVaults,
+  readsVaultFirst,
+  vaultOn,
+  vaultsOf,
+  withOpenVault,
+} from "../lib/existing-vaults.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { DEFAULT_GOAL, type Goal, goalLine } from "../lib/goal.ts";
 import { goalSaveLine, saveOwnerGoal } from "../lib/goal-save.ts";
@@ -110,7 +117,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   /** The connected wallet's devnet balances for the chosen pool, keyed by account and pool; null until read. */
   const [walletRead, setWalletRead] = useState<WalletRead | null>(null);
   /** The connected wallet's vaults on the pools (DES-1022), with the account they were read for; null until read. */
-  const [found, setFound] = useState<{ owner: string; vaults: ExistingVaults } | null>(null);
+  const [found, setFound] = useState<FoundVaults | null>(null);
   /** Bumped to read the balances again (every 15 s while the deposit or sign card waits on them). */
   const [balanceTick, setBalanceTick] = useState(0);
   /** Set once the owner types an amount, so balances read late don't overwrite it. */
@@ -201,7 +208,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       live = false;
     };
   }, [owner, connection]);
-  const vaultsHere: ExistingVaults = owner && found?.owner === owner.toBase58() ? found.vaults : {};
+  const vaultsHere = vaultsOf(found, owner ? owner.toBase58() : null);
   const waitingOnBalances = owner !== null && !created && (step === STEP.deposit || step === STEP.sign);
   useEffect(() => {
     if (!waitingOnBalances) return;
@@ -509,10 +516,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     if (!pool || !wallet.address) return;
     const account = wallet.address;
     const id = pool.id;
-    setFound((prev) => ({
-      owner: account,
-      vaults: { ...(prev?.owner === account ? prev.vaults : {}), [id]: { address: vault, open: true } },
-    }));
+    setFound((prev) => withOpenVault(prev, account, id, vault));
     await run([
       {
         kind: "agent",
@@ -521,8 +525,8 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
         text: (
           <>
             This wallet already has a vault on {pool.token0} / {pool.token1}, and it holds a position, so nothing was
-            sent. A wallet gets one vault per pool: <a href={`/vaults/${vault}`}>open it</a> to add to it or change its
-            limits, or <a href="/new">start again</a> with another pool.
+            sent. A wallet gets one vault per pool: <a href={`/vaults/${vault}`}>open it</a> to add liquidity there, or{" "}
+            <a href="/new">start again</a> with another pool.
           </>
         ),
       },
@@ -538,7 +542,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     const owner = wallet.address;
     // One vault per wallet and pool (DES-1022): a wallet whose vault here holds a position hears that first, before
     // its balances. A run that starts at step 1 asks; the client asks again as it signs, in case it changed meanwhile.
-    if (!simulated && wallet.publicKey && (signDone === 0 || signer.current !== owner)) {
+    if (wallet.publicKey && readsVaultFirst({ simulated, signDone, signer: signer.current, owner })) {
       setBusy(true);
       const there = await vaultOn(wallet.connection, wallet.publicKey, pool).catch(() => null);
       setBusy(false);

@@ -2,13 +2,21 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { BN, BorshAccountsCoder } from "@anchor-lang/core";
 import { idl } from "@familiar/sol-program";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { Keypair, PublicKey, type Transaction } from "@solana/web3.js";
 import { createDevnetVaultClient, VaultExistsError } from "./devnet-vault-client.ts";
-import { existingVaults, vaultOn, vaultStanding } from "./existing-vaults.ts";
+import { existingVaults, readsVaultFirst, vaultOn, vaultStanding, vaultsOf, withOpenVault } from "./existing-vaults.ts";
 import { DEFAULT_CEILINGS, DEFAULT_SWITCHES } from "./jobs.ts";
 import { POOLS, poolById } from "./pools.ts";
 import type { SignStep, VaultDraft } from "./vault-client.ts";
-import { NATIVE_MINT, VAULT_PROGRAM, vaultAddress, WHIRLPOOL_PROGRAM } from "./vault-tx.ts";
+import {
+  DEVNET_STAKE_POOL,
+  NATIVE_MINT,
+  STAKE_POOL_PROGRAM,
+  setStakePoolInstruction,
+  VAULT_PROGRAM,
+  vaultAddress,
+  WHIRLPOOL_PROGRAM,
+} from "./vault-tx.ts";
 
 const key = () => Keypair.generate().publicKey;
 const coder = new BorshAccountsCoder(idl as never);
@@ -146,16 +154,28 @@ describe("the devnet client's Create vault step on a pool where the wallet has a
     return { owner: key(), data: d };
   };
 
-  const clientWith = (vault: { owner: PublicKey; data: Uint8Array } | null) => {
-    let sent = 0;
+  /** A client whose chain has `vault` at this pool's vault address; `stakePool` puts our devnet stake pool there too. */
+  const clientWith = (
+    vault: { owner: PublicKey; data: Uint8Array } | null,
+    o: { stakePool?: boolean; phantom?: "signs" | "refuses" } = {},
+  ) => {
+    const sent: Transaction[] = [];
     const connection = {
       async getAccountInfo(address: PublicKey) {
         if (address.equals(solUsdcPool)) return { owner: WHIRLPOOL_PROGRAM, data: whirlpool };
         if (address.equals(here)) return vault;
+        if (o.stakePool && address.equals(DEVNET_STAKE_POOL.stakePool))
+          return { owner: STAKE_POOL_PROGRAM, data: new Uint8Array(0) };
         return null;
       },
       async getMultipleAccountsInfo(addresses: PublicKey[]) {
         return addresses.map((a) => (a.equals(NATIVE_MINT) ? mint(9) : mint(6)));
+      },
+      async getLatestBlockhash() {
+        return { blockhash: key().toBase58(), lastValidBlockHeight: 1 };
+      },
+      async confirmTransaction() {
+        return { context: { slot: 1 }, value: { err: null } };
       },
     };
     const client = createDevnetVaultClient({
@@ -163,12 +183,14 @@ describe("the devnet client's Create vault step on a pool where the wallet has a
       endpoint: "https://api.devnet.solana.com",
       owner,
       agent: key(),
-      sendTransaction: async () => {
-        sent += 1;
+      sendTransaction: async (tx: Transaction) => {
+        if (o.phantom === "refuses")
+          throw Object.assign(new Error("User rejected the request."), { name: "WalletSignTransactionError" });
+        sent.push(tx);
         return "sig";
       },
     });
-    return { client, sent: () => sent };
+    return { client, sent: () => sent.length, txs: sent };
   };
   const create: SignStep = { kind: "create", chip: "Create vault", title: "Create vault", rows: [] };
 
@@ -186,5 +208,66 @@ describe("the devnet client's Create vault step on a pool where the wallet has a
     const { client, sent } = clientWith({ owner: VAULT_PROGRAM, data: await vaultData(PublicKey.default) });
     assert.deepEqual(await client.signStep(create, draft), { signature: null });
     assert.equal(sent(), 0);
+  });
+
+  it("offers an empty vault with an LST cap and no stake pool set_stake_pool, as before", async () => {
+    const empty = { owner: VAULT_PROGRAM, data: await vaultData(PublicKey.default) };
+    const { client, txs } = clientWith(empty, { stakePool: true });
+    assert.deepEqual(await client.signStep(create, draft), { signature: "sig" });
+    assert.equal(txs.length, 1);
+    const [ix] = txs[0]?.instructions ?? [];
+    const expected = setStakePoolInstruction(owner, here, DEVNET_STAKE_POOL);
+    assert.ok(ix?.programId.equals(VAULT_PROGRAM));
+    assert.deepEqual(ix?.data, expected.data);
+  });
+
+  it("goes on to the deposit when set_stake_pool is turned down in Phantom", async () => {
+    const empty = { owner: VAULT_PROGRAM, data: await vaultData(PublicKey.default) };
+    const { client, sent } = clientWith(empty, { stakePool: true, phantom: "refuses" });
+    assert.deepEqual(await client.signStep(create, draft), { signature: null });
+    assert.equal(sent(), 0);
+  });
+
+  it("sends Create vault when the address holds only lamports, with no vault there", async () => {
+    const { client, txs } = clientWith({
+      owner: new PublicKey("11111111111111111111111111111111"),
+      data: new Uint8Array(0),
+    });
+    assert.deepEqual(await client.signStep(create, draft), { signature: "sig" });
+    assert.equal(txs.length, 1);
+  });
+});
+
+describe("the flow's view of a wallet's vaults (DES-1022)", () => {
+  const a = key().toBase58();
+  const b = key().toBase58();
+  const vault = { address: here.toBase58(), open: true };
+
+  it("shows vaults only to the wallet they were read for", () => {
+    const found = { owner: a, vaults: { "sol-usdc": vault } };
+    assert.deepEqual(vaultsOf(found, a), { "sol-usdc": vault });
+    assert.deepEqual(vaultsOf(found, b), {});
+    assert.deepEqual(vaultsOf(found, null), {});
+    assert.deepEqual(vaultsOf(null, a), {});
+  });
+
+  it("marks a pool taken for a wallet, keeping that wallet's other vaults and dropping another wallet's", () => {
+    const empty = { address: key().toBase58(), open: false };
+    assert.deepEqual(withOpenVault({ owner: a, vaults: { "jup-usdc": empty } }, a, "sol-usdc", vault.address), {
+      owner: a,
+      vaults: { "jup-usdc": empty, "sol-usdc": vault },
+    });
+    assert.deepEqual(withOpenVault({ owner: b, vaults: { "jup-usdc": empty } }, a, "sol-usdc", vault.address), {
+      owner: a,
+      vaults: { "sol-usdc": vault },
+    });
+    assert.deepEqual(withOpenVault(null, a, "sol-usdc", vault.address), { owner: a, vaults: { "sol-usdc": vault } });
+  });
+
+  it("reads the vault before signing from Create vault, or for another wallet, on devnet only", () => {
+    assert.equal(readsVaultFirst({ simulated: false, signDone: 0, signer: null, owner: a }), true);
+    assert.equal(readsVaultFirst({ simulated: false, signDone: 1, signer: b, owner: a }), true);
+    assert.equal(readsVaultFirst({ simulated: false, signDone: 1, signer: a, owner: a }), false);
+    assert.equal(readsVaultFirst({ simulated: true, signDone: 0, signer: null, owner: a }), false);
   });
 });
