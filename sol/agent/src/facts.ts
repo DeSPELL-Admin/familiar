@@ -98,7 +98,9 @@ function usdText(value: number): string {
   const sign = value < 0 ? "−" : "";
   if (abs !== 0 && abs < 0.000_001) return value < 0 ? "a loss under $0.000001" : "under $0.000001";
   if (abs !== 0 && abs < 1) {
-    const text = abs.toFixed(Math.max(2, 1 - Math.floor(Math.log10(abs))));
+    // The same rounding as dollars below (toLocaleString, not toFixed), so a value on a half rounds the same way.
+    const digits = Math.max(2, 1 - Math.floor(Math.log10(abs)));
+    const text = abs.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
     // Past two decimals, trailing zeros go ("0.0010" → "0.001"); a value that rounds up to $1 reads as dollars below.
     if (Number(text) < 1) return `${sign}$${text.replace(/(\.\d\d\d*?)0+$/, "$1")}`;
   }

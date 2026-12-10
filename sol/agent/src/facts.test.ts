@@ -99,6 +99,11 @@ describe("facts", () => {
     assert.equal(format(0.996, "usd"), "$1.00");
     assert.equal(format(1, "usd"), "$1.00");
     assert.equal(format(3.314, "usd"), "$3.31");
+    // A value on a half rounds the same way under and over $1.
+    assert.equal(format(0.105, "usd"), "$0.11");
+    assert.equal(format(1.105, "usd"), "$1.11");
+    assert.equal(format(0.995, "usd"), "$1.00");
+    assert.equal(format(0.0125, "usd"), "$0.013");
     assert.equal(format(0.0000004, "usd"), "under $0.000001");
     assert.equal(format(-0.0000004, "usd"), "a loss under $0.000001");
     assert.equal(format(0, "usd"), "$0.00");
