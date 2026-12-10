@@ -23,7 +23,18 @@ import { choiceWords } from "../lib/position.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
 import { requestStates, vaultGoalOf } from "../lib/vault-chat.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
-import { PAUSED_LINE, pauseLine, setPausedInstruction } from "../lib/vault-pause.ts";
+import {
+  LOCAL_PAUSE_MS,
+  type LocalPause,
+  landedAfterAll,
+  PAUSED_LINE,
+  type PauseNote,
+  pausedOnChain,
+  pauseLine,
+  pauseNoteFits,
+  setPausedInstruction,
+  shownPaused,
+} from "../lib/vault-pause.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { PendingGoalCard } from "./pending-goal-card.tsx";
 import { Side } from "./side.tsx";
@@ -90,16 +101,19 @@ export function LiveVaultScreen({ id }: { id: string }) {
     base: known ? poolFor(view.data).token0 : "SOL",
   });
   const [funds, setFunds] = useState<FundsMode | null>(null);
-  // Pause council (DES-1027): the owner signs set_paused. What it says, the transaction, and the state asked for until
-  // the agent's read of the vault shows it too.
+  // Pause council (DES-1027): the owner signs set_paused. The line it says, and the state that landed, held until the
+  // agent's read of the vault agrees or a minute passes.
   const wallet = usePhantom();
-  const [pauseMsg, setPauseMsg] = useState<{ text: string; tx?: string } | null>(null);
+  const [pauseNote, setPauseNote] = useState<(PauseNote & { detail?: string }) | null>(null);
   const [pausing, setPausing] = useState(false);
-  const [pausedNow, setPausedNow] = useState<boolean | null>(null);
+  const [localPause, setLocalPause] = useState<LocalPause | null>(null);
   const agentPaused = known ? view.data.paused : null;
   useEffect(() => {
-    if (pausedNow !== null && agentPaused === pausedNow) setPausedNow(null);
-  }, [agentPaused, pausedNow]);
+    if (!localPause) return;
+    if (agentPaused === localPause.paused) return setLocalPause(null);
+    const t = setTimeout(() => setLocalPause(null), Math.max(0, LOCAL_PAUSE_MS - (Date.now() - localPause.at)));
+    return () => clearTimeout(t);
+  }, [agentPaused, localPause]);
 
   if (view.state !== "ok") {
     return (
@@ -138,27 +152,42 @@ export function LiveVaultScreen({ id }: { id: string }) {
     return r && !fresh.some((f) => f.id === rid) ? [r] : [];
   });
   const pending = [...fresh, ...held];
-  const paused = pausedNow ?? v.paused;
+  const paused = shownPaused(v.paused, localPause, Date.now());
+  const note1 = pauseNote && pauseNoteFits(pauseNote, paused) ? pauseNote : null;
+  const pauseText = note1 && pauseLine(note1.next, note1.step, note1.detail);
+  // A landed pause's transaction goes on the Paused card; every other line shows on its own.
+  const pauseTx = note1?.step === "done" ? note1.tx : undefined;
 
   const togglePause = async () => {
     if (pausing) return;
     const next = !paused;
     const owner = wallet.publicKey;
     const sendTransaction = wallet.sendTransaction;
-    if (!owner || !sendTransaction) return setPauseMsg({ text: pauseLine(next, "no-wallet") });
-    if (owner.toBase58() !== v.owner) return setPauseMsg({ text: pauseLine(next, "not-owner") });
+    if (!owner || !sendTransaction) return setPauseNote({ next, step: "no-wallet" });
+    if (owner.toBase58() !== v.owner) return setPauseNote({ next, step: "not-owner" });
     setPausing(true);
-    setPauseMsg({ text: pauseLine(next, "signing") });
+    setPauseNote({ next, step: "signing" });
+    const vault = new PublicKey(v.id);
+    const landed = (tx?: string) => {
+      setLocalPause({ paused: next, at: Date.now() });
+      setPauseNote({ next, step: "done", ...(tx ? { tx } : {}) });
+      view.reload();
+    };
     try {
       const tx = await sendVaultTransaction({ connection: wallet.connection, owner, sendTransaction }, [
-        setPausedInstruction(owner, new PublicKey(v.id), next),
+        setPausedInstruction(owner, vault, next),
       ]);
-      if (tx === "rejected") return setPauseMsg(null);
-      setPausedNow(next);
-      setPauseMsg({ text: pauseLine(next, "done"), tx });
-      view.reload();
+      if (tx === "rejected") return setPauseNote(null);
+      landed(tx);
     } catch (error) {
-      setPauseMsg({ text: pauseLine(next, "failed", error instanceof Error ? error.message : String(error)) });
+      const detail = error instanceof Error ? error.message : String(error);
+      // Sent, but its confirmation failed: it may have landed, so the vault account says which (DES-1027 review).
+      if ((error as { landedUnknown?: boolean } | null)?.landedUnknown === true) {
+        setPauseNote({ next, step: "checking" });
+        if (await landedAfterAll(() => pausedOnChain(wallet.connection, vault), next)) return landed();
+        view.reload();
+      }
+      setPauseNote({ next, step: "failed", detail });
     } finally {
       setPausing(false);
     }
@@ -175,13 +204,13 @@ export function LiveVaultScreen({ id }: { id: string }) {
               <span>{note}</span>
             </div>
           )}
-          {/* After a pause, the paused card below carries its transaction; every other line shows here. */}
-          {pauseMsg && !(paused && pauseMsg.tx) && (
+          {/* A landed pause shows on the Paused card below; every other line shows here. */}
+          {pauseText && !(note1?.step === "done" && paused) && (
             <div className="card cardpad" role="status" data-card="pause-note">
-              <span>{pauseMsg.text}</span>
-              {pauseMsg.tx && (
+              <span>{pauseText}</span>
+              {pauseTx && (
                 <Links>
-                  <ExplorerLink url={explorerTx(pauseMsg.tx, ENDPOINT)} label="set_paused on Solana Explorer" />
+                  <ExplorerLink url={explorerTx(pauseTx, ENDPOINT)} label="set_paused on Solana Explorer" />
                 </Links>
               )}
             </div>
@@ -192,9 +221,9 @@ export function LiveVaultScreen({ id }: { id: string }) {
                 <span className="pill amber">Paused</span>
                 <span>{PAUSED_LINE}</span>
               </div>
-              {pauseMsg?.tx && (
+              {pauseTx && (
                 <Links>
-                  <ExplorerLink url={explorerTx(pauseMsg.tx, ENDPOINT)} label="set_paused on Solana Explorer" />
+                  <ExplorerLink url={explorerTx(pauseTx, ENDPOINT)} label="set_paused on Solana Explorer" />
                 </Links>
               )}
               <div>

@@ -4,7 +4,15 @@ import { BorshInstructionCoder } from "@anchor-lang/core";
 import { idl } from "@familiar/sol-program";
 import { PublicKey } from "@solana/web3.js";
 import { requestLimitNote, requestReasonText } from "./goal.ts";
-import { PAUSED_LINE, pauseLine, setPausedInstruction } from "./vault-pause.ts";
+import {
+  LOCAL_PAUSE_MS,
+  landedAfterAll,
+  PAUSED_LINE,
+  pauseLine,
+  pauseNoteFits,
+  setPausedInstruction,
+  shownPaused,
+} from "./vault-pause.ts";
 
 describe("pausing the council (DES-1027)", () => {
   const owner = new PublicKey("7CDaQ4zG2JTVkVSN3D1RpjVdmRzNnoGzWwXEYa3EHsz9");
@@ -47,5 +55,40 @@ describe("pausing the council (DES-1027)", () => {
       requestLimitNote({ reason: "AgentPaused", sizeUsd: 40, limitUsd: 100 }, (n) => `$${n}`),
       "Size $40 · while the council is paused every move waits for you, whatever the tier",
     );
+  });
+
+  it("keeps a landed line only while the vault is in that state (another tab may undo it)", () => {
+    assert.equal(pauseNoteFits({ next: true, step: "done" }, true), true);
+    assert.equal(pauseNoteFits({ next: true, step: "done" }, false), false);
+    assert.equal(pauseNoteFits({ next: false, step: "done" }, true), false);
+    assert.equal(pauseNoteFits({ next: true, step: "failed" }, false), true);
+    assert.equal(pauseNoteFits({ next: true, step: "signing" }, true), true);
+  });
+
+  it("holds a landed pause over the agent's read for a minute at most", () => {
+    const at = 1_000_000;
+    assert.equal(shownPaused(false, { paused: true, at }, at + 5_000), true);
+    assert.equal(shownPaused(false, { paused: true, at }, at + LOCAL_PAUSE_MS), false);
+    assert.equal(shownPaused(true, { paused: false, at }, at + 1), false);
+    assert.equal(shownPaused(true, null, at), true);
+  });
+
+  it("after a lost confirmation, says it landed only when the vault shows it", async () => {
+    const waits: number[] = [];
+    const wait = async (ms: number) => void waits.push(ms);
+    const reads = (values: (boolean | null | Error)[]) => {
+      let i = 0;
+      return async () => {
+        const v = values[i++] ?? null;
+        if (v instanceof Error) throw v;
+        return v;
+      };
+    };
+    assert.equal(await landedAfterAll(reads([true]), true, wait), true);
+    assert.equal(await landedAfterAll(reads([false, new Error("rpc"), true]), true, wait), true);
+    assert.equal(await landedAfterAll(reads([false, false, false, true]), true, wait), false);
+    assert.equal(await landedAfterAll(reads([null, null, null]), false, wait), false);
+    assert.deepEqual(waits.slice(0, 2), [3_000, 3_000]);
+    assert.match(pauseLine(true, "checking"), /sent, but its confirmation didn’t come back · checking the vault/);
   });
 });
