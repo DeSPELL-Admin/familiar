@@ -58,6 +58,8 @@ export function askProblemText(r: Extract<AskResult, { ok: false }>): string {
       return "The agent doesn’t follow this vault yet, so the council can’t answer here.";
     case 409:
       return "I’m still on your last message. Ask again once I’ve answered it.";
+    case 503:
+      return "Nothing was sent: this site couldn’t check who owns the vault just now. Try again in a moment.";
     case 429:
       return `That’s a lot of questions at once. Try again in ${waitText(r.retryAfterSec)}.`;
     default:

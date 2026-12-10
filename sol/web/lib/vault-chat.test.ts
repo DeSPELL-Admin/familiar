@@ -64,6 +64,7 @@ describe("what Kit says about a line that didn't go through", () => {
     assert.match(no(403), /Only this vault’s owner/);
     assert.match(no(404), /doesn’t follow this vault/);
     assert.match(no(409, "busy", { busyTurn: "t1" }), /still on your last message/);
+    assert.match(no(503, "owner_unavailable"), /couldn’t check who owns the vault/);
     assert.match(no(502, "bad_gateway"), /couldn’t answer just now \(bad_gateway\)/);
   });
 
