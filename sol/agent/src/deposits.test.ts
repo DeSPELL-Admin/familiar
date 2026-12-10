@@ -450,4 +450,57 @@ describe("deposits (since deposit)", () => {
     const demoView = await demoAgent.vaultView(DEMO_VAULT);
     assert.deepEqual([demoView.depositUsd, demoView.depositSource], [1000, "demo"]);
   });
+
+  it("does not count an add the record has not read yet as a gain (DES-1031)", async () => {
+    const clock = fixedClock("2026-12-09T03:00:00.000Z");
+    const demo = new FakeData(clock);
+    const txs = [
+      {
+        signature: "sig0",
+        blockTime: T0 - 600,
+        logs: call(PROGRAM, [deposited(VAULT, SOL, 50_000_000n), deposited(VAULT, USDC, 5_000_000n)]),
+      },
+    ];
+    const { rpc } = fakeRpc(txs);
+    const deposits = new ChainDeposits(rpc, PROGRAM, clock, () => {});
+    const program = new FakeProgram(clock, [chainVault()]);
+    const agent = new Agent({
+      data: demo,
+      stakePool: demo,
+      program,
+      model: demoModel(),
+      memoWriter: null,
+      cluster: "devnet",
+      clock,
+      vaults: [VAULT],
+      deposits,
+    });
+    await agent.vaultView(VAULT);
+    await deposits.refresh(VAULT);
+    const gain = (v: { gainValueUsd?: number; valueUsd: number; depositUsd: number }) =>
+      (v.gainValueUsd ?? v.valueUsd) - v.depositUsd;
+    const settled = await agent.vaultView(VAULT);
+    assert.equal(settled.gainValueUsd, settled.valueUsd);
+    const before = gain(settled);
+
+    // The owner adds 20 USDC half a minute later: the vault read sees it at once, the record only at its next listing.
+    clock.advance(0.5);
+    const vault = program.vaults.get(VAULT);
+    assert.ok(vault);
+    vault.valueUsd += 20;
+    txs.push({ signature: "sig1", blockTime: T0 + 30, logs: call(PROGRAM, [deposited(VAULT, USDC, 20_000_000n)]) });
+    const added = await agent.vaultView(VAULT);
+    assert.equal(added.valueUsd, 31.7651);
+    assert.equal(added.gainValueUsd, 11.7651);
+    assert.ok(Math.abs(gain(added) - before) < 1e-9);
+
+    // A minute on the record lists the add: the read now is covered again, and the gain is still not the add.
+    clock.advance(1);
+    await agent.vaultView(VAULT);
+    await deposits.refresh(VAULT);
+    const read = await agent.vaultView(VAULT);
+    assert.equal(read.gainValueUsd, read.valueUsd);
+    assert.ok(Math.abs(read.depositUsd - (0.05 * 130 + 25)) < 1e-9);
+    assert.ok(Math.abs(gain(read) - before) < 1e-9);
+  });
 });

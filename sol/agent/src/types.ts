@@ -523,6 +523,13 @@ export interface VaultView {
   depositUsd: number;
   /** Optional only so the web's demo views compile without it; the agent always sends it. */
   depositSource?: DepositBasis;
+  /**
+   * The value the gain line ("since deposit") holds against `depositUsd` (DES-1031): with the chain's record, the
+   * vault's value at the newest read that record is complete through, so a deposit or withdrawal it has not read yet
+   * (it lists at most once a minute) is neither a gain nor a loss; else `valueUsd`. Optional so the demo views and an
+   * older agent still type-check; absent reads as `valueUsd`.
+   */
+  gainValueUsd?: number;
   feesUsd: number;
   /** After the position was closed (`positionOpen: false`), the last range. */
   range: { lower: number; upper: number };

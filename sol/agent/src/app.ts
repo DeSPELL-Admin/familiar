@@ -200,6 +200,28 @@ export class Agent {
   }
 
   /**
+   * The vault's value at the newest read the chain's deposit record is complete through (DES-1031), for the gain line
+   * "since deposit": the read now may already hold a deposit or withdrawal the record has not read yet (it lists at
+   * most once a minute), and that is neither a gain nor a loss. The same pairing as `measureVsHold`. The read now when
+   * the record covers it, or when no earlier read or meeting is left to pair with.
+   */
+  #valueThrough(vault: VaultState): number {
+    const through = this.#o.deposits?.through(vault.address) ?? null;
+    if (through === null) return vault.valueUsd;
+    const throughMs = Date.parse(through);
+    if (Date.parse(vault.readAt) <= throughMs) return vault.valueUsd;
+    const seen = [
+      ...(this.#recentReads.get(vault.address) ?? []),
+      ...this.store.meetingsOf(vault.address).map((m) => m.state),
+    ].filter((r) => r.valueUsd > 0 && Date.parse(r.readAt) <= throughMs);
+    const newest = seen.reduce<(typeof seen)[number] | null>(
+      (best, r) => (best === null || Date.parse(r.readAt) > Date.parse(best.readAt) ? r : best),
+      null,
+    );
+    return newest?.valueUsd ?? vault.valueUsd;
+  }
+
+  /**
    * Saves the owner's goal for a vault (DES-1000). The caller checked that the owner asked: the web's proxy takes
    * only a write the vault's owner signed (sol/web lib/owner-check.ts), and that signature is good once, so the save
    * depends on nothing that can fail: not on a meeting running (a meeting reads the limit once, at its start, and
@@ -335,6 +357,7 @@ export class Agent {
       valueUsd: vault.valueUsd,
       depositUsd: deposit.usd,
       depositSource: deposit.source,
+      gainValueUsd: deposit.source === "chain" ? this.#valueThrough(vault) : vault.valueUsd,
       feesUsd: vault.feesUsd,
       range: vault.range,
       // A vault with no range yet has no position either.

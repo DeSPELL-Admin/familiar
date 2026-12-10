@@ -133,7 +133,9 @@ export function VaultPanel(p: PanelProps) {
   const closed = !fresh && outOfPool(view);
   const inRange = px >= lo && px <= hi;
   const nearEdge = inRange && Math.min(px - lo, hi - px) < (hi - lo) * 0.1;
-  const gain = view.valueUsd - view.depositUsd;
+  // DES-1031: the agent's value at the read its deposit record covers, so an Add or Remove it has not read yet is not
+  // a gain or a loss; the headline stays the value now.
+  const gain = (view.gainValueUsd ?? view.valueUsd) - view.depositUsd;
   const gainPct = view.depositUsd ? gain / view.depositUsd : 0;
   const basis = gainBasis(view);
   const vsHold = vsHoldView(view.goal.vsHold);
