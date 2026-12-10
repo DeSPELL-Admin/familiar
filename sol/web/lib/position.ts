@@ -61,6 +61,14 @@ export function emptyVault(view: Pick<VaultView, "holdings" | "valueUsd">): bool
 }
 
 /**
+ * The vault has a range to show: an empty vault, and one funded but not placed in the pool yet, send 0–0 (DES-1023).
+ * A vault that left the pool or was emptied keeps its last range.
+ */
+export function hasRange(view: { range: { lower: number; upper: number } }): boolean {
+  return view.range.lower > 0 && view.range.upper > view.range.lower;
+}
+
+/**
  * The vault closed its LP position (DES-991): every token sits idle and `range` is the last one. Demo views and agents
  * from before the exit send no `positionOpen`, which reads as in the pool. (`range` is in the parameter only so a VaultView
  * type without `positionOpen` still passes TypeScript's all-optional "weak type" check.)

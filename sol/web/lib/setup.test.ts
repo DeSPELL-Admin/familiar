@@ -25,7 +25,7 @@ import {
   START_VALUE_USD,
   withStats,
 } from "./pools.ts";
-import { choiceWords, emptyVault, outOfPool, segmentOut, tokenRows } from "./position.ts";
+import { choiceWords, emptyVault, hasRange, outOfPool, segmentOut, tokenRows } from "./position.ts";
 import { DEVNET_JUP_MINT, DEVNET_USDC_MINT, tokenCheckPassed, tokenCheckRows } from "./token-check.ts";
 import { createSimulatedVaultClient, runSteps, signSteps, type VaultDraft } from "./vault-client.ts";
 import { JUP_VAULT } from "./vault-demo.ts";
@@ -454,6 +454,19 @@ describe("a vault before its first deposit (DES-1023)", () => {
     assert.equal(emptyVault(JUP_VAULT), false);
     assert.equal(emptyVault({ ...empty, holdings: { ...holdings, idleSol: 5 } }), false);
     for (const r of tokenRows(JUP_VAULT, poolById("jup-usdc"))) assert.ok(Number.isFinite(r.usd) && r.usd > 0);
+  });
+
+  it("has no range to show before one is placed, and keeps the last one once emptied", () => {
+    assert.equal(hasRange(empty), false);
+    // Funded, not in the pool yet: the agent still sends 0–0.
+    const funded = { ...empty, holdings: { ...holdings, idleSol: 480, usdc: 95 }, valueUsd: 190 };
+    assert.equal(emptyVault(funded), false);
+    assert.equal(hasRange(funded), false);
+    // Everything withdrawn after a position: empty again, but the last range stays.
+    const emptied = { ...empty, range: { lower: 0.18, upper: 0.23 } };
+    assert.equal(emptyVault(emptied), true);
+    assert.equal(hasRange(emptied), true);
+    assert.equal(hasRange(JUP_VAULT), true);
   });
 });
 
