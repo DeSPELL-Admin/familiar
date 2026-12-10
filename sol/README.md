@@ -285,7 +285,10 @@ signature requests, tier history, scores). A redeploy or restart reads it back a
 ### Environment
 
 Non-secret settings are committed in [`deploy/sol-settings.env`](deploy/sol-settings.env); compose loads it first,
-then the VM's secret files, which win. Names only below; values never go in the repository.
+then the VM's secret files, which win. One exception: `SOL_SITE_HOSTS` is pinned in
+[`deploy/compose.vm.yaml`](deploy/compose.vm.yaml) (a compose `environment` value beats every env file), so a VM file
+cannot widen the sites a chat session counts for; change it there, with `SOL_SITE_ADDRESS`, when the domain moves.
+Names only below; values never go in the repository.
 
 | Name | Service | What it is | Default |
 |---|---|---|---|
@@ -300,7 +303,7 @@ then the VM's secret files, which win. Names only below; values never go in the 
 | `SOL_AGENT_MEETING_EVERY_MINUTES` | agent | Every vault meets at least this often, signal or not; 0 = off | `60` |
 | `COINGECKO_API_KEY`, `COINGECKO_PLAN` | agent, bot | CoinGecko key and plan (`demo` for a Demo key; a key without a plan is taken as paid) | unset = keyless public API |
 | `SOL_AGENT_URL` | web | Where `/api/agent` sends requests | `http://sol-agent:3431` (compose) |
-| `SOL_SITE_HOSTS` | web | The hosts the site is served at, comma-separated; a chat session signed on any other site is refused. A host with a port matches only that port; without one, a local name (`localhost`, `127.0.0.1`, `*.localhost`) matches any port and any other host only the default one. Read when the server starts, which warns about entries it leaves out | unset = `sol.familiar.despell.io`, `sol.localhost`, `localhost`, `127.0.0.1`; [`deploy/compose.vm.yaml`](deploy/compose.vm.yaml): `sol.familiar.despell.io` only |
+| `SOL_SITE_HOSTS` | web | The hosts the site is served at, comma-separated; a chat session signed on any other site is refused. A host with a port matches only that port; without one, a local name (`localhost`, `127.0.0.1`, `*.localhost`) matches any port and any other host only the default one. Read when the proxy route loads (once per server in production, on the first `/api/agent` request), which warns about entries it leaves out | unset = `sol.familiar.despell.io`, `sol.localhost`, `localhost`, `127.0.0.1`; [`deploy/compose.vm.yaml`](deploy/compose.vm.yaml): `sol.familiar.despell.io` only |
 | `NEXT_PUBLIC_SOLANA_RPC` | web | Browser RPC. Read at build time (Next inlines it), so set it when building | public devnet |
 | `SOL_BOT_DRY_RUN` | bot | `true` reads only; `false` swaps | `true` (settings file) |
 | `SOLANA_PRIVATE_KEY` | bot | Bot key (base58, 64 bytes); the pool authority in `devnet/deployments/devnet.json` | unset (dry run needs none) |
@@ -313,7 +316,7 @@ then the VM's secret files, which win. Names only below; values never go in the 
 | Where | What | When |
 |---|---|---|
 | DNS (Cloudflare) | An A record for the Solana site (for example `sol.familiar.despell.io`) to the VM's IP | Before HTTPS |
-| `~/familiar/site.env` | `SOL_SITE_ADDRESS=<that domain>`, then recreate the Ethereum Caddy so it reads it (`docker compose -f deploy/compose.yaml up -d caddy`) | After DNS |
+| `~/familiar/site.env` | `SOL_SITE_ADDRESS=<that domain>`, then recreate the Ethereum Caddy so it reads it (`docker compose -f deploy/compose.yaml up -d caddy`). A different domain than `sol.familiar.despell.io` also goes in `SOL_SITE_HOSTS` in [`deploy/compose.vm.yaml`](deploy/compose.vm.yaml), or every chat line is refused | After DNS |
 | `~/familiar/sol-agent.env` (chmod 600) | `SOL_AGENT_ADMIN_TOKEN`, and when wanted `ANTHROPIC_API_KEY` with `SOL_AGENT_MODEL=claude`, `SOL_AGENT_PRIVATE_KEY`, `COINGECKO_API_KEY`/`COINGECKO_PLAN` | Before the first deploy (all optional; without them the agent is read-only, scripted, Memo off-chain, keyless) |
 | `~/familiar/sol-web.env` (chmod 600) | `SOL_AGENT_ADMIN_TOKEN` (the same value as the agent's), for the web's writes. They also need the owner check (DES-972); without it they stay refused | With DES-972 |
 | `~/familiar/sol-bot.env` (chmod 600) | `SOLANA_PRIVATE_KEY` (the pool authority) and `SOL_BOT_DRY_RUN=false` | When the bot may swap on devnet (it spends devnet SOL) |

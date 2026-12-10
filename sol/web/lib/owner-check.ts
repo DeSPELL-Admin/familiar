@@ -159,8 +159,9 @@ export const DEFAULT_SITE_HOSTS: readonly string[] = [
 /**
  * The hosts this web app is served at (DES-1019), from one setting: SOL_SITE_HOSTS, comma-separated. A chat session
  * signed for any other site is refused, whatever Host header the request carries, since the caller picks that. Unset
- * or blank: DEFAULT_SITE_HOSTS. Set: only its well-formed entries, so a setting with none opens no chat at all; read
- * once when the server starts, which warns about the entries it drops so a typo is not just a 403 on every chat line.
+ * or blank: DEFAULT_SITE_HOSTS. Set: only its well-formed entries, so a setting with none opens no chat at all. Read
+ * when the proxy route loads (in production once per server, on its first /api/agent request; `next dev` may load it
+ * again), which warns about the entries it drops so a typo is not just a 403 on every chat line.
  */
 export function siteHosts(
   env: Record<string, string | undefined> = process.env,
