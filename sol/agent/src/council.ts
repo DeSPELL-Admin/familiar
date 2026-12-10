@@ -214,6 +214,11 @@ export class Council {
     this.#models = options.models ?? DEFAULT_MODELS;
   }
 
+  /** Whether a meeting for the vault is running now. */
+  running(vaultAddress: string): boolean {
+    return this.#running.has(vaultAddress);
+  }
+
   /** Runs one meeting for the vault. One meeting per vault at a time. */
   async meet(vaultAddress: string, wake: Wake): Promise<MeetingRecord> {
     if (this.#running.has(vaultAddress)) throw new MeetingBusyError(`a meeting for ${vaultAddress} is already running`);

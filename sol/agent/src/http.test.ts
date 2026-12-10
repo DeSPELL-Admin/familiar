@@ -160,6 +160,41 @@ describe("http api", () => {
     assert.ok(((limited.body as { retryAfterSec: number }).retryAfterSec ?? 0) > 0);
   });
 
+  it("calls a meeting from the chat's Move it now, and serves the running turn by its id (DES-1011)", async () => {
+    t.clock.advance(2); // past the last test's per-minute bound
+    const path = `/vaults/${DEMO_VAULT}/ask`;
+    assert.equal((await post(path, { text: "Move it now", move: "yes" })).status, 400);
+    const plain = await post(path, { text: "Why?", move: false });
+    assert.equal(plain.status, 200);
+    assert.equal((plain.body as ChatTurn).kind, "question");
+    const real = t.agent.council.meet.bind(t.agent.council);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    t.agent.council.meet = async (vault, wake) => {
+      await gate;
+      return real(vault, wake);
+    };
+    try {
+      const moved = await post(path, { text: "Move it now", move: true });
+      assert.equal(moved.status, 202);
+      const turn = moved.body as ChatTurn;
+      assert.deepEqual([turn.kind, turn.status], ["move", "running"]);
+      const busy = await post(path, { text: "Why?" });
+      assert.equal(busy.status, 409);
+      assert.equal((busy.body as { turn: string }).turn, turn.id);
+      release();
+      await t.agent.chat.settled();
+      const read = await get(`/vaults/${DEMO_VAULT}/chat/${turn.id}`);
+      assert.equal(read.status, 200);
+      assert.equal((read.body as ChatTurn).status, "answered");
+      assert.ok((read.body as ChatTurn).meetingId);
+      assert.equal((await get(`/vaults/${DEMO_VAULT}/chat/chat_nothing`)).status, 404);
+    } finally {
+      release();
+      t.agent.council.meet = real;
+    }
+  });
+
   it("answers unknown paths and vaults with 404", async () => {
     assert.equal((await get("/vaults/unknown")).status, 404);
     assert.equal((await get("/nothing")).status, 404);
