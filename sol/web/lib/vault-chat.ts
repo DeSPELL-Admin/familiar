@@ -3,7 +3,7 @@
  * show and in what order, how often the chat is read again, and what Kit says when a line could not be sent.
  * The chat is public: anyone who opens the vault reads it; only the vault's owner writes.
  */
-import { type AskResult, type ChatTurn, lineLength, MAX_LINE } from "./council-chat.ts";
+import { type AskResult, type ChatAgent, type ChatTurn, lineLength, MAX_LINE } from "./council-chat.ts";
 
 /** Under the input: the chat is not private. */
 export const PUBLIC_NOTE = "Questions and answers show on this vault’s page for anyone who opens it.";
@@ -13,6 +13,18 @@ export const RUNNING_MS = 3000;
 
 /** The quick reply that asks the council to meet now and decide a move (DES-1011): sent with `move: true`. */
 export const MOVE_NOW = "Move it now";
+
+const NAMED: Readonly<Record<string, ChatAgent>> = { lumen: "lumen", nyx: "nyx", kit: "kit" };
+
+/**
+ * Who a line is for (DES-1013): "@Nyx why…" (any case, a comma or colon after the name allowed) goes to Nyx as `to`,
+ * without the name, so the agent reads the rest as it would any line. Any other line goes to the council (Kit answers).
+ */
+export function addressOf(line: string): { to: ChatAgent | null; text: string } {
+  const m = /^\s*@([a-zA-Z]+)(?:[\s,:]+([\s\S]*))?$/.exec(line);
+  const to = m ? NAMED[(m[1] ?? "").toLowerCase()] : undefined;
+  return to ? { to, text: (m?.[2] ?? "").trim() } : { to: null, text: line.trim() };
+}
 
 /** A line sent as a move (`move: true`), which opens a meeting now: the "Move it now" reply, or those words typed. */
 export function opensMeeting(line: string): boolean {

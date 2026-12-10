@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ChatTurn } from "./council-chat.ts";
 import {
+  addressOf,
   askProblemText,
   chatRefreshMs,
   chatRows,
@@ -175,5 +176,20 @@ describe("a turn that can change the vault ends", () => {
   });
   it("leaves one that had ended before this screen saw it", () => {
     assert.deepEqual(endedTurns([turn("m", { kind: "move", status: "answered" })], new Set(), new Set()), []);
+  });
+});
+
+describe("who a line is for", () => {
+  it("sends @Lumen, @Nyx or @Kit as `to`, with the name taken off the line", () => {
+    assert.deepEqual(addressOf("@Nyx why did you object?"), { to: "nyx", text: "why did you object?" });
+    assert.deepEqual(addressOf("  @lumen, what moved the price?"), { to: "lumen", text: "what moved the price?" });
+    assert.deepEqual(addressOf("@KIT: lower the LP tier to 1"), { to: "kit", text: "lower the LP tier to 1" });
+    assert.deepEqual(addressOf("@Nyx"), { to: "nyx", text: "" });
+  });
+  it("leaves any other line to the council", () => {
+    assert.deepEqual(addressOf("Why this range?"), { to: null, text: "Why this range?" });
+    assert.deepEqual(addressOf("@Bob why?"), { to: null, text: "@Bob why?" });
+    assert.deepEqual(addressOf("Ask @Nyx why"), { to: null, text: "Ask @Nyx why" });
+    assert.deepEqual(addressOf("@Nyxx why"), { to: null, text: "@Nyxx why" });
   });
 });

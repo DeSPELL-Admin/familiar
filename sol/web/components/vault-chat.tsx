@@ -5,6 +5,7 @@ import { useAgent } from "../lib/agent-api.ts";
 import { askCouncil, type ChatAgent, type ChatTurn, chatTurnOf, lineLength, waitForTurn } from "../lib/council-chat.ts";
 import { useFollowBottom } from "../lib/use-follow-bottom.ts";
 import {
+  addressOf,
   askProblemText,
   chatRefreshMs,
   chatRows,
@@ -125,22 +126,28 @@ export function useVaultChat({
   /** True when the line is on its way; false when the chat box should keep it (and `hint` says why). */
   function take(line: string): boolean {
     if (busy) return false;
-    const problem = lineProblem(line);
+    const { to, text } = addressOf(line);
+    if (to && lineLength(text) < 1) {
+      setHint(`Write your question after @${AGENTS[to].name}.`);
+      return false;
+    }
+    const problem = lineProblem(text);
     const signMessage = wallet.signMessage;
     const address = wallet.address;
-    if (problem || !signMessage || !address || lineLength(line) < 1) {
+    if (problem || !signMessage || !address || lineLength(text) < 1) {
       setHint(problem ?? "Phantom can’t sign a message right now, so nothing was sent. Reconnect it and try again.");
       return false;
     }
     setHint(null);
-    const question = line.trim();
-    void send(question, opensMeeting(question), address, signMessage);
+    void send(line.trim(), text, to, address, signMessage);
     return true;
   }
 
+  /** `question` as the owner typed it shows until the agent answers; `text` and `to` are what is sent. */
   async function send(
     question: string,
-    move: boolean,
+    text: string,
+    to: ChatAgent | null,
     address: string,
     signMessage: (m: Uint8Array) => Promise<Uint8Array>,
   ) {
@@ -154,7 +161,8 @@ export function useVaultChat({
       vault,
       owner: address,
       signMessage,
-      body: { text: question, ...(move ? { move } : {}) },
+      // "Move it now" opens a meeting for the whole council; a name goes with a question only.
+      body: { text, ...(opensMeeting(text) ? { move: true } : to ? { to } : {}) },
     });
     if (signal?.aborted) return;
     setAsking(null);
@@ -214,7 +222,7 @@ export function useVaultChat({
     <div className="vault-chat" data-chat="composer">
       <Composer
         label="Talk to the council"
-        placeholder={busy ? "The council is answering…" : "Ask the council about this vault"}
+        placeholder={busy ? "The council is answering…" : "Ask the council, or @Lumen / @Nyx for one of them"}
         quick={QUICK_QUESTIONS}
         disabled={busy}
         note={hint ? <span className="chat-hint">{hint}</span> : PUBLIC_NOTE}
