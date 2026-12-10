@@ -163,6 +163,26 @@ version, the goal only makes the council more careful (`src/goal.ts`):
   ("goal"), once per crossing, again only after the loss has dropped back. A crossing whose meeting failed or found one
   running is tried again the next minute.
 
+## Asking the council
+
+The vault page's chat (DES-1010, `src/chat.ts`): the owner asks a question, `POST /vaults/:v/ask` with `{ text }` (1 to
+500 characters), and Kit answers in the same response (one model call, well inside the web proxy's 60-second write
+wait). The answer reads only what Kit is shown: the last meeting's facts under their own ids, then the vault now
+(`Now: pool price`, `Now: vault value`, the range, vs. just holding, the goal limit, minutes since the meeting), the
+meeting's decisions and Kit's statement then, and the last three turns of the chat. Numbers work as in a meeting:
+cited as `{ID}`, never written, so an answer cannot state a figure the agent did not read; one that does not check
+out is asked again once, then the turn is `failed` with a fixed sentence (as is a model that does not answer). Before
+the first meeting Kit answers from the vault now and says no meeting has run; when the vault cannot be read it answers
+from the last meeting.
+
+Read-only: an answer never trades, moves a range, changes a tier or wakes a meeting. Asked to act, Kit says it cannot
+from the chat and that the council acts in its meetings and asks for the owner's signature. Like the goal, the write
+takes the admin token and the web's proxy passes it only when the vault's owner signed it in their wallet. One
+question at a time per vault (409 while one is answered), at most five a minute per vault (429 with `retryAfterSec`;
+the count is in memory). `GET /vaults/:v/chat` gives the turns oldest first (`ChatTurn`: question, answer, the labels
+of the facts it cites, the meeting it read, the model); each vault keeps its last 50 in the state file. A state file
+rejected for its records drops the chat with them: it cites those meetings.
+
 ## Outside signals
 
 sol/data (DES-970) judges the base token's perp open interest (±20% within an hour), funding (3× its average, with floors so

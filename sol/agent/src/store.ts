@@ -6,6 +6,7 @@
 
 import { parseOwnerGoal } from "./goal.ts";
 import type {
+  ChatTurn,
   Job,
   MeetingRecord,
   Outcome,
@@ -41,6 +42,8 @@ export interface SavedStore {
   handled: Entries<AgentStore["handled"]>;
   /** Missing in a state file from before DES-1000. */
   goals?: Entries<AgentStore["goals"]>;
+  /** Missing in a state file from before DES-1010. */
+  chats?: Entries<AgentStore["chats"]>;
 }
 
 export class AgentStore {
@@ -74,6 +77,8 @@ export class AgentStore {
   readonly handled = new Map<string, { outcome: Outcome; limit: number }>();
   /** The goal each vault's owner picked (DES-1000); a vault with none keeps the adapter's −3%. */
   readonly goals = new Map<string, OwnerGoal>();
+  /** The vault page's chat per vault, oldest first, the last 50 (DES-1010, `chat.ts`). */
+  readonly chats = new Map<string, ChatTurn[]>();
 
   /** Everything above as plain JSON, for the state file (SOL_AGENT_STATE_DIR). */
   dump(): SavedStore {
@@ -91,6 +96,7 @@ export class AgentStore {
       windowStart: [...this.windowStart],
       handled: [...this.handled],
       goals: [...this.goals],
+      chats: [...this.chats],
     };
   }
 
@@ -113,6 +119,11 @@ export class AgentStore {
     // JSON wrote the in-progress limit (NaN) as null.
     for (const [k, v] of saved.handled) this.handled.set(k, { ...v, limit: v.limit ?? Number.NaN });
     this.#restoreGoals(saved.goals);
+    // The chat cites the meetings it read: it comes back only with them (a rejected file keeps neither).
+    for (const entry of Array.isArray(saved.chats) ? saved.chats : []) {
+      const [k, v] = Array.isArray(entry) ? entry : [];
+      if (typeof k === "string" && Array.isArray(v)) this.chats.set(k, v.slice(-50));
+    }
   }
 
   /** From a file that is not loaded (see StatePart.keep): only the owners' goals. */

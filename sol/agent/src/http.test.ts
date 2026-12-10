@@ -4,7 +4,7 @@ import { after, before, describe, it } from "node:test";
 import { DEMO_VAULT, demoSignals } from "./fake.ts";
 import { createHttpServer } from "./http.ts";
 import { setup } from "./test-helpers.ts";
-import type { MeetingRecord, MeetingSummary, SignatureRequest, VaultView } from "./types.ts";
+import type { ChatTurn, MeetingRecord, MeetingSummary, SignatureRequest, VaultView } from "./types.ts";
 
 const TOKEN = "test-admin-token";
 
@@ -135,6 +135,29 @@ describe("http api", () => {
       [vault.goal.chosen?.maxBehindHold, vault.goal.chosen?.move, vault.goal.chosen?.end],
       [-0.05, "calm", "base"],
     );
+  });
+
+  it("takes the owner's question and serves the chat (DES-1010)", async () => {
+    const path = `/vaults/${DEMO_VAULT}/ask`;
+    assert.equal((await post(path, { text: "Why?" }, null)).status, 401);
+    assert.equal((await post(path, { text: "" })).status, 400);
+    assert.equal((await post(path, { text: "x".repeat(501) })).status, 400);
+    assert.equal((await post("/vaults/NoSuchVault1111111111111111111111111111111/ask", { text: "Why?" })).status, 404);
+    const before = ((await get(`/vaults/${DEMO_VAULT}/chat`)).body as ChatTurn[]).length;
+    const asked = await post(path, { text: "How much is it worth?" });
+    assert.equal(asked.status, 200);
+    const turn = asked.body as ChatTurn;
+    assert.deepEqual([turn.question, turn.agent, turn.status], ["How much is it worth?", "kit", "answered"]);
+    const chat = (await get(`/vaults/${DEMO_VAULT}/chat`)).body as ChatTurn[];
+    assert.equal(chat.length, before + 1);
+    assert.equal(chat.at(-1)?.id, turn.id);
+    let limited: { status: number; body: unknown } | null = null;
+    for (let i = 0; i < 6 && !limited; i++) {
+      const res = await post(path, { text: `Again ${i}` });
+      if (res.status === 429) limited = res;
+    }
+    assert.ok(limited, "the sixth question within a minute is refused");
+    assert.ok(((limited.body as { retryAfterSec: number }).retryAfterSec ?? 0) > 0);
   });
 
   it("answers unknown paths and vaults with 404", async () => {
