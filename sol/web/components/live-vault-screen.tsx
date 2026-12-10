@@ -76,6 +76,11 @@ export function LiveVaultScreen({ id }: { id: string }) {
     every,
     requests: requests.state === "ok" ? requestStates(requests.data, signing) : null,
     recheck: requests.reload,
+    settled: () => {
+      requests.reload();
+      meetings.reload();
+      view.reload();
+    },
   });
 
   if (view.state !== "ok") {

@@ -8,6 +8,7 @@ import {
   lineProblem,
   MOVE_NOW,
   mergeTurns,
+  opensMeeting,
   QUICK_QUESTIONS,
   RUNNING_MS,
   requestStates,
@@ -79,6 +80,7 @@ describe("what Kit says about a line that didn't go through", () => {
     );
     assert.match(no(404), /doesn’t follow this vault/);
     assert.match(no(409, "busy", { busyTurn: "t1" }), /still on your last message/);
+    assert.match(no(409, "busy"), /in a meeting right now/);
     assert.match(no(503, "owner_unavailable"), /couldn’t check who owns the vault/);
     assert.match(no(502, "bad_gateway"), /couldn’t answer just now \(bad_gateway\)/);
   });
@@ -128,6 +130,12 @@ describe("the quick replies", () => {
   it("start with Move it now, the one that opens a meeting", () => {
     assert.equal(QUICK_QUESTIONS[0], MOVE_NOW);
     assert.equal(MOVE_NOW, "Move it now");
+  });
+  it("send only those words, typed or tapped, as a move", () => {
+    assert.equal(opensMeeting(MOVE_NOW), true);
+    assert.equal(opensMeeting("  Move it now "), true);
+    assert.equal(opensMeeting("Move it now please"), false);
+    assert.equal(opensMeeting("Why this range?"), false);
   });
 });
 

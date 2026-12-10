@@ -11,8 +11,8 @@ import {
   LOST_TEXT,
   lineProblem,
   type MissedLine,
-  MOVE_NOW,
   mergeTurns,
+  opensMeeting,
   PUBLIC_NOTE,
   QUICK_QUESTIONS,
   type RequestState,
@@ -33,6 +33,7 @@ export function useVaultChat({
   every,
   requests,
   recheck,
+  settled,
 }: {
   vault: string;
   /** The vault's owner; null until the agent knows the vault (the chat is not read before). */
@@ -44,6 +45,8 @@ export function useVaultChat({
    */
   requests: ReadonlyMap<string, RequestState> | null;
   recheck(): void;
+  /** A turn the owner sent that can change the vault (anything but a question) ended: read its cards and meetings. */
+  settled(): void;
 }): {
   rows: ReactNode;
   composer: ReactNode;
@@ -57,11 +60,8 @@ export function useVaultChat({
   const [hint, setHint] = useState<string | null>(null);
   const [pace, setPace] = useState(every);
   const chat = useAgent<unknown[]>(owner ? `/vaults/${encodeURIComponent(vault)}/chat` : null, pace);
-  // The chat as last read well: a read that fails keeps it on screen rather than emptying it.
-  const lastRead = useRef<{ vault: string; turns: ChatTurn[] }>({ vault, turns: [] });
-  if (chat.state === "ok" && Array.isArray(chat.data))
-    lastRead.current = { vault, turns: chat.data.flatMap((x) => chatTurnOf(x) ?? []) };
-  const read = lastRead.current.vault === vault ? lastRead.current.turns : [];
+  // A read that fails, even right after a send, keeps the last good one on screen (useAgent).
+  const read = chat.state === "ok" && Array.isArray(chat.data) ? chat.data.flatMap((x) => chatTurnOf(x) ?? []) : [];
   const turns = mergeTurns(read, mine);
   const want = chatRefreshMs(turns, every);
   // A turn that starts running is read every 3 s from now, not after the wait already set at the slower pace.
@@ -117,7 +117,7 @@ export function useVaultChat({
     }
     setHint(null);
     const question = line.trim();
-    void send(question, question === MOVE_NOW, address, signMessage);
+    void send(question, opensMeeting(question), address, signMessage);
     return true;
   }
 
@@ -150,7 +150,11 @@ export function useVaultChat({
     chat.reload();
     const keep = (t: ChatTurn) => setMine((xs) => [...xs.filter((x) => x.id !== t.id), t]);
     keep(r.turn);
-    if (r.turn.status !== "running") return;
+    const changes = r.turn.kind !== "question";
+    if (r.turn.status !== "running") {
+      if (changes) settled();
+      return;
+    }
     // A meeting the owner opened: read it every 3 s until it ends. One that can't be read any more is let go, so the
     // chat box doesn't wait on it forever.
     const done = await waitForTurn(vault, r.turn.id, { ...(signal ? { signal } : {}), onUpdate: keep });
@@ -159,7 +163,10 @@ export function useVaultChat({
       setMine((xs) => xs.filter((x) => x.id !== r.turn.id));
       // The line goes again if the chat shows that turn later (the agent came back and finished it).
       miss(LOST_TEXT, r.turn.id);
+      return;
     }
+    // A meeting's answer can name a card to sign or a new meeting row: read them now, not at the next pace.
+    if (changes) settled();
   }
 
   const items = chatRows(turns, missed);

@@ -14,6 +14,11 @@ export const RUNNING_MS = 3000;
 /** The quick reply that asks the council to meet now and decide a move (DES-1011): sent with `move: true`. */
 export const MOVE_NOW = "Move it now";
 
+/** A line sent as a move (`move: true`), which opens a meeting now: the "Move it now" reply, or those words typed. */
+export function opensMeeting(line: string): boolean {
+  return line.trim() === MOVE_NOW;
+}
+
 /** The quick replies above the input: each is sent as the line it says, "Move it now" as a meeting the owner opens. */
 export const QUICK_QUESTIONS: readonly string[] = [
   MOVE_NOW,
@@ -64,7 +69,10 @@ export function askProblemText(r: Extract<AskResult, { ok: false }>): string {
     case 404:
       return "The agent doesn’t follow this vault yet, so the council can’t answer here.";
     case 409:
-      return "I’m still on your last message. Ask again once I’ve answered it.";
+      // With a turn id the owner's own line is still running; without one the council sits in a meeting of its own.
+      return r.busyTurn
+        ? "I’m still on your last message. Ask again once I’ve answered it."
+        : "The council is in a meeting right now. Ask again once it’s done.";
     case 503:
       return "Nothing was sent: this site couldn’t check who owns the vault just now. Try again in a moment.";
     case 429:
