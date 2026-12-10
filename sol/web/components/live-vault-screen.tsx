@@ -301,9 +301,12 @@ function useSecondsLeft(at: string | null): number | null {
   return Number.isFinite(ms) ? Math.max(0, Math.round(ms / 1000)) : null;
 }
 
-/** A paper hedge request has no transaction: the owner approves it with a wallet message, nothing goes on chain. */
+/**
+ * A paper hedge request has no transaction: the owner approves it with a wallet message, nothing goes on chain. The
+ * owner's tier raise is a real set_tier on any job, the hedge's too (DES-1014).
+ */
 const isPaper = (r: SignatureRequest) =>
-  r.job === "hedge" || r.choice.kind === "hold" || r.choice.kind === "hedge_resize";
+  r.choice.kind !== "set_tier" && (r.job === "hedge" || r.choice.kind === "hold" || r.choice.kind === "hedge_resize");
 
 function RequestCard({
   request,
@@ -357,7 +360,10 @@ function RequestCard({
       });
       if (out.status === "signed") onDone(`Signed and sent on devnet: ${explorerTx(out.signature, ENDPOINT)}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const text = e instanceof Error ? e.message : String(e);
+      // A raise the agent no longer offers (the tier changed after it was asked): the owner asks again in the chat.
+      const again = request.choice.kind === "set_tier" && text.startsWith("Nothing to sign");
+      setError(again ? `${text} Ask for the raise again in the chat if you still want it.` : text);
     } finally {
       setBusy(null);
       setExpiresAt(null);
@@ -394,7 +400,7 @@ function RequestCard({
         </span>
       )}
       <span style={{ color: "var(--coral)" }}>
-        {requestReasonText(request.reason, paper)}
+        {requestReasonText(request.reason, paper, request.choice)}
         {request.detail ? ` · ${request.detail}` : ""}
       </span>
       <span className="note">{requestLimitNote(request, (n) => usd(n, 0), paper)}</span>
