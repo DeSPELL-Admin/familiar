@@ -208,9 +208,11 @@ turn's `agent` says who answered. Lumen answers as the analyst, from its own rea
 Nyx as the risk checker, from its verdicts and that meeting's safety checks; each says Kit's decisions are Kit's. The
 rules are Kit's (the facts table, `{ID}` citations, read-only, the owner's numbers not repeated), with each agent's own
 model (the one it uses in meetings, `DEFAULT_MODELS`). `to` names a question's answerer only: a move, a tier or a
-goal line goes its own way whoever is named. Any other `to` is 400. What the asked agent is shown of its own lines and of the checks has its
-figures replaced ("[a figure]"): a figure it copies would be refused, so it cites the table instead. A failed answer
-says who could not answer.
+goal line goes its own way whoever is named. Any other `to` is 400. What the asked agent is shown of its own lines and of the checks (with
+why each failed) has its standalone figures replaced ("[a figure]"): a figure it copies would be refused, so it cites
+the table instead, and an answer that writes the mark itself is refused and asked again. A failed answer says who
+could not answer. The turn keeps `agent` (who answered) and `to` (who was named, or null). The web takes the @name out
+of the line and sends it as `to`: left in, "@nyx lower the LP tier" would be read as a question.
 
 Tier and goal lines (DES-1012) answer in fixed words (`model: "rules"`), never a model's:
 - Lower ("Lower the hedge tier to 1", "헤지 단계 내려", or the tier sheet's `{ text, lower: { job, tier } }`): sent at

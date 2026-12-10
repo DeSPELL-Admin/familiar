@@ -6,6 +6,7 @@ import {
   ChatBusyError,
   ChatRateError,
   chatFailed,
+  FIGURE,
   KEEP_TURNS,
   LOWER_MAYBE,
   MOVE_BUSY,
@@ -794,9 +795,11 @@ describe("the owner's @ in the chat (DES-1013)", () => {
 
   it("shows Nyx its checks and its rule lines without figures, and fails under the asked agent's name", async () => {
     assert.equal(
-      withoutFigures("Pool price is 0.31% off CoinGecko (over 1%); {F12} at Tier 2, 1,200 USDC."),
-      "Pool price is [a figure] off CoinGecko (over [a figure]); {F12} at Tier 2, [a figure] USDC.",
+      withoutFigures("Pool price is 0.31% off CoinGecko (over 1%); {F12} at Tier 2, 1,200 USDC, 3."),
+      "Pool price is [a figure] off CoinGecko (over [a figure]); {F12} at Tier 2, [a figure] USDC, [a figure].",
     );
+    // Inside a word (an address, a label window) a digit stays: it is not a figure.
+    assert.equal(withoutFigures("Vault 47ntQ9 over 24h"), "Vault 47ntQ9 over 24h");
     const { model, calls } = chatModel(() => ({ statement: "It is 5% off." }));
     const t = setup({ model });
     await t.meet();
@@ -808,7 +811,29 @@ describe("the owner's @ in the chat (DES-1013)", () => {
     const checks = (calls[0]?.prompt ?? "")
       .split("The safety checks it ran first:\n")[1]
       ?.split("\nThe chat so far")[0];
-    for (const c of record.checks) assert.ok(!checks?.includes(c.detail), `no detail: ${c.detail}`);
+    assert.ok(checks, "the checks are shown");
+    for (const c of record.checks) {
+      assert.ok(checks.includes(`(${withoutFigures(c.detail)})`), `its detail without figures: ${c.detail}`);
+      if (withoutFigures(c.detail) !== c.detail) assert.ok(!checks.includes(c.detail), `no figures: ${c.detail}`);
+    }
+    assert.ok(
+      record.checks.some((c) => withoutFigures(c.detail) !== c.detail),
+      "a detail had figures",
+    );
+  });
+
+  it("refuses an answer that copies the figure mark, and asks again", async () => {
+    let n = 0;
+    const { model } = chatModel(() =>
+      n++ === 0 ? { statement: `It is ${FIGURE} off.` } : { statement: "It is fine." },
+    );
+    const t = setup({ model });
+    await t.meet();
+    const turn = await t.agent.chat.ask(DEMO_VAULT, "Is it safe?", { to: "nyx" });
+    assert.deepEqual([turn.status, turn.answer, turn.to, n], ["answered", "It is fine.", "nyx", 2]);
+    t.clock.advance(1);
+    const kit = await t.agent.chat.ask(DEMO_VAULT, "And now?");
+    assert.deepEqual([kit.agent, kit.to], ["kit", null]);
   });
 
   it("keeps Lumen's and Nyx's turns in the state file", async () => {

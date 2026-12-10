@@ -203,13 +203,16 @@ export class VaultChat {
       throw new ChatRateError(Math.max(1, Math.ceil((oldest + 60_000 - nowMs) / 1000)));
     }
     this.#asked.set(vault, [...recent, nowMs]);
-    if (route.kind === "move") return this.#move(vault, question);
+    const to = options.to ?? null;
+    if (route.kind === "move") return this.#move(vault, question, to);
     this.#running.add(vault);
     try {
-      const turn =
-        route.kind === "question"
-          ? await this.#answer(vault, question, options.to ?? "kit")
-          : await this.#act(vault, question, route);
+      const turn: ChatTurn = {
+        ...(route.kind === "question"
+          ? await this.#answer(vault, question, to ?? "kit")
+          : await this.#act(vault, question, route)),
+        to,
+      };
       this.#keep(turn);
       return turn;
     } catch (error) {
@@ -251,6 +254,7 @@ export class VaultChat {
       question,
       kind: route.kind,
       agent: "kit" as const,
+      to: null,
       cites: [],
       meetingId: null,
       model: "rules",
@@ -369,7 +373,7 @@ export class VaultChat {
   }
 
   /** "Move it now": keeps the turn `running` and calls the meeting; the turn ends when the meeting does. */
-  #move(vault: string, question: string): ChatTurn {
+  #move(vault: string, question: string, to: AgentName | null): ChatTurn {
     const now = this.#o.clock.now();
     const turn: ChatTurn = {
       id: `chat_${randomUUID()}`,
@@ -378,6 +382,7 @@ export class VaultChat {
       question,
       kind: "move",
       agent: "kit",
+      to,
       answer: "",
       cites: [],
       meetingId: null,
@@ -442,6 +447,7 @@ export class VaultChat {
       question,
       kind: "question",
       agent,
+      to: agent,
       meetingId: meeting?.id ?? null,
     };
     const failed: ChatTurn = { ...base, answer: chatFailed(agent), cites: [], model: "rules", status: "failed" };
@@ -482,7 +488,11 @@ export class VaultChat {
       }
       const template = (answer as { statement?: unknown } | null)?.statement;
       const filled =
-        typeof template === "string" ? fillStatement(template, facts) : { ok: false as const, error: "no statement" };
+        typeof template !== "string"
+          ? { ok: false as const, error: "no statement" }
+          : template.includes(FIGURE)
+            ? { ok: false as const, error: `statement copies "${FIGURE}": cite the fact or leave the number out` }
+            : fillStatement(template, facts);
       if (filled.ok) {
         const ids = new Set([...(template as string).matchAll(/\{(F\d+)\}/g)].map((m) => m[1]));
         return {
@@ -588,8 +598,11 @@ export class VaultChat {
         if (agent === "nyx") {
           lines.push(
             "The safety checks it ran first:",
-            // Without their details: those carry figures that are not in the facts table.
-            ...meeting.checks.map((c) => `- ${c.name} ${withoutFigures(c.subject)}: ${c.ok ? "ok" : "failed"}`),
+            // Their details keep why a check failed, with the figures (not in the facts table) taken out.
+            ...meeting.checks.map(
+              (c) =>
+                `- ${c.name} ${withoutFigures(c.subject)}: ${c.ok ? "ok" : "failed"} (${withoutFigures(c.detail)})`,
+            ),
           );
         }
       }
@@ -618,8 +631,12 @@ const AGENT_LABELS: Record<AgentName, string> = { lumen: "Lumen", nyx: "Nyx", ki
  * itself is refused. Citations ({F3}) and Tier names stay.
  */
 export function withoutFigures(text: string): string {
-  return text.replace(/(?<!\{F\d*)(?<!Tier )\p{Nd}[\p{Nd}.,]*%?/gu, "[a figure]");
+  // A number standing alone (not inside a word such as an address or "24h"), ending on a digit, with its % if any.
+  return text.replace(/(?<![\p{L}\p{Nd}{]|\{F|Tier )\p{Nd}(?:[\p{Nd}.,]*\p{Nd})?%?(?![\p{L}\p{Nd}])/gu, FIGURE);
 }
+
+/** What a figure is shown as to the asked agent; an answer that copies it is refused like a written number. */
+export const FIGURE = "[a figure]";
 
 /** What `within` throws when the promise did not settle in time. */
 class SlowError extends Error {}

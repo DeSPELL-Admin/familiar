@@ -312,6 +312,8 @@ export interface ChatTurn {
   kind: ChatKind;
   /** Who answered: Kit, or the agent the owner named with @ (DES-1013). */
   agent: AgentName;
+  /** Who the owner named with @, or null (an instruction is Kit's whoever is named). */
+  to: AgentName | null;
   answer: string;
   cites: string[];
   meetingId: string | null;

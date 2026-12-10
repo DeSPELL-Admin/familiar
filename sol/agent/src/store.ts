@@ -244,7 +244,8 @@ export const MOVE_CUT =
 
 /** A kept turn as the chat reads it: one from before DES-1011 is a question; one still running ended with a restart. */
 function restoredTurn(t: ChatTurn, now: string): ChatTurn {
-  const turn = { ...t, kind: t.kind ?? "question" };
+  // A turn saved before a field was there: a question, no one named.
+  const turn = { ...t, kind: t.kind ?? "question", to: t.to ?? null };
   if (turn.status !== "running") return turn;
   // It ended with the restart: when is not known, so it is the moment the state file is read back.
   return { ...turn, status: "failed", answer: MOVE_CUT, model: "rules", updatedAt: now };

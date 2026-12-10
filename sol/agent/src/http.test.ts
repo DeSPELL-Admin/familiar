@@ -212,6 +212,11 @@ describe("http api", () => {
     const turn = res.body as ChatTurn;
     assert.deepEqual([turn.kind, turn.lower?.from, turn.lower?.to], ["lower", from, from - 1]);
     assert.equal(t.vault().tiers.rebalance.tier, from - 1);
+    // A question named with @ is answered by that agent (DES-1013).
+    t.clock.advance(61_000);
+    const asked = await post(path, { text: "Why that range?", to: "nyx" });
+    assert.equal(asked.status, 200);
+    assert.deepEqual([(asked.body as ChatTurn).agent, (asked.body as ChatTurn).to], ["nyx", "nyx"]);
   });
 
   it("answers unknown paths and vaults with 404", async () => {
