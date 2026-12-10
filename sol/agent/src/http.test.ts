@@ -201,6 +201,8 @@ describe("http api", () => {
     for (const lower of [{ job: "lp" }, { job: "nope", tier: 1 }, { job: "lp", tier: 4 }, "lp", null]) {
       assert.equal((await post(path, { text: "Lower", lower })).status, 400, JSON.stringify(lower));
     }
+    const both = await post(path, { text: "Lower", move: true, lower: { job: "lp", tier: 0 } });
+    assert.equal(both.status, 400, "move or lower, not both");
     const from = t.vault().tiers.rebalance.tier;
     assert.ok(from > 0);
     const res = await post(path, { text: "Rebalance down a tier", lower: { job: "rebalance", tier: from - 1 } });

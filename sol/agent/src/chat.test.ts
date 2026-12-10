@@ -14,6 +14,7 @@ import {
   moved,
   questionOf,
   TIER_FAILED,
+  TIER_SLOW,
   VaultChat,
 } from "./chat.ts";
 import { MeetingBusyError } from "./council.ts";
@@ -511,19 +512,74 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     assert.deepEqual([lost.status, lost.answer], ["failed", LOWER_MAYBE]);
     t.program.send = send;
     t.program.simulate = async () => ({ ok: false, error: "nope", logs: [] }) as never;
+    t.clock.advance(1);
     const refused = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
     assert.deepEqual([refused.status, refused.answer], ["failed", TIER_FAILED]);
   });
 
-  it("holds the vault from meetings while it lowers", async () => {
+  it("holds the vault while it lowers: a meeting woken meanwhile waits for it, then runs", async () => {
     const t = setup();
-    let inside = false;
+    let woken: Promise<unknown> = Promise.resolve();
+    let ranInside = false;
+    const meetings = t.agent.store.meetings.length;
     await t.agent.council.hold(DEMO_VAULT, async () => {
-      inside = true;
-      await assert.rejects(t.meet(), MeetingBusyError);
+      woken = t.meet();
+      await new Promise((r) => setImmediate(r));
+      ranInside = t.agent.council.running(DEMO_VAULT);
+      await assert.rejects(
+        t.agent.council.hold(DEMO_VAULT, async () => {}),
+        MeetingBusyError,
+      );
     });
-    assert.ok(inside);
-    assert.equal(t.agent.council.running(DEMO_VAULT), false);
+    assert.equal(ranInside, false, "the meeting did not start inside the hold");
+    await woken;
+    assert.equal(t.agent.store.meetings.length, meetings + 1, "the wake was not lost");
+  });
+
+  it("records the owner's wallet change on another job before it lowers, and goes one step from the chain's tier", async () => {
+    const t = setup();
+    await t.meet();
+    t.vault().tiers.lst.tier = 3; // the owner's own set_tier, outside the agent
+    t.clock.advance(1);
+    const turn = await t.agent.chat.ask(DEMO_VAULT, "lower the hedge tier");
+    assert.deepEqual([turn.lower?.from, turn.lower?.to], [1, 0]);
+    const owner = t.agent.store.tierChanges.filter((c) => c.reason === "Set by the owner");
+    assert.deepEqual(
+      owner.map((c) => [c.job, c.to]),
+      [["lst", 3]],
+    );
+    // The next meeting finds nothing new: neither change is recorded twice.
+    const count = t.agent.store.tierChanges.length;
+    await t.meet();
+    assert.equal(t.agent.store.tierChanges.slice(count).filter((c) => c.by === "owner").length, 0);
+    // One step is worked out from the tier the hold reads, not the chat's earlier one.
+    const vault = await t.program.read(DEMO_VAULT);
+    vault.tiers.rebalance.tier = 3;
+    const sent = await t.agent.scorer.lowerForOwner(vault, "rebalance", null);
+    assert.deepEqual(sent.ok && [sent.from, sent.to], [3, 2]);
+  });
+
+  it("says a slow lower or raise is still going, and saves it when it ends", async () => {
+    const t = setup();
+    let finish: () => void = () => {};
+    let saved = 0;
+    const chat = new VaultChat({
+      model: new ScriptedModel(() => ({ statement: "Yes." })),
+      models: DEFAULT_MODELS,
+      store: t.agent.store,
+      program: t.program,
+      clock: t.clock,
+      vsHold: () => null,
+      onChange: () => saved++,
+      lower: () => new Promise((r) => (finish = () => r({ ok: true, from: 2, to: 1, signature: "sig" }))),
+      tierDeadlineMs: 20,
+    });
+    const turn = await chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
+    assert.deepEqual([turn.status, turn.answer], ["failed", TIER_SLOW]);
+    const before = saved;
+    finish();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(saved, before + 1);
   });
 
   it("asks the owner to sign a raise, and says when it would not raise", async () => {
@@ -536,6 +592,7 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     assert.equal(request.status, "pending");
     assert.match(turn.answer, /^Sign the raise of Hedge from Tier 1 to Tier 2 on the vault page/);
     assert.equal(t.vault().tiers.hedge.tier, 1, "nothing sent: the owner signs");
+    assert.equal(request.meeting, "", "the owner's own raise: no meeting asked for it");
     const same = await t.agent.chat.ask(DEMO_VAULT, "Raise the LP tier to 2");
     assert.deepEqual(
       [same.raise, same.answer],

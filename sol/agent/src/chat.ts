@@ -53,8 +53,11 @@ export const ANSWER_DEADLINE_MS = 45_000;
 const MIN_TRY_MS = 10_000;
 /** The vault read's share of the deadline: a slow RPC takes the "could not be read" path, not the web's wait. */
 const READ_MS = 10_000;
-/** How long a lower waits for its read, send and Memo; past it the answer is "sent, answer lost". */
-const LOWER_MS = 60_000;
+/**
+ * How long a lower waits for its sync, read, send and Memo, and a raise for its request. With the chat's read before
+ * it, it stays under the web proxy's 60 s wait for a write.
+ */
+const TIER_MS = 40_000;
 /** A vault reading older than this (a view's last state, in an RPC outage) is said to be old in the prompt. */
 const STALE_READ_MS = 5 * 60_000;
 /** A chat answer is one to three sentences. */
@@ -64,6 +67,7 @@ export const CHAT_FAILED = "Kit could not answer just now. Try again in a minute
 export const MOVE_FAILED = "The council could not meet just now. Try again in a minute.";
 export const MOVE_BUSY = "A meeting for this vault was already running. Its result is in the meetings list.";
 export const TIER_FAILED = "That could not be done just now. Try again in a minute.";
+export const TIER_SLOW = "That is taking longer than it should. The vault page shows the tier once it is done.";
 export const LOWER_MAYBE =
   "The tier change was sent but its answer was lost. The vault page shows the tier once the chain has it.";
 export const MOVE_SLOW = "The meeting is taking longer than it should. Its result will be in the meetings list.";
@@ -116,8 +120,10 @@ export interface VaultChatOptions {
    * Lowers a job's tier with the agent's key, no meeting running meanwhile (the scorer's `lowerForOwner` inside the
    * council's `hold`). MeetingBusyError when a meeting runs. Without it, a lower fails.
    */
-  lower?: (vault: string, job: Job, tier: Tier) => Promise<OwnerLower>;
+  lower?: (vault: string, job: Job, tier: Tier | null) => Promise<OwnerLower>;
   /** Asks the owner to sign a raise (the executor's `requestOwnerTier`). Without it, a raise fails. */
+  /** How long a lower or a raise waits, ms; default TIER_MS. */
+  tierDeadlineMs?: number;
   raise?: (input: { vault: string; job: Job; tier: Tier; meeting: string | null }) => Promise<SignatureRequest>;
 }
 
@@ -278,34 +284,50 @@ export class VaultChat {
     }
     const name = JOB_NAMES[job];
     const from = vault.tiers[job].tier;
+    /** Past the wait the work goes on: its end is saved (onChange) whenever it comes. */
+    const late = (work: Promise<unknown>) => {
+      void work.then(
+        () => this.#o.onChange?.(),
+        () => {},
+      );
+      return fail(TIER_SLOW);
+    };
     if (route.kind === "lower") {
-      const to = route.toTier ?? from - 1;
-      if (from === 0) return say(`${name} is at Tier 0 already: it cannot go lower.`);
-      if (to >= from)
-        return say(`${name} is at Tier ${from}: Tier ${to} would not lower it. A raise is a card you sign.`);
+      const notLower = (at: number, to: number) =>
+        say(
+          at === 0
+            ? `${name} is at Tier 0 already: it cannot go lower.`
+            : `${name} is at Tier ${at}: Tier ${to} would not lower it. A raise is a card you sign.`,
+        );
+      // A first look from this read; the hold reads again and decides (one step is from the tier it finds).
+      if (from === 0 || (route.toTier !== null && route.toTier >= from)) return notLower(from, route.toTier ?? from);
       if (!this.#o.lower) return fail(TIER_FAILED);
+      const work = this.#o.lower(address, job, route.toTier);
       let sent: OwnerLower;
       try {
-        sent = await within(this.#o.lower(address, job, to as Tier), LOWER_MS, "the lower");
+        sent = await within(work, this.#o.tierDeadlineMs ?? TIER_MS, "the lower");
       } catch (error) {
         if (error instanceof MeetingBusyError) throw new ChatBusyError(`a meeting for ${address} is already running`);
         console.warn(`${who}: ${error instanceof Error ? error.message : error}`);
-        // Still running past the wait: it may yet land, and the next read tells.
-        return fail(error instanceof SlowError ? LOWER_MAYBE : TIER_FAILED);
+        return error instanceof SlowError ? late(work) : fail(TIER_FAILED);
       }
-      if ("already" in sent) return say(`${name} is at Tier ${sent.already} now: Tier ${to} would not lower it.`);
+      if ("already" in sent) return notLower(sent.already, route.toTier ?? sent.already);
       if (!sent.ok) return fail(sent.maybeSent ? LOWER_MAYBE : TIER_FAILED);
-      return say(`${name} is at Tier ${to} now, down from Tier ${sent.from}. The council acts under it from now on.`, {
-        lower: { job, from: sent.from, to: to as Tier, tx: sent.signature },
-      });
+      return say(
+        `${name} is at Tier ${sent.to} now, down from Tier ${sent.from}. The council acts under it from now on.`,
+        {
+          lower: { job, from: sent.from, to: sent.to, tx: sent.signature },
+        },
+      );
     }
     const to = route.toTier ?? from + 1;
     if (to > 3) return say(`${name} is at Tier 3, the highest.`);
     if (to <= from) return say(`${name} is at Tier ${from} already: Tier ${to} would not raise it.`);
     if (!this.#o.raise) return fail(TIER_FAILED);
-    const meeting = this.#o.store.meetingsOf(address).at(-1)?.id ?? null;
+    // The owner's own raise: no meeting asked for it.
+    const work = this.#o.raise({ vault: address, job, tier: to as Tier, meeting: null });
     try {
-      const request = await this.#o.raise({ vault: address, job, tier: to as Tier, meeting });
+      const request = await within(work, this.#o.tierDeadlineMs ?? TIER_MS, "the raise");
       return say(
         `Sign the raise of ${name} from Tier ${from} to Tier ${to} on the vault page: a raise takes your wallet.`,
         {
@@ -313,10 +335,16 @@ export class VaultChat {
         },
       );
     } catch (error) {
-      // 409: already at that tier, or a newer raise replaced it: the program's own words.
-      if (error instanceof ResolveError && error.status === 409) return say(`${error.message}.`);
+      // 409: the chain's tier moved since this read, or a newer raise replaced this one.
+      if (error instanceof ResolveError && error.status === 409) {
+        return say(
+          /replaced/.test(error.message)
+            ? `A newer raise for ${name} replaced this one.`
+            : `${name} is at Tier ${to} or above already: nothing to sign.`,
+        );
+      }
       console.warn(`${who}: ${error instanceof Error ? error.message : error}`);
-      return fail(TIER_FAILED);
+      return error instanceof SlowError ? late(work) : fail(TIER_FAILED);
     }
   }
 

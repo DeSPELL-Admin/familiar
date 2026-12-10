@@ -77,6 +77,18 @@ export const MIN_SOL = 0.01;
 
 export class MeetingBusyError extends Error {}
 
+/** How long a woken meeting waits for the owner's tier change from the chat before it reports busy. */
+const HOLD_WAIT_MS = 2 * 60_000;
+
+async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([promise, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface CouncilOptions {
   data: MarketData;
   stakePool: StakePool;
@@ -208,6 +220,8 @@ export class Council {
   readonly #o: CouncilOptions;
   readonly #models: Record<AgentName, string>;
   readonly #running = new Set<string>();
+  /** The owner's tier changes from the chat running now, by vault (see `hold`). */
+  readonly #holds = new Map<string, Promise<void>>();
 
   constructor(options: CouncilOptions) {
     this.#o = options;
@@ -220,22 +234,33 @@ export class Council {
   }
 
   /**
-   * Runs `work` as the vault's meeting would, alone: a meeting woken meanwhile gets MeetingBusyError (its waker tries
-   * again later), and MeetingBusyError when a meeting runs now. The owner's tier change from the chat (DES-1012).
+   * Runs `work` alone on the vault, as a meeting would: MeetingBusyError when a meeting runs now (or another hold), and
+   * a meeting woken meanwhile waits for it to end, then runs (no wake is lost). The owner's tier change from the chat
+   * (DES-1012), short: a read and one transaction.
    */
   async hold<T>(vaultAddress: string, work: () => Promise<T>): Promise<T> {
-    if (this.#running.has(vaultAddress)) throw new MeetingBusyError(`a meeting for ${vaultAddress} is already running`);
-    this.#running.add(vaultAddress);
+    if (this.#running.has(vaultAddress) || this.#holds.has(vaultAddress)) {
+      throw new MeetingBusyError(`a meeting for ${vaultAddress} is already running`);
+    }
+    const run = work();
+    const done = run.then(
+      () => {},
+      () => {},
+    );
+    this.#holds.set(vaultAddress, done);
     try {
-      return await work();
+      return await run;
     } finally {
-      this.#running.delete(vaultAddress);
+      this.#holds.delete(vaultAddress);
     }
   }
 
-  /** Runs one meeting for the vault. One meeting per vault at a time. */
+  /** Runs one meeting for the vault. One meeting per vault at a time; it waits for a hold (see `hold`). */
   async meet(vaultAddress: string, wake: Wake): Promise<MeetingRecord> {
-    if (this.#running.has(vaultAddress)) throw new MeetingBusyError(`a meeting for ${vaultAddress} is already running`);
+    const held = this.#holds.get(vaultAddress);
+    if (held) await waitAtMost(held, HOLD_WAIT_MS);
+    if (this.#running.has(vaultAddress) || this.#holds.has(vaultAddress))
+      throw new MeetingBusyError(`a meeting for ${vaultAddress} is already running`);
     this.#running.add(vaultAddress);
     const ticket: ForceTicket = { claimed: null, used: false };
     try {

@@ -17,7 +17,7 @@ export const OWNER_CHAT_REASON = "The owner lowered it in the chat";
 
 /** What the owner's lowering did (`Scorer.lowerForOwner`). */
 export type OwnerLower =
-  | { ok: true; from: Tier; signature: string }
+  | { ok: true; from: Tier; to: Tier; signature: string }
   | { ok: false; maybeSent: boolean }
   | { ok: false; already: Tier };
 
@@ -207,20 +207,26 @@ export class Scorer {
 
   /**
    * The owner's lowering from the chat (DES-1012): set_tier from the agent's key at once (the program lets the agent
-   * lower a tier at any time), recorded as the owner's change with its own Memo. The caller holds the vault (no meeting
-   * runs meanwhile) and passes a fresh read. `maybeSent`: the send's answer was lost, so the next read tells whether it
-   * landed (and records it as the owner's). `already`: the job is at `tier` or lower, nothing sent.
+   * lower a tier at any time), recorded as the owner's change with its own Memo. `tier` null: one step down. The caller
+   * holds the vault (no meeting runs meanwhile) and passes a fresh read. Changes made outside a meeting since the last
+   * one (the owner's wallet, a lost set_tier that landed) are recorded first, as a meeting would, so this one never
+   * hides them. `maybeSent`: the send's answer was lost, so the next read tells whether it landed (and records it as
+   * the owner's). `already`: the job is at `tier` or lower, nothing sent.
    */
-  async lowerForOwner(vault: VaultState, job: Job, tier: Tier): Promise<OwnerLower> {
+  async lowerForOwner(vault: VaultState, job: Job, tier: Tier | null): Promise<OwnerLower> {
+    await this.syncOwnerChanges(vault);
     const from = vault.tiers[job].tier;
-    if (tier >= from) return { ok: false, already: from };
+    if (from === 0) return { ok: false, already: from };
+    const to = tier ?? ((from - 1) as Tier);
+    if (to >= from) return { ok: false, already: from };
+    tier = to;
     const sent = await this.#sendTier(vault, job, tier);
     if (!sent.ok) return sent;
     vault.tiers[job].tier = tier;
     const change = this.#record(vault.address, job, from, tier, "owner", OWNER_CHAT_REASON, [], null);
     await this.#log(vault, change, sent.signature);
     this.#remember(vault);
-    return { ok: true, from, signature: sent.signature };
+    return { ok: true, from, to: tier, signature: sent.signature };
   }
 
   /** The job's wait at its current tier has passed (the program's check before an agent raise). */

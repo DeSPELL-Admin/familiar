@@ -155,6 +155,7 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       }
       const lower = lowerOf(body.lower);
       if (lower === "bad") return send(res, 400, { error: "lower must be { job, tier } with a job and a tier 0 to 3" });
+      if (lower && body.move === true) return send(res, 400, { error: "send move or lower, not both" });
       try {
         const turn = await agent.chat.ask(b, question.text, {
           move: body.move === true,

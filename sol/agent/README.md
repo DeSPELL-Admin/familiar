@@ -206,13 +206,16 @@ stopped. Turns kept before DES-1011 have no `kind` and read back as questions. A
 Tier and goal lines (DES-1012) answer in fixed words (`model: "rules"`), never a model's:
 - Lower ("Lower the hedge tier to 1", "헤지 단계 내려", or the tier sheet's `{ text, lower: { job, tier } }`): sent at
   once with the agent's key, as the program allows the agent at any time, and the turn carries `lower: { job, from,
-  to, tx }`. It holds the vault like a meeting (409 while one runs; a meeting woken meanwhile waits for the next wake)
-  and reads the vault again inside, so it is measured against the chain's tier. Recorded in the tier history as the
-  owner's (`by: "owner"`, "The owner lowered it in the chat") with its own Memo, and it restarts that job's count.
-  Without a target it goes one step down; a target at or above the tier sends nothing and says a raise is a card. A
-  send whose answer was lost says so, and the next meeting's read records it if it landed.
+  to, tx }`. It holds the vault like a meeting (409 while one runs; a meeting woken meanwhile waits for it, up to two
+  minutes, then runs) and reads the vault again inside, so it is measured against the chain's tier (one step down is
+  from that tier). Changes made outside a meeting since the last one (the owner's wallet, a lost set_tier that landed)
+  are recorded first, as a meeting would. Recorded in the tier history as the owner's (`by: "owner"`, "The owner
+  lowered it in the chat") with its own Memo, and it restarts that job's count. A target at or above the tier sends
+  nothing and says a raise is a card. A send whose answer was lost says so, and the next meeting's read records it if
+  it landed. Past 40 s (under the web's 60 s wait) the turn says it is still going, and its end is saved when it comes.
+  `move` and `lower` together are 400.
 - Raise ("Raise the LP tier to 3"): never sent by the agent. A signature request for the owner's own set_tier (the
-  executor's `requestOwnerTier`, DES-1014), `raise: { job, from, to, signatureId }`; the page shows it like any other.
+  executor's `requestOwnerTier`, DES-1014), `raise: { job, from, to, signatureId }`; the page shows it like any other, under no meeting.
 - Goal ("Be careful", "Stack SOL"): a proposal for the goal card, `goal: { proposal, current }`, one step more careful
   and/or a new end token; nothing is saved until the owner applies it (`POST /vaults/:v/goal`).
 - A tier line that names no job is asked back ("Which job's tier?"). Questions about tiers ("Why did my LP tier go
