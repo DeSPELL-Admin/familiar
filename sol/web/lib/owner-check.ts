@@ -51,8 +51,11 @@ function decode58(value: string | null): Uint8Array | null {
   }
 }
 
-/** The vault a write is for: /vaults/<vault>/meetings directly, /signatures/<id> through the agent's request. */
-export type VaultOf = (path: string) => Promise<string | null>;
+/**
+ * The vault a write is for: /vaults/<vault>/meetings directly, /signatures/<id> through the agent's request;
+ * "unavailable" when the agent could not be read for it.
+ */
+export type VaultOf = (path: string) => Promise<string | null | "unavailable">;
 /**
  * The vault's owner as the agent reads it; null when the agent has no such vault, "unavailable" when the agent could
  * not be read (down, slow, an error), so a good signature or session is not taken for a stranger's.
@@ -92,7 +95,8 @@ export function agentLookups(fetchImpl: typeof fetch = fetch): { vaultOf: VaultO
       const request = /^\/signatures\/([^/]+)$/.exec(path);
       if (!request) return null;
       const r = await agentJson(path, fetchImpl);
-      return typeof r === "object" && r !== null && typeof r.vault === "string" ? r.vault : null;
+      if (r === "unavailable") return r;
+      return typeof r?.vault === "string" ? r.vault : null;
     },
     async ownerOf(vault) {
       const v = await agentJson(`/vaults/${encodeURIComponent(vault)}`, fetchImpl);
@@ -132,6 +136,7 @@ export function walletOwnerCheck(
     // signs a new message for every try. (One web server holds this in memory; several would need a shared store.)
     seen.set(signatureText, at + MAX_AGE_MS);
     const vault = await lookups.vaultOf(path);
+    if (vault === "unavailable") return vault;
     if (!vault) return false;
     return isOwner(lookups.ownerOf, vault, owner);
   };

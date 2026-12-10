@@ -136,7 +136,8 @@ export function useOwnerCheck(check: OwnerCheck): void {
 /**
  * POSTs the page's JSON body to the agent at `path` with the admin token added here, and passes the answer through.
  * 403 from another origin or a caller who is not the vault's owner, 401 from a caller with no chat session, 415 for a
- * non-JSON body, 413 over 4 KiB, 501 while there is no owner check, 503 when writes are off (no token).
+ * non-JSON body, 413 over 4 KiB, 501 while there is no owner check, 503 when writes are off (no token) and 503
+ * owner_unavailable when the agent could not say who owns the vault.
  */
 export async function forwardWrite(
   path: string,

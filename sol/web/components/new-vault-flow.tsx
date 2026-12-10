@@ -310,11 +310,12 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   /**
    * The owner's own line (DES-1015). Before the vault exists there is no council to ask, so fixed rules answer, as in
    * the Ethereum app: on the range card a line like "a bit narrower" or "±4%" changes the range; anything else gets a
-   * pointer to the card. False while the council is still talking or Phantom is open for the vault, so the line stays in
-   * the box.
+   * pointer to the card. False while the council is still talking or Phantom is open (for the vault, or for the goal
+   * being saved), so the line stays in the box.
    */
+  const waitingOnPhantom = busy || goalSave === "waiting" || goalSave === "saving";
   const send = (line: string): boolean => {
-    if (talking.current || busy) return false;
+    if (talking.current || waitingOnPhantom) return false;
     void answer(line);
     return true;
   };
@@ -795,7 +796,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
         <Thread items={items} typing={typing} renderCard={renderCard} />
         <Composer
           onSend={send}
-          disabled={talkingNow || busy}
+          disabled={talkingNow || waitingOnPhantom}
           quick={step === STEP.range ? ["A bit narrower", "A bit wider", "±4%"] : []}
           placeholder={step === STEP.range ? "Tell Lumen how wide, e.g. “a bit narrower”" : "Ask the council anything"}
         />

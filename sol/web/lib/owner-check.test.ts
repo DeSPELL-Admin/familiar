@@ -270,7 +270,7 @@ describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
   });
 });
 
-describe("agentLookups.ownerOf", () => {
+describe("agentLookups", () => {
   const answering = (r: Response | Error) =>
     (async () => {
       if (r instanceof Error) throw r;
@@ -287,5 +287,17 @@ describe("agentLookups.ownerOf", () => {
     assert.equal(await agentLookups(answering(Response.json({}, { status: 500 }))).ownerOf(VAULT), "unavailable");
     assert.equal(await agentLookups(answering(new Response("<html>", { status: 200 }))).ownerOf(VAULT), "unavailable");
     assert.equal(await agentLookups(answering(new Error("ECONNREFUSED"))).ownerOf(VAULT), "unavailable");
+  });
+
+  it("vaultOf reads a signature request's vault the same way, and the signature check passes unavailable on", async () => {
+    const read = (r: Response | Error) => agentLookups(answering(r)).vaultOf("/signatures/req-1");
+    assert.equal(await read(Response.json({ vault: VAULT })), VAULT);
+    assert.equal(await read(Response.json({ error: "no such request" }, { status: 404 })), null);
+    assert.equal(await read(Response.json({}, { status: 502 })), "unavailable");
+    assert.equal(await read(new Error("timeout")), "unavailable");
+    const path = "/signatures/req-1";
+    const body = JSON.stringify({ approve: true });
+    const down = walletOwnerCheck({ ...lookups, vaultOf: async () => "unavailable" }, () => NOW);
+    assert.equal(await down(request(path, body), path, body), "unavailable");
   });
 });
