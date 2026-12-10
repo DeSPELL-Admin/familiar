@@ -191,11 +191,15 @@ shape (a hand edit) is left out.
 "Move it now" (DES-1011): `{ text, move: true }` calls a meeting for the vault, the one a wake runs (`reason:
 "owner"`, detail "The owner asked in the chat to move now"), so it acts only within the vault's tiers, checks and
 goal. A meeting takes minutes with Claude, longer than the web waits, so the response is 202 with the turn
-`running`; the page asks `GET /vaults/:v/chat/:id` until it is `answered`, with Kit's statement from that meeting and
-its `meetingId`, or `failed` (the meeting did not run, or a woken one got there first). While it runs every other line
+`running`; the page asks `GET /vaults/:v/chat/:id` until it is `answered`, with its `meetingId`, Kit's statement from
+that meeting and then what came of each job in words ("LP range: move the range, done on chain"; Kit speaks before the
+executor acts, so only this says whether a move ran, failed or waits for the owner's signature, which the answer then
+asks for), or `failed` (the meeting did not run, a woken one got there first, or it did not end within ten minutes:
+the chat then takes lines again while the council's own lock still holds the meeting). While it runs every other line
 for the vault gets 409 with the running turn's id in `turn`; a move while a woken meeting runs gets 409 too (a
-question still goes: it only reads). A turn still `running` when the agent stops reads back `failed`: its meeting
-stopped with it. Turns kept before DES-1011 have no `kind` and read back as questions.
+question still goes: it only reads). `move: false` is a question. A turn still `running` when the agent stops reads
+back `failed`, telling the owner to check the meetings list and the vault first: the meeting may have acted before it
+stopped. Turns kept before DES-1011 have no `kind` and read back as questions.
 
 The chat is as public as the rest of the vault page: `GET /vaults/:v/chat` takes no token, like the meetings and the
 signature requests, so anyone who opens the vault page reads the owner's questions with the answers (the web's

@@ -149,8 +149,9 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       if (!(await agent.knows(b))) return send(res, 404, { error: "no such vault" });
       const question = questionOf(body);
       if (!question.text) return send(res, 400, { error: question.error });
-      if (body.move !== undefined && body.move !== true)
-        return send(res, 400, { error: "move must be true when sent" });
+      if (body.move !== undefined && typeof body.move !== "boolean") {
+        return send(res, 400, { error: "move must be true or false when sent" });
+      }
       try {
         const turn = await agent.chat.ask(b, question.text, { move: body.move === true });
         return send(res, turn.status === "running" ? 202 : 200, turn);

@@ -164,6 +164,9 @@ describe("http api", () => {
     t.clock.advance(2); // past the last test's per-minute bound
     const path = `/vaults/${DEMO_VAULT}/ask`;
     assert.equal((await post(path, { text: "Move it now", move: "yes" })).status, 400);
+    const plain = await post(path, { text: "Why?", move: false });
+    assert.equal(plain.status, 200);
+    assert.equal((plain.body as ChatTurn).kind, "question");
     const real = t.agent.council.meet.bind(t.agent.council);
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => (release = r));

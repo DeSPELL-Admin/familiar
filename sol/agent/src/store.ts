@@ -202,6 +202,7 @@ function isChatTurn(t: unknown): t is ChatTurn {
     c.agent === "kit" &&
     (c.kind === undefined || CHAT_KINDS.includes(c.kind as ChatKind)) &&
     (c.status === "running" || c.status === "answered" || c.status === "failed") &&
+    (c.updatedAt === undefined || typeof c.updatedAt === "string") &&
     Array.isArray(c.cites) &&
     c.cites.every((x) => typeof x === "string") &&
     (c.meetingId === null || typeof c.meetingId === "string")
@@ -210,10 +211,13 @@ function isChatTurn(t: unknown): t is ChatTurn {
 
 const CHAT_KINDS: readonly ChatKind[] = ["question", "move", "lower", "raise", "goal"];
 /** A "Move it now" running when the agent stopped: its meeting stopped with it. */
-export const MOVE_CUT = "The agent restarted before this meeting ended. Ask again.";
+export const MOVE_CUT =
+  "The agent restarted while this meeting ran. Check the meetings list and the vault before asking again.";
 
 /** A kept turn as the chat reads it: one from before DES-1011 is a question; one still running ended with a restart. */
 function restoredTurn(t: ChatTurn): ChatTurn {
   const turn = { ...t, kind: t.kind ?? "question" };
-  return turn.status === "running" ? { ...turn, status: "failed", answer: MOVE_CUT, model: "rules" } : turn;
+  if (turn.status !== "running") return turn;
+  // It ended with the restart: when is not known, so it is the moment the state file is read back.
+  return { ...turn, status: "failed", answer: MOVE_CUT, model: "rules", updatedAt: new Date().toISOString() };
 }

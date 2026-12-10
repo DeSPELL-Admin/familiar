@@ -9,6 +9,8 @@ import {
   MOVE_BUSY,
   MOVE_DETAIL,
   MOVE_FAILED,
+  MOVE_SLOW,
+  moved,
   questionOf,
   VaultChat,
 } from "./chat.ts";
@@ -293,9 +295,12 @@ describe('"Move it now" from the chat (DES-1011)', () => {
     const kit = meeting.turns.find((x) => x.agent === "kit" && x.job === null);
     assert.ok(kit);
     assert.deepEqual(
-      [ended.kind, ended.status, ended.meetingId, ended.answer, ended.model],
-      ["move", "answered", meeting.id, kit.text, kit.model],
+      [ended.kind, ended.status, ended.meetingId, ended.model],
+      ["move", "answered", meeting.id, kit.model],
     );
+    // Kit's statement, then what came of each job: Kit speaks before the executor acts.
+    assert.ok(ended.answer.startsWith(`${kit.text} What happened: LP range: move the range, done on chain;`));
+    assert.doesNotMatch(ended.answer, /move_range|executed/);
     assert.ok(ended.cites.length > 0);
     assert.ok(ended.cites.every((label) => meeting.facts.some((f) => f.label === label)));
     assert.ok(ended.updatedAt);
@@ -349,6 +354,52 @@ describe('"Move it now" from the chat (DES-1011)', () => {
     assert.equal(t.agent.chat.turn(DEMO_VAULT, raced.id)?.answer, MOVE_BUSY);
   });
 
+  it("says plainly when a move waits for the owner's signature, and answers in words when Kit did not speak", () => {
+    const base = { job: "lp", tier: 1, options: [], sizeUsd: 0, limitUsd: 0, nyx: "pass", facts: [] } as const;
+    const meeting = {
+      id: "m9",
+      number: 9,
+      facts: [],
+      turns: [{ agent: "nyx", job: null, text: "Stop.", template: "Stop.", model: "scripted" }],
+      decisions: [
+        {
+          ...base,
+          choice: { kind: "move_range" },
+          outcome: { status: "needs-signature", request: "sig_1", reason: "TierTooLow" },
+        },
+        { ...base, job: "hedge", choice: { kind: "hold" }, outcome: { status: "blocked", reason: "token check" } },
+      ],
+    } as unknown as Parameters<typeof moved>[0];
+    const ended = moved(meeting);
+    assert.equal(
+      ended.answer,
+      "The council met. What happened: LP range: move the range, waiting for your signature on the vault page; " +
+        "Hedge: stopped by a check. Your signature is needed on the vault page before that move runs.",
+    );
+    assert.deepEqual([ended.model, ended.meetingId, ended.status], ["rules", "m9", "answered"]);
+  });
+
+  it("stops waiting for a meeting that does not end, and frees the vault's chat", async () => {
+    const t = setup();
+    const chat = new VaultChat({
+      model: new ScriptedModel(() => ({ statement: "Yes." })),
+      models: DEFAULT_MODELS,
+      store: t.agent.store,
+      program: t.program,
+      clock: t.clock,
+      vsHold: () => null,
+      meet: () => new Promise(() => {}),
+      moveDeadlineMs: 30,
+    });
+    const turn = await chat.ask(DEMO_VAULT, "Move it now", { move: true });
+    await chat.settled();
+    assert.deepEqual(
+      [chat.turn(DEMO_VAULT, turn.id)?.status, chat.turn(DEMO_VAULT, turn.id)?.answer],
+      ["failed", MOVE_SLOW],
+    );
+    assert.equal((await chat.ask(DEMO_VAULT, "Move it now", { move: true })).status, "running");
+  });
+
   it("reads a turn running at a restart as failed, and a turn kept before DES-1011 as a question", async () => {
     const { model } = chatModel(() => ({ statement: "Yes." }));
     const t = setup({ model });
@@ -365,6 +416,11 @@ describe('"Move it now" from the chat (DES-1011)', () => {
       [move?.id, move?.kind, move?.status, move?.answer, move?.model],
       [turn.id, "move", "failed", MOVE_CUT, "rules"],
     );
+    assert.notEqual(move?.updatedAt, turn.updatedAt, "it ended at the restart");
+    saved.chats[0][1][0].updatedAt = 5;
+    const odd = new AgentStore();
+    odd.restore(saved);
+    assert.equal(odd.chats.get(DEMO_VAULT)?.length, 1, "a turn with an updatedAt that is not a time is left out");
     release();
     await t.agent.chat.settled();
   });

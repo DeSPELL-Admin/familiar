@@ -27,6 +27,8 @@ import {
   CHAT_KEEP_TURNS,
   type ChatTurn,
   type FactUnit,
+  JOB_NAMES,
+  type JobDecision,
   type MeetingRecord,
   type WakeReason,
 } from "./types.ts";
@@ -52,6 +54,12 @@ const CHAT_MAX_TOKENS = 2_000;
 export const CHAT_FAILED = "Kit could not answer just now. Try again in a minute.";
 export const MOVE_FAILED = "The council could not meet just now. Try again in a minute.";
 export const MOVE_BUSY = "A meeting for this vault was already running. Its result is in the meetings list.";
+export const MOVE_SLOW = "The meeting is taking longer than it should. Its result will be in the meetings list.";
+/**
+ * How long a "Move it now" turn waits for its meeting. Past it the turn fails and the vault's chat takes lines again;
+ * the council's own lock still keeps a second meeting from starting while the first runs.
+ */
+export const MOVE_DEADLINE_MS = 10 * 60_000;
 /** The wake detail of the owner's meeting, as the meetings list and the Memo show it. */
 export const MOVE_DETAIL = "The owner asked in the chat to move now";
 
@@ -90,6 +98,8 @@ export interface VaultChatOptions {
   meet?: (vault: string, wake: { reason: WakeReason; detail: string }) => Promise<MeetingRecord>;
   /** Whether a meeting for the vault is running now. */
   meeting?: (vault: string) => boolean;
+  /** How long a move waits for its meeting, ms; default MOVE_DEADLINE_MS. */
+  moveDeadlineMs?: number;
 }
 
 export interface AskOptions {
@@ -130,7 +140,7 @@ export class VaultChat {
     return this.#o.store.chats.get(vault)?.find((t) => t.id === id) ?? null;
   }
 
-  /** Resolves when every running "Move it now" has ended (tests, and a stop that waits). */
+  /** Resolves when every running "Move it now" has ended (tests). */
   async settled(): Promise<void> {
     await Promise.all([...this.#moving.values()].map((m) => m.done));
   }
@@ -203,12 +213,15 @@ export class VaultChat {
       let ended: Partial<ChatTurn>;
       try {
         if (!meet) throw new Error("no council to call");
-        ended = moved(await meet(vault, { reason: "owner", detail: MOVE_DETAIL }));
+        const meeting = meet(vault, { reason: "owner", detail: MOVE_DETAIL });
+        ended = moved(await within(meeting, this.#o.moveDeadlineMs ?? MOVE_DEADLINE_MS, "the meeting"));
       } catch (error) {
         console.warn(
-          `[chat] ${vault.slice(0, 8)} move: the meeting did not run: ${error instanceof Error ? error.message : error}`,
+          `[chat] ${vault.slice(0, 8)} move: the meeting did not end: ${error instanceof Error ? error.message : error}`,
         );
-        ended = { answer: error instanceof MeetingBusyError ? MOVE_BUSY : MOVE_FAILED, status: "failed" };
+        const answer =
+          error instanceof MeetingBusyError ? MOVE_BUSY : error instanceof SlowError ? MOVE_SLOW : MOVE_FAILED;
+        ended = { answer, status: "failed" };
       }
       this.#update({ ...turn, ...ended, updatedAt: this.#o.clock.now() });
     })().finally(() => this.#moving.delete(vault));
@@ -389,14 +402,17 @@ export class VaultChat {
   }
 }
 
-/** The promise, or a rejection after `ms` (the promise itself is left to settle on its own). */
+/** What `within` throws when the promise did not settle in time. */
+class SlowError extends Error {}
+
+/** The promise, or a SlowError after `ms` (the promise itself is left to settle on its own). */
 async function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${what} took over ${ms} ms`)), ms);
+        timer = setTimeout(() => reject(new SlowError(`${what} took over ${ms} ms`)), ms);
       }),
     ]);
   } finally {
@@ -404,28 +420,53 @@ async function within<T>(promise: Promise<T>, ms: number, what: string): Promise
   }
 }
 
+/** Each choice in words, for the owner (a kind added later reads by its name). */
+const CHOICE_WORDS: Record<string, string> = {
+  hold: "hold",
+  move_range: "move the range",
+  close_range: "leave the pool",
+  swap: "swap",
+  hedge_resize: "resize the hedge",
+  stake: "stake",
+  unstake: "unstake",
+  set_tier: "change the tier",
+};
+
+/** What came of each choice, for the owner. */
+const OUTCOME_WORDS: Record<JobDecision["outcome"]["status"], string> = {
+  held: "held",
+  executed: "done on chain",
+  "needs-signature": "waiting for your signature on the vault page",
+  waiting: "waiting for its cooldown",
+  failed: "failed",
+  blocked: "stopped by a check",
+};
+
 /**
  * The owner's meeting as its turn ends: Kit's statement to the owner from that meeting (already checked and filled
- * there) and the labels of the facts it cites, or, when Kit did not explain it, each job's decision in words.
+ * there), with the labels of the facts it cites, then what came of each job, in words: Kit speaks before the
+ * executor acts, so only the outcomes say whether a move ran, failed or waits for the owner's signature.
  */
-function moved(meeting: MeetingRecord): Partial<ChatTurn> {
+export function moved(meeting: MeetingRecord): Partial<ChatTurn> {
   const kit = meeting.turns.find((t) => t.agent === "kit" && t.job === null);
-  if (kit) {
-    const ids = new Set([...kit.template.matchAll(/\{(F\d+)\}/g)].map((m) => m[1]));
-    return {
-      answer: kit.text,
-      cites: meeting.facts.filter((f) => ids.has(f.id)).map((f) => f.label),
-      meetingId: meeting.id,
-      model: kit.model,
-      status: "answered",
-    };
-  }
-  const decided = meeting.decisions.map((d) => `${d.job}: ${d.choice.kind}, ${d.outcome.status}`).join("; ");
+  const ids = new Set([...(kit?.template ?? "").matchAll(/\{(F\d+)\}/g)].map((m) => m[1]));
+  const each = meeting.decisions.map((d) => {
+    const name = JOB_NAMES[d.job] ?? d.job;
+    const outcome = OUTCOME_WORDS[d.outcome.status] ?? d.outcome.status;
+    if (d.choice.kind === "hold") return `${name}: ${d.outcome.status === "held" ? "held" : outcome}`;
+    return `${name}: ${CHOICE_WORDS[d.choice.kind] ?? d.choice.kind}, ${outcome}`;
+  });
+  const signing = meeting.decisions.some((d) => d.outcome.status === "needs-signature");
+  const parts = [
+    kit?.text ?? "The council met.",
+    each.length > 0 ? `What happened: ${each.join("; ")}.` : "",
+    signing ? "Your signature is needed on the vault page before that move runs." : "",
+  ];
   return {
-    answer: `Council #${meeting.number} met${decided ? `. ${decided}.` : "."}`,
-    cites: [],
+    answer: parts.filter((p) => p !== "").join(" "),
+    cites: meeting.facts.filter((f) => ids.has(f.id)).map((f) => f.label),
     meetingId: meeting.id,
-    model: "rules",
+    model: kit?.model ?? "rules",
     status: "answered",
   };
 }
