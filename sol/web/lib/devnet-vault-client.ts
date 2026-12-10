@@ -111,6 +111,49 @@ export function needsStakePool(data: Uint8Array): boolean {
   }
 }
 
+/**
+ * Signs `ixs` in Phantom as `o.owner` (with `signers` co-signing), sends and waits for "confirmed". A rejection in
+ * Phantom returns "rejected"; a failure throws a `VaultTxError` with the program's error name when the program refused,
+ * and an error marked `landedUnknown` when it was sent but its confirmation failed.
+ */
+export async function sendVaultTransaction(
+  o: { connection: Connection; owner: PublicKey; sendTransaction: SendTransaction },
+  ixs: TransactionInstruction[],
+  signers: Signer[] = [],
+): Promise<string | "rejected"> {
+  const tx = new Transaction().add(...ixs);
+  tx.feePayer = o.owner;
+  const latest = await o.connection.getLatestBlockhash("confirmed");
+  tx.recentBlockhash = latest.blockhash;
+  let signature: string;
+  try {
+    signature = await o.sendTransaction(tx, o.connection, signers.length ? { signers } : {});
+  } catch (error) {
+    if (isRejection(error)) return "rejected";
+    const program = errorFromLogs(logsOf(error));
+    const message = error instanceof Error ? error.message : String(error);
+    throw new VaultTxError(program ? `familiar_vault · ${program}` : message, program);
+  }
+  let result: Awaited<ReturnType<Connection["confirmTransaction"]>>;
+  try {
+    result = await o.connection.confirmTransaction({ signature, ...latest }, "confirmed");
+  } catch (error) {
+    // Sent, but whether it landed is unknown (the wait timed out, the node failed): `landedUnknown` says so, so a
+    // caller can look at the chain before treating it as not done. Every other throw here means it did not land.
+    const e = error instanceof Error ? error : new Error(String(error));
+    throw Object.assign(e, { landedUnknown: true });
+  }
+  if (result.value.err) {
+    const landed = await o.connection.getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    const program = errorFromLogs(landed?.meta?.logMessages ?? []);
+    throw new VaultTxError(program ? `familiar_vault · ${program}` : JSON.stringify(result.value.err), program);
+  }
+  return signature;
+}
+
 export function createDevnetVaultClient(o: {
   connection: Connection;
   endpoint: string;
@@ -160,31 +203,7 @@ export function createDevnetVaultClient(o: {
     };
   };
 
-  const send = async (ixs: TransactionInstruction[], signers: Signer[] = []): Promise<string | "rejected"> => {
-    const tx = new Transaction().add(...ixs);
-    tx.feePayer = o.owner;
-    const latest = await o.connection.getLatestBlockhash("confirmed");
-    tx.recentBlockhash = latest.blockhash;
-    let signature: string;
-    try {
-      signature = await o.sendTransaction(tx, o.connection, signers.length ? { signers } : {});
-    } catch (error) {
-      if (isRejection(error)) return "rejected";
-      const program = errorFromLogs(logsOf(error));
-      const message = error instanceof Error ? error.message : String(error);
-      throw new VaultTxError(program ? `familiar_vault · ${program}` : message, program);
-    }
-    const result = await o.connection.confirmTransaction({ signature, ...latest }, "confirmed");
-    if (result.value.err) {
-      const tx = await o.connection.getTransaction(signature, {
-        commitment: "confirmed",
-        maxSupportedTransactionVersion: 0,
-      });
-      const program = errorFromLogs(tx?.meta?.logMessages ?? []);
-      throw new VaultTxError(program ? `familiar_vault · ${program}` : JSON.stringify(result.value.err), program);
-    }
-    return signature;
-  };
+  const send = (ixs: TransactionInstruction[], signers: Signer[] = []) => sendVaultTransaction(o, ixs, signers);
 
   return {
     simulated: false,

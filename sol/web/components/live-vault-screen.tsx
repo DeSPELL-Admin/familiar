@@ -26,6 +26,7 @@ import { PendingGoalCard } from "./pending-goal-card.tsx";
 import { Side } from "./side.tsx";
 import { SourceTag } from "./sources.tsx";
 import { ExplorerLink, Links, MemoLink, OutsideCard } from "./vault-cards.tsx";
+import { type FundsMode, VaultFundsSheet } from "./vault-funds-sheet.tsx";
 import { VaultPanel } from "./vault-panel.tsx";
 import { VaultTop } from "./vault-top.tsx";
 
@@ -67,6 +68,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
   useEffect(() => setEvery(want), [want]);
   const [panelOpen, setPanelOpen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [funds, setFunds] = useState<FundsMode | null>(null);
 
   if (view.state !== "ok") {
     return (
@@ -173,8 +175,17 @@ export function LiveVaultScreen({ id }: { id: string }) {
         onClose={() => setPanelOpen(false)}
         onChangeTier={() => setNote("Changing a tier from this screen comes with the next change (update_limits).")}
         onPause={() => setNote("Pausing the council from this screen comes with the next change.")}
-        onFunds={() => setNote("Adding, removing and collecting from this screen come with the next change.")}
+        onFunds={setFunds}
       />
+      {funds && (
+        <VaultFundsSheet
+          mode={funds}
+          view={v}
+          pool={pool}
+          onClose={() => setFunds(null)}
+          onDone={() => view.reload()}
+        />
+      )}
     </div>
   );
 }

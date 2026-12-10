@@ -451,7 +451,7 @@ export function createAtaIdempotent(payer: PublicKey, ata: PublicKey, owner: Pub
 }
 
 /** SPL Token SyncNative: counts lamports sent to a wSOL account as its balance. */
-function syncNative(account: PublicKey) {
+export function syncNative(account: PublicKey) {
   return new TransactionInstruction({
     programId: TOKEN_PROGRAM,
     keys: [{ pubkey: account, isWritable: true, isSigner: false }],
