@@ -9,7 +9,7 @@ describe("how often the vault screen reads again", () => {
   it("is 5 s until the agent knows the vault and has met, then 30 s", () => {
     assert.equal(vaultRefreshMs({ state: "loading" }, { state: "loading" }), SOON_MS);
     assert.equal(vaultRefreshMs({ state: "missing" }, { state: "missing" }), SOON_MS);
-    assert.equal(vaultRefreshMs({ state: "offline" }, ok([{ id: "m1" }])), SOON_MS);
+    assert.equal(vaultRefreshMs({ state: "offline" }, { state: "loading" }), LATER_MS); // agent down: no hurry
     assert.equal(vaultRefreshMs(ok({}), ok([])), SOON_MS);
     assert.equal(vaultRefreshMs(ok({}), { state: "offline" }), SOON_MS);
     assert.equal(vaultRefreshMs(ok({}), ok([{ id: "m1" }])), LATER_MS);
@@ -19,7 +19,8 @@ describe("how often the vault screen reads again", () => {
     const shown = ok([1]) as AgentAnswer<number[]>;
     assert.equal(keepShown(shown, { state: "offline" }), shown);
     assert.deepEqual(keepShown(shown, ok([1, 2])), ok([1, 2]));
-    assert.deepEqual(keepShown(shown, { state: "missing" }), { state: "missing" });
+    assert.equal(keepShown(shown, { state: "missing" }), shown); // an agent that just restarted
+    assert.deepEqual(keepShown({ state: "missing" } as AgentAnswer<number[]>, ok([3])), ok([3]));
     const loading = { state: "loading" } as AgentAnswer<number[]>;
     assert.deepEqual(keepShown(loading, { state: "offline" }), { state: "offline" });
   });
@@ -46,7 +47,7 @@ describe("reading the agent again", () => {
     const stop = pollAgent({
       read: () => getAgent<{ id: string }[]>("/vaults/V/meetings", fetchImpl as unknown as typeof fetch),
       onAnswer: (a) => answers.push(a),
-      every: SOON_MS,
+      every: () => SOON_MS,
       page: new Page() as unknown as Visibility,
     });
     await settle();
@@ -69,7 +70,7 @@ describe("reading the agent again", () => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const page = new Page();
     const read = mock.fn(async () => 1);
-    const stop = pollAgent({ read, onAnswer: () => {}, every: SOON_MS, page: page as unknown as Visibility });
+    const stop = pollAgent({ read, onAnswer: () => {}, every: () => SOON_MS, page: page as unknown as Visibility });
     await settle();
     assert.equal(read.mock.callCount(), 1);
     page.set(true);
@@ -95,7 +96,7 @@ describe("reading the agent again", () => {
           finish = () => r(1);
         }),
     );
-    const stop = pollAgent({ read, onAnswer: () => {}, every: SOON_MS, page: page as unknown as Visibility });
+    const stop = pollAgent({ read, onAnswer: () => {}, every: () => SOON_MS, page: page as unknown as Visibility });
     page.set(true);
     page.set(false); // shows again while the first read is out
     assert.equal(read.mock.callCount(), 1);
@@ -104,7 +105,7 @@ describe("reading the agent again", () => {
     stop();
 
     const once = mock.fn(async () => 1);
-    const stopOnce = pollAgent({ read: once, onAnswer: () => {}, every: null, page: page as unknown as Visibility });
+    const stopOnce = pollAgent({ read: once, onAnswer: () => {}, every: () => null, page: null });
     await settle();
     t.mock.timers.tick(LATER_MS * 4);
     page.set(false);
@@ -122,11 +123,34 @@ describe("reading the agent again", () => {
       return n;
     });
     const got: number[] = [];
-    const stop = pollAgent({ read, onAnswer: (a) => got.push(a), every: SOON_MS, page: null });
+    const stop = pollAgent({ read, onAnswer: (a) => got.push(a), every: () => SOON_MS, page: null });
     await settle();
     t.mock.timers.tick(SOON_MS);
     await settle();
     assert.deepEqual(got, [2]);
+    stop();
+  });
+});
+
+describe("the pace and the first read", () => {
+  it("changes pace without reading again at once, and marks reads after the first", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let pace = SOON_MS;
+    const read = mock.fn(async () => 1);
+    const again: boolean[] = [];
+    const stop = pollAgent({ read, onAnswer: (_, a) => again.push(a), every: () => pace, page: null });
+    await settle();
+    pace = LATER_MS; // the first meeting came in
+    assert.equal(read.mock.callCount(), 1);
+    t.mock.timers.tick(SOON_MS); // the turn already set at 5 s
+    await settle();
+    t.mock.timers.tick(LATER_MS - 1);
+    await settle();
+    assert.equal(read.mock.callCount(), 2);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(read.mock.callCount(), 3);
+    assert.deepEqual(again, [false, true, true]);
     stop();
   });
 });

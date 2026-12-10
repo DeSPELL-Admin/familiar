@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { keepShown, pollAgent } from "./agent-refresh.ts";
 
 /**
@@ -39,16 +39,21 @@ export function useAgent<T>(path: string | null, every: number | null = null): A
     answer: { state: "loading" },
   });
   const [n, setN] = useState(0);
+  // The pace is read on each turn, so 5 s → 30 s goes on without reading everything again at once.
+  const pace = useRef(every);
+  pace.current = every;
+  const polls = every !== null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: `n` is the reload counter
   useEffect(() => {
     if (path === null) return;
     return pollAgent({
       read: () => getAgent<T>(path),
-      onAnswer: (a) => setShown((s) => ({ path, answer: s.path === path ? keepShown(s.answer, a) : a })),
-      every,
-      page: typeof document === "undefined" ? null : document,
+      onAnswer: (a, again) =>
+        setShown((s) => ({ path, answer: again && s.path === path ? keepShown(s.answer, a) : a })),
+      every: () => pace.current,
+      page: polls && typeof document !== "undefined" ? document : null,
     });
-  }, [path, n, every]);
+  }, [path, n, polls]);
   const reload = useCallback(() => setN((x) => x + 1), []);
   const answer: AgentAnswer<T> = shown.path === path ? shown.answer : { state: "loading" };
   return { ...answer, reload };
