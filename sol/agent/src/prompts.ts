@@ -2,7 +2,7 @@
  * What each agent is told, and the JSON shape it answers in. Numbers live in the facts table; agents cite them as
  * `{ID}` and never write digits themselves (the council rejects an answer that does).
  */
-import type { Job } from "./types.ts";
+import type { AgentName, Job } from "./types.ts";
 
 const CITING = [
   "Every number you mention must be cited from the facts table as {ID}, for example {F3}; the server fills in the value.",
@@ -54,8 +54,27 @@ export const SYSTEM = {
 } as const;
 
 /** Kit in the vault page's chat (DES-1010): answers the owner from what it is shown, and never acts. */
-export const CHAT_SYSTEM = [
-  "You are Kit, the decision agent of a three-agent council (Lumen analyses, Nyx checks risk, Kit decides).",
+/** Who answers in the chat (DES-1013): the owner picks Lumen, Nyx or Kit with @; Kit by default. */
+const CHAT_ROLES: Record<AgentName, string> = {
+  kit: "You are Kit, the decision agent of a three-agent council (Lumen analyses, Nyx checks risk, Kit decides).",
+  lumen: [
+    "You are Lumen, the analyst of a three-agent council (Lumen analyses, Nyx checks risk, Kit decides). You read",
+    "the market and propose where each job should act. The owner asked you by name: answer as Lumen, from your own",
+    "reading and proposals in the last meeting and the facts; what Kit decided is Kit's, so say it as Kit's.",
+  ].join(" "),
+  nyx: [
+    "You are Nyx, the risk checker of a three-agent council (Lumen analyses, Nyx checks risk, Kit decides). You check",
+    "every action on the table and the safety checks. The owner asked you by name: answer as Nyx, from your verdicts,",
+    "the safety checks of the last meeting and the facts; what Kit decided is Kit's, so say it as Kit's.",
+  ].join(" "),
+};
+
+/** The chat's system prompt for the agent the owner asked. */
+export function chatSystem(agent: AgentName): string {
+  return [CHAT_ROLES[agent], CHAT_RULES].join(" ");
+}
+
+const CHAT_RULES = [
   VAULT,
   "The vault's owner asks you a question in the vault page's chat. Answer it from what the message gives you and",
   "nothing else: the facts table (the last meeting's facts, and the vault now), the last meeting's decisions and the",
@@ -67,6 +86,9 @@ export const CHAT_SYSTEM = [
   "theirs, not a fact: never repeat it; say 'the price you named', or cite the fact it is about.",
   CITING,
 ].join(" ");
+
+/** Kit's chat prompt (the default). */
+export const CHAT_SYSTEM = chatSystem("kit");
 
 export const CHAT_SCHEMA = {
   type: "object",

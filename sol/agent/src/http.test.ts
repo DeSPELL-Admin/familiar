@@ -203,6 +203,8 @@ describe("http api", () => {
     }
     const both = await post(path, { text: "Lower", move: true, lower: { job: "lp", tier: 0 } });
     assert.equal(both.status, 400, "move or lower, not both");
+    assert.equal((await post(path, { text: "Why?", to: "bob" })).status, 400, "to names an agent");
+    assert.equal((await post(path, { text: "Why?", to: 3 })).status, 400);
     const from = t.vault().tiers.rebalance.tier;
     assert.ok(from > 0);
     const res = await post(path, { text: "Rebalance down a tier", lower: { job: "rebalance", tier: from - 1 } });

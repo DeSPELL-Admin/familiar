@@ -32,7 +32,8 @@ function chatModel(chat: (request: ModelRequest) => unknown) {
   const calls: ModelRequest[] = [];
   const model = new ScriptedModel((request) => {
     const properties = (request.schema as { properties: Record<string, unknown> }).properties;
-    if (request.agent === "kit" && !("choices" in properties)) {
+    // The chat's schema has the statement alone; a meeting's (Lumen's read, Nyx's verdicts, Kit's choices) has more.
+    if (Object.keys(properties).join() === "statement") {
       calls.push(request);
       return chat(request);
     }
@@ -664,5 +665,55 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     const moved = await t.agent.chat.ask(DEMO_VAULT, "Move now.");
     assert.deepEqual([moved.kind, moved.status], ["move", "running"]);
     await t.agent.chat.settled();
+  });
+});
+
+describe("the owner's @ in the chat (DES-1013)", () => {
+  it("lets Lumen answer as Lumen, from what it said in the last meeting", async () => {
+    const { model, calls } = chatModel(() => ({ statement: "I read the price as {F1}." }));
+    const t = setup({ model });
+    await t.meet();
+    const turn = await t.agent.chat.ask(DEMO_VAULT, "Why that range?", { to: "lumen" });
+    assert.deepEqual([turn.agent, turn.status, turn.kind], ["lumen", "answered", "question"]);
+    const [call] = calls;
+    assert.equal(call?.agent, "lumen");
+    assert.equal(call?.model, DEFAULT_MODELS.lumen);
+    assert.match(call?.system ?? "", /^You are Lumen, the analyst/);
+    assert.match(call?.prompt ?? "", /You \(Lumen\) said in that meeting:/);
+    assert.doesNotMatch(call?.prompt ?? "", /safety checks it ran first/);
+  });
+
+  it("lets Nyx answer from its verdicts and the safety checks, and labels each agent in the chat so far", async () => {
+    const { model, calls } = chatModel(() => ({ statement: "The checks passed." }));
+    const t = setup({ model });
+    await t.meet();
+    await t.agent.chat.ask(DEMO_VAULT, "What did Lumen see?", { to: "lumen" });
+    t.clock.advance(1);
+    const turn = await t.agent.chat.ask(DEMO_VAULT, "Is it safe?", { to: "nyx" });
+    assert.equal(turn.agent, "nyx");
+    const call = calls.at(-1);
+    assert.match(call?.system ?? "", /^You are Nyx, the risk checker/);
+    assert.match(call?.prompt ?? "", /The safety checks it ran first:\n- /);
+    assert.match(call?.prompt ?? "", /\nLumen: "The checks passed\."/);
+  });
+
+  it("answers as Kit by default, and an instruction goes its own way whoever is named", async () => {
+    const { model, calls } = chatModel(() => ({ statement: "Yes." }));
+    const t = setup({ model });
+    assert.equal((await t.agent.chat.ask(DEMO_VAULT, "Why?")).agent, "kit");
+    assert.match(calls[0]?.system ?? "", /^You are Kit/);
+    t.clock.advance(1);
+    const lowered = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1", { to: "nyx" });
+    assert.deepEqual([lowered.kind, lowered.agent, lowered.lower?.to], ["lower", "kit", 1]);
+    assert.equal(calls.length, 1);
+  });
+
+  it("keeps Lumen's and Nyx's turns in the state file", async () => {
+    const { model } = chatModel(() => ({ statement: "Yes." }));
+    const t = setup({ model });
+    await t.agent.chat.ask(DEMO_VAULT, "Why?", { to: "nyx" });
+    const back = new AgentStore();
+    back.restore(JSON.parse(JSON.stringify(t.agent.store.dump())));
+    assert.equal(back.chats.get(DEMO_VAULT)?.[0]?.agent, "nyx");
   });
 });

@@ -7,6 +7,7 @@
 import { parseOwnerGoal } from "./goal.ts";
 import type { Clock } from "./ports.ts";
 import type {
+  AgentName,
   ChatKind,
   ChatTurn,
   Job,
@@ -18,7 +19,7 @@ import type {
   Tier,
   TierChange,
 } from "./types.ts";
-import { CHAT_KEEP_TURNS } from "./types.ts";
+import { AGENTS, CHAT_KEEP_TURNS } from "./types.ts";
 
 export interface PaperHedge {
   on: boolean;
@@ -208,7 +209,7 @@ function isChatTurn(t: unknown): t is ChatTurn {
   const c = t as Record<string, unknown>;
   return (
     ["id", "vault", "askedAt", "question", "answer", "model"].every((k) => typeof c[k] === "string") &&
-    c.agent === "kit" &&
+    AGENTS.includes(c.agent as AgentName) &&
     (c.kind === undefined || CHAT_KINDS.includes(c.kind as ChatKind)) &&
     (c.status === "running" || c.status === "answered" || c.status === "failed") &&
     (c.updatedAt === undefined || typeof c.updatedAt === "string") &&

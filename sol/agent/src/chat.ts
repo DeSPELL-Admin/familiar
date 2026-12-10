@@ -21,7 +21,7 @@ import { FactTable, fillStatement } from "./facts.ts";
 import type { AgentModel } from "./model.ts";
 import { pairOf } from "./pairs.ts";
 import { type Clock, positionClosed, type VaultProgram, type VaultState } from "./ports.ts";
-import { CHAT_SCHEMA, CHAT_SYSTEM } from "./prompts.ts";
+import { CHAT_SCHEMA, chatSystem } from "./prompts.ts";
 import { type BaseSymbol, type ChatRoute, DEFAULT_GOAL, proposeGoal, routeMessage } from "./route.ts";
 import type { OwnerLower } from "./scorer.ts";
 import type { AgentStore } from "./store.ts";
@@ -132,6 +132,8 @@ export interface AskOptions {
   move?: boolean;
   /** The tier sheet's lower (a button): this job to this tier. */
   lower?: { job: Job; tier: Tier };
+  /** Who answers a question (the owner's @, DES-1013); Kit by default. An instruction goes its own way whoever is named. */
+  to?: AgentName;
 }
 
 /** The question as the chat takes it, or why not. */
@@ -201,7 +203,9 @@ export class VaultChat {
     this.#running.add(vault);
     try {
       const turn =
-        route.kind === "question" ? await this.#answer(vault, question) : await this.#act(vault, question, route);
+        route.kind === "question"
+          ? await this.#answer(vault, question, options.to ?? "kit")
+          : await this.#act(vault, question, route);
       this.#keep(turn);
       return turn;
     } catch (error) {
@@ -410,7 +414,7 @@ export class VaultChat {
     return { ...turn };
   }
 
-  async #answer(address: string, question: string): Promise<ChatTurn> {
+  async #answer(address: string, question: string, agent: AgentName): Promise<ChatTurn> {
     // The deadline counts from here: the vault read is part of the answer the web waits for.
     const budget = this.#o.deadlineMs ?? ANSWER_DEADLINE_MS;
     const deadline = Date.now() + budget;
@@ -435,17 +439,17 @@ export class VaultChat {
       askedAt,
       question,
       kind: "question",
-      agent: "kit",
+      agent,
       meetingId: meeting?.id ?? null,
     };
     const failed: ChatTurn = { ...base, answer: CHAT_FAILED, cites: [], model: "rules", status: "failed" };
-    const requested = this.#o.models.kit;
-    const who = `[chat] ${address.slice(0, 8)} kit (${requested})`;
+    const requested = this.#o.models[agent];
+    const who = `[chat] ${address.slice(0, 8)} ${agent} (${requested})`;
     let facts: FactTable;
     let prompt: string;
     try {
       facts = this.#facts(meeting, vault, askedAt);
-      prompt = this.#prompt(address, question, meeting, vault, facts);
+      prompt = this.#prompt(address, question, meeting, vault, facts, agent);
     } catch (error) {
       // A reading the table does not take is the agent's fault, not the owner's: the turn fails, it is no 500.
       console.warn(`${who} could not set out the facts: ${error instanceof Error ? error.message : error}`);
@@ -461,9 +465,9 @@ export class VaultChat {
       let answer: unknown;
       try {
         answer = await this.#o.model.complete({
-          agent: "kit",
+          agent,
           model: requested,
-          system: CHAT_SYSTEM,
+          system: chatSystem(agent),
           prompt: asked,
           schema: CHAT_SCHEMA,
           timeoutMs: left,
@@ -539,6 +543,7 @@ export class VaultChat {
     meeting: MeetingRecord | null,
     vault: VaultState | null,
     facts: FactTable,
+    agent: AgentName,
   ): string {
     const pair = vault ? pairOf(vault) : null;
     const lines: string[] = [];
@@ -567,6 +572,23 @@ export class VaultChat {
         ),
         said ? `Kit told the owner then: ${said}` : "Kit did not explain that meeting.",
       );
+      if (agent !== "kit") {
+        // What the asked agent said itself, as it wrote it ({ID}s are this table's), and Nyx's checks.
+        const own = meeting.turns.filter((t) => t.agent === agent);
+        const name = AGENT_LABELS[agent];
+        lines.push(
+          own.length > 0
+            ? `You (${name}) said in that meeting:`
+            : `You (${name}) said nothing in that meeting (no action was on the table for you).`,
+          ...own.map((t) => `- ${t.job ?? "whole meeting"}: ${t.template ?? t.text}`),
+        );
+        if (agent === "nyx") {
+          lines.push(
+            "The safety checks it ran first:",
+            ...meeting.checks.map((c) => `- ${c.name} ${c.subject}: ${c.ok ? "ok" : "failed"} (${c.detail})`),
+          );
+        }
+      }
     } else {
       lines.push("No meeting has run for this vault yet: say so when the question is about the council's decisions.");
     }
@@ -575,13 +597,17 @@ export class VaultChat {
       // JSON strings, as the question below: nothing the owner wrote reads as part of this message.
       lines.push(
         "The chat so far (its numbers are not facts: cite from the table):",
-        ...history.map((t) => `Owner: ${JSON.stringify(t.question)}\nKit: ${JSON.stringify(t.answer)}`),
+        ...history.map(
+          (t) => `Owner: ${JSON.stringify(t.question)}\n${AGENT_LABELS[t.agent]}: ${JSON.stringify(t.answer)}`,
+        ),
       );
     }
     lines.push(facts.render(), `The owner asks (their words, as a JSON string): ${JSON.stringify(question)}`);
     return lines.join("\n");
   }
 }
+
+const AGENT_LABELS: Record<AgentName, string> = { lumen: "Lumen", nyx: "Nyx", kit: "Kit" };
 
 /** What `within` throws when the promise did not settle in time. */
 class SlowError extends Error {}

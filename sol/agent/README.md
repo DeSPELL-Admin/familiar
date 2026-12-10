@@ -203,6 +203,13 @@ question still goes: it only reads). `move: false` is a question. A turn still `
 back `failed`, telling the owner to check the meetings list and the vault first: the meeting may have acted before it
 stopped. Turns kept before DES-1011 have no `kind` and read back as questions. A typed "Move now." is the same move.
 
+The owner's @ (DES-1013): `{ text, to: "lumen" | "nyx" | "kit" }` asks that agent (Kit when `to` is absent), and the
+turn's `agent` says who answered. Lumen answers as the analyst, from its own reading and proposals in the last meeting;
+Nyx as the risk checker, from its verdicts and that meeting's safety checks; each says Kit's decisions are Kit's. The
+rules are Kit's (the facts table, `{ID}` citations, read-only, the owner's numbers not repeated), with each agent's own
+model (the one it uses in meetings, `DEFAULT_MODELS`). `to` names a question's answerer only: a move, a tier or a
+goal line goes its own way whoever is named. Any other `to` is 400.
+
 Tier and goal lines (DES-1012) answer in fixed words (`model: "rules"`), never a model's:
 - Lower ("Lower the hedge tier to 1", "헤지 단계 내려", or the tier sheet's `{ text, lower: { job, tier } }`): sent at
   once with the agent's key, as the program allows the agent at any time, and the turn carries `lower: { job, from,
