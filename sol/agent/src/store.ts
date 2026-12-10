@@ -122,7 +122,10 @@ export class AgentStore {
     // The chat cites the meetings it read: it comes back only with them (a rejected file keeps neither).
     for (const entry of Array.isArray(saved.chats) ? saved.chats : []) {
       const [k, v] = Array.isArray(entry) ? entry : [];
-      if (typeof k === "string" && Array.isArray(v)) this.chats.set(k, v.slice(-50));
+      if (typeof k !== "string" || !Array.isArray(v)) continue;
+      const turns = v.filter(isChatTurn);
+      if (turns.length < v.length) console.warn(`[state] ${v.length - turns.length} chat turn(s) for ${k} left out`);
+      if (turns.length > 0) this.chats.set(k, turns.slice(-50));
     }
   }
 
@@ -186,4 +189,17 @@ export class AgentStore {
     }
     return hedge;
   }
+}
+
+/** A chat turn as the state file holds one (a hand edit can hold anything). */
+function isChatTurn(t: unknown): t is ChatTurn {
+  if (t === null || typeof t !== "object") return false;
+  const c = t as Record<string, unknown>;
+  return (
+    ["id", "vault", "askedAt", "question", "answer", "model"].every((k) => typeof c[k] === "string") &&
+    c.agent === "kit" &&
+    (c.status === "answered" || c.status === "failed") &&
+    Array.isArray(c.cites) &&
+    (c.meetingId === null || typeof c.meetingId === "string")
+  );
 }

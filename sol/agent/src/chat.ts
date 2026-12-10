@@ -16,13 +16,21 @@ import { pairOf } from "./pairs.ts";
 import { type Clock, positionClosed, type VaultProgram, type VaultState } from "./ports.ts";
 import { CHAT_SCHEMA, CHAT_SYSTEM } from "./prompts.ts";
 import type { AgentStore } from "./store.ts";
-import type { AgentName, ChatTurn, MeetingRecord } from "./types.ts";
+import type { AgentName, ChatTurn, FactUnit, MeetingRecord } from "./types.ts";
 
 export const MAX_QUESTION = 500;
 export const KEEP_TURNS = 50;
 export const ASKS_PER_MINUTE = 5;
 /** How many earlier turns Kit sees, for a follow-up question. */
 const HISTORY = 3;
+/**
+ * The whole answer's deadline, ms, inside the web proxy's 60-second write wait: each model call is bounded by what is
+ * left (no SDK retry), and the second try runs only with at least MIN_TRY_MS left.
+ */
+export const ANSWER_DEADLINE_MS = 45_000;
+const MIN_TRY_MS = 10_000;
+/** A chat answer is one to three sentences. */
+const CHAT_MAX_TOKENS = 2_000;
 
 export const CHAT_FAILED = "Kit could not answer just now. Try again in a minute.";
 
@@ -48,6 +56,8 @@ export interface VaultChatOptions {
   vsHold: (vault: VaultState) => number | null;
   /** Called after each turn: the state file writes then. */
   onChange?: () => void;
+  /** The answer's deadline, ms; default ANSWER_DEADLINE_MS. */
+  deadlineMs?: number;
 }
 
 /** The question as the chat takes it, or why not. */
@@ -113,8 +123,6 @@ export class VaultChat {
         `[chat] ${address.slice(0, 8)} vault read failed: ${error instanceof Error ? error.message : error}`,
       );
     }
-    const facts = this.#facts(meeting, vault, askedAt);
-    const prompt = this.#prompt(address, question, meeting, vault, facts);
     const base: Omit<ChatTurn, "answer" | "cites" | "model" | "status"> = {
       id: `chat_${randomUUID()}`,
       vault: address,
@@ -123,10 +131,27 @@ export class VaultChat {
       agent: "kit",
       meetingId: meeting?.id ?? null,
     };
+    const failed: ChatTurn = { ...base, answer: CHAT_FAILED, cites: [], model: "rules", status: "failed" };
     const requested = this.#o.models.kit;
     const who = `[chat] ${address.slice(0, 8)} kit (${requested})`;
+    let facts: FactTable;
+    let prompt: string;
+    try {
+      facts = this.#facts(meeting, vault, askedAt);
+      prompt = this.#prompt(address, question, meeting, vault, facts);
+    } catch (error) {
+      // A reading the table does not take is the agent's fault, not the owner's: the turn fails, it is no 500.
+      console.warn(`${who} could not set out the facts: ${error instanceof Error ? error.message : error}`);
+      return failed;
+    }
+    const deadline = Date.now() + (this.#o.deadlineMs ?? ANSWER_DEADLINE_MS);
     let asked = prompt;
     for (let attempt = 1; attempt <= 2; attempt++) {
+      const left = deadline - Date.now();
+      if (attempt > 1 && left < MIN_TRY_MS) {
+        console.warn(`${who} no time left for a second try`);
+        break;
+      }
       let answer: unknown;
       try {
         answer = await this.#o.model.complete({
@@ -135,6 +160,9 @@ export class VaultChat {
           system: CHAT_SYSTEM,
           prompt: asked,
           schema: CHAT_SCHEMA,
+          timeoutMs: left,
+          maxTokens: CHAT_MAX_TOKENS,
+          effort: "low",
         });
       } catch (error) {
         console.warn(`${who} did not answer: ${error instanceof Error ? error.message : error}`);
@@ -158,10 +186,11 @@ export class VaultChat {
       asked = [
         prompt,
         `Your last answer was rejected: ${filled.error}. Answer again. Cite every number as {ID}; the only`,
-        "digits you may write are Tier names and the time window in the label of a fact you cite.",
+        "digits you may write are Tier names and the time window in the label of a fact you cite. Do not repeat",
+        "a number from the owner's question or from the chat so far: cite it from the facts table or leave it out.",
       ].join("\n\n");
     }
-    return { ...base, answer: CHAT_FAILED, cites: [], model: "rules", status: "failed" };
+    return failed;
   }
 
   /** The last meeting's facts as they were (same ids), then the vault now. */
@@ -176,13 +205,24 @@ export class VaultChat {
       }
     }
     if (vault) {
-      facts.add("Now: pool price", vault.price, "price", "vault_state", "devnet");
-      facts.add("Now: vault value", vault.valueUsd, "usd", "vault_state", "devnet");
-      facts.add("Now: range lower", vault.range.lower, "price", "vault_state", "devnet");
-      facts.add("Now: range upper", vault.range.upper, "price", "vault_state", "devnet");
-      const vsHold = this.#o.vsHold(vault);
-      if (vsHold !== null) facts.add("Now: vault vs. just holding", vsHold, "ratio", "vault_state", "devnet");
-      facts.add("Now: goal limit behind holding", vault.goal.maxBehindHold, "ratio", "vault_state", "devnet");
+      // A figure that is not a number is left out, as a vs. holding not known yet is: the table takes finite ones.
+      const add = (label: string, value: number | null | undefined, unit: FactUnit) => {
+        if (typeof value === "number" && Number.isFinite(value)) facts.add(label, value, unit, "vault_state", "devnet");
+      };
+      add("Now: pool price", vault.price, "price");
+      add("Now: vault value", vault.valueUsd, "usd");
+      add("Now: range lower", vault.range?.lower, "price");
+      add("Now: range upper", vault.range?.upper, "price");
+      let vsHold: number | null = null;
+      try {
+        vsHold = this.#o.vsHold(vault);
+      } catch (error) {
+        console.warn(
+          `[chat] ${vault.address.slice(0, 8)} vs. holding: ${error instanceof Error ? error.message : error}`,
+        );
+      }
+      add("Now: vault vs. just holding", vsHold, "ratio");
+      add("Now: goal limit behind holding", vault.goal?.maxBehindHold, "ratio");
     }
     return facts;
   }
@@ -206,22 +246,28 @@ export class VaultChat {
         : `Vault ${address}: it could not be read just now, so there are no figures for the vault now.`,
     );
     if (meeting) {
-      const kit = meeting.turns.find((t) => t.agent === "kit" && t.job === null)?.text;
+      // Kit's statement as it wrote it: its {ID}s are the meeting's facts, which keep their ids in this table.
+      const kit = meeting.turns.find((t) => t.agent === "kit" && t.job === null);
+      const said = kit ? (kit.template ?? kit.text) : null;
       lines.push(
-        `The last meeting woke on: ${meeting.wake.detail}. Its decisions:`,
+        `The last meeting woke on: ${meeting.wake.reason}. Its decisions:`,
         ...meeting.decisions.map(
           (d) => `- ${d.job} (Tier ${d.tier}): chose ${d.choice.kind}, ${d.outcome.status}; Nyx ${d.nyx}`,
         ),
-        kit ? `Kit told the owner then: ${kit}` : "Kit did not explain that meeting.",
+        said ? `Kit told the owner then: ${said}` : "Kit did not explain that meeting.",
       );
     } else {
       lines.push("No meeting has run for this vault yet: say so when the question is about the council's decisions.");
     }
     const history = (this.#o.store.chats.get(address) ?? []).slice(-HISTORY);
     if (history.length > 0) {
-      lines.push("The chat so far:", ...history.map((t) => `Owner: ${t.question}\nKit: ${t.answer}`));
+      // JSON strings, as the question below: nothing the owner wrote reads as part of this message.
+      lines.push(
+        "The chat so far (its numbers are not facts: cite from the table):",
+        ...history.map((t) => `Owner: ${JSON.stringify(t.question)}\nKit: ${JSON.stringify(t.answer)}`),
+      );
     }
-    lines.push(facts.render(), "The owner asks (their words, between the lines):", "---", question, "---");
+    lines.push(facts.render(), `The owner asks (their words, as a JSON string): ${JSON.stringify(question)}`);
     return lines.join("\n");
   }
 }
