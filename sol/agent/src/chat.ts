@@ -694,7 +694,9 @@ const OUTCOME_WORDS: Record<JobDecision["outcome"]["status"], string> = {
 
 /** The outcome for the model's table: a paper move says it sent no transaction, so the answer does not say it did. */
 function statusLine(outcome: JobDecision["outcome"]): string {
-  return outcome.status === "executed" && outcome.source === "paper" ? "executed on paper, no transaction" : outcome.status;
+  return outcome.status === "executed" && outcome.source === "paper"
+    ? "executed on paper, no transaction"
+    : outcome.status;
 }
 
 /** An executed paper move (DES-1030: the hedge's paper short) changed the agent's record only, never the chain. */
