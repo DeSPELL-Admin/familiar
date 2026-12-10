@@ -190,6 +190,71 @@ describe("the vault page's goal with the chain's flow reader", () => {
     assert.ok(near0(got.status?.vsHold), JSON.stringify(got));
   });
 
+  it("gives the Track record the same figure: a withdrawal is no loss there either (DES-1029)", async () => {
+    let through = "2026-12-09T02:00:00.000Z";
+    const reader: DepositReader = {
+      flows: () => [{ at: "2026-12-09T02:30:00.000Z", mint: USDC, amount: -1_000_000_000n }],
+      through: () => through,
+      refresh: async () => {},
+      decimals: (mint) => (mint === USDC ? 6 : 9),
+    };
+    // The owner took $1000 out of $2000 at 02:30.
+    const { agent, program } = chainAgent(
+      () => ({ ...start, valueUsd: 1000, holdings: { ...CASH, usdc: 1000 } }),
+      reader,
+    );
+    await firstMeeting(agent);
+    const gapOf = async () => {
+      const l = (await agent.record(VAULT)).ledger;
+      const s = l?.series?.data;
+      if (!s) return null;
+      const v = s.vaultUsd;
+      return (
+        (v.at(-1) as number) / (v[0] as number) -
+        1 -
+        s.startSolShare * ((s.price.at(-1) as number) / (s.price[0] as number) - 1)
+      );
+    };
+    // Not listed through the read yet: the history ends where the flows are known, so the withdrawal is not in it.
+    assert.equal(await gapOf(), null, "only the first meeting is known through the listing");
+    through = "2026-12-09T03:00:00.000Z";
+    const card = agent.goalOf(await program.read(VAULT)).status?.vsHold;
+    const record = await gapOf();
+    assert.ok(near0(card), String(card));
+    assert.ok(near0(record), String(record));
+    // The vault can't be read now (an RPC outage): the flows are still taken out, against the latest known read.
+    program.read = async () => {
+      throw new Error("RPC down");
+    };
+    const offline = await gapOf();
+    assert.ok(near0(offline), String(offline));
+  });
+
+  it("lets the Track record opened on its own end at the read it took once the flows are read through it", async () => {
+    let through = "2026-12-09T02:00:00.000Z";
+    const reader: DepositReader = {
+      flows: () => [{ at: "2026-12-09T02:30:00.000Z", mint: USDC, amount: -1_000_000_000n }],
+      through: () => through,
+      refresh: async () => {},
+      decimals: (mint) => (mint === USDC ? 6 : 9),
+    };
+    const { agent, program } = chainAgent(
+      () => ({ ...start, valueUsd: 1000, holdings: { ...CASH, usdc: 1000 } }),
+      reader,
+    );
+    await firstMeeting(agent);
+    // The page reads the vault now (03:00), newer than the listing: the record ends at the first meeting.
+    assert.equal((await agent.record(VAULT)).ledger?.series, null);
+    // The listing catches up, and the next visit can't read the vault: it ends at the read the first visit took.
+    through = "2026-12-09T03:00:00.000Z";
+    program.read = async () => {
+      throw new Error("RPC down");
+    };
+    const v = (await agent.record(VAULT)).ledger?.series?.data.vaultUsd ?? [];
+    assert.ok(v.length >= 2, String(v));
+    assert.ok(Math.abs((v.at(-1) as number) / (v[0] as number) - 1) < 0.001, String(v));
+  });
+
   it("is not known before the flows are read", async () => {
     const reader: DepositReader = {
       flows: () => null,
