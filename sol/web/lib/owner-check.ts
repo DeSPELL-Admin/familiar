@@ -159,21 +159,37 @@ export const DEFAULT_SITE_HOSTS: readonly string[] = [
 /**
  * The hosts this web app is served at (DES-1019), from one setting: SOL_SITE_HOSTS, comma-separated. A chat session
  * signed for any other site is refused, whatever Host header the request carries, since the caller picks that. Unset
- * or blank: DEFAULT_SITE_HOSTS. Set: only its well-formed entries, so a setting with none opens no chat at all.
+ * or blank: DEFAULT_SITE_HOSTS. Set: only its well-formed entries, so a setting with none opens no chat at all; read
+ * once when the server starts, which warns about the entries it drops so a typo is not just a 403 on every chat line.
  */
-export function siteHosts(env: Record<string, string | undefined> = process.env): string[] {
+export function siteHosts(
+  env: Record<string, string | undefined> = process.env,
+  warn: (message: string) => void = console.warn,
+): string[] {
   const raw = env.SOL_SITE_HOSTS?.trim();
   if (!raw) return [...DEFAULT_SITE_HOSTS];
-  return raw
+  const entries = raw
     .split(",")
     .map((h) => h.trim().toLowerCase())
-    .filter((h) => HOST.test(h));
+    .filter((h) => h !== "");
+  const hosts = entries.filter((h) => HOST.test(h));
+  const dropped = entries.filter((h) => !HOST.test(h));
+  if (dropped.length > 0) warn(`SOL_SITE_HOSTS: left out ${dropped.join(", ")} (a host name with an optional port)`);
+  if (hosts.length === 0) warn("SOL_SITE_HOSTS has no host in it: every chat session is refused");
+  return hosts;
 }
 
-/** Whether a session's site is one of `hosts`. A host listed without a port matches it on any port (local servers). */
+/** A local development name: localhost, 127.0.0.1 or a name under .localhost. */
+const LOCAL_NAME = /^(localhost|127\.0\.0\.1|[a-z0-9.-]+\.localhost)$/;
+
+/**
+ * Whether a session's site is one of `hosts`. A host listed with a port matches only that port. A local name listed
+ * without one matches it on any port (dev servers move); any other host without one only on the default port, as the
+ * page's `location.host` then names no port, since another port is another origin.
+ */
 export function siteAllowed(site: string, hosts: readonly string[]): boolean {
   const name = site.replace(/:\d{1,5}$/, "");
-  return hosts.some((h) => (/:\d{1,5}$/.test(h) ? h === site : h === name));
+  return hosts.some((h) => h === site || (LOCAL_NAME.test(h) && h === name));
 }
 
 /**

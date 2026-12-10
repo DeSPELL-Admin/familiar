@@ -334,26 +334,56 @@ describe("agentLookups", () => {
 });
 
 describe("siteHosts and siteAllowed (SOL_SITE_HOSTS, DES-1019)", () => {
+  const read = (value: string | undefined) => {
+    const warnings: string[] = [];
+    const hosts = siteHosts(value === undefined ? {} : { SOL_SITE_HOSTS: value }, (m) => warnings.push(m));
+    return { hosts, warnings };
+  };
+
   it("reads one comma-separated setting, the defaults when it is unset or blank", () => {
-    assert.deepEqual(siteHosts({}), [...DEFAULT_SITE_HOSTS]);
-    assert.deepEqual(siteHosts({ SOL_SITE_HOSTS: "  " }), [...DEFAULT_SITE_HOSTS]);
-    assert.deepEqual(siteHosts({ SOL_SITE_HOSTS: " Sol.Example.com , localhost:3000 " }), [
-      "sol.example.com",
-      "localhost:3000",
-    ]);
-    // Set but with nothing well-formed: no host at all, so no chat session passes (not the defaults).
-    assert.deepEqual(siteHosts({ SOL_SITE_HOSTS: "https://sol.example.com/, *" }), []);
+    assert.deepEqual(read(undefined), { hosts: [...DEFAULT_SITE_HOSTS], warnings: [] });
+    assert.deepEqual(read("  "), { hosts: [...DEFAULT_SITE_HOSTS], warnings: [] });
+    assert.deepEqual(read(" Sol.Example.com , localhost:3000 ,"), {
+      hosts: ["sol.example.com", "localhost:3000"],
+      warnings: [],
+    });
   });
 
-  it("matches a host on any port unless it is listed with one", () => {
-    const hosts = ["sol.familiar.despell.io", "localhost", "127.0.0.1:3411"];
+  it("leaves out what is not a host and says so, closing every chat when nothing is left", () => {
+    const some = read("sol.example.com, https://sol.example.com/");
+    assert.deepEqual(some.hosts, ["sol.example.com"]);
+    assert.equal(some.warnings.length, 1);
+    assert.match(some.warnings[0] ?? "", /left out https:\/\/sol\.example\.com\//);
+    // Set but with nothing well-formed: no host at all, so no chat session passes (not the defaults).
+    const none = read("https://sol.example.com/, *");
+    assert.deepEqual(none.hosts, []);
+    assert.equal(none.warnings.length, 2);
+    assert.match(none.warnings[1] ?? "", /every chat session is refused/);
+  });
+
+  it("matches a port only as listed; a local name without one on any port, any other host on the default one", () => {
+    const hosts = ["sol.familiar.despell.io", "sol.localhost", "localhost", "127.0.0.1:3411", "web.test:8443"];
     assert.equal(siteAllowed("sol.familiar.despell.io", hosts), true);
+    // Another port is another origin: not the public site.
+    assert.equal(siteAllowed("sol.familiar.despell.io:8443", hosts), false);
     assert.equal(siteAllowed("localhost:3471", hosts), true);
+    assert.equal(siteAllowed("localhost", hosts), true);
+    assert.equal(siteAllowed("sol.localhost:3000", hosts), true);
+    assert.equal(siteAllowed("evil.localhost:3000", hosts), false);
     assert.equal(siteAllowed("127.0.0.1:3411", hosts), true);
     assert.equal(siteAllowed("127.0.0.1:3412", hosts), false);
     assert.equal(siteAllowed("127.0.0.1", hosts), false);
+    assert.equal(siteAllowed("web.test:8443", hosts), true);
+    assert.equal(siteAllowed("web.test", hosts), false);
     assert.equal(siteAllowed("evil.sol.familiar.despell.io", hosts), false);
     assert.equal(siteAllowed("sol.familiar.despell.io.evil.test", hosts), false);
     assert.equal(siteAllowed("evil.test", []), false);
+  });
+
+  it("on the VM (compose.vm.yaml) takes the public site only", () => {
+    const { hosts } = read("sol.familiar.despell.io");
+    assert.equal(siteAllowed("sol.familiar.despell.io", hosts), true);
+    assert.equal(siteAllowed("localhost:3411", hosts), false);
+    assert.equal(siteAllowed("127.0.0.1:3411", hosts), false);
   });
 });

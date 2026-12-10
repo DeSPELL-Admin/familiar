@@ -300,7 +300,7 @@ then the VM's secret files, which win. Names only below; values never go in the 
 | `SOL_AGENT_MEETING_EVERY_MINUTES` | agent | Every vault meets at least this often, signal or not; 0 = off | `60` |
 | `COINGECKO_API_KEY`, `COINGECKO_PLAN` | agent, bot | CoinGecko key and plan (`demo` for a Demo key; a key without a plan is taken as paid) | unset = keyless public API |
 | `SOL_AGENT_URL` | web | Where `/api/agent` sends requests | `http://sol-agent:3431` (compose) |
-| `SOL_SITE_HOSTS` | web | The hosts the site is served at, comma-separated; a chat session signed on any other site is refused. A host without a port matches any port | unset = `sol.familiar.despell.io`, `sol.localhost`, `localhost`, `127.0.0.1` |
+| `SOL_SITE_HOSTS` | web | The hosts the site is served at, comma-separated; a chat session signed on any other site is refused. A host with a port matches only that port; without one, a local name (`localhost`, `127.0.0.1`, `*.localhost`) matches any port and any other host only the default one. Read when the server starts, which warns about entries it leaves out | unset = `sol.familiar.despell.io`, `sol.localhost`, `localhost`, `127.0.0.1`; [`deploy/compose.vm.yaml`](deploy/compose.vm.yaml): `sol.familiar.despell.io` only |
 | `NEXT_PUBLIC_SOLANA_RPC` | web | Browser RPC. Read at build time (Next inlines it), so set it when building | public devnet |
 | `SOL_BOT_DRY_RUN` | bot | `true` reads only; `false` swaps | `true` (settings file) |
 | `SOLANA_PRIVATE_KEY` | bot | Bot key (base58, 64 bytes); the pool authority in `devnet/deployments/devnet.json` | unset (dry run needs none) |
