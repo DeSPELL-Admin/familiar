@@ -131,8 +131,7 @@ rest idle).
 The vault page's "vs. just holding" (`goal.vsHold` in `GET /vaults/:v`) is the vault's change since its first meeting
 less the start SOL share × the price change, as at the end of the Track record's value series. The chain's deposits
 and withdrawals are taken out of it (the vault's change is chained around each flow, each valued at the read nearest to
-it and weighted by the share of its stretch it was in the vault), so they are no gain or loss; without any, it is the Track record's figure (the Track record still shows a flow as
-a jump). It stops at the last vault read the flow reader is complete through, since a later read may hold a flow not
+it and weighted by the share of its stretch it was in the vault), so they are no gain or loss. The Track record takes them out the same way (DES-1029), so this is its figure too. It stops at the last vault read the flow reader is complete through, since a later read may hold a flow not
 read yet, and leaves out a read within a minute of a flow. It is not known, and the page gets `null` (shown as "—")
 rather than the adapter's fixed 0, before a second point, before the flows are read (or past the reader's cap), or with a flow it cannot value or place;
 a meeting says so when it is not for lack of history. A demo vault keeps its scripted figure.
@@ -342,7 +341,10 @@ history, and carries its own source and provider (the screen's Devnet, Mainnet d
 - `agents`: null. Lumen's and Nyx's calls have no scored result to check against yet.
 
 A meeting blocked by a tool outage or the token check changes nothing, so the short and expected LVR before it carry
-on. An owner's deposit or withdrawal shows as a jump that lands in `lvr` or `other`, the fee total restarts with the agent
+on. The owner's deposits and withdrawals are taken out of the values (DES-1029): the series is the start value grown by
+the vault's own return, chained around each flow as for the goal above, and it stops where the flow reader is complete
+through; fees, yield and costs are counted at that flow-free size. A flow it cannot value still shows as a jump that
+lands in `lvr` or `other`. The fee total restarts with the agent
 unless `SOL_AGENT_STATE_DIR` keeps it, and a
 hedge re-size the owner signs between meetings shows from the next meeting on.
 

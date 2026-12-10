@@ -9,7 +9,7 @@ import { type DepositReader, depositValueOf, type Flow, flowsUpTo, flowValuesOf 
 import { Executor } from "./executor.ts";
 import { type GoalReading, type GoalStatus, goalStatusOf, OwnerGoals, parseOwnerGoal } from "./goal.ts";
 import { shareAt } from "./jobs.ts";
-import { trackLedger, type VsHold, vsHoldOf } from "./ledger.ts";
+import { trackLedger, type ValuedFlow, type VsHold, vsHoldOf } from "./ledger.ts";
 import { type Cluster, explorerTx, MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import { pairOf } from "./pairs.ts";
@@ -455,6 +455,10 @@ export class Agent {
     const results = this.store.resultsOf(vault);
     // The vault's last read ends the history; without it (an RPC outage) the history ends at the last meeting.
     const last = await this.#o.program.read(vault, { view: true }).catch(() => null);
+    // Kept among the recent reads as the card keeps it, so a later visit can end at it once the flows are read through
+    // it (a read now is nearly always newer than the flow listing).
+    if (last) this.measureVsHold(last);
+    const history = this.#flowFreeHistory(vault, last);
     const byJob = Object.fromEntries(
       JOBS.map((job) => {
         const mine = results.filter((r) => r.job === job);
@@ -467,8 +471,43 @@ export class Agent {
       byJob,
       tierChanges: this.store.tierChangesOf(vault),
       memos: this.memo.forVault(vault),
-      ledger: trackLedger(this.store.meetingsOf(vault), results, last, this.store.signaturesOf(vault)),
+      ledger: trackLedger(history.meetings, results, history.last, this.store.signaturesOf(vault), history.flows),
     };
+  }
+
+  /**
+   * What the Track record's ledger is worked out from (DES-1029): the owner's deposits and withdrawals valued as the
+   * position card values them (`measureVsHold`), and the history only as far as those flows are read through, so a flow
+   * the reader has not seen yet cannot show as a gain or loss. Without the deposit reader, or before its first pass,
+   * the whole history and no flows (a flow then shows as a jump, as before). When the vault can't be read now (an RPC
+   * outage), the flows are valued against its latest read this run and the history ends where it ended.
+   */
+  #flowFreeHistory(
+    vault: string,
+    last: VaultState | null,
+  ): { meetings: MeetingRecord[]; last: VaultState | null; flows: ValuedFlow[] | null } {
+    const meetings = this.store.meetingsOf(vault);
+    const deposits = this.#o.deposits;
+    const reads = this.#recentReads.get(vault) ?? [];
+    const byTime = (a: { readAt: string }, b: { readAt: string }) => Date.parse(a.readAt) - Date.parse(b.readAt);
+    // What the flows are valued against (its mints and price): the read now, else the latest this run (a meeting's
+    // snapshot has no mints).
+    const basis = last ?? [...reads].sort(byTime).at(-1) ?? null;
+    // A demo vault keeps its scripted figure on the card, so its record takes no flows out either.
+    if (!deposits || !basis || basis.provider === "demo") return { meetings, last, flows: null };
+    void deposits.refresh(vault);
+    const flows = deposits.flows(vault);
+    const through = deposits.through(vault);
+    if (!flows || !through) return { meetings, last, flows: null };
+    const throughMs = Date.parse(through);
+    const seen = (s: { readAt: string }) => Date.parse(s.readAt) <= throughMs;
+    const valued = flowValuesOf(basis, flows, (mint) => deposits.decimals(mint) ?? null, [
+      ...meetings.map((m) => m.state),
+      ...reads,
+      ...(last ? [last] : []),
+    ]);
+    const end = last && seen(last) ? last : (reads.filter(seen).sort(byTime).at(-1) ?? null);
+    return { meetings: meetings.filter((m) => seen(m.state)), last: end, flows: valued };
   }
 
   async tiers(vault: string) {
