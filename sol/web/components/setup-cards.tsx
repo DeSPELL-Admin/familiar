@@ -3,6 +3,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { DEMO_STAMP } from "../lib/demo.ts";
 import { type Amounts, balanceFrom, depositValue, exceedsBalance, isAmount, token0Share } from "../lib/deposit.ts";
+import type { ExistingVaults } from "../lib/existing-vaults.ts";
 import { amount, amountInputText, compactCount, compactUsd, fmt, pct, usd } from "../lib/format.ts";
 import { endChoices, type Goal, LOSS_LIMITS, MOVE_STYLES } from "../lib/goal.ts";
 import {
@@ -56,88 +57,129 @@ export function PoolCard({
   pools,
   selected,
   locked,
+  vaults = {},
   onPick,
 }: {
   pools: readonly PoolOption[];
   selected: PoolId | null;
   locked: boolean;
+  /** The connected wallet's vaults on these pools (DES-1022); empty until read, or without a wallet. */
+  vaults?: ExistingVaults;
   onPick(id: PoolId): void;
 }) {
   return (
     <div className={`pools${locked ? " locked" : ""}`} data-card="pool">
-      {pools.map((p) => (
-        <button
-          key={p.id}
-          type="button"
-          className={`choice pool${selected === p.id ? " on" : ""}${p.devnetPool ? "" : " soon"}`}
-          aria-pressed={selected === p.id}
-          // A pair without a devnet pool can't hold a vault yet: shown, not pickable.
-          disabled={locked || !p.devnetPool}
-          onClick={() => onPick(p.id)}
-        >
-          <div className="hd">
-            <PairIcon token0={p.token0} token1={p.token1} size={36} />
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div className="nm">
-                {p.token0} / {p.token1}
-              </div>
-              <div className="sub">
-                <TokenIcon symbol="ORCA" size={13} />
-                Orca Whirlpool
+      {pools.map((p) => {
+        const vault = vaults[p.id];
+        const about = <PoolAbout p={p} />;
+        // One vault per wallet and pool, and none can be closed: a pool where this wallet's vault holds a position
+        // can't start another, so its card sends the owner to that vault instead of being pickable.
+        if (vault?.open) {
+          return (
+            <div key={p.id} className="choice pool taken" data-taken={vault.address}>
+              {about}
+              <div className="runs">
+                <span className="chip taken">Your vault is here</span>
+                <span>A wallet has one vault per pool, and yours here holds a position.</span>
+                <a className="link" href={`/vaults/${vault.address}`}>
+                  Open it →
+                </a>
               </div>
             </div>
-            <span className="radio" />
-          </div>
-          <div className="srcline">
-            <SourceTag source="mainnet-data" stamp={p.mainnet.stamp} />
-            <span>
-              {p.mainnet.pool ? (
-                <>
-                  Mainnet Orca <span className="mono">{p.mainnet.pool}</span>
-                  {p.mainnet.poolFee !== null && ` · ${pct(p.mainnet.poolFee, 2)}`}
-                </>
-              ) : (
-                "Mainnet pool"
-              )}{" "}
-              · {p.mainnet.tradesPerDay === null ? "—" : compactCount(p.mainnet.tradesPerDay)} trades a day
-            </span>
-          </div>
-          <div className="stats">
-            <div className="stat">
-              <div className="l" title={feeBasis(p)}>
-                Fee APR estimate
+          );
+        }
+        return (
+          <button
+            key={p.id}
+            type="button"
+            className={`choice pool${selected === p.id ? " on" : ""}${p.devnetPool ? "" : " soon"}`}
+            aria-pressed={selected === p.id}
+            // A pair without a devnet pool can't hold a vault yet: shown, not pickable.
+            disabled={locked || !p.devnetPool}
+            onClick={() => onPick(p.id)}
+          >
+            {about}
+            {p.devnetPool ? (
+              <div className="runs">
+                <SourceTag source="devnet" />
+                <span>
+                  Runs on our devnet pool <span className="mono">{shortKey(p.devnetPool)}</span>
+                </span>
+                <span className="chip fee">{pct(p.fee, 2)}</span>
               </div>
-              <div className="n" style={{ color: "var(--mint)" }}>
-                {p.mainnet.feeAprEstimate === null ? "—" : pct(p.mainnet.feeAprEstimate, 1)}
+            ) : (
+              <div className="runs" data-soon>
+                <span className="chip soon">Not on devnet yet</span>
+                <span>Our devnet pool for this pair isn’t open, so a vault can’t start here yet.</span>
               </div>
-            </div>
-            <div className="stat">
-              <div className="l">Volume · 24h</div>
-              <div className="n">{p.mainnet.volume24hUsd === null ? "—" : compactUsd(p.mainnet.volume24hUsd)}</div>
-            </div>
-            <div className="stat">
-              <div className="l">TVL</div>
-              <div className="n">{p.mainnet.tvlUsd === null ? "—" : compactUsd(p.mainnet.tvlUsd)}</div>
-            </div>
-          </div>
-          <div className="feebasis">{feeBasis(p)} · estimate</div>
-          {p.devnetPool ? (
-            <div className="runs">
-              <SourceTag source="devnet" />
-              <span>
-                Runs on our devnet pool <span className="mono">{shortKey(p.devnetPool)}</span>
-              </span>
-              <span className="chip fee">{pct(p.fee, 2)}</span>
-            </div>
-          ) : (
-            <div className="runs" data-soon>
-              <span className="chip soon">Not on devnet yet</span>
-              <span>Our devnet pool for this pair isn’t open, so a vault can’t start here yet.</span>
-            </div>
-          )}
-        </button>
-      ))}
+            )}
+            {vault ? (
+              <div className="runs" data-empty={vault.address}>
+                <span className="chip empty">Your empty vault</span>
+                <span>
+                  The deposit goes into your vault <span className="mono">{shortKey(vault.address)}</span>, which keeps
+                  the limits it was made with.
+                </span>
+              </div>
+            ) : null}
+          </button>
+        );
+      })}
     </div>
+  );
+}
+
+/** A pool card's pair, mainnet line and numbers: the same whether it can be picked or not. */
+function PoolAbout({ p }: { p: PoolOption }) {
+  return (
+    <>
+      <div className="hd">
+        <PairIcon token0={p.token0} token1={p.token1} size={36} />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="nm">
+            {p.token0} / {p.token1}
+          </div>
+          <div className="sub">
+            <TokenIcon symbol="ORCA" size={13} />
+            Orca Whirlpool
+          </div>
+        </div>
+        <span className="radio" />
+      </div>
+      <div className="srcline">
+        <SourceTag source="mainnet-data" stamp={p.mainnet.stamp} />
+        <span>
+          {p.mainnet.pool ? (
+            <>
+              Mainnet Orca <span className="mono">{p.mainnet.pool}</span>
+              {p.mainnet.poolFee !== null && ` · ${pct(p.mainnet.poolFee, 2)}`}
+            </>
+          ) : (
+            "Mainnet pool"
+          )}{" "}
+          · {p.mainnet.tradesPerDay === null ? "—" : compactCount(p.mainnet.tradesPerDay)} trades a day
+        </span>
+      </div>
+      <div className="stats">
+        <div className="stat">
+          <div className="l" title={feeBasis(p)}>
+            Fee APR estimate
+          </div>
+          <div className="n" style={{ color: "var(--mint)" }}>
+            {p.mainnet.feeAprEstimate === null ? "—" : pct(p.mainnet.feeAprEstimate, 1)}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="l">Volume · 24h</div>
+          <div className="n">{p.mainnet.volume24hUsd === null ? "—" : compactUsd(p.mainnet.volume24hUsd)}</div>
+        </div>
+        <div className="stat">
+          <div className="l">TVL</div>
+          <div className="n">{p.mainnet.tvlUsd === null ? "—" : compactUsd(p.mainnet.tvlUsd)}</div>
+        </div>
+      </div>
+      <div className="feebasis">{feeBasis(p)} · estimate</div>
+    </>
   );
 }
 

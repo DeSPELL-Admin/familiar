@@ -166,6 +166,34 @@
   color: var(--amber);
   background: var(--amber-soft);
 }
+/* A pool where the wallet's vault already holds a position (DES-1022): not pickable, it links to that vault. */
+.choice.pool.taken {
+  cursor: default;
+}
+.choice.pool.taken > :not(.runs) {
+  opacity: 0.55;
+}
+.choice.pool .runs .chip.taken,
+.choice.pool .runs .chip.empty {
+  height: 22px;
+  font-size: 11px;
+  padding: 0 8px;
+  color: var(--sky);
+  background: var(--sky-soft);
+}
+.choice.pool .runs .link {
+  margin-left: auto;
+  font-size: 12px;
+}
+/* A link in a council message reads as a link in the running text, not as a small meta link. */
+.bub a {
+  color: var(--ember);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.bub a:hover {
+  color: var(--text);
+}
 .choice.pool .runs .mono {
   color: var(--text);
   font-size: 12px;

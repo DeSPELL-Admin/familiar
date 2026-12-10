@@ -4,7 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
 import type { PoolStats } from "../lib/api-types.ts";
 import { type Amounts, depositValue, splitValue, startAmounts } from "../lib/deposit.ts";
-import { agentAddress, createDevnetVaultClient, VaultTxError } from "../lib/devnet-vault-client.ts";
+import { agentAddress, createDevnetVaultClient, VaultExistsError, VaultTxError } from "../lib/devnet-vault-client.ts";
+import { type ExistingVaults, existingVaults, vaultOn } from "../lib/existing-vaults.ts";
 import { amount, fmt, pct, usd } from "../lib/format.ts";
 import { DEFAULT_GOAL, type Goal, goalLine } from "../lib/goal.ts";
 import { goalSaveLine, saveOwnerGoal } from "../lib/goal-save.ts";
@@ -108,6 +109,8 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   const [amounts, setAmounts] = useState<Amounts>([0, 0]);
   /** The connected wallet's devnet balances for the chosen pool, keyed by account and pool; null until read. */
   const [walletRead, setWalletRead] = useState<WalletRead | null>(null);
+  /** The connected wallet's vaults on the pools (DES-1022), with the account they were read for; null until read. */
+  const [found, setFound] = useState<{ owner: string; vaults: ExistingVaults } | null>(null);
   /** Bumped to read the balances again (every 15 s while the deposit or sign card waits on them). */
   const [balanceTick, setBalanceTick] = useState(0);
   /** Set once the owner types an amount, so balances read late don't overwrite it. */
@@ -183,6 +186,22 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       live = false;
     };
   }, [owner, poolId, connection, balanceTick]);
+  // The wallet's vaults on these pools, read once per account (DES-1022): one vault per wallet and pool, never closed,
+  // so a pool where this wallet's vault holds a position can't start another and its card links to that vault. A read
+  // that fails shows nothing, and signing checks again before anything is sent.
+  useEffect(() => {
+    if (!owner) return;
+    let live = true;
+    const key = owner.toBase58();
+    existingVaults(connection, owner, POOLS).then(
+      (vaults) => live && setFound({ owner: key, vaults }),
+      (error: unknown) => console.warn("Couldn't read the wallet's vaults", error),
+    );
+    return () => {
+      live = false;
+    };
+  }, [owner, connection]);
+  const vaultsHere: ExistingVaults = owner && found?.owner === owner.toBase58() ? found.vaults : {};
   const waitingOnBalances = owner !== null && !created && (step === STEP.deposit || step === STEP.sign);
   useEffect(() => {
     if (!waitingOnBalances) return;
@@ -253,7 +272,7 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
   /* ── handlers ── */
 
   const pickPool = async (id: PoolId) => {
-    if (step !== STEP.pool || talking.current) return;
+    if (step !== STEP.pool || talking.current || vaultsHere[id]?.open) return;
     talk(true);
     const live = program.mode === "devnet" ? await readPoolPrice(wallet, poolById(id)) : null;
     const p = withPrice(poolById(id), live);
@@ -482,6 +501,33 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       signing.current = false;
     }
   };
+  /**
+   * This wallet already has a vault holding a position on the chosen pool (DES-1022): nothing is sent, Kit links to it,
+   * and the pool card says so too. Reached when the wallet connected or changed after the pool was picked.
+   */
+  const sayTaken = async (vault: string) => {
+    if (!pool || !wallet.address) return;
+    const account = wallet.address;
+    const id = pool.id;
+    setFound((prev) => ({
+      owner: account,
+      vaults: { ...(prev?.owner === account ? prev.vaults : {}), [id]: { address: vault, open: true } },
+    }));
+    await run([
+      {
+        kind: "agent",
+        agent: "kit",
+        mood: "alert",
+        text: (
+          <>
+            This wallet already has a vault on {pool.token0} / {pool.token1}, and it holds a position, so nothing was
+            sent. A wallet gets one vault per pool: <a href={`/vaults/${vault}`}>open it</a> to add to it or change its
+            limits, or <a href="/new">start again</a> with another pool.
+          </>
+        ),
+      },
+    ]);
+  };
   const signOnce = async () => {
     if (!pool || !draft || busy || created || talking.current) return;
     if (wallet.status !== "connected" || !wallet.address) {
@@ -490,6 +536,17 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
       return;
     }
     const owner = wallet.address;
+    // One vault per wallet and pool (DES-1022): a wallet whose vault here holds a position hears that first, before
+    // its balances. A run that starts at step 1 asks; the client asks again as it signs, in case it changed meanwhile.
+    if (!simulated && wallet.publicKey && (signDone === 0 || signer.current !== owner)) {
+      setBusy(true);
+      const there = await vaultOn(wallet.connection, wallet.publicKey, pool).catch(() => null);
+      setBusy(false);
+      if (there?.open) {
+        await sayTaken(there.address);
+        return;
+      }
+    }
     // The deposit was checked against the balances on screen then; a wallet connected only now (or emptied since) is
     // checked here before anything is signed.
     const depositLeft = steps.slice(signDone).some((s) => s.kind === "deposit");
@@ -533,13 +590,19 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     let n = from;
     const client = clientFor(owner);
     let failed: string | null = null;
+    let taken: string | null = null;
     try {
       n = await runSteps(client, steps, draft, from, setSignDone);
     } catch (error) {
+      if (error instanceof VaultExistsError) taken = error.address;
       failed = error instanceof VaultTxError ? error.message : error instanceof Error ? error.message : String(error);
     } finally {
       setBusy(false);
       setConfirming(null);
+    }
+    if (taken !== null) {
+      await sayTaken(taken);
+      return;
     }
     if (failed !== null) {
       await run([
@@ -669,7 +732,13 @@ export function NewVaultFlow({ speed, agentKey = null }: { speed: number; agentK
     switch (key) {
       case "pool":
         return (
-          <PoolCard pools={cards} selected={poolId} locked={step !== STEP.pool} onPick={(id) => void pickPool(id)} />
+          <PoolCard
+            pools={cards}
+            selected={poolId}
+            locked={step !== STEP.pool}
+            vaults={vaultsHere}
+            onPick={(id) => void pickPool(id)}
+          />
         );
       case "range":
         return pool && range ? (
