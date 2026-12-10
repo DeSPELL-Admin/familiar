@@ -31,7 +31,10 @@ export const SESSION_SECONDS = 60 * 60;
 export const SESSION_CLOCK_SKEW_SECONDS = 300;
 
 export interface OwnerSession {
-  /** The site's host, as the page sees it (`location.host`) and the server its Host header. */
+  /**
+   * The site's host as the page sees it (`location.host`). The server takes only its own hosts (SOL_SITE_HOSTS), never
+   * the request's Host header (DES-1019).
+   */
   site: string;
   vault: string;
   owner: string;
@@ -44,7 +47,8 @@ export interface SignedOwnerSession extends OwnerSession {
 }
 
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const HOST = /^[a-z0-9.-]{1,253}(:\d{1,5})?$/;
+/** A site as sessions name it: a lowercase host name or IPv4 address, with an optional port. */
+export const HOST = /^[a-z0-9.-]{1,253}(:\d{1,5})?$/;
 
 export function sessionMessage(s: OwnerSession): string {
   const at = (t: number) => new Date(t * 1000).toISOString();

@@ -3,7 +3,16 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import { describe, it } from "node:test";
 import bs58 from "bs58";
 import { forwardWrite } from "./agent-proxy.ts";
-import { agentLookups, bodyHash, sessionOwnerCheck, vaultOwnerCheck, walletOwnerCheck } from "./owner-check.ts";
+import {
+  agentLookups,
+  bodyHash,
+  DEFAULT_SITE_HOSTS,
+  sessionOwnerCheck,
+  siteAllowed,
+  siteHosts,
+  vaultOwnerCheck,
+  walletOwnerCheck,
+} from "./owner-check.ts";
 import {
   encodeSession,
   OWNER_HEADER,
@@ -150,7 +159,9 @@ describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
       },
       body,
     });
-  const check = sessionOwnerCheck(lookups.ownerOf, () => NOW);
+  // This web app's own hosts as the tests serve it (SOL_SITE_HOSTS on a server).
+  const SITES = ["web.test"];
+  const check = sessionOwnerCheck(lookups.ownerOf, () => NOW, SITES);
 
   it("lets the owner's session for this site and vault through, line after line", async () => {
     const header = encodeSession(signed());
@@ -164,7 +175,7 @@ describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
     assert.equal(await check(chat(btoa('{"site":"web.test"}')), ask, "{}"), "unsigned");
   });
 
-  it("refuses a stranger, another vault's or site's session, and a changed field", async () => {
+  it("refuses a stranger, another vault's session, and a changed field", async () => {
     // Signed by a stranger as itself: valid, but not the vault's owner.
     assert.equal(await check(chat(encodeSession(signed({ by: stranger }))), ask, "{}"), false);
     // Signed by a stranger, claiming to be the owner.
@@ -172,10 +183,29 @@ describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
     assert.equal(await check(chat(encodeSession(claimed)), ask, "{}"), false);
     const other = "Anothervau1t111111111111111111111111111111";
     assert.equal(await check(chat(encodeSession(signed({ vault: other }))), ask, "{}"), false);
-    assert.equal(await check(chat(encodeSession(signed()), "evil.test"), ask, "{}"), false);
     // A session stretched past its signed end.
     const stretched = { ...signed(), expiresAt: issued + SESSION_SECONDS - 1 };
     assert.equal(await check(chat(encodeSession(stretched)), ask, "{}"), false);
+  });
+
+  it("takes the site from its own hosts, never from the request's Host header (DES-1019)", async () => {
+    // The owner signed a session on another site; sent here with Host set to that site, it used to pass.
+    const elsewhere = encodeSession(signed({ site: "evil.test" }));
+    assert.equal(await check(chat(elsewhere, "evil.test"), ask, "{}"), false);
+    assert.equal(await check(chat(elsewhere), ask, "{}"), false);
+    // A session for this site passes whatever Host the request names (a proxy may rewrite it).
+    assert.equal(await check(chat(encodeSession(signed()), "evil.test"), ask, "{}"), true);
+    // A port belongs to the site only when the host is listed with one.
+    const local = sessionOwnerCheck(lookups.ownerOf, () => NOW, ["localhost", "web.test:8443"]);
+    assert.equal(await local(chat(encodeSession(signed({ site: "localhost:3471" }))), ask, "{}"), true);
+    assert.equal(await local(chat(encodeSession(signed({ site: "web.test:8443" }))), ask, "{}"), true);
+    assert.equal(await local(chat(encodeSession(signed({ site: "web.test" }))), ask, "{}"), false);
+    assert.equal(await local(chat(encodeSession(signed({ site: "web.test:8444" }))), ask, "{}"), false);
+    // The default hosts: the production site and local development, nothing else.
+    const byDefault = sessionOwnerCheck(lookups.ownerOf, () => NOW, siteHosts({}));
+    assert.equal(await byDefault(chat(encodeSession(signed({ site: "sol.familiar.despell.io" }))), ask, "{}"), true);
+    assert.equal(await byDefault(chat(encodeSession(signed({ site: "127.0.0.1:3411" }))), ask, "{}"), true);
+    assert.equal(await byDefault(chat(encodeSession(signed()), "web.test"), ask, "{}"), false);
   });
 
   it("refuses a session that ended, starts later, or runs past an hour", async () => {
@@ -188,7 +218,7 @@ describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
   });
 
   it("opens only the chat: other writes still need a signature over that one write", async () => {
-    const both = vaultOwnerCheck(lookups, () => NOW);
+    const both = vaultOwnerCheck(lookups, () => NOW, SITES);
     const header = encodeSession(signed());
     assert.equal(await both(chat(header), ask, "{}"), true);
     const withSession = new Request(`http://web.test/api/agent${meetings}`, {
@@ -251,6 +281,7 @@ describe("sessionOwnerCheck (the chat's way in, DES-1015)", () => {
     const down = sessionOwnerCheck(
       async () => "unavailable",
       () => NOW,
+      SITES,
     );
     const header = encodeSession(signed());
     assert.equal(await down(chat(header), ask, "{}"), "unavailable");
@@ -299,5 +330,60 @@ describe("agentLookups", () => {
     const body = JSON.stringify({ approve: true });
     const down = walletOwnerCheck({ ...lookups, vaultOf: async () => "unavailable" }, () => NOW);
     assert.equal(await down(request(path, body), path, body), "unavailable");
+  });
+});
+
+describe("siteHosts and siteAllowed (SOL_SITE_HOSTS, DES-1019)", () => {
+  const read = (value: string | undefined) => {
+    const warnings: string[] = [];
+    const hosts = siteHosts(value === undefined ? {} : { SOL_SITE_HOSTS: value }, (m) => warnings.push(m));
+    return { hosts, warnings };
+  };
+
+  it("reads one comma-separated setting, the defaults when it is unset or blank", () => {
+    assert.deepEqual(read(undefined), { hosts: [...DEFAULT_SITE_HOSTS], warnings: [] });
+    assert.deepEqual(read("  "), { hosts: [...DEFAULT_SITE_HOSTS], warnings: [] });
+    assert.deepEqual(read(" Sol.Example.com , localhost:3000 ,"), {
+      hosts: ["sol.example.com", "localhost:3000"],
+      warnings: [],
+    });
+  });
+
+  it("leaves out what is not a host and says so, closing every chat when nothing is left", () => {
+    const some = read("sol.example.com, https://sol.example.com/");
+    assert.deepEqual(some.hosts, ["sol.example.com"]);
+    assert.equal(some.warnings.length, 1);
+    assert.match(some.warnings[0] ?? "", /left out https:\/\/sol\.example\.com\//);
+    // Set but with nothing well-formed: no host at all, so no chat session passes (not the defaults).
+    const none = read("https://sol.example.com/, *");
+    assert.deepEqual(none.hosts, []);
+    assert.equal(none.warnings.length, 2);
+    assert.match(none.warnings[1] ?? "", /every chat session is refused/);
+  });
+
+  it("matches a port only as listed; a local name without one on any port, any other host on the default one", () => {
+    const hosts = ["sol.familiar.despell.io", "sol.localhost", "localhost", "127.0.0.1:3411", "web.test:8443"];
+    assert.equal(siteAllowed("sol.familiar.despell.io", hosts), true);
+    // Another port is another origin: not the public site.
+    assert.equal(siteAllowed("sol.familiar.despell.io:8443", hosts), false);
+    assert.equal(siteAllowed("localhost:3471", hosts), true);
+    assert.equal(siteAllowed("localhost", hosts), true);
+    assert.equal(siteAllowed("sol.localhost:3000", hosts), true);
+    assert.equal(siteAllowed("evil.localhost:3000", hosts), false);
+    assert.equal(siteAllowed("127.0.0.1:3411", hosts), true);
+    assert.equal(siteAllowed("127.0.0.1:3412", hosts), false);
+    assert.equal(siteAllowed("127.0.0.1", hosts), false);
+    assert.equal(siteAllowed("web.test:8443", hosts), true);
+    assert.equal(siteAllowed("web.test", hosts), false);
+    assert.equal(siteAllowed("evil.sol.familiar.despell.io", hosts), false);
+    assert.equal(siteAllowed("sol.familiar.despell.io.evil.test", hosts), false);
+    assert.equal(siteAllowed("evil.test", []), false);
+  });
+
+  it("on the VM (compose.vm.yaml) takes the public site only", () => {
+    const { hosts } = read("sol.familiar.despell.io");
+    assert.equal(siteAllowed("sol.familiar.despell.io", hosts), true);
+    assert.equal(siteAllowed("localhost:3411", hosts), false);
+    assert.equal(siteAllowed("127.0.0.1:3411", hosts), false);
   });
 });

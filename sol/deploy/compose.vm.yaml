@@ -6,6 +6,10 @@ services:
     networks: [default, familiar]
   sol-web:
     networks: [default, familiar]
+    environment:
+      # The chat session's site (DES-1019): only the public site here, not the local names the default also takes.
+      # Keep it the same as SOL_SITE_ADDRESS in site.env.
+      SOL_SITE_HOSTS: sol.familiar.despell.io
 
 networks:
   familiar:

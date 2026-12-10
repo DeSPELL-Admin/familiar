@@ -3,6 +3,7 @@ import bs58 from "bs58";
 import { agentUrl, type OwnerCheck } from "./agent-proxy.ts";
 import {
   decodeSession,
+  HOST,
   OWNER_HEADER,
   ownerMessage,
   SESSION_CLOCK_SKEW_SECONDS,
@@ -147,20 +148,69 @@ export function askVault(path: string): string | null {
   return /^\/vaults\/([^/]+)\/ask$/.exec(path)?.[1] ?? null;
 }
 
+/** The production site and local development, when SOL_SITE_HOSTS is unset or blank. */
+export const DEFAULT_SITE_HOSTS: readonly string[] = [
+  "sol.familiar.despell.io",
+  "sol.localhost",
+  "localhost",
+  "127.0.0.1",
+];
+
 /**
- * The chat session check (DES-1015): the `x-familiar-session` header holds a session for this site (the Host header,
- * as the same-origin guard reads it) and this vault, begun no later than a few minutes from now, not ended, at most
- * SESSION_SECONDS long, signed by its owner, who is the vault's owner as the agent reads it. "unsigned" without a
- * session or with one that is not one (the page signs one); false for a session that is refused; "unavailable" when
- * the agent could not be read.
+ * The hosts this web app is served at (DES-1019), from one setting: SOL_SITE_HOSTS, comma-separated. A chat session
+ * signed for any other site is refused, whatever Host header the request carries, since the caller picks that. Unset
+ * or blank: DEFAULT_SITE_HOSTS. Set: only its well-formed entries, so a setting with none opens no chat at all. Read
+ * when the proxy route loads (in production once per server, on its first /api/agent request; `next dev` may load it
+ * again), which warns about the entries it drops so a typo is not just a 403 on every chat line.
  */
-export function sessionOwnerCheck(ownerOf: OwnerOf = agentLookups().ownerOf, now: () => number = Date.now): OwnerCheck {
+export function siteHosts(
+  env: Record<string, string | undefined> = process.env,
+  warn: (message: string) => void = console.warn,
+): string[] {
+  const raw = env.SOL_SITE_HOSTS?.trim();
+  if (!raw) return [...DEFAULT_SITE_HOSTS];
+  const entries = raw
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => h !== "");
+  const hosts = entries.filter((h) => HOST.test(h));
+  const dropped = entries.filter((h) => !HOST.test(h));
+  if (dropped.length > 0) warn(`SOL_SITE_HOSTS: left out ${dropped.join(", ")} (a host name with an optional port)`);
+  if (hosts.length === 0) warn("SOL_SITE_HOSTS has no host in it: every chat session is refused");
+  return hosts;
+}
+
+/** A local development name: localhost, 127.0.0.1 or a name under .localhost. */
+const LOCAL_NAME = /^(localhost|127\.0\.0\.1|[a-z0-9.-]+\.localhost)$/;
+
+/**
+ * Whether a session's site is one of `hosts`. A host listed with a port matches only that port. A local name listed
+ * without one matches it on any port (dev servers move); any other host without one only on the default port, as the
+ * page's `location.host` then names no port, since another port is another origin.
+ */
+export function siteAllowed(site: string, hosts: readonly string[]): boolean {
+  const name = site.replace(/:\d{1,5}$/, "");
+  return hosts.some((h) => h === site || (LOCAL_NAME.test(h) && h === name));
+}
+
+/**
+ * The chat session check (DES-1015): the `x-familiar-session` header holds a session for one of this web app's own
+ * hosts (`sites`, SOL_SITE_HOSTS; DES-1019: not the request's Host header) and this vault, begun no later than a few
+ * minutes from now, not ended, at most SESSION_SECONDS long, signed by its owner, who is the vault's owner as the agent
+ * reads it. "unsigned" without a session or with one that is not one (the page signs one); false for a session that is
+ * refused; "unavailable" when the agent could not be read.
+ */
+export function sessionOwnerCheck(
+  ownerOf: OwnerOf = agentLookups().ownerOf,
+  now: () => number = Date.now,
+  sites: readonly string[] = siteHosts(),
+): OwnerCheck {
   return async (req, path) => {
     const vault = askVault(path);
     if (!vault) return false;
     const s = decodeSession(req.headers.get(SESSION_HEADER));
     if (s === "missing" || s === "malformed") return "unsigned";
-    if (s.site !== req.headers.get("host")?.toLowerCase() || s.vault !== vault) return false;
+    if (!siteAllowed(s.site, sites) || s.vault !== vault) return false;
     const t = now() / 1000;
     if (s.issuedAt > t + SESSION_CLOCK_SKEW_SECONDS || !(s.expiresAt > t)) return false;
     if (!(s.expiresAt > s.issuedAt) || s.expiresAt - s.issuedAt > SESSION_SECONDS) return false;
@@ -176,8 +226,9 @@ export function sessionOwnerCheck(ownerOf: OwnerOf = agentLookups().ownerOf, now
 export function vaultOwnerCheck(
   lookups: { vaultOf: VaultOf; ownerOf: OwnerOf } = agentLookups(),
   now: () => number = Date.now,
+  sites: readonly string[] = siteHosts(),
 ): OwnerCheck {
   const wallet = walletOwnerCheck(lookups, now);
-  const session = sessionOwnerCheck(lookups.ownerOf, now);
+  const session = sessionOwnerCheck(lookups.ownerOf, now, sites);
   return (req, path, body) => (askVault(path) ? session(req, path, body) : wallet(req, path, body));
 }
