@@ -13,6 +13,8 @@
  *   GET  /vaults/:vault/signatures               SignatureRequest[]
  *   GET  /signatures/:id                         SignatureRequest
  *   POST /vaults/:vault/meetings                 { reason?, detail? } -> MeetingRecord       (admin token)
+ *   POST /vaults/:vault/ask                      { text } -> ChatTurn, Kit's read-only answer (admin token)
+ *   GET  /vaults/:vault/chat                     ChatTurn[] (oldest first, the last 50)
  *   POST /vaults/:vault/goal                     { maxBehindHold, move, end } -> VaultView["goal"] (admin token)
  *   POST /signatures/:id                         { status, signature? } -> SignatureRequest   (admin token)
  *   POST /signatures/:id/tx                      {} -> SignatureRequest with a fresh transaction (admin token)
@@ -23,6 +25,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Agent } from "./app.ts";
+import { ChatBusyError, ChatRateError, questionOf } from "./chat.ts";
 import { MeetingBusyError } from "./council.ts";
 import { ResolveError } from "./executor.ts";
 import { NoReadingYetError } from "./signals.ts";
@@ -103,6 +106,7 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
         }
       }
       if (c === "signatures" && parts.length === 3) return send(res, 200, agent.store.signaturesOf(b));
+      if (c === "chat" && parts.length === 3) return send(res, 200, agent.chat.turns(b));
     }
     return send(res, 404, { error: "not found" });
   }
@@ -133,6 +137,21 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       const saved = await agent.setGoal(b, body);
       if (!saved.goal) return send(res, 400, { error: saved.error });
       return send(res, 200, saved.goal);
+    }
+    if (a === "vaults" && b && c === "ask" && parts.length === 3) {
+      // The owner's question (DES-1010): the web's proxy passes only a write the vault's owner signed. Read-only.
+      if (!(await agent.knows(b))) return send(res, 404, { error: "no such vault" });
+      const question = questionOf(body);
+      if (!question.text) return send(res, 400, { error: question.error });
+      try {
+        return send(res, 200, await agent.chat.ask(b, question.text));
+      } catch (error) {
+        if (error instanceof ChatBusyError) return send(res, 409, { error: error.message });
+        if (error instanceof ChatRateError) {
+          return send(res, 429, { error: error.message, retryAfterSec: error.retryAfterSec });
+        }
+        throw error;
+      }
     }
     if (a === "signatures" && b && c === "tx" && parts.length === 3) {
       // The owner's transaction runs out about a minute after it is built: the sign screen asks for a fresh one.

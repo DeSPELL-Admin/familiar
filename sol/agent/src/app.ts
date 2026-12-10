@@ -3,6 +3,7 @@
  * the HTTP API serves.
  */
 
+import { VaultChat } from "./chat.ts";
 import { Council, ForceOnce, REFERENCE_MAX_AGE_SEC } from "./council.ts";
 import { type DepositReader, depositValueOf, flowValuesOf } from "./deposits.ts";
 import { Executor } from "./executor.ts";
@@ -81,6 +82,8 @@ export class Agent {
   readonly executor: Executor;
   readonly scorer: Scorer;
   readonly council: Council;
+  /** The vault page's chat (DES-1010): Kit answers the owner, read-only. */
+  readonly chat: VaultChat;
   /** The rehearsal's forced choice while it is still to be made. */
   readonly force: ForceOnce;
   readonly #o: AgentOptions;
@@ -109,6 +112,15 @@ export class Agent {
       explorer: (signature) => explorerTx(signature, options.cluster),
     });
     this.scorer = new Scorer({ program: options.program, store: this.store, memo: this.memo, clock: options.clock });
+    this.chat = new VaultChat({
+      model: options.model,
+      models: options.models ?? DEFAULT_MODELS,
+      store: this.store,
+      program: options.program,
+      clock: options.clock,
+      vsHold: (vault) => this.measureVsHold(vault).value,
+      onChange: () => this.changed(),
+    });
     this.council = new Council({
       data: options.data,
       stakePool: options.stakePool,

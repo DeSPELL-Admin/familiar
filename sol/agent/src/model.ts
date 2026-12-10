@@ -15,6 +15,12 @@ export interface ModelRequest {
   prompt: string;
   /** JSON schema of the answer (structured output). */
   schema: Record<string, unknown>;
+  /** A bound on this call alone, ms: no retry after it (the vault page's chat answers inside the web's wait). */
+  timeoutMs?: number;
+  /** Instead of the client's max_tokens. */
+  maxTokens?: number;
+  /** Instead of the agent's effort (Kit medium, the others low). */
+  effort?: "low" | "medium";
 }
 
 export interface AgentModel {
@@ -85,17 +91,20 @@ export class ClaudeModel implements AgentModel {
 
   async complete(request: ModelRequest): Promise<unknown> {
     const opus = request.model.startsWith("claude-opus");
-    const response = await this.#client.beta.messages.create({
-      model: request.model,
-      max_tokens: this.#maxTokens,
-      system: request.system,
-      messages: [{ role: "user", content: request.prompt }],
-      output_config: {
-        effort: request.agent === "kit" ? "medium" : "low",
-        format: { type: "json_schema", schema: request.schema },
+    const response = await this.#client.beta.messages.create(
+      {
+        model: request.model,
+        max_tokens: request.maxTokens ?? this.#maxTokens,
+        system: request.system,
+        messages: [{ role: "user", content: request.prompt }],
+        output_config: {
+          effort: request.effort ?? (request.agent === "kit" ? "medium" : "low"),
+          format: { type: "json_schema", schema: request.schema },
+        },
+        ...(opus ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
       },
-      ...(opus ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
-    });
+      request.timeoutMs ? { timeout: request.timeoutMs, maxRetries: 0 } : undefined,
+    );
     if (response.stop_reason === "refusal") throw new Error(`${request.model} refused the request`);
     if (response.stop_reason === "max_tokens") throw new Error(`${request.model} ran out of tokens`);
     const text = response.content

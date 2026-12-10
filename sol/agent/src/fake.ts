@@ -550,6 +550,10 @@ export function demoModel(options: { nyx?: "pass" | "oppose"; kit?: Partial<Reco
       };
     }
     const properties = (request.schema as { properties: Record<string, unknown> }).properties;
+    if (request.agent === "kit" && !("choices" in properties)) {
+      // The vault page's chat (DES-1010): one fixed answer citing the vault now.
+      return { statement: `From the chat I can only read: the vault is worth ${cite(p, "Now: vault value")} now.` };
+    }
     if (request.agent === "nyx") {
       const out: Record<string, { verdict: string; statement: string }> = {};
       for (const job of Object.keys(properties)) {

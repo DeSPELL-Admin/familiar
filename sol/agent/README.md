@@ -163,6 +163,36 @@ version, the goal only makes the council more careful (`src/goal.ts`):
   ("goal"), once per crossing, again only after the loss has dropped back. A crossing whose meeting failed or found one
   running is tried again the next minute.
 
+## Asking the council
+
+The vault page's chat (DES-1010, `src/chat.ts`): the owner asks a question, `POST /vaults/:v/ask` with `{ text }` (1 to
+500 characters), and Kit answers in the same response, inside the web proxy's 60-second write wait: the answer has
+45 seconds, each model call is bounded by what is left with no SDK retry (Kit at low effort, 2,000 tokens), and a
+second try runs only with 10 seconds left. The answer reads only what Kit is shown: the last meeting's facts under
+their own ids, then the vault now (`Now: pool price`, `Now: vault value`, the range, vs. just holding, the goal limit,
+minutes since the meeting; a figure that is not a number is left out), the meeting's decisions and Kit's statement
+then as written (its citations, which the table keeps), and the last three turns of the chat. Numbers work as in a
+meeting: cited as `{ID}`, never written, so an answer cannot state a figure the agent did not read; a number in the
+owner's question or the chat so far is theirs, not a fact, and is not repeated. An answer that does not check out is
+asked again once, then the turn is `failed` with a fixed sentence (as is a model that does not answer, or a vault
+reading the table cannot take). Everything the owner wrote reaches the model as a JSON string, so no line in a
+question reads as part of the message. Before the first meeting Kit answers from the vault now and says no meeting has
+run; when the vault cannot be read it answers from the last meeting.
+
+Read-only: an answer never trades, moves a range, changes a tier or wakes a meeting. Asked to act, Kit says it cannot
+from the chat and that the council acts in its meetings and asks for the owner's signature. Like the goal, the write
+takes the admin token and the web's proxy passes it only when the vault's owner signed it in their wallet. One
+question at a time per vault (409 while one is answered), at most five a minute per vault (429 with `retryAfterSec`;
+the count is in memory). `GET /vaults/:v/chat` gives the turns oldest first (`ChatTurn`: question, answer, the labels
+of the facts it cites, the meeting it read, the model); each vault keeps its last 50 in the state file. A state file
+rejected for its records drops the chat with them: it cites those meetings. A turn the state file holds in another
+shape (a hand edit) is left out.
+
+The chat is as public as the rest of the vault page: `GET /vaults/:v/chat` takes no token, like the meetings and the
+signature requests, so anyone who opens the vault page reads the owner's questions with the answers (the web's
+read-only "watch a vault" needs no wallet). Only asking is the owner's. The page says so under the input; a question
+is no place for anything private.
+
 ## Outside signals
 
 sol/data (DES-970) judges the base token's perp open interest (±20% within an hour), funding (3× its average, with floors so

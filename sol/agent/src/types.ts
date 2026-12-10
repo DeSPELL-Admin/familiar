@@ -268,6 +268,29 @@ export interface JobDecision {
   forcedReason?: typeof FORCED_REASON;
 }
 
+/**
+ * One question the vault's owner asked in the vault page's chat, and Kit's answer (DES-1010). Read-only: an answer
+ * never acts. `cites` are the labels of the facts the answer cites; `meetingId` is the meeting whose facts it read
+ * (null before the first). A model that failed, or wrote an answer that did not check out twice, gives `failed` and a
+ * fixed sentence.
+ */
+/** How many turns each vault's chat keeps. */
+export const CHAT_KEEP_TURNS = 50;
+
+export interface ChatTurn {
+  id: string;
+  vault: string;
+  askedAt: string;
+  question: string;
+  agent: "kit";
+  answer: string;
+  cites: string[];
+  meetingId: string | null;
+  /** The Claude model that answered, "scripted" (no API call) or "rules" (the fixed sentence). */
+  model: string;
+  status: "answered" | "failed";
+}
+
 export interface MeetingRecord {
   id: string;
   vault: string;

@@ -1,0 +1,304 @@
+/**
+ * The vault page's chat (DES-1010): the vault's owner asks the council a question and Kit answers from the last
+ * meeting's facts and decisions and the vault as it is now. Read-only: an answer never trades, moves a range, changes a
+ * tier or wakes a meeting; asked to act, Kit says the council acts in its meetings and asks for the owner's signature.
+ *
+ * Numbers work as in a meeting: Kit cites them from a facts table as {ID} and never writes a digit, so an answer cannot
+ * state a figure the agent did not read (`fillStatement`). An answer that does not check out is asked again once, then
+ * the turn is `failed` with a fixed sentence. The owner check is the web's (a wallet-signed message, as for the goal).
+ * Bounded: a question of at most 500 characters, one at a time per vault, at most five a minute per vault. Each vault
+ * keeps its last 50 turns, in the state file.
+ */
+import { randomUUID } from "node:crypto";
+import { FactTable, fillStatement } from "./facts.ts";
+import type { AgentModel } from "./model.ts";
+import { pairOf } from "./pairs.ts";
+import { type Clock, positionClosed, type VaultProgram, type VaultState } from "./ports.ts";
+import { CHAT_SCHEMA, CHAT_SYSTEM } from "./prompts.ts";
+import type { AgentStore } from "./store.ts";
+import { type AgentName, CHAT_KEEP_TURNS, type ChatTurn, type FactUnit, type MeetingRecord } from "./types.ts";
+
+export const MAX_QUESTION = 500;
+export const KEEP_TURNS = CHAT_KEEP_TURNS;
+export const ASKS_PER_MINUTE = 5;
+/** How many earlier turns Kit sees, for a follow-up question. */
+const HISTORY = 3;
+/**
+ * The whole answer's deadline, ms, inside the web proxy's 60-second write wait: each model call is bounded by what is
+ * left (no SDK retry), and the second try runs only with at least MIN_TRY_MS left.
+ */
+export const ANSWER_DEADLINE_MS = 45_000;
+const MIN_TRY_MS = 10_000;
+/** The vault read's share of the deadline: a slow RPC takes the "could not be read" path, not the web's wait. */
+const READ_MS = 10_000;
+/** A vault reading older than this (a view's last state, in an RPC outage) is said to be old in the prompt. */
+const STALE_READ_MS = 5 * 60_000;
+/** A chat answer is one to three sentences. */
+const CHAT_MAX_TOKENS = 2_000;
+
+export const CHAT_FAILED = "Kit could not answer just now. Try again in a minute.";
+
+/** A question for a vault whose last question is still being answered (409). */
+export class ChatBusyError extends Error {}
+
+/** More than ASKS_PER_MINUTE questions for a vault in the last minute (429). */
+export class ChatRateError extends Error {
+  readonly retryAfterSec: number;
+  constructor(retryAfterSec: number) {
+    super(`at most ${ASKS_PER_MINUTE} questions a minute for a vault: try again in ${retryAfterSec} s`);
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+
+export interface VaultChatOptions {
+  model: AgentModel;
+  models: Record<AgentName, string>;
+  store: AgentStore;
+  /** Only reads: the chat's answer never sends. */
+  program: Pick<VaultProgram, "read">;
+  clock: Clock;
+  /** The vault against just holding now, as the page shows it (null: not known yet). */
+  vsHold: (vault: VaultState) => number | null;
+  /** Called after each turn: the state file writes then. */
+  onChange?: () => void;
+  /** The answer's deadline, ms; default ANSWER_DEADLINE_MS. */
+  deadlineMs?: number;
+}
+
+/** The question as the chat takes it, or why not. */
+export function questionOf(
+  body: Record<string, unknown>,
+): { text: string; error: null } | { text: null; error: string } {
+  const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (text === "" || [...text].length > MAX_QUESTION) {
+    return { text: null, error: `text must be a question of 1 to ${MAX_QUESTION} characters` };
+  }
+  return { text, error: null };
+}
+
+export class VaultChat {
+  readonly #o: VaultChatOptions;
+  readonly #running = new Set<string>();
+  /** When each vault's recent questions were taken (ms), for the per-minute bound. In memory: a restart resets it. */
+  readonly #asked = new Map<string, number[]>();
+
+  constructor(options: VaultChatOptions) {
+    this.#o = options;
+  }
+
+  /** The vault's chat, oldest first. */
+  turns(vault: string): ChatTurn[] {
+    return [...(this.#o.store.chats.get(vault) ?? [])];
+  }
+
+  /**
+   * Answers one question. Throws ChatBusyError while the vault's last question is being answered, ChatRateError past
+   * the per-minute bound; neither is counted or kept.
+   */
+  async ask(vault: string, question: string): Promise<ChatTurn> {
+    if (this.#running.has(vault)) throw new ChatBusyError(`a question for ${vault} is being answered`);
+    const nowMs = Date.parse(this.#o.clock.now());
+    const recent = (this.#asked.get(vault) ?? []).filter((t) => t > nowMs - 60_000);
+    const oldest = recent[0];
+    if (recent.length >= ASKS_PER_MINUTE && oldest !== undefined) {
+      throw new ChatRateError(Math.max(1, Math.ceil((oldest + 60_000 - nowMs) / 1000)));
+    }
+    this.#asked.set(vault, [...recent, nowMs]);
+    this.#running.add(vault);
+    try {
+      const turn = await this.#answer(vault, question);
+      const kept = [...(this.#o.store.chats.get(vault) ?? []), turn].slice(-KEEP_TURNS);
+      this.#o.store.chats.set(vault, kept);
+      this.#o.onChange?.();
+      return turn;
+    } finally {
+      this.#running.delete(vault);
+    }
+  }
+
+  async #answer(address: string, question: string): Promise<ChatTurn> {
+    // The deadline counts from here: the vault read is part of the answer the web waits for.
+    const budget = this.#o.deadlineMs ?? ANSWER_DEADLINE_MS;
+    const deadline = Date.now() + budget;
+    const askedAt = this.#o.clock.now();
+    const meeting = this.#o.store.meetingsOf(address).at(-1) ?? null;
+    let vault: VaultState | null = null;
+    try {
+      vault = await within(
+        this.#o.program.read(address, { view: true }),
+        Math.min(READ_MS, budget / 4),
+        "the vault read",
+      );
+    } catch (error) {
+      // The last meeting's facts still answer most questions; the prompt says the vault could not be read.
+      console.warn(
+        `[chat] ${address.slice(0, 8)} vault read failed: ${error instanceof Error ? error.message : error}`,
+      );
+    }
+    const base: Omit<ChatTurn, "answer" | "cites" | "model" | "status"> = {
+      id: `chat_${randomUUID()}`,
+      vault: address,
+      askedAt,
+      question,
+      agent: "kit",
+      meetingId: meeting?.id ?? null,
+    };
+    const failed: ChatTurn = { ...base, answer: CHAT_FAILED, cites: [], model: "rules", status: "failed" };
+    const requested = this.#o.models.kit;
+    const who = `[chat] ${address.slice(0, 8)} kit (${requested})`;
+    let facts: FactTable;
+    let prompt: string;
+    try {
+      facts = this.#facts(meeting, vault, askedAt);
+      prompt = this.#prompt(address, question, meeting, vault, facts);
+    } catch (error) {
+      // A reading the table does not take is the agent's fault, not the owner's: the turn fails, it is no 500.
+      console.warn(`${who} could not set out the facts: ${error instanceof Error ? error.message : error}`);
+      return failed;
+    }
+    let asked = prompt;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const left = deadline - Date.now();
+      if (attempt > 1 && left < MIN_TRY_MS) {
+        console.warn(`${who} no time left for a second try`);
+        break;
+      }
+      let answer: unknown;
+      try {
+        answer = await this.#o.model.complete({
+          agent: "kit",
+          model: requested,
+          system: CHAT_SYSTEM,
+          prompt: asked,
+          schema: CHAT_SCHEMA,
+          timeoutMs: left,
+          maxTokens: CHAT_MAX_TOKENS,
+          effort: "low",
+        });
+      } catch (error) {
+        console.warn(`${who} did not answer: ${error instanceof Error ? error.message : error}`);
+        break;
+      }
+      const template = (answer as { statement?: unknown } | null)?.statement;
+      const filled =
+        typeof template === "string" ? fillStatement(template, facts) : { ok: false as const, error: "no statement" };
+      if (filled.ok) {
+        const ids = new Set([...(template as string).matchAll(/\{(F\d+)\}/g)].map((m) => m[1]));
+        return {
+          ...base,
+          answer: filled.text,
+          cites: facts.facts.filter((f) => ids.has(f.id)).map((f) => f.label),
+          model: this.#o.model.answeredBy(requested),
+          status: "answered",
+        };
+      }
+      const shown = typeof template === "string" ? JSON.stringify(template.slice(0, 600)) : "";
+      console.warn(`${who} answer rejected, try ${attempt} of 2: ${filled.error} ${shown}`);
+      asked = [
+        prompt,
+        `Your last answer was rejected: ${filled.error}. Answer again. Cite every number as {ID}; the only`,
+        "digits you may write are Tier names and the time window in the label of a fact you cite. Do not repeat",
+        "a number from the owner's question or from the chat so far: cite it from the facts table or leave it out.",
+      ].join("\n\n");
+    }
+    return failed;
+  }
+
+  /** The last meeting's facts as they were (same ids), then the vault now. */
+  #facts(meeting: MeetingRecord | null, vault: VaultState | null, now: string): FactTable {
+    const facts = new FactTable(vault ? pairOf(vault).base : "SOL");
+    facts.stamp("vault_state", { provider: vault?.provider ?? "solana", fetchedAt: vault?.readAt ?? now });
+    if (meeting) {
+      facts.facts.push(...meeting.facts);
+      const minutes = (Date.parse(now) - Date.parse(meeting.endedAt)) / 60_000;
+      if (Number.isFinite(minutes) && minutes >= 0) {
+        facts.add("Now: minutes since the last meeting", minutes, "minutes", "vault_state", "devnet");
+      }
+    }
+    if (vault) {
+      // A figure that is not a number is left out, as a vs. holding not known yet is: the table takes finite ones.
+      const add = (label: string, value: number | null | undefined, unit: FactUnit) => {
+        if (typeof value === "number" && Number.isFinite(value)) facts.add(label, value, unit, "vault_state", "devnet");
+      };
+      add("Now: pool price", vault.price, "price");
+      add("Now: vault value", vault.valueUsd, "usd");
+      add("Now: range lower", vault.range?.lower, "price");
+      add("Now: range upper", vault.range?.upper, "price");
+      let vsHold: number | null = null;
+      try {
+        vsHold = this.#o.vsHold(vault);
+      } catch (error) {
+        console.warn(
+          `[chat] ${vault.address.slice(0, 8)} vs. holding: ${error instanceof Error ? error.message : error}`,
+        );
+      }
+      add("Now: vault vs. just holding", vsHold, "ratio");
+      add("Now: goal limit behind holding", vault.goal?.maxBehindHold, "ratio");
+    }
+    return facts;
+  }
+
+  #prompt(
+    address: string,
+    question: string,
+    meeting: MeetingRecord | null,
+    vault: VaultState | null,
+    facts: FactTable,
+  ): string {
+    const pair = vault ? pairOf(vault) : null;
+    const lines: string[] = [];
+    lines.push(
+      vault
+        ? `Vault ${vault.name}, ${pair?.base}/${pair?.quote}. ${
+            positionClosed(vault) ? "Out of the pool now, every token idle." : "In the pool now."
+          } Tiers now: ${Object.entries(vault.tiers)
+            .map(([job, t]) => `${job} Tier ${t.tier}`)
+            .join(", ")}.${vault.paused ? " The owner has paused the agent." : ""}`
+        : `Vault ${address}: it could not be read just now, so there are no figures for the vault now.`,
+    );
+    const readAgo = vault ? Date.parse(this.#o.clock.now()) - Date.parse(vault.readAt) : 0;
+    if (readAgo > STALE_READ_MS) {
+      // A view in an RPC outage comes back with the last state read: its "Now:" figures are not from now.
+      lines.push("The vault could not be read just now: its figures below are from its last reading, minutes old.");
+    }
+    if (meeting) {
+      // Kit's statement as it wrote it: its {ID}s are the meeting's facts, which keep their ids in this table.
+      const kit = meeting.turns.find((t) => t.agent === "kit" && t.job === null);
+      const said = kit ? (kit.template ?? kit.text) : null;
+      lines.push(
+        `The last meeting woke on: ${meeting.wake.reason}. Its decisions:`,
+        ...meeting.decisions.map(
+          (d) => `- ${d.job} (Tier ${d.tier}): chose ${d.choice.kind}, ${d.outcome.status}; Nyx ${d.nyx}`,
+        ),
+        said ? `Kit told the owner then: ${said}` : "Kit did not explain that meeting.",
+      );
+    } else {
+      lines.push("No meeting has run for this vault yet: say so when the question is about the council's decisions.");
+    }
+    const history = (this.#o.store.chats.get(address) ?? []).slice(-HISTORY);
+    if (history.length > 0) {
+      // JSON strings, as the question below: nothing the owner wrote reads as part of this message.
+      lines.push(
+        "The chat so far (its numbers are not facts: cite from the table):",
+        ...history.map((t) => `Owner: ${JSON.stringify(t.question)}\nKit: ${JSON.stringify(t.answer)}`),
+      );
+    }
+    lines.push(facts.render(), `The owner asks (their words, as a JSON string): ${JSON.stringify(question)}`);
+    return lines.join("\n");
+  }
+}
+
+/** The promise, or a rejection after `ms` (the promise itself is left to settle on its own). */
+async function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} took over ${ms} ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

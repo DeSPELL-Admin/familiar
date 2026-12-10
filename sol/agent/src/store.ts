@@ -6,6 +6,7 @@
 
 import { parseOwnerGoal } from "./goal.ts";
 import type {
+  ChatTurn,
   Job,
   MeetingRecord,
   Outcome,
@@ -15,6 +16,7 @@ import type {
   Tier,
   TierChange,
 } from "./types.ts";
+import { CHAT_KEEP_TURNS } from "./types.ts";
 
 export interface PaperHedge {
   on: boolean;
@@ -41,6 +43,8 @@ export interface SavedStore {
   handled: Entries<AgentStore["handled"]>;
   /** Missing in a state file from before DES-1000. */
   goals?: Entries<AgentStore["goals"]>;
+  /** Missing in a state file from before DES-1010. */
+  chats?: Entries<AgentStore["chats"]>;
 }
 
 export class AgentStore {
@@ -74,6 +78,8 @@ export class AgentStore {
   readonly handled = new Map<string, { outcome: Outcome; limit: number }>();
   /** The goal each vault's owner picked (DES-1000); a vault with none keeps the adapter's −3%. */
   readonly goals = new Map<string, OwnerGoal>();
+  /** The vault page's chat per vault, oldest first, the last 50 (DES-1010, `chat.ts`). */
+  readonly chats = new Map<string, ChatTurn[]>();
 
   /** Everything above as plain JSON, for the state file (SOL_AGENT_STATE_DIR). */
   dump(): SavedStore {
@@ -91,6 +97,7 @@ export class AgentStore {
       windowStart: [...this.windowStart],
       handled: [...this.handled],
       goals: [...this.goals],
+      chats: [...this.chats],
     };
   }
 
@@ -113,6 +120,14 @@ export class AgentStore {
     // JSON wrote the in-progress limit (NaN) as null.
     for (const [k, v] of saved.handled) this.handled.set(k, { ...v, limit: v.limit ?? Number.NaN });
     this.#restoreGoals(saved.goals);
+    // The chat cites the meetings it read: it comes back only with them (a rejected file keeps neither).
+    for (const entry of Array.isArray(saved.chats) ? saved.chats : []) {
+      const [k, v] = Array.isArray(entry) ? entry : [];
+      if (typeof k !== "string" || !Array.isArray(v)) continue;
+      const turns = v.filter(isChatTurn);
+      if (turns.length < v.length) console.warn(`[state] ${v.length - turns.length} chat turn(s) for ${k} left out`);
+      if (turns.length > 0) this.chats.set(k, turns.slice(-CHAT_KEEP_TURNS));
+    }
   }
 
   /** From a file that is not loaded (see StatePart.keep): only the owners' goals. */
@@ -175,4 +190,18 @@ export class AgentStore {
     }
     return hedge;
   }
+}
+
+/** A chat turn as the state file holds one (a hand edit can hold anything). */
+function isChatTurn(t: unknown): t is ChatTurn {
+  if (t === null || typeof t !== "object") return false;
+  const c = t as Record<string, unknown>;
+  return (
+    ["id", "vault", "askedAt", "question", "answer", "model"].every((k) => typeof c[k] === "string") &&
+    c.agent === "kit" &&
+    (c.status === "answered" || c.status === "failed") &&
+    Array.isArray(c.cites) &&
+    c.cites.every((x) => typeof x === "string") &&
+    (c.meetingId === null || typeof c.meetingId === "string")
+  );
 }

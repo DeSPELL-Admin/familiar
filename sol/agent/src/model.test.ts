@@ -6,17 +6,19 @@ import { setup } from "./test-helpers.ts";
 
 function fakeClient(response: { stop_reason: string; content: { type: string; text?: string }[] }) {
   const calls: Record<string, unknown>[] = [];
+  const callOptions: (Record<string, unknown> | undefined)[] = [];
   const client = {
     beta: {
       messages: {
-        create: async (body: Record<string, unknown>) => {
+        create: async (body: Record<string, unknown>, options?: Record<string, unknown>) => {
           calls.push(body);
+          callOptions.push(options);
           return response;
         },
       },
     },
   } as unknown as MessagesClient;
-  return { client, calls };
+  return { client, calls, callOptions };
 }
 
 const request = (agent: "kit" | "nyx", model: string) => ({
@@ -42,6 +44,24 @@ describe("Claude model", () => {
     assert.deepEqual(opus?.betas, ["server-side-fallback-2026-07-01"]);
     assert.equal(haiku?.fallbacks, undefined);
     assert.equal((haiku?.output_config as { effort: string } | undefined)?.effort, "low");
+  });
+
+  it("bounds a call that asks for it, with no retry, and takes its own max_tokens and effort (the chat)", async () => {
+    const { client, calls, callOptions } = fakeClient({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: '{"statement":"x"}' }],
+    });
+    const model = new ClaudeModel({ client });
+    await model.complete({ ...request("kit", "claude-opus-5-5"), timeoutMs: 30_000, maxTokens: 2_000, effort: "low" });
+    await model.complete(request("kit", "claude-opus-5-5"));
+    assert.deepEqual(callOptions, [{ timeout: 30_000, maxRetries: 0 }, undefined]);
+    assert.deepEqual(
+      calls.map((c) => [c.max_tokens, (c.output_config as { effort: string }).effort]),
+      [
+        [2_000, "low"],
+        [16_000, "medium"],
+      ],
+    );
   });
 
   it("throws on a refusal", async () => {
