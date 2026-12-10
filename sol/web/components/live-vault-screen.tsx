@@ -26,6 +26,7 @@ import { PendingGoalCard } from "./pending-goal-card.tsx";
 import { Side } from "./side.tsx";
 import { SourceTag } from "./sources.tsx";
 import { ExplorerLink, Links, MemoLink, OutsideCard } from "./vault-cards.tsx";
+import { useVaultChat } from "./vault-chat.tsx";
 import { VaultPanel } from "./vault-panel.tsx";
 import { VaultTop } from "./vault-top.tsx";
 
@@ -60,13 +61,15 @@ export function LiveVaultScreen({ id }: { id: string }) {
   const signals = useAgent<SignalsView>(known ? `${base}/signals` : null, every);
   const requests = useAgent<SignatureRequest[]>(known ? `${base}/signatures` : null, every);
   const meetings = useAgent<MeetingSummary[]>(known ? `${base}/meetings` : null, every);
-  // A card the owner is signing stays up until Phantom answers, even if a read again no longer lists it as pending.
+  // A card the owner is signing stays up until Phantom answers, even if a read again no longer lists it as pending, and
+  // after that while it shows why the signature didn't go through.
   const [signing, setSigning] = useState<ReadonlySet<string>>(new Set());
   const seen = useRef(new Map<string, SignatureRequest>());
   const want = vaultRefreshMs(view, meetings);
   useEffect(() => setEvery(want), [want]);
   const [panelOpen, setPanelOpen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const chat = useVaultChat({ vault: id, owner: known ? view.data.owner : null, every });
 
   if (view.state !== "ok") {
     return (
@@ -122,6 +125,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
             <RequestCard
               key={r.id}
               request={r}
+              gone={!fresh.some((f) => f.id === r.id)}
               onBusy={(busy) =>
                 setSigning((s) => {
                   if (s.has(r.id) === busy) return s;
@@ -160,7 +164,9 @@ export function LiveVaultScreen({ id }: { id: string }) {
               </span>
             </div>
           )}
+          {chat.rows}
         </div>
+        {chat.composer}
       </main>
       <VaultPanel
         view={v}
@@ -301,23 +307,27 @@ const isPaper = (r: SignatureRequest) =>
 
 function RequestCard({
   request,
+  gone,
   onBusy,
   onDone,
 }: {
   request: SignatureRequest;
+  /** The last read no longer lists the request as pending: the card stays only while it is busy or shows an error. */
+  gone: boolean;
+  /** True while the card must stay up: Phantom is open, or the card shows why it didn't go through. */
   onBusy(busy: boolean): void;
   onDone(text: string): void;
 }) {
   const wallet = usePhantom();
   const [busy, setBusy] = useState<"sign" | "reject" | null>(null);
-  const working = busy !== null;
+  const [error, setError] = useState<string | null>(null);
+  const holding = busy !== null || error !== null;
   const tell = useRef(onBusy);
   tell.current = onBusy;
   useEffect(() => {
-    tell.current(working);
-  }, [working]);
+    tell.current(holding);
+  }, [holding]);
   useEffect(() => () => tell.current(false), []);
-  const [error, setError] = useState<string | null>(null);
   // The rebuilt transaction's expiry while Phantom is open.
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const left = useSecondsLeft(busy === "sign" ? expiresAt : null);
@@ -401,19 +411,28 @@ function RequestCard({
           {error}
         </span>
       )}
-      <div style={{ display: "flex", gap: 8 }}>
-        <button
-          type="button"
-          className="btn primary sm"
-          disabled={!canSign || busy !== null}
-          onClick={() => void sign()}
-        >
-          {busy === "sign" ? "Waiting for Phantom…" : paper ? "Approve in Phantom" : "Sign in Phantom"}
-        </button>
-        <button type="button" className="btn sm" disabled={!canReject || busy !== null} onClick={() => void reject()}>
-          {busy === "reject" ? "Waiting for Phantom…" : "Reject"}
-        </button>
-      </div>
+      {gone && !busy ? (
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <span className="note">This request is no longer waiting for you.</span>
+          <button type="button" className="btn sm" onClick={() => setError(null)}>
+            Close
+          </button>
+        </div>
+      ) : (
+        <div style={{ display: "flex", gap: 8 }}>
+          <button
+            type="button"
+            className="btn primary sm"
+            disabled={!canSign || busy !== null}
+            onClick={() => void sign()}
+          >
+            {busy === "sign" ? "Waiting for Phantom…" : paper ? "Approve in Phantom" : "Sign in Phantom"}
+          </button>
+          <button type="button" className="btn sm" disabled={!canReject || busy !== null} onClick={() => void reject()}>
+            {busy === "reject" ? "Waiting for Phantom…" : "Reject"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
