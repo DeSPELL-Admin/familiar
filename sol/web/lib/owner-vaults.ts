@@ -18,6 +18,8 @@ import { type StoredVault, useVaults } from "./vault-store.ts";
 
 const JOBS: readonly Job[] = ["lp", "rebalance", "hedge", "lst"];
 const NO_TIERS: Record<Job, Tier> = { lp: 0, rebalance: 0, hedge: 0, lst: 0 };
+/** A tier from the agent, 0 unless it is one the column can show (0 to 3), as this browser's list checks it. */
+const tierOf = (n: unknown): Tier => (n === 0 || n === 1 || n === 2 || n === 3 ? n : 0);
 
 /** How long the left column waits for the agent's view of one vault before listing it without one. */
 const AGENT_WAIT_MS = 4000;
@@ -41,8 +43,8 @@ export function listedVault(
   for (const job of JOBS) {
     const t = v?.tiers?.[job];
     if (t) {
-      tiers[job] = t.tier;
-      caps[job] = t.cap;
+      tiers[job] = tierOf(t.tier);
+      caps[job] = tierOf(t.cap);
     }
   }
   const vault: StoredVault = {
@@ -86,10 +88,18 @@ export function mergeVaults(chain: readonly ChainVault[], stored: readonly Store
   return [...listed, ...stored.filter((v) => !seen.has(v.id))];
 }
 
-/** What was read on chain, per owner, so a page change shows it at once (read again in the background). */
-const cache = new Map<string, ChainVault[]>();
+/** A chain read this recent is shown again as it is on a page change, not read again. */
+const RECENT_MS = 30_000;
+/** What was read for each owner and when, so a page change shows it at once. */
+const cache = new Map<string, { vaults: ChainVault[]; at: number }>();
+
+/** One owner's read: `found` once the chain answers (agent views not in yet), `full` with them. */
+interface Reading {
+  found: Promise<ChainVault[]>;
+  full: Promise<ChainVault[]>;
+}
 /** A read still going, per owner: the left column and the start screen share it instead of reading twice. */
-const reading = new Map<string, Promise<ChainVault[]>>();
+const reading = new Map<string, Reading>();
 
 /** The agent's view of one vault, given up after AGENT_WAIT_MS (then the vault is listed without it). */
 function agentView(address: string): Promise<AgentAnswer<VaultView>> {
@@ -98,20 +108,36 @@ function agentView(address: string): Promise<AgentAnswer<VaultView>> {
   );
 }
 
+const NOT_ASKED = async (): Promise<AgentAnswer<VaultView>> => ({ state: "offline" });
+
 /** Reads `owner`'s vaults on chain, or joins the read already going for them. */
-function readOwner(owner: string, key: PublicKey, connection: Pick<Connection, "getMultipleAccountsInfo">) {
+function readOwner(owner: string, key: PublicKey, connection: Pick<Connection, "getMultipleAccountsInfo">): Reading {
   const going = reading.get(owner);
   if (going) return going;
-  const read = existingVaults(connection, key, POOLS)
-    .then((found) => chainVaults(owner, found, POOLS, agentView))
-    .finally(() => reading.delete(owner));
+  const listing = existingVaults(connection, key, POOLS);
+  const read: Reading = {
+    found: listing.then((found) => chainVaults(owner, found, POOLS, NOT_ASKED)),
+    full: listing.then((found) => chainVaults(owner, found, POOLS, agentView)),
+  };
+  const done = () => reading.delete(owner);
+  read.full.then(done, done);
   reading.set(owner, read);
   return read;
 }
 
+/**
+ * A fresh read with the agent's values kept from `before` for each vault the agent said nothing about this time (an
+ * agent outage doesn't turn values already shown into placeholders).
+ */
+export function keepKnown(fresh: readonly ChainVault[], before: readonly ChainVault[] | undefined): ChainVault[] {
+  const known = new Map((before ?? []).filter((c) => c.known).map((c) => [c.vault.id, c]));
+  return fresh.map((c) => (c.known ? c : (known.get(c.vault.id) ?? c)));
+}
+
 export interface OwnerVaults {
   vaults: StoredVault[];
-  /** The chain read for this owner has answered (or failed): a count shown now is not going to grow from it. */
+  /** The chain read for this owner has answered (or failed): a count shown now is not going to grow from it (the
+   * agent's values may still fill in). */
   settled: boolean;
 }
 
@@ -127,6 +153,11 @@ export function useOwnerVaults(
   const [read, setRead] = useState<{ owner: string; vaults: ChainVault[] | null } | null>(null);
   useEffect(() => {
     if (!owner) return;
+    const cached = cache.get(owner);
+    if (cached && Date.now() - cached.at < RECENT_MS) {
+      setRead({ owner, vaults: cached.vaults });
+      return;
+    }
     let live = true;
     let key: PublicKey;
     try {
@@ -135,12 +166,24 @@ export function useOwnerVaults(
       setRead({ owner, vaults: null });
       return;
     }
-    readOwner(owner, key, connection).then(
+    const r = readOwner(owner, key, connection);
+    let full = false;
+    // The chain's answer counts the vaults at once (the start screen's greeting); the agent's values follow.
+    r.found.then(
       (vaults) => {
-        cache.set(owner, vaults);
-        if (live) setRead({ owner, vaults });
+        if (live && !full) setRead({ owner, vaults: keepKnown(vaults, cache.get(owner)?.vaults) });
+      },
+      () => {},
+    );
+    r.full.then(
+      (vaults) => {
+        full = true;
+        const kept = keepKnown(vaults, cache.get(owner)?.vaults);
+        cache.set(owner, { vaults: kept, at: Date.now() });
+        if (live) setRead({ owner, vaults: kept });
       },
       (error: unknown) => {
+        full = true;
         console.warn("Couldn't read the wallet's vaults", error);
         if (live) setRead({ owner, vaults: null });
       },
@@ -151,6 +194,6 @@ export function useOwnerVaults(
   }, [owner, connection]);
   if (!owner) return { vaults: stored, settled: true };
   const fresh = read?.owner === owner ? read : null;
-  const chain = fresh?.vaults ?? cache.get(owner) ?? [];
+  const chain = fresh?.vaults ?? cache.get(owner)?.vaults ?? [];
   return { vaults: mergeVaults(chain, stored), settled: fresh !== null };
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AgentAnswer } from "./agent-api.ts";
 import type { VaultView } from "./api-types.ts";
-import { chainVaults, listedVault, mergeVaults } from "./owner-vaults.ts";
+import { chainVaults, keepKnown, listedVault, mergeVaults } from "./owner-vaults.ts";
 import { POOLS, poolById } from "./pools.ts";
 import type { StoredVault } from "./vault-store.ts";
 
@@ -120,5 +120,23 @@ describe("the owner's vaults from the chain (DES-1026)", () => {
     );
     assert.equal(known, true);
     assert.deepEqual(vault.tiers, { lp: 0, rebalance: 0, hedge: 0, lst: 0 });
+  });
+
+  it("keeps the agent's values already shown when it says nothing on a later read", () => {
+    const before = [listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, view())];
+    const later = [listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, { state: "offline" })];
+    assert.deepEqual(keepKnown(later, before), before);
+    const changed = [listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, view({ valueUsd: 9 }))];
+    assert.equal(keepKnown(changed, before)[0]?.vault.valueUsd, 9, "a new answer wins");
+    assert.deepEqual(keepKnown(later, undefined), later);
+  });
+
+  it("shows a tier only when it is 0 to 3", () => {
+    const odd = view({
+      tiers: { lp: { tier: 5, cap: "x" }, rebalance: { tier: 2, cap: 3 } },
+    } as unknown as Partial<VaultView>);
+    const { vault } = listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, odd);
+    assert.deepEqual(vault.tiers, { lp: 0, rebalance: 2, hedge: 0, lst: 0 });
+    assert.deepEqual(vault.caps, { lp: 0, rebalance: 3, hedge: 0, lst: 0 });
   });
 });
