@@ -1,0 +1,285 @@
+"use client";
+
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useAgent } from "../lib/agent-api.ts";
+import { askCouncil, type ChatAgent, type ChatTurn, chatTurnOf, lineLength, waitForTurn } from "../lib/council-chat.ts";
+import { useFollowBottom } from "../lib/use-follow-bottom.ts";
+import {
+  askProblemText,
+  chatRefreshMs,
+  chatRows,
+  LOST_TEXT,
+  lineProblem,
+  type MissedLine,
+  mergeTurns,
+  opensMeeting,
+  PUBLIC_NOTE,
+  QUICK_QUESTIONS,
+  type RequestState,
+} from "../lib/vault-chat.ts";
+import { shortAddress, usePhantom } from "../lib/wallet.tsx";
+import { AGENTS } from "./characters.tsx";
+import { AgentMessage, CouncilDivider, Typing } from "./chat.tsx";
+import { Composer } from "./composer.tsx";
+
+/**
+ * The vault's chat with the council (DES-1016): the turns so far, read from the agent again at the screen's pace
+ * (every 3 s while one runs), and, for the vault's owner, the input that sends a line. The chat is public: anyone who
+ * opens the vault reads it, without an input. `rows` go at the end of the vault's thread, `composer` under it.
+ */
+export function useVaultChat({
+  vault,
+  owner,
+  every,
+  requests,
+  recheck,
+  settled,
+}: {
+  vault: string;
+  /** The vault's owner; null until the agent knows the vault (the chat is not read before). */
+  owner: string | null;
+  every: number;
+  /**
+   * Where each signature request the screen has read stands, or null before they are read. A raise asked in the chat
+   * links to its card unless the request is gone; one the screen hasn't read yet asks `recheck` to read them again.
+   */
+  requests: ReadonlyMap<string, RequestState> | null;
+  recheck(): void;
+  /** A turn the owner sent that can change the vault (anything but a question) ended: read its cards and meetings. */
+  settled(): void;
+}): {
+  rows: ReactNode;
+  composer: ReactNode;
+} {
+  const wallet = usePhantom();
+  const [mine, setMine] = useState<ChatTurn[]>([]);
+  // Lines that didn't reach the council, kept on this page only. The line being sent shows until the agent answers.
+  const [missed, setMissed] = useState<MissedLine[]>([]);
+  const [asking, setAsking] = useState<string | null>(null);
+  // Why the chat box kept the owner's line instead of sending it.
+  const [hint, setHint] = useState<string | null>(null);
+  const [pace, setPace] = useState(every);
+  const chat = useAgent<unknown[]>(owner ? `/vaults/${encodeURIComponent(vault)}/chat` : null, pace);
+  // A read that fails, even right after a send, keeps the last good one on screen (useAgent).
+  const read = chat.state === "ok" && Array.isArray(chat.data) ? chat.data.flatMap((x) => chatTurnOf(x) ?? []) : [];
+  const turns = mergeTurns(read, mine);
+  const want = chatRefreshMs(turns, every);
+  // A turn that starts running is read every 3 s from now, not after the wait already set at the slower pace.
+  const lastWant = useRef(want);
+  useEffect(() => {
+    const before = lastWant.current;
+    lastWant.current = want;
+    setPace(want);
+    if (want < before) chat.reload();
+  }, [want, chat.reload]);
+  // A raise asked in the chat names a request the screen may not have read yet: read the requests again, once each.
+  const rechecked = useRef(new Set<string>());
+  const unread = turns.flatMap((t) =>
+    t.raise && requests !== null && !requests.has(t.raise.signatureId) ? [t.raise.signatureId] : [],
+  );
+  const unreadKey = unread.join(" ");
+  useEffect(() => {
+    if (!unreadKey) return;
+    const fresh = unreadKey.split(" ").filter((id) => !rechecked.current.has(id));
+    if (fresh.length === 0) return;
+    for (const id of fresh) rechecked.current.add(id);
+    recheck();
+  }, [unreadKey, recheck]);
+  const keys = useRef(0);
+  // An answer that lands after the owner left the vault is dropped, and waiting on a running turn stops.
+  const stop = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const c = new AbortController();
+    stop.current = c;
+    return () => c.abort();
+  }, []);
+
+  // The page follows new lines while the reader is at the bottom, and always after the owner sends one. The chat's
+  // first read is the starting point, so a vault opened on a long chat stays at its top (its signature cards).
+  const answered = turns.filter((t) => t.status !== "running").length;
+  const { follow } = useFollowBottom(
+    turns.length * 2 + missed.length * 2 + answered + (asking ? 1 : 0),
+    owner !== null && chat.state !== "loading",
+  );
+
+  const isOwner = wallet.address !== null && wallet.address === owner;
+  const busy = asking !== null || turns.some((t) => t.status === "running");
+
+  /** True when the line is on its way; false when the chat box should keep it (and `hint` says why). */
+  function take(line: string): boolean {
+    if (busy) return false;
+    const problem = lineProblem(line);
+    const signMessage = wallet.signMessage;
+    const address = wallet.address;
+    if (problem || !signMessage || !address || lineLength(line) < 1) {
+      setHint(problem ?? "Phantom can’t sign a message right now, so nothing was sent. Reconnect it and try again.");
+      return false;
+    }
+    setHint(null);
+    const question = line.trim();
+    void send(question, opensMeeting(question), address, signMessage);
+    return true;
+  }
+
+  async function send(
+    question: string,
+    move: boolean,
+    address: string,
+    signMessage: (m: Uint8Array) => Promise<Uint8Array>,
+  ) {
+    const signal = stop.current?.signal;
+    const after = turns.at(-1)?.id ?? null;
+    const miss = (text: string, turn: string | null = null) =>
+      setMissed((xs) => [...xs, { key: keys.current++, after, question, text, turn }]);
+    follow();
+    setAsking(question);
+    const r = await askCouncil({
+      vault,
+      owner: address,
+      signMessage,
+      body: { text: question, ...(move ? { move } : {}) },
+    });
+    if (signal?.aborted) return;
+    setAsking(null);
+    if (!r.ok) {
+      // 409: the turn already running shows from a read now. Any other refusal changed nothing to read.
+      if (r.status === 409) chat.reload();
+      miss(askProblemText(r));
+      return;
+    }
+    chat.reload();
+    const keep = (t: ChatTurn) => setMine((xs) => [...xs.filter((x) => x.id !== t.id), t]);
+    keep(r.turn);
+    const changes = r.turn.kind !== "question";
+    if (r.turn.status !== "running") {
+      if (changes) settled();
+      return;
+    }
+    // A meeting the owner opened: read it every 3 s until it ends. One that can't be read any more is let go, so the
+    // chat box doesn't wait on it forever.
+    const done = await waitForTurn(vault, r.turn.id, { ...(signal ? { signal } : {}), onUpdate: keep });
+    if (signal?.aborted) return;
+    if (!done || done.status === "running") {
+      setMine((xs) => xs.filter((x) => x.id !== r.turn.id));
+      // The line goes again if the chat shows that turn later (the agent came back and finished it).
+      miss(LOST_TEXT, r.turn.id);
+      return;
+    }
+    // A meeting's answer can name a card to sign or a new meeting row: read them now, not at the next pace.
+    if (changes) settled();
+  }
+
+  const items = chatRows(turns, missed);
+
+  const rows = (
+    <>
+      {(items.length > 0 || asking) && <CouncilDivider text="Chat with the council" />}
+      {items.map(({ turn, missed: m }) =>
+        turn ? (
+          <TurnRows key={turn.id} turn={turn} requests={requests} />
+        ) : m ? (
+          <div key={`m${m.key}`} className="chat-turn" data-chat="missed">
+            <OwnerLine text={m.question} to={null} />
+            <AgentMessage agent="kit" mood="alert">
+              {m.text}
+            </AgentMessage>
+          </div>
+        ) : null,
+      )}
+      {asking && (
+        <div className="chat-turn" data-chat="asking">
+          <OwnerLine text={asking} to={null} />
+          <Typing agent="kit" />
+        </div>
+      )}
+    </>
+  );
+
+  // The owner writes through the site's chat box; anyone else reads the chat and sees who can write.
+  const composer = isOwner ? (
+    <div className="vault-chat" data-chat="composer">
+      <Composer
+        label="Talk to the council"
+        placeholder={busy ? "The council is answering…" : "Ask the council about this vault"}
+        quick={QUICK_QUESTIONS}
+        disabled={busy}
+        note={hint ? <span className="chat-hint">{hint}</span> : PUBLIC_NOTE}
+        onSend={take}
+      />
+    </div>
+  ) : (
+    <div className="composer" data-chat="composer">
+      {wallet.address === null ? (
+        <div className="composer-note">
+          <button type="button" className="btn sm" onClick={wallet.connect}>
+            Connect Phantom
+          </button>{" "}
+          on {shortAddress(owner ?? "")} to talk to the council. {PUBLIC_NOTE}
+        </div>
+      ) : (
+        <div className="composer-note" data-chat="watching">
+          You’re watching this vault. Only its owner, {shortAddress(owner ?? "")}, talks to the council; the chat shows
+          here for anyone.
+        </div>
+      )}
+    </div>
+  );
+
+  return { rows, composer };
+}
+
+/** The id of a signature request's card on the vault screen, which a raise asked in the chat links to (DES-1014). */
+export function requestAnchor(id: string): string {
+  return `request-${id}`;
+}
+
+function OwnerLine({ text, to }: { text: string; to: ChatAgent | null }) {
+  return (
+    <div className="msg-u in">
+      {to && <span className="at">@{AGENTS[to].name}</span>}
+      {text}
+    </div>
+  );
+}
+
+/** One turn: the owner's line, then the answer, the agent typing while it runs, or the line it failed with. */
+function TurnRows({ turn, requests }: { turn: ChatTurn; requests: ReadonlyMap<string, RequestState> | null }) {
+  const raise = turn.raise;
+  return (
+    <div className="chat-turn" data-chat="turn" data-status={turn.status}>
+      <OwnerLine text={turn.question} to={turn.to} />
+      {turn.status === "running" && turn.kind === "move" ? (
+        <>
+          <CouncilDivider text="The council is meeting on it" />
+          <div className="quiet">A meeting takes a few minutes. Its decision shows here and with the meetings.</div>
+        </>
+      ) : turn.status === "running" ? (
+        <Typing agent={turn.to ?? turn.agent} />
+      ) : (
+        <AgentMessage
+          agent={turn.agent}
+          mood={turn.status === "failed" ? "alert" : undefined}
+          answering={turn.to !== null && turn.to === turn.agent}
+          card={
+            turn.status === "answered" && (turn.cites.length > 0 || raise) ? (
+              <div className="chat-cites">
+                {raise &&
+                  (requests?.get(raise.signatureId) !== "gone" ? (
+                    <a href={`#${requestAnchor(raise.signatureId)}`} data-chat="raise">
+                      Sign the raise on its card ↑
+                    </a>
+                  ) : (
+                    <span data-chat="raise-gone">Its signature card is gone: signed, turned down or replaced</span>
+                  ))}
+                {raise && turn.cites.length > 0 && " · "}
+                {turn.cites.length > 0 && `Read: ${turn.cites.join(" · ")}`}
+              </div>
+            ) : undefined
+          }
+        >
+          {turn.status === "failed" ? <span className="chat-dim">{turn.answer}</span> : turn.answer}
+        </AgentMessage>
+      )}
+    </div>
+  );
+}

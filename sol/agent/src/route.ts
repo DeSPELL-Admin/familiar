@@ -10,7 +10,7 @@
  * 내려").
  * Without one, `job` is null and the route asks which job the owner means.
  */
-import type { Job, OwnerGoal, Tier } from "./types.ts";
+import type { GoalChoice, Job, Tier } from "./types.ts";
 import { GOAL_LIMITS } from "./types.ts";
 
 export type ChatRoute =
@@ -193,8 +193,7 @@ export function routeMessage(raw: string): ChatRoute {
 
 // ------------------------------------------------------------------------------------------------- goal proposal
 
-/** A goal as the card shows it: the loss limit, the pace and the end token (`OwnerGoal` without when it was saved). */
-export type GoalChoice = Pick<OwnerGoal, "maxBehindHold" | "move" | "end">;
+export type { GoalChoice } from "./types.ts";
 
 /** The agent's goal for a vault whose owner saved none: the adapter's −3%, normal pace, no end token. */
 export const DEFAULT_GOAL: GoalChoice = { maxBehindHold: -0.03, move: "normal", end: "any" };

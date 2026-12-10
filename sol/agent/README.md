@@ -179,14 +179,62 @@ reading the table cannot take). Everything the owner wrote reaches the model as 
 question reads as part of the message. Before the first meeting Kit answers from the vault now and says no meeting has
 run; when the vault cannot be read it answers from the last meeting.
 
-Read-only: an answer never trades, moves a range, changes a tier or wakes a meeting. Asked to act, Kit says it cannot
-from the chat and that the council acts in its meetings and asks for the owner's signature. Like the goal, the write
+A question is read-only: Kit's answer never trades, moves a range, changes a tier or wakes a meeting. Asked to act, Kit
+says it cannot from the chat and that the council acts in its meetings and asks for the owner's signature. Only a
+whole line that is a plain instruction acts (sorted without a model by `routeMessage`, DES-1014; see below). Like the goal, the write
 takes the admin token and the web's proxy passes it only when the vault's owner signed it in their wallet. One
 question at a time per vault (409 while one is answered), at most five a minute per vault (429 with `retryAfterSec`;
 the count is in memory). `GET /vaults/:v/chat` gives the turns oldest first (`ChatTurn`: question, answer, the labels
 of the facts it cites, the meeting it read, the model); each vault keeps its last 50 in the state file. A state file
 rejected for its records drops the chat with them: it cites those meetings. A turn the state file holds in another
 shape (a hand edit) is left out.
+
+"Move it now" (DES-1011): `{ text, move: true }` calls a meeting for the vault, the one a wake runs (`reason:
+"owner"`, detail "The owner asked in the chat to move now"), so it acts only within the vault's tiers, checks and
+goal. A meeting takes minutes with Claude, longer than the web waits, so the response is 202 with the turn
+`running`; the page asks `GET /vaults/:v/chat/:id` until it is `answered`, with its `meetingId`, Kit's statement from
+that meeting and then what came of each job in words ("LP range: move the range, done on chain"; Kit speaks before the
+executor acts, so only this says whether a move ran, failed or waits for the owner's signature, which the answer then
+asks for), or `failed` (the meeting did not run, a woken one got there first, or it did not end within ten minutes:
+the chat then takes lines again while the council's own lock still holds the meeting; if that meeting ends after all,
+the turn turns `answered` with what it did). While it runs every other line
+for the vault gets 409 with the running turn's id in `turn`; a move while a woken meeting runs gets 409 too (a
+question still goes: it only reads). `move: false` is a question. A turn still `running` when the agent stops reads
+back `failed`, telling the owner to check the meetings list and the vault first: the meeting may have acted before it
+stopped. Turns kept before DES-1011 have no `kind` and read back as questions. A typed "Move now." is the same move.
+
+The owner's @ (DES-1013): `{ text, to: "lumen" | "nyx" | "kit" }` asks that agent (Kit when `to` is absent), and the
+turn's `agent` says who answered. Lumen answers as the analyst, from its own reading and proposals in the last meeting;
+Nyx as the risk checker, from its verdicts and that meeting's safety checks; each says Kit's decisions are Kit's. The
+rules are Kit's (the facts table, `{ID}` citations, read-only, the owner's numbers not repeated), with each agent's own
+model (the one it uses in meetings, `DEFAULT_MODELS`). `to` names a question's answerer only: a move, a tier or a
+goal line goes its own way whoever is named. Any other `to` is 400. What the asked agent is shown of its own lines and of the checks (with
+why each failed) has its standalone figures replaced ("[a figure]"): a figure it copies would be refused, so it cites
+the table instead, and an answer that writes the mark itself is refused and asked again. A failed answer says who
+could not answer. The turn keeps `agent` (who answered) and `to` (who was named, or null). The web takes the @name out
+of the line and sends it as `to`: left in, "@nyx lower the LP tier" would be read as a question.
+
+Tier and goal lines (DES-1012) answer in fixed words (`model: "rules"`), never a model's:
+- Lower ("Lower the hedge tier to 1", "헤지 단계 내려", or the tier sheet's `{ text, lower: { job, tier } }`): sent at
+  once with the agent's key, as the program allows the agent at any time, and the turn carries `lower: { job, from,
+  to, tx }`. It holds the vault like a meeting (409 while one runs; a meeting woken meanwhile waits for it, up to two
+  minutes, then runs) and reads the vault again inside, so it is measured against the chain's tier (one step down is
+  from that tier). Changes made outside a meeting since the last one (the owner's wallet, a lost set_tier that landed)
+  are recorded first, as a meeting would. Recorded in the tier history as the owner's (`by: "owner"`, "The owner
+  lowered it in the chat") with its own Memo, and it restarts that job's count. A target at or above the tier sends
+  nothing and says a raise is a card. A send whose answer was lost says so and is waited for through reads for two
+  minutes (its blockhash's life): a lower of that job meanwhile is not sent (and says so), and whichever read sees it land (a
+  meeting's or a lower's) records it as the owner's with its Memo. "One step" asked next then says the earlier lower
+  went through instead of stepping twice (once, within 15 minutes of the landing; any later change of that tier
+  clears it). Past 40 s (under the web's 60 s wait) the turn says it is still going,
+  and becomes what it did when it ends. A digit joined to a citation by anything but a space ("{F1}24 hours", "{F1}.24", "{F1}/24") is refused like any other.
+  `move` and `lower` together are 400.
+- Raise ("Raise the LP tier to 3"): never sent by the agent. A signature request for the owner's own set_tier (the
+  executor's `requestOwnerTier`, DES-1014), `raise: { job, from, to, signatureId }`; the page shows it like any other, under no meeting.
+- Goal ("Be careful", "Stack SOL"): a proposal for the goal card, `goal: { proposal, current }`, one step more careful
+  and/or a new end token; nothing is saved until the owner applies it (`POST /vaults/:v/goal`).
+- A tier line that names no job is asked back ("Which job's tier?"). Questions about tiers ("Why did my LP tier go
+  down?") are questions.
 
 The chat is as public as the rest of the vault page: `GET /vaults/:v/chat` takes no token, like the meetings and the
 signature requests, so anyone who opens the vault page reads the owner's questions with the answers (the web's

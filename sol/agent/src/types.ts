@@ -280,28 +280,58 @@ export interface JobDecision {
   forcedReason?: typeof FORCED_REASON;
 }
 
-/**
- * One question the vault's owner asked in the vault page's chat, and Kit's answer (DES-1010). Read-only: an answer
- * never acts. `cites` are the labels of the facts the answer cites; `meetingId` is the meeting whose facts it read
- * (null before the first). A model that failed, or wrote an answer that did not check out twice, gives `failed` and a
- * fixed sentence.
- */
 /** How many turns each vault's chat keeps. */
 export const CHAT_KEEP_TURNS = 50;
 
+/**
+ * What a chat line was taken as (DES-1010): a question Kit answers read-only, the owner's "Move it now" that opens a
+ * meeting (DES-1011), a tier lowered at once or a raise for the owner to sign, or a goal for the owner to apply
+ * (DES-1012, sorted by `routeMessage`, DES-1014).
+ */
+export type ChatKind = "question" | "move" | "lower" | "raise" | "goal";
+
+/**
+ * One line the vault's owner wrote in the vault page's chat, and the council's answer (DES-1010).
+ *
+ *   question  Kit answers read-only: `cites` are the labels of the facts the answer cites, `meetingId` the meeting
+ *             whose facts it read (null before the first). A model that failed, or wrote an answer that did not check
+ *             out twice, gives `failed` and a fixed sentence.
+ *   move      the owner's "Move it now" (DES-1011): a meeting for the vault, `running` until it ends, then `answered`
+ *             with Kit's statement from that meeting (`meetingId`), or `failed`. The page asks again by the turn's id.
+ *   lower     a job's tier lowered with the agent's key at once (DES-1012): `lower` once it is sent.
+ *   raise     a job's tier raise for the owner to sign (DES-1012): `raise.signatureId`, a signature request.
+ *   goal      a goal proposal for the owner to apply from a card (POST /vaults/:v/goal) (DES-1012): `goal`.
+ * Each of the last three answers in fixed words (`model: "rules"`); with no job named it asks which.
+ */
 export interface ChatTurn {
   id: string;
   vault: string;
   askedAt: string;
   question: string;
-  agent: "kit";
+  /** Absent in turns kept before DES-1011: those are questions. */
+  kind: ChatKind;
+  /** Who answered: Kit, or the agent the owner named with @ (DES-1013). */
+  agent: AgentName;
+  /** Who the owner named with @, or null (an instruction is Kit's whoever is named). */
+  to: AgentName | null;
   answer: string;
   cites: string[];
   meetingId: string | null;
-  /** The Claude model that answered, "scripted" (no API call) or "rules" (the fixed sentence). */
+  /** The Claude model that answered, "scripted" (no API call) or "rules" (the fixed sentence, or no model at all). */
   model: string;
-  status: "answered" | "failed";
+  status: "running" | "answered" | "failed";
+  /** When a running turn last changed (its end). */
+  updatedAt?: string;
+  /** A lowered tier, sent: the agent's set_tier transaction. */
+  lower?: { job: Job; from: Tier; to: Tier; tx: string };
+  /** A raise for the owner to sign: the signature request on the vault page. */
+  raise?: { job: Job; from: Tier; to: Tier; signatureId: string };
+  /** A goal for the owner to apply from the card; `current` is the goal it was proposed against. */
+  goal?: { proposal: GoalChoice; current: GoalChoice };
 }
+
+/** A goal as the card shows it: the loss limit, the pace and the end token (`OwnerGoal` without when it was saved). */
+export type GoalChoice = Pick<OwnerGoal, "maxBehindHold" | "move" | "end">;
 
 export interface MeetingRecord {
   id: string;

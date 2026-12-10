@@ -353,6 +353,16 @@ describe("goal on a live vault", () => {
     // A paper hedge at the limit is approved, not signed; a depeg also goes to the owner whatever the tier.
     assert.equal(requestReasonText("Depeg"), "JitoSOL is off its pool ratio — needs your signature");
     assert.equal(requestReasonText("GoalLimit", true), "At your goal limit — needs your approval");
+    // The owner's own raise from the chat (DES-1014): it says what was asked, and that it moves no money.
+    const raise = { kind: "set_tier" as const, job: "hedge" as const, from: 1 as const, tier: 3 as const };
+    assert.equal(
+      requestReasonText("OwnerRaise", false, raise),
+      "You asked to raise Hedge from Tier 1 to Tier 3 — needs your signature",
+    );
+    assert.equal(
+      requestLimitNote({ reason: "OwnerRaise", sizeUsd: 0, limitUsd: 0, choice: raise }, usd),
+      "Gives the agent more room on Hedge · only the vault’s owner can raise a tier",
+    );
     assert.equal(
       requestLimitNote({ reason: "GoalLimit", sizeUsd: 5, limitUsd: 9 }, usd, true),
       "Size $5 · at your goal limit every move waits for you, whatever the tier",

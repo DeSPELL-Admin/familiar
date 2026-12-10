@@ -701,6 +701,13 @@ code.tool {
 .composer input::placeholder {
   color: var(--dim);
 }
+.composer-note {
+  max-width: 860px;
+  margin: 8px auto 0;
+  font-size: 12px;
+  color: var(--dim);
+  text-align: center;
+}
 .qr {
   display: flex;
   gap: 8px;

@@ -20,12 +20,14 @@ import { FORCED_TEXT } from "../lib/ledger.ts";
 import { type PoolOption, poolForVault, withPrice } from "../lib/pools.ts";
 import { choiceWords } from "../lib/position.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
+import { requestStates } from "../lib/vault-chat.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { PendingGoalCard } from "./pending-goal-card.tsx";
 import { Side } from "./side.tsx";
 import { SourceTag } from "./sources.tsx";
 import { ExplorerLink, Links, MemoLink, OutsideCard } from "./vault-cards.tsx";
+import { requestAnchor, useVaultChat } from "./vault-chat.tsx";
 import { type FundsMode, VaultFundsSheet } from "./vault-funds-sheet.tsx";
 import { VaultPanel } from "./vault-panel.tsx";
 import { VaultTop } from "./vault-top.tsx";
@@ -61,13 +63,26 @@ export function LiveVaultScreen({ id }: { id: string }) {
   const signals = useAgent<SignalsView>(known ? `${base}/signals` : null, every);
   const requests = useAgent<SignatureRequest[]>(known ? `${base}/signatures` : null, every);
   const meetings = useAgent<MeetingSummary[]>(known ? `${base}/meetings` : null, every);
-  // A card the owner is signing stays up until Phantom answers, even if a read again no longer lists it as pending.
+  // A card the owner is signing stays up until Phantom answers, even if a read again no longer lists it as pending, and
+  // after that while it shows why the signature didn't go through.
   const [signing, setSigning] = useState<ReadonlySet<string>>(new Set());
   const seen = useRef(new Map<string, SignatureRequest>());
   const want = vaultRefreshMs(view, meetings);
   useEffect(() => setEvery(want), [want]);
   const [panelOpen, setPanelOpen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const chat = useVaultChat({
+    vault: id,
+    owner: known ? view.data.owner : null,
+    every,
+    requests: requests.state === "ok" ? requestStates(requests.data, signing) : null,
+    recheck: requests.reload,
+    settled: () => {
+      requests.reload();
+      meetings.reload();
+      view.reload();
+    },
+  });
   const [funds, setFunds] = useState<FundsMode | null>(null);
 
   if (view.state !== "ok") {
@@ -124,6 +139,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
             <RequestCard
               key={r.id}
               request={r}
+              gone={!fresh.some((f) => f.id === r.id)}
               onBusy={(busy) =>
                 setSigning((s) => {
                   if (s.has(r.id) === busy) return s;
@@ -138,6 +154,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
                 requests.reload();
                 view.reload();
               }}
+              onFailed={requests.reload}
             />
           ))}
           {signals.state === "ok" && <OutsideCard signals={signals.data} view={v} pool={pool} extras={NO_EXTRAS} />}
@@ -162,7 +179,9 @@ export function LiveVaultScreen({ id }: { id: string }) {
               </span>
             </div>
           )}
+          {chat.rows}
         </div>
+        {chat.composer}
       </main>
       <VaultPanel
         view={v}
@@ -306,29 +325,39 @@ function useSecondsLeft(at: string | null): number | null {
   return Number.isFinite(ms) ? Math.max(0, Math.round(ms / 1000)) : null;
 }
 
-/** A paper hedge request has no transaction: the owner approves it with a wallet message, nothing goes on chain. */
+/**
+ * A paper hedge request has no transaction: the owner approves it with a wallet message, nothing goes on chain. The
+ * owner's tier raise is a real set_tier on any job, the hedge's too (DES-1014).
+ */
 const isPaper = (r: SignatureRequest) =>
-  r.job === "hedge" || r.choice.kind === "hold" || r.choice.kind === "hedge_resize";
+  r.choice.kind !== "set_tier" && (r.job === "hedge" || r.choice.kind === "hold" || r.choice.kind === "hedge_resize");
 
 function RequestCard({
   request,
+  gone,
   onBusy,
   onDone,
+  onFailed,
 }: {
   request: SignatureRequest;
+  /** The last read no longer lists the request as pending: the card stays only while it is busy or shows an error. */
+  gone: boolean;
+  /** True while the card must stay up: Phantom is open, or the card shows why it didn't go through. */
   onBusy(busy: boolean): void;
   onDone(text: string): void;
+  /** The answer didn't go through: the requests are read again (the agent may have answered or replaced this one). */
+  onFailed(): void;
 }) {
   const wallet = usePhantom();
   const [busy, setBusy] = useState<"sign" | "reject" | null>(null);
-  const working = busy !== null;
+  const [error, setError] = useState<string | null>(null);
+  const holding = busy !== null || error !== null;
   const tell = useRef(onBusy);
   tell.current = onBusy;
   useEffect(() => {
-    tell.current(working);
-  }, [working]);
+    tell.current(holding);
+  }, [holding]);
   useEffect(() => () => tell.current(false), []);
-  const [error, setError] = useState<string | null>(null);
   // The rebuilt transaction's expiry while Phantom is open.
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const left = useSecondsLeft(busy === "sign" ? expiresAt : null);
@@ -358,7 +387,14 @@ function RequestCard({
       });
       if (out.status === "signed") onDone(`Signed and sent on devnet: ${explorerTx(out.signature, ENDPOINT)}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const text = e instanceof Error ? e.message : String(e);
+      // A raise the agent no longer offers (the tier changed after it was asked): the owner asks again in the chat.
+      // The agent says ": ask again" only for that case; an already signed raise is left as it is.
+      const stale = request.choice.kind === "set_tier" && /: ask again\.?$/.test(text);
+      setError(
+        stale ? text.replace(/: ask again\.?$/, ". Ask for the raise again in the chat if you still want it.") : text,
+      );
+      onFailed();
     } finally {
       setBusy(null);
       setExpiresAt(null);
@@ -374,13 +410,14 @@ function RequestCard({
       onDone("Turned down. Nothing was sent on chain.");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      onFailed();
     } finally {
       setBusy(null);
     }
   };
 
   return (
-    <div className="card cardpad" data-card="request">
+    <div className="card cardpad" data-card="request" id={requestAnchor(request.id)}>
       <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
         <b>
           {JOB_LABEL[request.job]} · {paper ? "needs your approval" : "needs your signature"}
@@ -395,8 +432,9 @@ function RequestCard({
         </span>
       )}
       <span style={{ color: "var(--coral)" }}>
-        {requestReasonText(request.reason, paper)}
-        {request.detail ? ` · ${request.detail}` : ""}
+        {requestReasonText(request.reason, paper, request.choice)}
+        {/* The owner's raise already says what was asked; the agent's detail says it again. */}
+        {request.detail && request.reason !== "OwnerRaise" ? ` · ${request.detail}` : ""}
       </span>
       <span className="note">{requestLimitNote(request, (n) => usd(n, 0), paper)}</span>
       <span className="note" data-testid="tx-note">
@@ -412,19 +450,28 @@ function RequestCard({
           {error}
         </span>
       )}
-      <div style={{ display: "flex", gap: 8 }}>
-        <button
-          type="button"
-          className="btn primary sm"
-          disabled={!canSign || busy !== null}
-          onClick={() => void sign()}
-        >
-          {busy === "sign" ? "Waiting for Phantom…" : paper ? "Approve in Phantom" : "Sign in Phantom"}
-        </button>
-        <button type="button" className="btn sm" disabled={!canReject || busy !== null} onClick={() => void reject()}>
-          {busy === "reject" ? "Waiting for Phantom…" : "Reject"}
-        </button>
-      </div>
+      {gone && !busy ? (
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <span className="note">This request is no longer waiting for you.</span>
+          <button type="button" className="btn sm" onClick={() => setError(null)}>
+            Close
+          </button>
+        </div>
+      ) : (
+        <div style={{ display: "flex", gap: 8 }}>
+          <button
+            type="button"
+            className="btn primary sm"
+            disabled={!canSign || busy !== null}
+            onClick={() => void sign()}
+          >
+            {busy === "sign" ? "Waiting for Phantom…" : paper ? "Approve in Phantom" : "Sign in Phantom"}
+          </button>
+          <button type="button" className="btn sm" disabled={!canReject || busy !== null} onClick={() => void reject()}>
+            {busy === "reject" ? "Waiting for Phantom…" : "Reject"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
