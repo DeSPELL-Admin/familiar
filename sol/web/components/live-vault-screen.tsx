@@ -1,5 +1,6 @@
 "use client";
 
+import { PublicKey } from "@solana/web3.js";
 import { useEffect, useRef, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
 import { SOON_MS, vaultRefreshMs } from "../lib/agent-refresh.ts";
@@ -13,7 +14,7 @@ import type {
   VaultView,
 } from "../lib/api-types.ts";
 import { DEMO_STAMP } from "../lib/demo.ts";
-import { explorerTx } from "../lib/devnet-vault-client.ts";
+import { explorerTx, sendVaultTransaction } from "../lib/devnet-vault-client.ts";
 import { usd } from "../lib/format.ts";
 import { requestLimitNote, requestReasonText, wakeLabel } from "../lib/goal.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
@@ -22,6 +23,7 @@ import { choiceWords } from "../lib/position.ts";
 import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
 import { requestStates, vaultGoalOf } from "../lib/vault-chat.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
+import { PAUSED_LINE, pauseLine, setPausedInstruction } from "../lib/vault-pause.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { PendingGoalCard } from "./pending-goal-card.tsx";
 import { Side } from "./side.tsx";
@@ -88,6 +90,16 @@ export function LiveVaultScreen({ id }: { id: string }) {
     base: known ? poolFor(view.data).token0 : "SOL",
   });
   const [funds, setFunds] = useState<FundsMode | null>(null);
+  // Pause council (DES-1027): the owner signs set_paused. What it says, the transaction, and the state asked for until
+  // the agent's read of the vault shows it too.
+  const wallet = usePhantom();
+  const [pauseMsg, setPauseMsg] = useState<{ text: string; tx?: string } | null>(null);
+  const [pausing, setPausing] = useState(false);
+  const [pausedNow, setPausedNow] = useState<boolean | null>(null);
+  const agentPaused = known ? view.data.paused : null;
+  useEffect(() => {
+    if (pausedNow !== null && agentPaused === pausedNow) setPausedNow(null);
+  }, [agentPaused, pausedNow]);
 
   if (view.state !== "ok") {
     return (
@@ -126,6 +138,31 @@ export function LiveVaultScreen({ id }: { id: string }) {
     return r && !fresh.some((f) => f.id === rid) ? [r] : [];
   });
   const pending = [...fresh, ...held];
+  const paused = pausedNow ?? v.paused;
+
+  const togglePause = async () => {
+    if (pausing) return;
+    const next = !paused;
+    const owner = wallet.publicKey;
+    const sendTransaction = wallet.sendTransaction;
+    if (!owner || !sendTransaction) return setPauseMsg({ text: pauseLine(next, "no-wallet") });
+    if (owner.toBase58() !== v.owner) return setPauseMsg({ text: pauseLine(next, "not-owner") });
+    setPausing(true);
+    setPauseMsg({ text: pauseLine(next, "signing") });
+    try {
+      const tx = await sendVaultTransaction({ connection: wallet.connection, owner, sendTransaction }, [
+        setPausedInstruction(owner, new PublicKey(v.id), next),
+      ]);
+      if (tx === "rejected") return setPauseMsg(null);
+      setPausedNow(next);
+      setPauseMsg({ text: pauseLine(next, "done"), tx });
+      view.reload();
+    } catch (error) {
+      setPauseMsg({ text: pauseLine(next, "failed", error instanceof Error ? error.message : String(error)) });
+    } finally {
+      setPausing(false);
+    }
+  };
 
   return (
     <div className="app">
@@ -136,6 +173,35 @@ export function LiveVaultScreen({ id }: { id: string }) {
           {note && (
             <div className="card cardpad" role="status">
               <span>{note}</span>
+            </div>
+          )}
+          {/* After a pause, the paused card below carries its transaction; every other line shows here. */}
+          {pauseMsg && !(paused && pauseMsg.tx) && (
+            <div className="card cardpad" role="status" data-card="pause-note">
+              <span>{pauseMsg.text}</span>
+              {pauseMsg.tx && (
+                <Links>
+                  <ExplorerLink url={explorerTx(pauseMsg.tx, ENDPOINT)} label="set_paused on Solana Explorer" />
+                </Links>
+              )}
+            </div>
+          )}
+          {paused && (
+            <div className="card cardpad" data-card="paused">
+              <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                <span className="pill amber">Paused</span>
+                <span>{PAUSED_LINE}</span>
+              </div>
+              {pauseMsg?.tx && (
+                <Links>
+                  <ExplorerLink url={explorerTx(pauseMsg.tx, ENDPOINT)} label="set_paused on Solana Explorer" />
+                </Links>
+              )}
+              <div>
+                <button type="button" className="btn sm primary" disabled={pausing} onClick={() => void togglePause()}>
+                  Resume council
+                </button>
+              </div>
             </div>
           )}
           <PendingGoalCard vault={id} view={v} pool={pool} onSaved={() => view.reload()} />
@@ -193,14 +259,14 @@ export function LiveVaultScreen({ id }: { id: string }) {
         extras={NO_EXTRAS}
         signals={signals.state === "ok" ? signals.data : null}
         tiers={tiersOf(v)}
-        paused={v.paused}
+        paused={paused}
         open={panelOpen}
         onClose={() => setPanelOpen(false)}
         onChangeTier={() => {
           setPanelOpen(false);
           setSheet({ job: "lp", pick: v.tiers.lp.tier });
         }}
-        onPause={() => setNote("Pausing the council from this screen comes with the next change.")}
+        onPause={() => void togglePause()}
         onFunds={setFunds}
       />
       {funds && (
@@ -461,7 +527,9 @@ function RequestCard({
       <span style={{ color: "var(--coral)" }}>
         {requestReasonText(request.reason, paper, request.choice)}
         {/* The owner's raise already says what was asked; the agent's detail says it again. */}
-        {request.detail && request.reason !== "OwnerRaise" ? ` · ${request.detail}` : ""}
+        {request.detail && request.reason !== "OwnerRaise" && request.reason !== "AgentPaused"
+          ? ` · ${request.detail}`
+          : ""}
       </span>
       <span className="note">{requestLimitNote(request, (n) => usd(n, 0), paper)}</span>
       <span className="note" data-testid="tx-note">
