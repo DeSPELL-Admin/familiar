@@ -16,10 +16,10 @@ import { pairOf } from "./pairs.ts";
 import { type Clock, positionClosed, type VaultProgram, type VaultState } from "./ports.ts";
 import { CHAT_SCHEMA, CHAT_SYSTEM } from "./prompts.ts";
 import type { AgentStore } from "./store.ts";
-import type { AgentName, ChatTurn, FactUnit, MeetingRecord } from "./types.ts";
+import { type AgentName, CHAT_KEEP_TURNS, type ChatTurn, type FactUnit, type MeetingRecord } from "./types.ts";
 
 export const MAX_QUESTION = 500;
-export const KEEP_TURNS = 50;
+export const KEEP_TURNS = CHAT_KEEP_TURNS;
 export const ASKS_PER_MINUTE = 5;
 /** How many earlier turns Kit sees, for a follow-up question. */
 const HISTORY = 3;
@@ -29,6 +29,10 @@ const HISTORY = 3;
  */
 export const ANSWER_DEADLINE_MS = 45_000;
 const MIN_TRY_MS = 10_000;
+/** The vault read's share of the deadline: a slow RPC takes the "could not be read" path, not the web's wait. */
+const READ_MS = 10_000;
+/** A vault reading older than this (a view's last state, in an RPC outage) is said to be old in the prompt. */
+const STALE_READ_MS = 5 * 60_000;
 /** A chat answer is one to three sentences. */
 const CHAT_MAX_TOKENS = 2_000;
 
@@ -50,7 +54,8 @@ export interface VaultChatOptions {
   model: AgentModel;
   models: Record<AgentName, string>;
   store: AgentStore;
-  program: VaultProgram;
+  /** Only reads: the chat's answer never sends. */
+  program: Pick<VaultProgram, "read">;
   clock: Clock;
   /** The vault against just holding now, as the page shows it (null: not known yet). */
   vsHold: (vault: VaultState) => number | null;
@@ -112,11 +117,18 @@ export class VaultChat {
   }
 
   async #answer(address: string, question: string): Promise<ChatTurn> {
+    // The deadline counts from here: the vault read is part of the answer the web waits for.
+    const budget = this.#o.deadlineMs ?? ANSWER_DEADLINE_MS;
+    const deadline = Date.now() + budget;
     const askedAt = this.#o.clock.now();
     const meeting = this.#o.store.meetingsOf(address).at(-1) ?? null;
     let vault: VaultState | null = null;
     try {
-      vault = await this.#o.program.read(address, { view: true });
+      vault = await within(
+        this.#o.program.read(address, { view: true }),
+        Math.min(READ_MS, budget / 4),
+        "the vault read",
+      );
     } catch (error) {
       // The last meeting's facts still answer most questions; the prompt says the vault could not be read.
       console.warn(
@@ -144,7 +156,6 @@ export class VaultChat {
       console.warn(`${who} could not set out the facts: ${error instanceof Error ? error.message : error}`);
       return failed;
     }
-    const deadline = Date.now() + (this.#o.deadlineMs ?? ANSWER_DEADLINE_MS);
     let asked = prompt;
     for (let attempt = 1; attempt <= 2; attempt++) {
       const left = deadline - Date.now();
@@ -245,6 +256,11 @@ export class VaultChat {
             .join(", ")}.${vault.paused ? " The owner has paused the agent." : ""}`
         : `Vault ${address}: it could not be read just now, so there are no figures for the vault now.`,
     );
+    const readAgo = vault ? Date.parse(this.#o.clock.now()) - Date.parse(vault.readAt) : 0;
+    if (readAgo > STALE_READ_MS) {
+      // A view in an RPC outage comes back with the last state read: its "Now:" figures are not from now.
+      lines.push("The vault could not be read just now: its figures below are from its last reading, minutes old.");
+    }
     if (meeting) {
       // Kit's statement as it wrote it: its {ID}s are the meeting's facts, which keep their ids in this table.
       const kit = meeting.turns.find((t) => t.agent === "kit" && t.job === null);
@@ -269,5 +285,20 @@ export class VaultChat {
     }
     lines.push(facts.render(), `The owner asks (their words, as a JSON string): ${JSON.stringify(question)}`);
     return lines.join("\n");
+  }
+}
+
+/** The promise, or a rejection after `ms` (the promise itself is left to settle on its own). */
+async function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} took over ${ms} ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }

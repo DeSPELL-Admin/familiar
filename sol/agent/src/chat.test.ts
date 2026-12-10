@@ -53,7 +53,9 @@ describe("the vault page's chat (DES-1010)", () => {
       calls[0]?.prompt ?? "",
       /The owner asks \(their words, as a JSON string\): "How much is the vault worth\?"$/,
     );
-    assert.deepEqual([calls[0]?.timeoutMs, calls[0]?.maxTokens, calls[0]?.effort], [45_000, 2_000, "low"]);
+    const timeoutMs = calls[0]?.timeoutMs ?? 0;
+    assert.ok(timeoutMs > 40_000 && timeoutMs <= 45_000, `${timeoutMs}`);
+    assert.deepEqual([calls[0]?.maxTokens, calls[0]?.effort], [2_000, "low"]);
     assert.deepEqual(t.agent.chat.turns(DEMO_VAULT), [turn]);
   });
 
@@ -160,6 +162,34 @@ describe("the vault page's chat (DES-1010)", () => {
     assert.ok((calls[0]?.timeoutMs ?? 0) <= 50);
   });
 
+  it("does not wait past its share of the deadline for a slow vault read, and says when a reading is old", async () => {
+    const { model, calls } = chatModel(() => ({ statement: "Yes." }));
+    const t = setup({ model });
+    const chat = (program: { read: typeof t.program.read }) =>
+      new VaultChat({
+        model,
+        models: DEFAULT_MODELS,
+        store: t.agent.store,
+        program,
+        clock: t.clock,
+        vsHold: () => null,
+        deadlineMs: 80,
+      });
+    const slow = await chat({ read: () => new Promise(() => {}) }).ask(DEMO_VAULT, "How is it?");
+    assert.equal(slow.status, "answered");
+    assert.match(calls.at(-1)?.prompt ?? "", /could not be read just now, so there are no figures/);
+    const old = await chat({
+      read: async (address, options) => ({
+        ...(await t.program.read(address, options)),
+        readAt: "2020-01-01T00:00:00Z",
+      }),
+    }).ask(DEMO_VAULT, "How is it?");
+    assert.equal(old.status, "answered");
+    assert.match(calls.at(-1)?.prompt ?? "", /from its last reading, minutes old/);
+    await chat({ read: (address, options) => t.program.read(address, options) }).ask(DEMO_VAULT, "And now?");
+    assert.doesNotMatch(calls.at(-1)?.prompt ?? "", /minutes old/);
+  });
+
   it("answers from the last meeting when the vault cannot be read now", async () => {
     const { model, calls } = chatModel(() => ({ statement: "Going by the last meeting." }));
     const t = setup({ model });
@@ -174,10 +204,12 @@ describe("the vault page's chat (DES-1010)", () => {
   });
 
   it(`takes ${ASKS_PER_MINUTE} questions a minute per vault, and one at a time`, async () => {
+    // A gate made up front: the model may be reached after release() is called.
     let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
     let hold = false;
     const { model } = chatModel(async () => {
-      if (hold) await new Promise<void>((r) => (release = r));
+      if (hold) await gate;
       return { statement: "Yes." };
     });
     const t = setup({ model });

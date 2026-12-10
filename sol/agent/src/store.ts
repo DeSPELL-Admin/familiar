@@ -16,6 +16,7 @@ import type {
   Tier,
   TierChange,
 } from "./types.ts";
+import { CHAT_KEEP_TURNS } from "./types.ts";
 
 export interface PaperHedge {
   on: boolean;
@@ -125,7 +126,7 @@ export class AgentStore {
       if (typeof k !== "string" || !Array.isArray(v)) continue;
       const turns = v.filter(isChatTurn);
       if (turns.length < v.length) console.warn(`[state] ${v.length - turns.length} chat turn(s) for ${k} left out`);
-      if (turns.length > 0) this.chats.set(k, turns.slice(-50));
+      if (turns.length > 0) this.chats.set(k, turns.slice(-CHAT_KEEP_TURNS));
     }
   }
 
@@ -200,6 +201,7 @@ function isChatTurn(t: unknown): t is ChatTurn {
     c.agent === "kit" &&
     (c.status === "answered" || c.status === "failed") &&
     Array.isArray(c.cites) &&
+    c.cites.every((x) => typeof x === "string") &&
     (c.meetingId === null || typeof c.meetingId === "string")
   );
 }

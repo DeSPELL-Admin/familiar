@@ -4,7 +4,7 @@
  */
 import type { Job } from "./types.ts";
 
-export const CITING = [
+const CITING = [
   "Every number you mention must be cited from the facts table as {ID}, for example {F3}; the server fills in the value.",
   "Never write a digit yourself, not even as a word. Tier names such as 'Tier 2' are fine, and so is the time window",
   "in the label of a fact you cite: '{F7} of fees over 24 h' when F7 is 'Hold: fees, 24 h'.",

@@ -274,6 +274,9 @@ export interface JobDecision {
  * (null before the first). A model that failed, or wrote an answer that did not check out twice, gives `failed` and a
  * fixed sentence.
  */
+/** How many turns each vault's chat keeps. */
+export const CHAT_KEEP_TURNS = 50;
+
 export interface ChatTurn {
   id: string;
   vault: string;
