@@ -241,11 +241,15 @@ together at rest.
 
 **How the web app reaches the agent.** The same way as the Ethereum app: the browser only calls the web app.
 `/api/agent/...` ([`web/lib/agent-proxy.ts`](web/lib/agent-proxy.ts)) passes the agent's reads on to `SOL_AGENT_URL`
-over the compose network, and its two writes (`POST vaults/<vault>/meetings`, `POST signatures/<id>`) with
+over the compose network (the vault's chat, `vaults/<vault>/chat[/<id>]`, is public), and its writes
+(`POST vaults/<vault>/meetings`, `vaults/<vault>/goal`, `vaults/<vault>/ask`, `signatures/<id>`) with
 `SOL_AGENT_ADMIN_TOKEN` added on the server, so the token never reaches the browser. A write first has to pass the
-owner check (the vault owner's wallet signature, which DES-972 plugs in with `useOwnerCheck`); until then every write
-is refused with 501, whatever the env holds. A meeting may take minutes with Claude, so the web waits up to 5 minutes
-for it. The agent is not exposed to the internet. In front, the Ethereum Caddy serves the Solana site at
+owner check ([`web/lib/owner-check.ts`](web/lib/owner-check.ts)): a Phantom signature over that one write, or for a
+chat line (`ask`) the owner's chat session, one Phantom signature good for an hour on this site and vault (DES-1015,
+401 without one so the page signs it, 403 when refused, 503 `owner_unavailable` when the agent could not say who owns
+the vault). Without an owner check every write is refused with 501, whatever the env holds. A meeting may take minutes
+with Claude, so the web waits up to 5 minutes for it. The agent is not exposed to the internet. In front, the Ethereum
+Caddy serves the Solana site at
 `SOL_SITE_ADDRESS` ([`../deploy/Caddyfile`](../deploy/Caddyfile)):
 `/health` goes to the agent, everything else to the web app. [`deploy/compose.vm.yaml`](deploy/compose.vm.yaml) puts
 `sol-web` and `sol-agent` on the Ethereum project's network so Caddy can reach them.

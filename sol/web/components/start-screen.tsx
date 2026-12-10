@@ -8,7 +8,6 @@ import { shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { BrandMark } from "./brand-mark.tsx";
 import { AGENTS, type AgentKey, Avatar } from "./characters.tsx";
 import { Thread, useThread } from "./chat.tsx";
-import { Composer } from "./composer.tsx";
 import { Icon } from "./icons.tsx";
 import { Side } from "./side.tsx";
 import { OrcaChip, PairIcon, SolanaChip } from "./tokens.tsx";
@@ -154,7 +153,6 @@ function Connected({ address, speed }: { address: string; speed: number }) {
           </div>
         )}
       />
-      <Composer />
     </>
   );
 }
