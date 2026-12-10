@@ -23,6 +23,8 @@ import {
   chatRows,
   DEFAULT_GOAL,
   endedTurns,
+  GOAL_POST_MS,
+  GOAL_SIGN_MS,
   type GoalChoice,
   goalChoiceOf,
   goalRows,
@@ -36,8 +38,10 @@ import {
   QUICK_QUESTIONS,
   type RequestState,
   sameGoal,
+  TimedOut,
   tierAsk,
   vaultGoalOf,
+  withTimeout,
 } from "../lib/vault-chat.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
 import { AGENTS } from "./characters.tsx";
@@ -238,23 +242,36 @@ export function useVaultChat({
     set({ state: "signing" });
     const signal = stop.current?.signal;
     // Only Phantom's own answer counts as the owner turning it down; a failure after the signature is the agent's.
+    // Neither waits forever, so one card left in Phantom doesn't keep every card's Apply locked: a signature that comes
+    // after the wait is dropped (nothing is sent), and a save the agent didn't answer in time is read back.
     let signed = false;
     let res: Response;
     try {
-      res = await ownerPost(`/vaults/${encodeURIComponent(vault)}/goal`, goal, address, async (m) => {
-        const sig = await signMessage(m);
-        signed = true;
-        return sig;
-      });
+      res = await ownerPost(
+        `/vaults/${encodeURIComponent(vault)}/goal`,
+        goal,
+        address,
+        async (m) => {
+          const sig = await withTimeout(signMessage(m), GOAL_SIGN_MS);
+          signed = true;
+          return sig;
+        },
+        (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(GOAL_POST_MS) }),
+      );
     } catch (error) {
       if (signal?.aborted) return;
+      if (signed) settled();
       set({
         state: "failed",
         text: signed
-          ? "The goal didn’t reach the agent. Try again."
-          : isRejection(error)
-            ? "No message signed, so the goal isn’t saved."
-            : "Phantom couldn’t sign the message. Try again.",
+          ? error instanceof DOMException && error.name === "TimeoutError"
+            ? "The agent didn’t answer in time. If the goal saved, this card says so once the vault is read again."
+            : "The goal didn’t reach the agent. Try again."
+          : error instanceof TimedOut
+            ? "Phantom didn’t answer in time, so the goal isn’t saved. Try again."
+            : isRejection(error)
+              ? "No message signed, so the goal isn’t saved."
+              : "Phantom couldn’t sign the message. Try again.",
       });
       return;
     }
@@ -499,7 +516,7 @@ function GoalCard({
   base: string;
   owner: boolean;
   step: GoalStep | null;
-  /** A goal card is waiting on Phantom: the others wait too. */
+  /** A goal card is being applied (Phantom, then the agent): the others wait too. */
   busy: boolean;
   apply(goal: GoalChoice): void;
 }) {
@@ -520,7 +537,7 @@ function GoalCard({
           <span data-chat="goal-saved">
             {sameGoal(now, proposal)
               ? "This is the vault’s goal now. The council meets by it."
-              : "The vault’s goal covers this now, with its other picks. The council meets by it."}
+              : "The vault’s goal already has this, or goes further. The council meets by it."}
           </span>
         ) : !owner ? (
           <span className="chat-dim">Only the vault’s owner applies a goal.</span>
@@ -531,8 +548,12 @@ function GoalCard({
             <button type="button" className="btn sm primary" disabled={busy} onClick={() => apply(next)}>
               {step?.state === "signing" ? "Sign in Phantom…" : "Apply goal"}
             </button>
-            <span className={step?.state === "failed" ? "chat-hint" : "chat-dim"}>
-              {step?.state === "failed" ? step.text : "One message signature, no transaction."}
+            <span className={step?.state === "failed" && !busy ? "chat-hint" : "chat-dim"}>
+              {busy && step?.state !== "signing"
+                ? "Another goal card is being applied."
+                : step?.state === "failed"
+                  ? step.text
+                  : "One message signature, no transaction."}
             </span>
           </>
         )}

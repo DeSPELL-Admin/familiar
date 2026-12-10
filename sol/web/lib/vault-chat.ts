@@ -220,6 +220,31 @@ export function goalChoiceOf(x: unknown): GoalChoice | null {
   return limit !== undefined && move && end ? { maxBehindHold: limit, move, end } : null;
 }
 
+/**
+ * How long a goal card waits on Phantom's message signature, and then on the agent's answer. The web's owner check
+ * turns down a signature over two minutes old anyway; after either wait the card frees Apply again.
+ */
+export const GOAL_SIGN_MS = 120_000;
+export const GOAL_POST_MS = 30_000;
+
+/** `p`, or a rejection with `TimedOut` after `ms` (what `p` does later is ignored). */
+export class TimedOut extends Error {}
+export function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new TimedOut(`no answer in ${ms} ms`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e: unknown) => {
+        clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
+
 /** The agent's goal when the owner never chose one (sol/agent route.ts DEFAULT_GOAL). */
 export const DEFAULT_GOAL: GoalChoice = { maxBehindHold: -0.03, move: "normal", end: "any" };
 
