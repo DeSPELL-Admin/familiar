@@ -69,10 +69,11 @@ export function askProblemText(r: Extract<AskResult, { ok: false }>): string {
     case 404:
       return "The agent doesn’t follow this vault yet, so the council can’t answer here.";
     case 409:
-      // With a turn id the owner's own line is still running; without one the council sits in a meeting of its own.
-      return r.busyTurn
-        ? "I’m still on your last message. Ask again once I’ve answered it."
-        : "The council is in a meeting right now. Ask again once it’s done.";
+      // The agent says "a meeting for … is already running" when the council sits in a meeting of its own (no turn
+      // id); any other 409 is the owner's last line, still being answered (with its turn id or, from another tab, not).
+      return /meeting for .* is already running/.test(r.error)
+        ? "The council is in a meeting right now. Ask again once it’s done."
+        : "I’m still on your last message. Ask again once I’ve answered it.";
     case 503:
       return "Nothing was sent: this site couldn’t check who owns the vault just now. Try again in a moment.";
     case 429:
@@ -126,6 +127,20 @@ export function chatRows(
 }
 
 /** Where a signature request stands on the vault screen: its card is up, it was answered, or it isn't read yet. */
+/**
+ * Turns that can change the vault (anything but a question) this screen saw running and now sees ended, not yet read
+ * for: the screen reads its cards and meetings again once for each, whoever sent the line and however it was read.
+ */
+export function endedTurns(
+  turns: readonly ChatTurn[],
+  seenRunning: ReadonlySet<string>,
+  done: ReadonlySet<string>,
+): string[] {
+  return turns.flatMap((t) =>
+    t.kind !== "question" && t.status !== "running" && seenRunning.has(t.id) && !done.has(t.id) ? [t.id] : [],
+  );
+}
+
 export type RequestState = "waiting" | "gone";
 
 /**

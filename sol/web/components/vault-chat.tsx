@@ -8,6 +8,7 @@ import {
   askProblemText,
   chatRefreshMs,
   chatRows,
+  endedTurns,
   LOST_TEXT,
   lineProblem,
   type MissedLine,
@@ -85,6 +86,22 @@ export function useVaultChat({
     for (const id of fresh) rechecked.current.add(id);
     recheck();
   }, [unreadKey, recheck]);
+  // A meeting (or lower, or raise) that ends, read on this screen or from another tab or a reload while it ran, reads
+  // the cards and meetings again at once, not at the next pace.
+  const seenRunning = useRef(new Set<string>());
+  const settledFor = useRef(new Set<string>());
+  const settledNow = useRef(settled);
+  settledNow.current = settled;
+  const runningKey = turns.flatMap((t) => (t.kind !== "question" && t.status === "running" ? [t.id] : [])).join(" ");
+  useEffect(() => {
+    for (const id of runningKey.split(" ")) if (id) seenRunning.current.add(id);
+  }, [runningKey]);
+  const endedKey = endedTurns(turns, seenRunning.current, settledFor.current).join(" ");
+  useEffect(() => {
+    if (!endedKey) return;
+    for (const id of endedKey.split(" ")) settledFor.current.add(id);
+    settledNow.current();
+  }, [endedKey]);
   const keys = useRef(0);
   // An answer that lands after the owner left the vault is dropped, and waiting on a running turn stops.
   const stop = useRef<AbortController | null>(null);
@@ -150,9 +167,9 @@ export function useVaultChat({
     chat.reload();
     const keep = (t: ChatTurn) => setMine((xs) => [...xs.filter((x) => x.id !== t.id), t]);
     keep(r.turn);
-    const changes = r.turn.kind !== "question";
+    // One that ended at once (a lower, a raise) reads the cards now; a running one does when it ends (above).
     if (r.turn.status !== "running") {
-      if (changes) settled();
+      if (r.turn.kind !== "question") settled();
       return;
     }
     // A meeting the owner opened: read it every 3 s until it ends. One that can't be read any more is let go, so the
@@ -163,10 +180,7 @@ export function useVaultChat({
       setMine((xs) => xs.filter((x) => x.id !== r.turn.id));
       // The line goes again if the chat shows that turn later (the agent came back and finished it).
       miss(LOST_TEXT, r.turn.id);
-      return;
     }
-    // A meeting's answer can name a card to sign or a new meeting row: read them now, not at the next pace.
-    if (changes) settled();
   }
 
   const items = chatRows(turns, missed);
