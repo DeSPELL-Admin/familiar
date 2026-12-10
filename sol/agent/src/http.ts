@@ -13,8 +13,10 @@
  *   GET  /vaults/:vault/signatures               SignatureRequest[]
  *   GET  /signatures/:id                         SignatureRequest
  *   POST /vaults/:vault/meetings                 { reason?, detail? } -> MeetingRecord       (admin token)
- *   POST /vaults/:vault/ask                      { text } -> ChatTurn, Kit's read-only answer (admin token)
+ *   POST /vaults/:vault/ask                      { text, move? } -> ChatTurn: Kit's read-only answer (200), or with
+ *                                                move: true a meeting, `running` (202) (admin token)
  *   GET  /vaults/:vault/chat                     ChatTurn[] (oldest first, the last 50)
+ *   GET  /vaults/:vault/chat/:id                 ChatTurn (ask again while it is `running`)
  *   POST /vaults/:vault/goal                     { maxBehindHold, move, end } -> VaultView["goal"] (admin token)
  *   POST /signatures/:id                         { status, signature? } -> SignatureRequest   (admin token)
  *   POST /signatures/:id/tx                      {} -> SignatureRequest with a fresh transaction (admin token)
@@ -107,6 +109,10 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       }
       if (c === "signatures" && parts.length === 3) return send(res, 200, agent.store.signaturesOf(b));
       if (c === "chat" && parts.length === 3) return send(res, 200, agent.chat.turns(b));
+      if (c === "chat" && d && parts.length === 4) {
+        const turn = agent.chat.turn(b, d);
+        return turn ? send(res, 200, turn) : send(res, 404, { error: "no such turn" });
+      }
     }
     return send(res, 404, { error: "not found" });
   }
@@ -143,10 +149,15 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       if (!(await agent.knows(b))) return send(res, 404, { error: "no such vault" });
       const question = questionOf(body);
       if (!question.text) return send(res, 400, { error: question.error });
+      if (body.move !== undefined && body.move !== true)
+        return send(res, 400, { error: "move must be true when sent" });
       try {
-        return send(res, 200, await agent.chat.ask(b, question.text));
+        const turn = await agent.chat.ask(b, question.text, { move: body.move === true });
+        return send(res, turn.status === "running" ? 202 : 200, turn);
       } catch (error) {
-        if (error instanceof ChatBusyError) return send(res, 409, { error: error.message });
+        if (error instanceof ChatBusyError) {
+          return send(res, 409, { error: error.message, ...(error.turn ? { turn: error.turn } : {}) });
+        }
         if (error instanceof ChatRateError) {
           return send(res, 429, { error: error.message, retryAfterSec: error.retryAfterSec });
         }

@@ -6,6 +6,7 @@
 
 import { parseOwnerGoal } from "./goal.ts";
 import type {
+  ChatKind,
   ChatTurn,
   Job,
   MeetingRecord,
@@ -124,7 +125,7 @@ export class AgentStore {
     for (const entry of Array.isArray(saved.chats) ? saved.chats : []) {
       const [k, v] = Array.isArray(entry) ? entry : [];
       if (typeof k !== "string" || !Array.isArray(v)) continue;
-      const turns = v.filter(isChatTurn);
+      const turns = v.filter(isChatTurn).map(restoredTurn);
       if (turns.length < v.length) console.warn(`[state] ${v.length - turns.length} chat turn(s) for ${k} left out`);
       if (turns.length > 0) this.chats.set(k, turns.slice(-CHAT_KEEP_TURNS));
     }
@@ -199,9 +200,20 @@ function isChatTurn(t: unknown): t is ChatTurn {
   return (
     ["id", "vault", "askedAt", "question", "answer", "model"].every((k) => typeof c[k] === "string") &&
     c.agent === "kit" &&
-    (c.status === "answered" || c.status === "failed") &&
+    (c.kind === undefined || CHAT_KINDS.includes(c.kind as ChatKind)) &&
+    (c.status === "running" || c.status === "answered" || c.status === "failed") &&
     Array.isArray(c.cites) &&
     c.cites.every((x) => typeof x === "string") &&
     (c.meetingId === null || typeof c.meetingId === "string")
   );
+}
+
+const CHAT_KINDS: readonly ChatKind[] = ["question", "move", "lower", "raise", "goal"];
+/** A "Move it now" running when the agent stopped: its meeting stopped with it. */
+export const MOVE_CUT = "The agent restarted before this meeting ended. Ask again.";
+
+/** A kept turn as the chat reads it: one from before DES-1011 is a question; one still running ended with a restart. */
+function restoredTurn(t: ChatTurn): ChatTurn {
+  const turn = { ...t, kind: t.kind ?? "question" };
+  return turn.status === "running" ? { ...turn, status: "failed", answer: MOVE_CUT, model: "rules" } : turn;
 }

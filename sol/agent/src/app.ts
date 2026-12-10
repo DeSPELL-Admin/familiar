@@ -120,6 +120,9 @@ export class Agent {
       clock: options.clock,
       vsHold: (vault) => this.measureVsHold(vault).value,
       onChange: () => this.changed(),
+      // The council is made just below: these run only once a line asks to move.
+      meet: (vault, wake) => this.council.meet(vault, wake),
+      meeting: (vault) => this.council.running(vault),
     });
     this.council = new Council({
       data: options.data,
