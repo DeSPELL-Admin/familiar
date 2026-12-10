@@ -3,7 +3,7 @@
  * show and in what order, how often the chat is read again, and what Kit says when a line could not be sent.
  * The chat is public: anyone who opens the vault reads it; only the vault's owner writes.
  */
-import { type AskResult, type ChatTurn, lineLength, MAX_LINE } from "./council-chat.ts";
+import { type AskResult, type ChatAgent, type ChatTurn, lineLength, MAX_LINE } from "./council-chat.ts";
 
 /** Under the input: the chat is not private. */
 export const PUBLIC_NOTE = "Questions and answers show on this vault’s page for anyone who opens it.";
@@ -13,6 +13,23 @@ export const RUNNING_MS = 3000;
 
 /** The quick reply that asks the council to meet now and decide a move (DES-1011): sent with `move: true`. */
 export const MOVE_NOW = "Move it now";
+
+/** The names a line can start with; a Map, so "@constructor" or any other key an object carries names nobody. */
+const NAMED: ReadonlyMap<string, ChatAgent> = new Map([
+  ["lumen", "lumen"],
+  ["nyx", "nyx"],
+  ["kit", "kit"],
+]);
+
+/**
+ * Who a line is for (DES-1013): "@Nyx why…" (any case, a comma or colon after the name allowed) goes to Nyx as `to`,
+ * without the name, so the agent reads the rest as it would any line. Any other line goes to the council (Kit answers).
+ */
+export function addressOf(line: string): { to: ChatAgent | null; text: string } {
+  const m = /^\s*@([a-zA-Z]+)(?:[\s,:]+([\s\S]*))?$/.exec(line);
+  const to = m ? NAMED.get((m[1] ?? "").toLowerCase()) : undefined;
+  return to ? { to, text: (m?.[2] ?? "").trim() } : { to: null, text: line.trim() };
+}
 
 /** A line sent as a move (`move: true`), which opens a meeting now: the "Move it now" reply, or those words typed. */
 export function opensMeeting(line: string): boolean {
@@ -69,10 +86,11 @@ export function askProblemText(r: Extract<AskResult, { ok: false }>): string {
     case 404:
       return "The agent doesn’t follow this vault yet, so the council can’t answer here.";
     case 409:
-      // With a turn id the owner's own line is still running; without one the council sits in a meeting of its own.
-      return r.busyTurn
-        ? "I’m still on your last message. Ask again once I’ve answered it."
-        : "The council is in a meeting right now. Ask again once it’s done.";
+      // The agent says "a meeting for … is already running" when the council sits in a meeting of its own (no turn
+      // id); any other 409 is the owner's last line, still being answered (with its turn id or, from another tab, not).
+      return /meeting for .* is already running/.test(r.error)
+        ? "The council is in a meeting right now. Ask again once it’s done."
+        : "I’m still on your last message. Ask again once I’ve answered it.";
     case 503:
       return "Nothing was sent: this site couldn’t check who owns the vault just now. Try again in a moment.";
     case 429:
@@ -123,6 +141,20 @@ export function chatRows(
     ...after(null).map((m) => ({ turn: null, missed: m })),
     ...turns.flatMap((t) => [{ turn: t, missed: null }, ...after(t.id).map((m) => ({ turn: null, missed: m }))]),
   ];
+}
+
+/**
+ * Turns that can change the vault (anything but a question) this screen saw running and now sees ended, not yet read
+ * for: the screen reads its cards and meetings again once for each, whoever sent the line and however it was read.
+ */
+export function endedTurns(
+  turns: readonly ChatTurn[],
+  seenRunning: ReadonlySet<string>,
+  done: ReadonlySet<string>,
+): string[] {
+  return turns.flatMap((t) =>
+    t.kind !== "question" && t.status !== "running" && seenRunning.has(t.id) && !done.has(t.id) ? [t.id] : [],
+  );
 }
 
 /** Where a signature request stands on the vault screen: its card is up, it was answered, or it isn't read yet. */

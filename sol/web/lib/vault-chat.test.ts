@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ChatTurn } from "./council-chat.ts";
 import {
+  addressOf,
   askProblemText,
   chatRefreshMs,
   chatRows,
+  endedTurns,
   lineProblem,
   MOVE_NOW,
   mergeTurns,
@@ -80,7 +82,9 @@ describe("what Kit says about a line that didn't go through", () => {
     );
     assert.match(no(404), /doesn’t follow this vault/);
     assert.match(no(409, "busy", { busyTurn: "t1" }), /still on your last message/);
-    assert.match(no(409, "busy"), /in a meeting right now/);
+    assert.match(no(409, "a meeting for V1 is already running"), /in a meeting right now/);
+    // The owner's last line from another tab: no turn id, still the owner's line.
+    assert.match(no(409, "a line for V1 is being answered"), /still on your last message/);
     assert.match(no(503, "owner_unavailable"), /couldn’t check who owns the vault/);
     assert.match(no(502, "bad_gateway"), /couldn’t answer just now \(bad_gateway\)/);
   });
@@ -157,5 +161,37 @@ describe("where a raise's signature request stands", () => {
     assert.equal(states.get("d"), "gone");
     // Asked a moment ago, not read yet: no word on it, so the chat keeps its link and has the requests read again.
     assert.equal(states.get("e"), undefined);
+  });
+});
+
+describe("a turn that can change the vault ends", () => {
+  it("reads the cards again once, for a move, lower or raise seen running here", () => {
+    const move = turn("m", { kind: "move", status: "answered" });
+    const lower = turn("l", { kind: "lower", status: "failed" });
+    const question = turn("q", { status: "answered" });
+    const still = turn("r", { kind: "move", status: "running" });
+    const seen = new Set(["m", "l", "q", "r"]);
+    assert.deepEqual(endedTurns([move, lower, question, still], seen, new Set()), ["m", "l"]);
+    assert.deepEqual(endedTurns([move, lower], seen, new Set(["m"])), ["l"]);
+  });
+  it("leaves one that had ended before this screen saw it", () => {
+    assert.deepEqual(endedTurns([turn("m", { kind: "move", status: "answered" })], new Set(), new Set()), []);
+  });
+});
+
+describe("who a line is for", () => {
+  it("sends @Lumen, @Nyx or @Kit as `to`, with the name taken off the line", () => {
+    assert.deepEqual(addressOf("@Nyx why did you object?"), { to: "nyx", text: "why did you object?" });
+    assert.deepEqual(addressOf("  @lumen, what moved the price?"), { to: "lumen", text: "what moved the price?" });
+    assert.deepEqual(addressOf("@KIT: lower the LP tier to 1"), { to: "kit", text: "lower the LP tier to 1" });
+    assert.deepEqual(addressOf("@Nyx"), { to: "nyx", text: "" });
+  });
+  it("leaves any other line to the council", () => {
+    assert.deepEqual(addressOf("Why this range?"), { to: null, text: "Why this range?" });
+    assert.deepEqual(addressOf("@Bob why?"), { to: null, text: "@Bob why?" });
+    assert.deepEqual(addressOf("Ask @Nyx why"), { to: null, text: "Ask @Nyx why" });
+    assert.deepEqual(addressOf("@Nyxx why"), { to: null, text: "@Nyxx why" });
+    assert.deepEqual(addressOf("@constructor why"), { to: null, text: "@constructor why" });
+    assert.deepEqual(addressOf("@toString"), { to: null, text: "@toString" });
   });
 });

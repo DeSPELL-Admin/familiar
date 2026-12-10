@@ -5,9 +5,11 @@ import { useAgent } from "../lib/agent-api.ts";
 import { askCouncil, type ChatAgent, type ChatTurn, chatTurnOf, lineLength, waitForTurn } from "../lib/council-chat.ts";
 import { useFollowBottom } from "../lib/use-follow-bottom.ts";
 import {
+  addressOf,
   askProblemText,
   chatRefreshMs,
   chatRows,
+  endedTurns,
   LOST_TEXT,
   lineProblem,
   type MissedLine,
@@ -45,7 +47,7 @@ export function useVaultChat({
    */
   requests: ReadonlyMap<string, RequestState> | null;
   recheck(): void;
-  /** A turn the owner sent that can change the vault (anything but a question) ended: read its cards and meetings. */
+  /** A turn that can change the vault (anything but a question) ended, sent here or seen running: read its cards. */
   settled(): void;
 }): {
   rows: ReactNode;
@@ -55,7 +57,8 @@ export function useVaultChat({
   const [mine, setMine] = useState<ChatTurn[]>([]);
   // Lines that didn't reach the council, kept on this page only. The line being sent shows until the agent answers.
   const [missed, setMissed] = useState<MissedLine[]>([]);
-  const [asking, setAsking] = useState<string | null>(null);
+  /** The line on its way, as typed, and who it names (that agent is shown typing). */
+  const [asking, setAsking] = useState<{ question: string; to: ChatAgent | null } | null>(null);
   // Why the chat box kept the owner's line instead of sending it.
   const [hint, setHint] = useState<string | null>(null);
   const [pace, setPace] = useState(every);
@@ -85,6 +88,22 @@ export function useVaultChat({
     for (const id of fresh) rechecked.current.add(id);
     recheck();
   }, [unreadKey, recheck]);
+  // A meeting the owner opened (a move: the only turn the agent leaves running) that ends, seen running on this screen,
+  // from another tab or after a reload, reads the cards and meetings again at once, not at the next pace.
+  const seenRunning = useRef(new Set<string>());
+  const settledFor = useRef(new Set<string>());
+  const settledNow = useRef(settled);
+  settledNow.current = settled;
+  const runningKey = turns.flatMap((t) => (t.kind !== "question" && t.status === "running" ? [t.id] : [])).join(" ");
+  useEffect(() => {
+    for (const id of runningKey.split(" ")) if (id) seenRunning.current.add(id);
+  }, [runningKey]);
+  const endedKey = endedTurns(turns, seenRunning.current, settledFor.current).join(" ");
+  useEffect(() => {
+    if (!endedKey) return;
+    for (const id of endedKey.split(" ")) settledFor.current.add(id);
+    settledNow.current();
+  }, [endedKey]);
   const keys = useRef(0);
   // An answer that lands after the owner left the vault is dropped, and waiting on a running turn stops.
   const stop = useRef<AbortController | null>(null);
@@ -108,22 +127,28 @@ export function useVaultChat({
   /** True when the line is on its way; false when the chat box should keep it (and `hint` says why). */
   function take(line: string): boolean {
     if (busy) return false;
-    const problem = lineProblem(line);
+    const { to, text } = addressOf(line);
+    if (to && lineLength(text) < 1) {
+      setHint(`Write your question after @${AGENTS[to].name}.`);
+      return false;
+    }
+    const problem = lineProblem(text);
     const signMessage = wallet.signMessage;
     const address = wallet.address;
-    if (problem || !signMessage || !address || lineLength(line) < 1) {
+    if (problem || !signMessage || !address || lineLength(text) < 1) {
       setHint(problem ?? "Phantom can’t sign a message right now, so nothing was sent. Reconnect it and try again.");
       return false;
     }
     setHint(null);
-    const question = line.trim();
-    void send(question, opensMeeting(question), address, signMessage);
+    void send(line.trim(), text, to, address, signMessage);
     return true;
   }
 
+  /** `question` as the owner typed it shows until the agent answers; `text` and `to` are what is sent. */
   async function send(
     question: string,
-    move: boolean,
+    text: string,
+    to: ChatAgent | null,
     address: string,
     signMessage: (m: Uint8Array) => Promise<Uint8Array>,
   ) {
@@ -132,12 +157,13 @@ export function useVaultChat({
     const miss = (text: string, turn: string | null = null) =>
       setMissed((xs) => [...xs, { key: keys.current++, after, question, text, turn }]);
     follow();
-    setAsking(question);
+    setAsking({ question, to });
     const r = await askCouncil({
       vault,
       owner: address,
       signMessage,
-      body: { text: question, ...(move ? { move } : {}) },
+      // "Move it now" opens a meeting; a name goes with any line, as the owner wrote it (the agent answers commands as Kit).
+      body: { text, ...(opensMeeting(text) ? { move: true } : {}), ...(to ? { to } : {}) },
     });
     if (signal?.aborted) return;
     setAsking(null);
@@ -150,9 +176,9 @@ export function useVaultChat({
     chat.reload();
     const keep = (t: ChatTurn) => setMine((xs) => [...xs.filter((x) => x.id !== t.id), t]);
     keep(r.turn);
-    const changes = r.turn.kind !== "question";
+    // One that ended at once (a lower, a raise) reads the cards now; a running one does when it ends (above).
     if (r.turn.status !== "running") {
-      if (changes) settled();
+      if (r.turn.kind !== "question") settled();
       return;
     }
     // A meeting the owner opened: read it every 3 s until it ends. One that can't be read any more is let go, so the
@@ -163,10 +189,7 @@ export function useVaultChat({
       setMine((xs) => xs.filter((x) => x.id !== r.turn.id));
       // The line goes again if the chat shows that turn later (the agent came back and finished it).
       miss(LOST_TEXT, r.turn.id);
-      return;
     }
-    // A meeting's answer can name a card to sign or a new meeting row: read them now, not at the next pace.
-    if (changes) settled();
   }
 
   const items = chatRows(turns, missed);
@@ -188,8 +211,8 @@ export function useVaultChat({
       )}
       {asking && (
         <div className="chat-turn" data-chat="asking">
-          <OwnerLine text={asking} to={null} />
-          <Typing agent="kit" />
+          <OwnerLine text={asking.question} to={null} />
+          <Typing agent={asking.to ?? "kit"} />
         </div>
       )}
     </>
@@ -200,7 +223,7 @@ export function useVaultChat({
     <div className="vault-chat" data-chat="composer">
       <Composer
         label="Talk to the council"
-        placeholder={busy ? "The council is answering…" : "Ask the council about this vault"}
+        placeholder={busy ? "The council is answering…" : "Ask the council, or @Lumen / @Nyx for one of them"}
         quick={QUICK_QUESTIONS}
         disabled={busy}
         note={hint ? <span className="chat-hint">{hint}</span> : PUBLIC_NOTE}
