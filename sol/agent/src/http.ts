@@ -32,7 +32,7 @@ import { ChatBusyError, ChatRateError, questionOf } from "./chat.ts";
 import { MeetingBusyError } from "./council.ts";
 import { ResolveError } from "./executor.ts";
 import { NoReadingYetError } from "./signals.ts";
-import { JOBS, type Job, type Tier, type WakeReason } from "./types.ts";
+import { AGENTS, type AgentName, JOBS, type Job, type Tier, type WakeReason } from "./types.ts";
 
 const MAX_BODY = 4096;
 const WAKES: readonly WakeReason[] = [
@@ -157,10 +157,14 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       const lower = lowerOf(body.lower);
       if (lower === "bad") return send(res, 400, { error: "lower must be { job, tier } with a job and a tier 0 to 3" });
       if (lower && body.move === true) return send(res, 400, { error: "send move or lower, not both" });
+      if (body.to !== undefined && !AGENTS.includes(body.to as AgentName)) {
+        return send(res, 400, { error: "to must be lumen, nyx or kit" });
+      }
       try {
         const turn = await agent.chat.ask(b, question.text, {
           move: body.move === true,
           ...(lower ? { lower } : {}),
+          ...(body.to !== undefined ? { to: body.to as AgentName } : {}),
         });
         return send(res, turn.status === "running" ? 202 : 200, turn);
       } catch (error) {

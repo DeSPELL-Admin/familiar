@@ -7,6 +7,7 @@
 import { parseOwnerGoal } from "./goal.ts";
 import type { Clock } from "./ports.ts";
 import type {
+  AgentName,
   ChatKind,
   ChatTurn,
   Job,
@@ -18,7 +19,7 @@ import type {
   Tier,
   TierChange,
 } from "./types.ts";
-import { CHAT_KEEP_TURNS } from "./types.ts";
+import { AGENTS, CHAT_KEEP_TURNS } from "./types.ts";
 
 export interface PaperHedge {
   on: boolean;
@@ -45,6 +46,8 @@ export interface SavedStore {
   handled: Entries<AgentStore["handled"]>;
   /** Missing in a state file from before DES-1000. */
   goals?: Entries<AgentStore["goals"]>;
+  /** Missing in a state file from before this field. */
+  lowerLanded?: Entries<AgentStore["lowerLanded"]>;
   /** Missing in a state file from before DES-1010. */
   chats?: Entries<AgentStore["chats"]>;
 }
@@ -75,8 +78,22 @@ export class AgentStore {
    */
   readonly pendingTier = new Map<
     string,
-    { from: Tier; to: Tier; reason: string; results: string[]; result: ScoredResult | null }
+    {
+      from: Tier;
+      to: Tier;
+      reason: string;
+      results: string[];
+      result: ScoredResult | null;
+      /** When it was sent; missing in a state file from before. Kept through reads for the blockhash's life. */
+      at?: string;
+    }
   >();
+  /**
+   * The owner's chat lowers whose answer was lost and that landed later, by `<vault>:<job>`, until the owner hears of it
+   * (DES-1012): "one step" asked again then says it went through instead of stepping twice. Any later change of that
+   * job's tier clears it, and it is let go a while after it landed (when it was recorded, here).
+   */
+  readonly lowerLanded = new Map<string, string>();
   /**
    * When the LP range last moved, per vault (an agent move sent, or an owner-signed move confirmed). Not the program's
    * `lastActionAt.lp`, which a tier raise also restarts (DES-961).
@@ -103,6 +120,7 @@ export class AgentStore {
       scoredUntil: [...this.scoredUntil],
       taken: [...this.taken],
       pendingTier: [...this.pendingTier],
+      lowerLanded: [...this.lowerLanded],
       lastMoveAt: [...this.lastMoveAt],
       windowStart: [...this.windowStart],
       handled: [...this.handled],
@@ -124,6 +142,11 @@ export class AgentStore {
     for (const [k, v] of saved.scoredUntil) this.scoredUntil.set(k, v);
     for (const k of saved.taken) this.taken.add(k);
     for (const [k, v] of saved.pendingTier) this.pendingTier.set(k, v);
+    for (const entry of Array.isArray(saved.lowerLanded) ? saved.lowerLanded : []) {
+      if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "string") {
+        this.lowerLanded.set(entry[0], entry[1]);
+      }
+    }
     for (const [k, v] of saved.lastMoveAt) this.lastMoveAt.set(k, v);
     for (const [k, v] of saved.windowStart) this.windowStart.set(k, v);
     // A meeting cut off mid-action left "in progress": it never acts again, so it stays failed.
@@ -208,7 +231,7 @@ function isChatTurn(t: unknown): t is ChatTurn {
   const c = t as Record<string, unknown>;
   return (
     ["id", "vault", "askedAt", "question", "answer", "model"].every((k) => typeof c[k] === "string") &&
-    c.agent === "kit" &&
+    AGENTS.includes(c.agent as AgentName) &&
     (c.kind === undefined || CHAT_KINDS.includes(c.kind as ChatKind)) &&
     (c.status === "running" || c.status === "answered" || c.status === "failed") &&
     (c.updatedAt === undefined || typeof c.updatedAt === "string") &&
@@ -225,7 +248,8 @@ export const MOVE_CUT =
 
 /** A kept turn as the chat reads it: one from before DES-1011 is a question; one still running ended with a restart. */
 function restoredTurn(t: ChatTurn, now: string): ChatTurn {
-  const turn = { ...t, kind: t.kind ?? "question" };
+  // A turn saved before a field was there: a question, no one named.
+  const turn = { ...t, kind: t.kind ?? "question", to: t.to ?? null };
   if (turn.status !== "running") return turn;
   // It ended with the restart: when is not known, so it is the moment the state file is read back.
   return { ...turn, status: "failed", answer: MOVE_CUT, model: "rules", updatedAt: now };

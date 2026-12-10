@@ -203,6 +203,17 @@ question still goes: it only reads). `move: false` is a question. A turn still `
 back `failed`, telling the owner to check the meetings list and the vault first: the meeting may have acted before it
 stopped. Turns kept before DES-1011 have no `kind` and read back as questions. A typed "Move now." is the same move.
 
+The owner's @ (DES-1013): `{ text, to: "lumen" | "nyx" | "kit" }` asks that agent (Kit when `to` is absent), and the
+turn's `agent` says who answered. Lumen answers as the analyst, from its own reading and proposals in the last meeting;
+Nyx as the risk checker, from its verdicts and that meeting's safety checks; each says Kit's decisions are Kit's. The
+rules are Kit's (the facts table, `{ID}` citations, read-only, the owner's numbers not repeated), with each agent's own
+model (the one it uses in meetings, `DEFAULT_MODELS`). `to` names a question's answerer only: a move, a tier or a
+goal line goes its own way whoever is named. Any other `to` is 400. What the asked agent is shown of its own lines and of the checks (with
+why each failed) has its standalone figures replaced ("[a figure]"): a figure it copies would be refused, so it cites
+the table instead, and an answer that writes the mark itself is refused and asked again. A failed answer says who
+could not answer. The turn keeps `agent` (who answered) and `to` (who was named, or null). The web takes the @name out
+of the line and sends it as `to`: left in, "@nyx lower the LP tier" would be read as a question.
+
 Tier and goal lines (DES-1012) answer in fixed words (`model: "rules"`), never a model's:
 - Lower ("Lower the hedge tier to 1", "헤지 단계 내려", or the tier sheet's `{ text, lower: { job, tier } }`): sent at
   once with the agent's key, as the program allows the agent at any time, and the turn carries `lower: { job, from,
@@ -211,10 +222,12 @@ Tier and goal lines (DES-1012) answer in fixed words (`model: "rules"`), never a
   from that tier). Changes made outside a meeting since the last one (the owner's wallet, a lost set_tier that landed)
   are recorded first, as a meeting would. Recorded in the tier history as the owner's (`by: "owner"`, "The owner
   lowered it in the chat") with its own Memo, and it restarts that job's count. A target at or above the tier sends
-  nothing and says a raise is a card. A send whose answer was lost says so; the next read (a meeting's, or the next
-  lower's) records it as the owner's with its Memo once it lands, and "one step" asked again then says the earlier
-  lower went through instead of stepping twice. Past 40 s (under the web's 60 s wait) the turn says it is still going,
-  and becomes what it did when it ends. A digit written against a citation ("{F1}24 hours") is refused like any other.
+  nothing and says a raise is a card. A send whose answer was lost says so and is waited for through reads for two
+  minutes (its blockhash's life): a lower of that job meanwhile is not sent (and says so), and whichever read sees it land (a
+  meeting's or a lower's) records it as the owner's with its Memo. "One step" asked next then says the earlier lower
+  went through instead of stepping twice (once, within 15 minutes of the landing; any later change of that tier
+  clears it). Past 40 s (under the web's 60 s wait) the turn says it is still going,
+  and becomes what it did when it ends. A digit joined to a citation by anything but a space ("{F1}24 hours", "{F1}.24", "{F1}/24") is refused like any other.
   `move` and `lower` together are 400.
 - Raise ("Raise the LP tier to 3"): never sent by the agent. A signature request for the owner's own set_tier (the
   executor's `requestOwnerTier`, DES-1014), `raise: { job, from, to, signatureId }`; the page shows it like any other, under no meeting.

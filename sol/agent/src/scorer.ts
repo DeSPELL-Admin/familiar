@@ -15,10 +15,20 @@ import { JOBS, type Job, type JobTier, type JobTiers, type ScoredResult, type Ti
 /** The reason of a tier the owner lowered from the chat, in the tier history and its Memo. */
 export const OWNER_CHAT_REASON = "The owner lowered it in the chat";
 
+/**
+ * How long a set_tier whose answer was lost may still land: its blockhash's life (~60 s) and some. Until then a read
+ * that finds the old tier keeps waiting for it; after, it is given up.
+ */
+export const PENDING_TIER_MS = 120_000;
+
+/** How long after a lost chat lower landed "one step" still means that one (said went through, not sent again). */
+export const LANDED_TELL_MS = 15 * 60_000;
+
 /** What the owner's lowering did (`Scorer.lowerForOwner`). */
 export type OwnerLower =
   | { ok: true; from: Tier; to: Tier; signature: string }
   | { ok: false; maybeSent: boolean }
+  | { ok: false; waiting: true }
   | { ok: false; already: Tier; landed?: true };
 
 export class Scorer {
@@ -83,11 +93,14 @@ export class Scorer {
       const now = vault.tiers[job].tier;
       const key = `${vault.address}:${job}`;
       const pending = this.#store.pendingTier.get(key);
+      const unchanged = known !== undefined && known[job] === now;
+      if (pending && unchanged && this.#fresh(pending.at)) continue; // not landed yet; it still may
       this.#store.pendingTier.delete(key);
       if (pending && now === pending.to && (!known || known[job] !== now) && pending.result === null) {
         // The owner's lower from the chat whose answer was lost landed: the owner's change, with its Memo.
         const change = this.#record(vault.address, job, pending.from, now, "owner", pending.reason, [], null);
         await this.#log(vault, change, null);
+        this.#store.lowerLanded.set(key, this.#clock.now());
         changes.push(change);
       } else if (pending?.result && now === pending.to && (!known || known[job] !== now)) {
         // Our lost set_tier landed: it is the result's change, and the result is taken in now (never applied again).
@@ -183,6 +196,7 @@ export class Scorer {
               reason: step.reason,
               results: resultIds,
               result,
+              at: this.#clock.now(),
             });
           }
           defer(result);
@@ -216,14 +230,21 @@ export class Scorer {
    * holds the vault (no meeting runs meanwhile) and passes a fresh read. Changes made outside a meeting since the last
    * one (the owner's wallet, a lost set_tier that landed) are recorded first, as a meeting would, so this one never
    * hides them. `maybeSent`: the send's answer was lost, so the next read tells whether it landed (and records it as
-   * the owner's). `already`: the job is at `tier` or lower, nothing sent.
+   * the owner's). `waiting`: an earlier set_tier of that job may still land, so nothing is sent. `already`: the job is
+   * at `tier` or lower, nothing sent.
    */
   async lowerForOwner(vault: VaultState, job: Job, tier: Tier | null): Promise<OwnerLower> {
-    const synced = await this.syncOwnerChanges(vault);
+    await this.syncOwnerChanges(vault);
     const from = vault.tiers[job].tier;
-    // An earlier lower whose answer was lost has landed: "one step" again would be a second step the owner never saw.
-    const landed = synced.some((c) => c.job === job && c.by === "owner" && c.reason === OWNER_CHAT_REASON);
+    const key = `${vault.address}:${job}`;
+    // An earlier lower whose answer was lost has landed since (this read or a meeting's saw it): "one step" again
+    // would be a second step the owner never saw. Told once.
+    const landedAt = this.#store.lowerLanded.get(key);
+    this.#store.lowerLanded.delete(key);
+    const landed = landedAt !== undefined && Date.parse(this.#clock.now()) - Date.parse(landedAt) < LANDED_TELL_MS;
     if (landed && tier === null) return { ok: false, already: from, landed: true };
+    // One still on its way (the owner's or a meeting's): another would step twice once it lands. Nothing is sent.
+    if (this.#store.pendingTier.has(key)) return { ok: false, waiting: true };
     if (from === 0) return { ok: false, already: from };
     const to = tier ?? ((from - 1) as Tier);
     if (to >= from) return { ok: false, already: from };
@@ -232,8 +253,14 @@ export class Scorer {
     if (!sent.ok) {
       if (sent.maybeSent) {
         // It may land later: the next read records it as the owner's lower, with its Memo.
-        const key = `${vault.address}:${job}`;
-        this.#store.pendingTier.set(key, { from, to: tier, reason: OWNER_CHAT_REASON, results: [], result: null });
+        this.#store.pendingTier.set(key, {
+          from,
+          to: tier,
+          reason: OWNER_CHAT_REASON,
+          results: [],
+          result: null,
+          at: this.#clock.now(),
+        });
         this.#remember(vault);
       }
       return sent;
@@ -322,7 +349,16 @@ export class Scorer {
     };
     this.#store.tierChanges.push(change);
     this.#store.windowStart.set(`${vault}:${job}`, this.#store.results.length);
+    // A newer change of the job: an earlier landed lower is no longer what "one step" would repeat, and a lost send
+    // still waited for is no longer what a later read would find.
+    this.#store.lowerLanded.delete(`${vault}:${job}`);
+    this.#store.pendingTier.delete(`${vault}:${job}`);
     return change;
+  }
+
+  /** A lost set_tier sent at `at` may still land (a state file from before has no time: given up). */
+  #fresh(at: string | undefined): boolean {
+    return at !== undefined && Date.parse(this.#clock.now()) - Date.parse(at) < PENDING_TIER_MS;
   }
 
   #remember(vault: VaultState): void {
