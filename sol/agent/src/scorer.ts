@@ -10,7 +10,16 @@ import { ladderStep } from "./ladder.ts";
 import type { MemoLog } from "./memo.ts";
 import type { Clock, PreparedTx, VaultProgram, VaultState } from "./ports.ts";
 import type { AgentStore } from "./store.ts";
-import { JOBS, type Job, type JobTier, type JobTiers, type ScoredResult, type TierChange } from "./types.ts";
+import { JOBS, type Job, type JobTier, type JobTiers, type ScoredResult, type Tier, type TierChange } from "./types.ts";
+
+/** The reason of a tier the owner lowered from the chat, in the tier history and its Memo. */
+export const OWNER_CHAT_REASON = "The owner lowered it in the chat";
+
+/** What the owner's lowering did (`Scorer.lowerForOwner`). */
+export type OwnerLower =
+  | { ok: true; from: Tier; signature: string }
+  | { ok: false; maybeSent: boolean }
+  | { ok: false; already: Tier };
 
 export class Scorer {
   readonly #program: VaultProgram;
@@ -196,6 +205,24 @@ export class Scorer {
     return changes;
   }
 
+  /**
+   * The owner's lowering from the chat (DES-1012): set_tier from the agent's key at once (the program lets the agent
+   * lower a tier at any time), recorded as the owner's change with its own Memo. The caller holds the vault (no meeting
+   * runs meanwhile) and passes a fresh read. `maybeSent`: the send's answer was lost, so the next read tells whether it
+   * landed (and records it as the owner's). `already`: the job is at `tier` or lower, nothing sent.
+   */
+  async lowerForOwner(vault: VaultState, job: Job, tier: Tier): Promise<OwnerLower> {
+    const from = vault.tiers[job].tier;
+    if (tier >= from) return { ok: false, already: from };
+    const sent = await this.#sendTier(vault, job, tier);
+    if (!sent.ok) return sent;
+    vault.tiers[job].tier = tier;
+    const change = this.#record(vault.address, job, from, tier, "owner", OWNER_CHAT_REASON, [], null);
+    await this.#log(vault, change, sent.signature);
+    this.#remember(vault);
+    return { ok: true, from, signature: sent.signature };
+  }
+
   /** The job's wait at its current tier has passed (the program's check before an agent raise). */
   #ready(vault: VaultState, job: Job): boolean {
     const ready = vault.readyAt[job];
@@ -209,7 +236,7 @@ export class Scorer {
       "tier",
       vault.address,
       { ...change, memo: undefined },
-      `${vault.name} ${change.job} Tier ${change.from}→${change.to} by results${tx}`,
+      `${vault.name} ${change.job} Tier ${change.from}→${change.to} by ${change.by === "owner" ? "the owner" : "results"}${tx}`,
     );
     change.memo = {
       seq: memo.seq,

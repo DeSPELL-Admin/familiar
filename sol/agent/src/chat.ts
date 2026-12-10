@@ -16,20 +16,27 @@
  */
 import { randomUUID } from "node:crypto";
 import { MeetingBusyError } from "./council.ts";
+import { ResolveError } from "./executor.ts";
 import { FactTable, fillStatement } from "./facts.ts";
 import type { AgentModel } from "./model.ts";
 import { pairOf } from "./pairs.ts";
 import { type Clock, positionClosed, type VaultProgram, type VaultState } from "./ports.ts";
 import { CHAT_SCHEMA, CHAT_SYSTEM } from "./prompts.ts";
+import { type BaseSymbol, type ChatRoute, DEFAULT_GOAL, proposeGoal, routeMessage } from "./route.ts";
+import type { OwnerLower } from "./scorer.ts";
 import type { AgentStore } from "./store.ts";
 import {
   type AgentName,
   CHAT_KEEP_TURNS,
   type ChatTurn,
   type FactUnit,
+  type GoalChoice,
   JOB_NAMES,
+  type Job,
   type JobDecision,
   type MeetingRecord,
+  type SignatureRequest,
+  type Tier,
   type WakeReason,
 } from "./types.ts";
 
@@ -46,6 +53,8 @@ export const ANSWER_DEADLINE_MS = 45_000;
 const MIN_TRY_MS = 10_000;
 /** The vault read's share of the deadline: a slow RPC takes the "could not be read" path, not the web's wait. */
 const READ_MS = 10_000;
+/** How long a lower waits for its read, send and Memo; past it the answer is "sent, answer lost". */
+const LOWER_MS = 60_000;
 /** A vault reading older than this (a view's last state, in an RPC outage) is said to be old in the prompt. */
 const STALE_READ_MS = 5 * 60_000;
 /** A chat answer is one to three sentences. */
@@ -54,6 +63,9 @@ const CHAT_MAX_TOKENS = 2_000;
 export const CHAT_FAILED = "Kit could not answer just now. Try again in a minute.";
 export const MOVE_FAILED = "The council could not meet just now. Try again in a minute.";
 export const MOVE_BUSY = "A meeting for this vault was already running. Its result is in the meetings list.";
+export const TIER_FAILED = "That could not be done just now. Try again in a minute.";
+export const LOWER_MAYBE =
+  "The tier change was sent but its answer was lost. The vault page shows the tier once the chain has it.";
 export const MOVE_SLOW = "The meeting is taking longer than it should. Its result will be in the meetings list.";
 /**
  * How long a "Move it now" turn waits for its meeting. Past it the turn fails and the vault's chat takes lines again;
@@ -100,11 +112,20 @@ export interface VaultChatOptions {
   meeting?: (vault: string) => boolean;
   /** How long a move waits for its meeting, ms; default MOVE_DEADLINE_MS. */
   moveDeadlineMs?: number;
+  /**
+   * Lowers a job's tier with the agent's key, no meeting running meanwhile (the scorer's `lowerForOwner` inside the
+   * council's `hold`). MeetingBusyError when a meeting runs. Without it, a lower fails.
+   */
+  lower?: (vault: string, job: Job, tier: Tier) => Promise<OwnerLower>;
+  /** Asks the owner to sign a raise (the executor's `requestOwnerTier`). Without it, a raise fails. */
+  raise?: (input: { vault: string; job: Job; tier: Tier; meeting: string | null }) => Promise<SignatureRequest>;
 }
 
 export interface AskOptions {
-  /** "Move it now": call a meeting instead of answering. */
+  /** "Move it now" (a button): call a meeting instead of answering. */
   move?: boolean;
+  /** The tier sheet's lower (a button): this job to this tier. */
+  lower?: { job: Job; tier: Tier };
 }
 
 /** The question as the chat takes it, or why not. */
@@ -151,10 +172,16 @@ export class VaultChat {
    * per-minute bound; neither is counted or kept.
    */
   async ask(vault: string, question: string, options: AskOptions = {}): Promise<ChatTurn> {
-    if (this.#running.has(vault)) throw new ChatBusyError(`a question for ${vault} is being answered`);
+    // A button says what it is; a typed line is sorted without a model (DES-1014): only a plain instruction acts.
+    const route: ChatRoute = options.move
+      ? { kind: "move" }
+      : options.lower
+        ? { kind: "lower", job: options.lower.job, toTier: options.lower.tier }
+        : routeMessage(question);
+    if (this.#running.has(vault)) throw new ChatBusyError(`a line for ${vault} is being answered`);
     const moving = this.#moving.get(vault);
     if (moving) throw new ChatBusyError(`the owner's meeting for ${vault} is running`, moving.turn);
-    if (options.move && this.#o.meeting?.(vault)) {
+    if ((route.kind === "move" || route.kind === "lower") && this.#o.meeting?.(vault)) {
       throw new ChatBusyError(`a meeting for ${vault} is already running`);
     }
     const nowMs = Date.parse(this.#o.clock.now());
@@ -164,10 +191,11 @@ export class VaultChat {
       throw new ChatRateError(Math.max(1, Math.ceil((oldest + 60_000 - nowMs) / 1000)));
     }
     this.#asked.set(vault, [...recent, nowMs]);
-    if (options.move) return this.#move(vault, question);
+    if (route.kind === "move") return this.#move(vault, question);
     this.#running.add(vault);
     try {
-      const turn = await this.#answer(vault, question);
+      const turn =
+        route.kind === "question" ? await this.#answer(vault, question) : await this.#act(vault, question, route);
       this.#keep(turn);
       return turn;
     } finally {
@@ -188,6 +216,108 @@ export class VaultChat {
     if (!kept || at < 0) return;
     kept[at] = turn;
     this.#o.onChange?.();
+  }
+
+  /**
+   * A tier or goal line (DES-1012): a lower sent with the agent's key now, a raise as a signature request for the owner,
+   * a goal as a proposal for the card. Fixed words only, no model. Throws ChatBusyError when a meeting started first.
+   */
+  async #act(address: string, question: string, route: Exclude<ChatRoute, { kind: "question" | "move" }>) {
+    const base = {
+      id: `chat_${randomUUID()}`,
+      vault: address,
+      askedAt: this.#o.clock.now(),
+      question,
+      kind: route.kind,
+      agent: "kit" as const,
+      cites: [],
+      meetingId: null,
+      model: "rules",
+    };
+    const say = (answer: string, more: Partial<ChatTurn> = {}): ChatTurn => ({
+      ...base,
+      answer,
+      status: "answered",
+      ...more,
+    });
+    const fail = (answer: string): ChatTurn => ({ ...base, answer, status: "failed" });
+    const who = `[chat] ${address.slice(0, 8)} ${route.kind}`;
+    if (route.kind === "goal") {
+      let symbol: BaseSymbol = "SOL";
+      try {
+        const vault = await within(this.#o.program.read(address, { view: true }), READ_MS, "the vault read");
+        if (pairOf(vault).base === "JUP") symbol = "JUP";
+      } catch (error) {
+        console.warn(`${who}: vault read failed: ${error instanceof Error ? error.message : error}`);
+        return fail(TIER_FAILED);
+      }
+      const saved = this.#o.store.goals.get(address);
+      const current: GoalChoice | null = saved
+        ? { maxBehindHold: saved.maxBehindHold, move: saved.move, end: saved.end }
+        : null;
+      const proposed = proposeGoal(current, route, symbol);
+      if ("none" in proposed) return say(proposed.none);
+      const words = [goalWords(proposed.proposal, symbol), "Apply it from the card to save it.", proposed.note ?? ""];
+      return say(words.filter((w) => w !== "").join(" "), {
+        goal: { proposal: proposed.proposal, current: current ?? DEFAULT_GOAL },
+      });
+    }
+    const { job } = route;
+    if (job === null) {
+      return say(
+        `Which job's tier? Say LP, Rebalance, Hedge or LST, for example "${route.kind === "lower" ? "Lower" : "Raise"} the hedge tier to 1".`,
+      );
+    }
+    let vault: VaultState;
+    try {
+      // A fresh read: the tier sent is measured against the chain's, not a view's last state.
+      vault = await within(this.#o.program.read(address), READ_MS, "the vault read");
+    } catch (error) {
+      console.warn(`${who}: vault read failed: ${error instanceof Error ? error.message : error}`);
+      return fail(TIER_FAILED);
+    }
+    const name = JOB_NAMES[job];
+    const from = vault.tiers[job].tier;
+    if (route.kind === "lower") {
+      const to = route.toTier ?? from - 1;
+      if (from === 0) return say(`${name} is at Tier 0 already: it cannot go lower.`);
+      if (to >= from)
+        return say(`${name} is at Tier ${from}: Tier ${to} would not lower it. A raise is a card you sign.`);
+      if (!this.#o.lower) return fail(TIER_FAILED);
+      let sent: OwnerLower;
+      try {
+        sent = await within(this.#o.lower(address, job, to as Tier), LOWER_MS, "the lower");
+      } catch (error) {
+        if (error instanceof MeetingBusyError) throw new ChatBusyError(`a meeting for ${address} is already running`);
+        console.warn(`${who}: ${error instanceof Error ? error.message : error}`);
+        // Still running past the wait: it may yet land, and the next read tells.
+        return fail(error instanceof SlowError ? LOWER_MAYBE : TIER_FAILED);
+      }
+      if ("already" in sent) return say(`${name} is at Tier ${sent.already} now: Tier ${to} would not lower it.`);
+      if (!sent.ok) return fail(sent.maybeSent ? LOWER_MAYBE : TIER_FAILED);
+      return say(`${name} is at Tier ${to} now, down from Tier ${sent.from}. The council acts under it from now on.`, {
+        lower: { job, from: sent.from, to: to as Tier, tx: sent.signature },
+      });
+    }
+    const to = route.toTier ?? from + 1;
+    if (to > 3) return say(`${name} is at Tier 3, the highest.`);
+    if (to <= from) return say(`${name} is at Tier ${from} already: Tier ${to} would not raise it.`);
+    if (!this.#o.raise) return fail(TIER_FAILED);
+    const meeting = this.#o.store.meetingsOf(address).at(-1)?.id ?? null;
+    try {
+      const request = await this.#o.raise({ vault: address, job, tier: to as Tier, meeting });
+      return say(
+        `Sign the raise of ${name} from Tier ${from} to Tier ${to} on the vault page: a raise takes your wallet.`,
+        {
+          raise: { job, from, to: to as Tier, signatureId: request.id },
+        },
+      );
+    } catch (error) {
+      // 409: already at that tier, or a newer raise replaced it: the program's own words.
+      if (error instanceof ResolveError && error.status === 409) return say(`${error.message}.`);
+      console.warn(`${who}: ${error instanceof Error ? error.message : error}`);
+      return fail(TIER_FAILED);
+    }
   }
 
   /** "Move it now": keeps the turn `running` and calls the meeting; the turn ends when the meeting does. */
@@ -478,4 +608,12 @@ export function moved(meeting: MeetingRecord): Partial<ChatTurn> {
     model: kit?.model ?? "rules",
     status: "answered",
   };
+}
+
+/** A goal in words, for the owner (its numbers come from fixed choices, not a model). */
+function goalWords(goal: GoalChoice, base: BaseSymbol): string {
+  const percent = Math.round(Math.abs(goal.maxBehindHold) * 100);
+  const pace = goal.move === "calm" ? "a calm pace" : "a normal pace";
+  const end = goal.end === "base" ? `ending in ${base}` : goal.end === "usd" ? "ending in dollars" : "no end token";
+  return `The goal I would set: at most ${percent}% behind just holding, ${pace}, ${end}.`;
 }
