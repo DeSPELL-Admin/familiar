@@ -223,10 +223,11 @@ Tier and goal lines (DES-1012) answer in fixed words (`model: "rules"`), never a
   are recorded first, as a meeting would. Recorded in the tier history as the owner's (`by: "owner"`, "The owner
   lowered it in the chat") with its own Memo, and it restarts that job's count. A target at or above the tier sends
   nothing and says a raise is a card. A send whose answer was lost says so and is waited for through reads for two
-  minutes (its blockhash's life): a lower of that job meanwhile is not sent, and whichever read sees it land (a
+  minutes (its blockhash's life): a lower of that job meanwhile is not sent (and says so), and whichever read sees it land (a
   meeting's or a lower's) records it as the owner's with its Memo. "One step" asked next then says the earlier lower
-  went through instead of stepping twice (once; any later change of that tier clears it). Past 40 s (under the web's 60 s wait) the turn says it is still going,
-  and becomes what it did when it ends. A digit written against a citation ("{F1}24 hours", "{F1}.24") is refused like any other.
+  went through instead of stepping twice (once, within 15 minutes of the landing; any later change of that tier
+  clears it). Past 40 s (under the web's 60 s wait) the turn says it is still going,
+  and becomes what it did when it ends. A digit joined to a citation by anything but a space ("{F1}24 hours", "{F1}.24", "{F1}/24") is refused like any other.
   `move` and `lower` together are 400.
 - Raise ("Raise the LP tier to 3"): never sent by the agent. A signature request for the owner's own set_tier (the
   executor's `requestOwnerTier`, DES-1014), `raise: { job, from, to, signatureId }`; the page shows it like any other, under no meeting.

@@ -72,6 +72,8 @@ export const MOVE_FAILED = "The council could not meet just now. Try again in a 
 export const MOVE_BUSY = "A meeting for this vault was already running. Its result is in the meetings list.";
 export const TIER_FAILED = "That could not be done just now. Try again in a minute.";
 export const TIER_SLOW = "That is taking longer than it should. The vault page shows the tier once it is done.";
+export const LOWER_WAITING =
+  "An earlier tier change for this job may still land, so nothing new was sent. Ask again in two minutes.";
 export const LOWER_MAYBE =
   "The tier change was sent but its answer was lost. The vault page shows the tier once the chain has it.";
 export const MOVE_SLOW = "The meeting is taking longer than it should. Its result will be in the meetings list.";
@@ -210,7 +212,7 @@ export class VaultChat {
       const turn: ChatTurn = {
         ...(route.kind === "question"
           ? await this.#answer(vault, question, to ?? "kit")
-          : await this.#act(vault, question, route)),
+          : await this.#act(vault, question, route, to)),
         to,
       };
       this.#keep(turn);
@@ -246,7 +248,12 @@ export class VaultChat {
    * A tier or goal line (DES-1012): a lower sent with the agent's key now, a raise as a signature request for the owner,
    * a goal as a proposal for the card. Fixed words only, no model. Throws ChatBusyError when a meeting started first.
    */
-  async #act(address: string, question: string, route: Exclude<ChatRoute, { kind: "question" | "move" }>) {
+  async #act(
+    address: string,
+    question: string,
+    route: Exclude<ChatRoute, { kind: "question" | "move" }>,
+    named: AgentName | null,
+  ) {
     const base = {
       id: `chat_${randomUUID()}`,
       vault: address,
@@ -254,7 +261,7 @@ export class VaultChat {
       question,
       kind: route.kind,
       agent: "kit" as const,
-      to: null,
+      to: named,
       cites: [],
       meetingId: null,
       model: "rules",
@@ -330,7 +337,9 @@ export class VaultChat {
           if (sent.landed) return say(`${name} is at Tier ${sent.already} now: your earlier lower went through.`);
           return notLower(sent.already, route.toTier ?? sent.already);
         }
-        return sent.ok ? lowered(sent) : fail(sent.maybeSent ? LOWER_MAYBE : TIER_FAILED);
+        if (sent.ok) return lowered(sent);
+        if ("waiting" in sent) return fail(LOWER_WAITING);
+        return fail(sent.maybeSent ? LOWER_MAYBE : TIER_FAILED);
       };
       // A first look from this read; the hold reads again and decides (one step is from the tier it finds).
       if (from === 0 || (route.toTier !== null && route.toTier >= from)) return notLower(from, route.toTier ?? from);
@@ -490,7 +499,7 @@ export class VaultChat {
       const filled =
         typeof template !== "string"
           ? { ok: false as const, error: "no statement" }
-          : template.includes(FIGURE)
+          : FIGURE_MARK.test(template)
             ? { ok: false as const, error: `statement copies "${FIGURE}": cite the fact or leave the number out` }
             : fillStatement(template, facts);
       if (filled.ok) {
@@ -632,11 +641,16 @@ const AGENT_LABELS: Record<AgentName, string> = { lumen: "Lumen", nyx: "Nyx", ki
  */
 export function withoutFigures(text: string): string {
   // A number standing alone (not inside a word such as an address or "24h"), ending on a digit, with its % if any.
-  return text.replace(/(?<![\p{L}\p{Nd}{]|\{F|Tier )\p{Nd}(?:[\p{Nd}.,]*\p{Nd})?%?(?![\p{L}\p{Nd}])/gu, FIGURE);
+  return text.replace(
+    /(?<![\p{L}\p{Nd}{]|\{F|Tier |\p{Nd}[.,])\p{Nd}(?:[\p{Nd}.,]*\p{Nd})?%?(?![\p{L}\p{Nd}]|[.,]\p{Nd})/gu,
+    FIGURE,
+  );
 }
 
 /** What a figure is shown as to the asked agent; an answer that copies it is refused like a written number. */
 export const FIGURE = "[a figure]";
+/** The mark as a model may copy it: any case, with or without "a". */
+const FIGURE_MARK = /\[\s*(?:an?\s+)?figures?\s*\]/iu;
 
 /** What `within` throws when the promise did not settle in time. */
 class SlowError extends Error {}

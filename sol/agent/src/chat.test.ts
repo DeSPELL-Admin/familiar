@@ -6,9 +6,9 @@ import {
   ChatBusyError,
   ChatRateError,
   chatFailed,
-  FIGURE,
   KEEP_TURNS,
   LOWER_MAYBE,
+  LOWER_WAITING,
   MOVE_BUSY,
   MOVE_DETAIL,
   MOVE_FAILED,
@@ -24,7 +24,7 @@ import { MeetingBusyError } from "./council.ts";
 import { format } from "./facts.ts";
 import { cite, DEMO_VAULT, demoModel } from "./fake.ts";
 import { DEFAULT_MODELS, type ModelRequest, ScriptedModel } from "./model.ts";
-import { OWNER_CHAT_REASON, PENDING_TIER_MS } from "./scorer.ts";
+import { LANDED_TELL_MS, OWNER_CHAT_REASON, PENDING_TIER_MS } from "./scorer.ts";
 import { AgentStore, MOVE_CUT } from "./store.ts";
 import { setup } from "./test-helpers.ts";
 import type { MeetingRecord, Tier } from "./types.ts";
@@ -517,8 +517,8 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     t.program.send = send;
     // While the lost one may still land, another is not sent: it would step twice.
     t.clock.advance(1);
-    const waiting = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
-    assert.deepEqual([waiting.status, waiting.answer, t.vault().tiers.lp.tier], ["failed", LOWER_MAYBE, 2]);
+    const waiting = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 0");
+    assert.deepEqual([waiting.status, waiting.answer, t.vault().tiers.lp.tier], ["failed", LOWER_WAITING, 2]);
     t.program.simulate = async () => ({ ok: false, error: "nope", logs: [] }) as never;
     t.clock.advance(PENDING_TIER_MS);
     const refused = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
@@ -582,14 +582,14 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
       lower: () => new Promise((r) => (finish = () => r({ ok: true, from: 2, to: 1, signature: "sig" }))),
       tierDeadlineMs: 20,
     });
-    const turn = await chat.ask(DEMO_VAULT, "Lower the LP tier to 1");
-    assert.deepEqual([turn.status, turn.answer], ["failed", TIER_SLOW]);
+    const turn = await chat.ask(DEMO_VAULT, "Lower the LP tier to 1", { to: "nyx" });
+    assert.deepEqual([turn.status, turn.answer, turn.to], ["failed", TIER_SLOW, "nyx"]);
     const before = saved;
     finish();
     await new Promise((r) => setImmediate(r));
     assert.equal(saved, before + 1);
     const ended = chat.turn(DEMO_VAULT, turn.id);
-    assert.deepEqual([ended?.status, ended?.lower?.to, ended?.lower?.tx], ["answered", 1, "sig"]);
+    assert.deepEqual([ended?.status, ended?.lower?.to, ended?.lower?.tx, ended?.to], ["answered", 1, "sig", "nyx"]);
   });
 
   it("fills a slow lower that ended without sending with what happened", async () => {
@@ -632,9 +632,27 @@ describe("tier and goal lines in the chat (DES-1012)", () => {
     assert.equal(again.answer, "LP range is at Tier 1 now: your earlier lower went through.");
     assert.equal(t.vault().tiers.lp.tier, 1, "no second step");
     // Told once: asked again, it steps.
+    assert.equal(t.agent.store.lowerLanded.size, 0);
     t.clock.advance(1);
     const next = await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
     assert.deepEqual([next.lower?.from, next.lower?.to], [1, 0]);
+  });
+
+  it("lets a landed lower go a while after it landed: one step then steps", async () => {
+    const t = setup();
+    await t.meet();
+    const send = t.program.send.bind(t.program);
+    t.program.send = async () => {
+      throw new Error("timeout");
+    };
+    await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
+    t.program.send = send;
+    t.vault().tiers.lp.tier = 1;
+    t.clock.advance(60_000);
+    await t.meet();
+    t.clock.advance(LANDED_TELL_MS);
+    const later = await t.agent.chat.ask(DEMO_VAULT, "lower the LP tier");
+    assert.deepEqual([later.lower?.from, later.lower?.to], [1, 0]);
   });
 
   it("keeps waiting for a lost lower through a read that does not find it yet, and gives it up after", async () => {
@@ -789,7 +807,7 @@ describe("the owner's @ in the chat (DES-1013)", () => {
     assert.match(calls[0]?.system ?? "", /^You are Kit/);
     t.clock.advance(1);
     const lowered = await t.agent.chat.ask(DEMO_VAULT, "Lower the LP tier to 1", { to: "nyx" });
-    assert.deepEqual([lowered.kind, lowered.agent, lowered.lower?.to], ["lower", "kit", 1]);
+    assert.deepEqual([lowered.kind, lowered.agent, lowered.to, lowered.lower?.to], ["lower", "kit", "nyx", 1]);
     assert.equal(calls.length, 1);
   });
 
@@ -798,8 +816,11 @@ describe("the owner's @ in the chat (DES-1013)", () => {
       withoutFigures("Pool price is 0.31% off CoinGecko (over 1%); {F12} at Tier 2, 1,200 USDC, 3."),
       "Pool price is [a figure] off CoinGecko (over [a figure]); {F12} at Tier 2, [a figure] USDC, [a figure].",
     );
-    // Inside a word (an address, a label window) a digit stays: it is not a figure.
-    assert.equal(withoutFigures("Vault 47ntQ9 over 24h"), "Vault 47ntQ9 over 24h");
+    // Inside a word (an address, a label window, "1.5x") a digit stays whole: it is not a figure, nor are its pieces.
+    assert.equal(
+      withoutFigures("Vault 47ntQ9 over 24h at 1.5x, 1,200USDC"),
+      "Vault 47ntQ9 over 24h at 1.5x, 1,200USDC",
+    );
     const { model, calls } = chatModel(() => ({ statement: "It is 5% off." }));
     const t = setup({ model });
     await t.meet();
@@ -825,7 +846,7 @@ describe("the owner's @ in the chat (DES-1013)", () => {
   it("refuses an answer that copies the figure mark, and asks again", async () => {
     let n = 0;
     const { model } = chatModel(() =>
-      n++ === 0 ? { statement: `It is ${FIGURE} off.` } : { statement: "It is fine." },
+      n++ === 0 ? { statement: "It is [A figure] off." } : { statement: "It is fine." },
     );
     const t = setup({ model });
     await t.meet();

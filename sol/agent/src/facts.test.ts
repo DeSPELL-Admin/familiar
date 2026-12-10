@@ -63,6 +63,9 @@ describe("facts", () => {
       "Tier 2{F5}.",
       "Fees {F1}.24 hours.",
       "Fees 3,{F1}.",
+      "Fees {F1}/24 hours.",
+      "Fees {F1}-24 hours.",
+      "At {F1}:24.",
     ]) {
       assert.deepEqual(fillStatement(said, windows), { ok: false, error: "statement writes a digit itself" }, said);
     }

@@ -21,10 +21,14 @@ export const OWNER_CHAT_REASON = "The owner lowered it in the chat";
  */
 export const PENDING_TIER_MS = 120_000;
 
+/** How long after a lost chat lower landed "one step" still means that one (said went through, not sent again). */
+export const LANDED_TELL_MS = 15 * 60_000;
+
 /** What the owner's lowering did (`Scorer.lowerForOwner`). */
 export type OwnerLower =
   | { ok: true; from: Tier; to: Tier; signature: string }
   | { ok: false; maybeSent: boolean }
+  | { ok: false; waiting: true }
   | { ok: false; already: Tier; landed?: true };
 
 export class Scorer {
@@ -96,7 +100,7 @@ export class Scorer {
         // The owner's lower from the chat whose answer was lost landed: the owner's change, with its Memo.
         const change = this.#record(vault.address, job, pending.from, now, "owner", pending.reason, [], null);
         await this.#log(vault, change, null);
-        this.#store.lowerLanded.add(key);
+        this.#store.lowerLanded.set(key, this.#clock.now());
         changes.push(change);
       } else if (pending?.result && now === pending.to && (!known || known[job] !== now)) {
         // Our lost set_tier landed: it is the result's change, and the result is taken in now (never applied again).
@@ -226,7 +230,8 @@ export class Scorer {
    * holds the vault (no meeting runs meanwhile) and passes a fresh read. Changes made outside a meeting since the last
    * one (the owner's wallet, a lost set_tier that landed) are recorded first, as a meeting would, so this one never
    * hides them. `maybeSent`: the send's answer was lost, so the next read tells whether it landed (and records it as
-   * the owner's). `already`: the job is at `tier` or lower, nothing sent.
+   * the owner's). `waiting`: an earlier set_tier of that job may still land, so nothing is sent. `already`: the job is
+   * at `tier` or lower, nothing sent.
    */
   async lowerForOwner(vault: VaultState, job: Job, tier: Tier | null): Promise<OwnerLower> {
     await this.syncOwnerChanges(vault);
@@ -234,10 +239,12 @@ export class Scorer {
     const key = `${vault.address}:${job}`;
     // An earlier lower whose answer was lost has landed since (this read or a meeting's saw it): "one step" again
     // would be a second step the owner never saw. Told once.
-    const landed = this.#store.lowerLanded.delete(key);
+    const landedAt = this.#store.lowerLanded.get(key);
+    this.#store.lowerLanded.delete(key);
+    const landed = landedAt !== undefined && Date.parse(this.#clock.now()) - Date.parse(landedAt) < LANDED_TELL_MS;
     if (landed && tier === null) return { ok: false, already: from, landed: true };
-    // One still on its way: another would step twice once it lands.
-    if (this.#store.pendingTier.has(key)) return { ok: false, maybeSent: true };
+    // One still on its way (the owner's or a meeting's): another would step twice once it lands. Nothing is sent.
+    if (this.#store.pendingTier.has(key)) return { ok: false, waiting: true };
     if (from === 0) return { ok: false, already: from };
     const to = tier ?? ((from - 1) as Tier);
     if (to >= from) return { ok: false, already: from };
