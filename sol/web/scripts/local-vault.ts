@@ -7,6 +7,8 @@
  *     --clone <fee tier 64> --clone-upgradeable-program SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy \
  *     --slots-per-epoch 432000 --bpf-program <familiar_vault id> familiar_vault.so
  *   node sol/web/scripts/local-vault.ts [rpc]        (default http://127.0.0.1:8941)
+ *   node sol/web/scripts/local-vault.ts [rpc] --funds [--evidence <file.json>]
+ *                                        (then the vault screen's Add · Collect · Remove: scripts/vault-funds.ts)
  *
  * Devnet (the 962 rehearsal): our pool and test USDC from sol/devnet/deployments/devnet.json; the owner is the team key
  * (SOLANA_PRIVATE_KEY or CAPTURE_SOLANA_PRIVATE_KEY, base58, 64 bytes), which needs devnet SOL and test USDC. The key is
@@ -333,3 +335,10 @@ console.log(
   `vault ${vault.toBase58()}: owner ok, agent ok, caps [2,2,3,2], stake pool ${stake.stakePool.toBase58()} with its LST account, range ticks ${state.tickLower}..${state.tickUpper}, position NFT held by the vault`,
 );
 if (devnet) console.log(`https://explorer.solana.com/address/${vault.toBase58()}?cluster=devnet`);
+
+// The vault screen's Add liquidity · Remove · Collect on this vault (DES-1017), local validator only.
+if (!devnet && flag("funds") !== null) {
+  const { rehearseFunds } = await import("./vault-funds.ts");
+  const out = flag("evidence");
+  await rehearseFunds(connection, owner, vault, out === "true" ? null : out);
+}
