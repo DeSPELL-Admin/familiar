@@ -552,6 +552,22 @@ describe("track record ledger with the owner's deposits and withdrawals (DES-102
     );
   });
 
+  it("starts and ends where the card does when a flow lands near the first or last point", () => {
+    const at = (h: number, sec: number) => new Date(Date.parse(iso(h)) + sec * 1000).toISOString();
+    // The first deposit lands 30 s before the first read, and a withdrawal 30 s before the last one.
+    const edges = [{ at: at(0, -30), usd: 1000 }, ...flows, { at: at(6, -30), usd: -50 }];
+    const l = trackLedger(meetings, [], null, [], edges);
+    const card = vsHoldOf(meetings, null, edges).value;
+    assert.ok(card !== null);
+    assert.equal(
+      l.series?.data.vaultUsd.length,
+      snaps.length - 2,
+      "the first and last reads are left out, as on the card",
+    );
+    assert.ok(Math.abs(gapAtEnd(l) / (l.startUsd?.data as number) - card) < 1e-9, `${gapAtEnd(l)} vs ${card}`);
+    assert.ok(Math.abs(total(l) - gapAtEnd(l)) < 1e-9);
+  });
+
   it("keeps the real values when a flow cannot be valued", () => {
     const l = trackLedger(meetings, [], null, [], [{ at: iso(2.5), usd: null }]);
     assert.deepEqual(l.series?.data.vaultUsd, trackLedger(meetings, [], null).series?.data.vaultUsd);

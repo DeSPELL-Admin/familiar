@@ -222,6 +222,12 @@ describe("the vault page's goal with the chain's flow reader", () => {
     const record = await gapOf();
     assert.ok(near0(card), String(card));
     assert.ok(near0(record), String(record));
+    // The vault can't be read now (an RPC outage): the flows are still taken out, against the latest known read.
+    program.read = async () => {
+      throw new Error("RPC down");
+    };
+    const offline = await gapOf();
+    assert.ok(near0(offline), String(offline));
   });
 
   it("is not known before the flows are read", async () => {

@@ -415,7 +415,8 @@ export class Agent {
    * What the Track record's ledger is worked out from (DES-1029): the owner's deposits and withdrawals valued as the
    * position card values them (`measureVsHold`), and the history only as far as those flows are read through, so a flow
    * the reader has not seen yet cannot show as a gain or loss. Without the deposit reader, or before its first pass,
-   * the whole history and no flows (a flow then shows as a jump, as before).
+   * the whole history and no flows (a flow then shows as a jump, as before). When the vault can't be read now (an RPC
+   * outage), the flows are valued against its latest read this run and the history ends where it ended.
    */
   #flowFreeHistory(
     vault: string,
@@ -423,25 +424,24 @@ export class Agent {
   ): { meetings: MeetingRecord[]; last: VaultState | null; flows: ValuedFlow[] | null } {
     const meetings = this.store.meetingsOf(vault);
     const deposits = this.#o.deposits;
-    if (!deposits || !last) return { meetings, last, flows: null };
+    const reads = this.#recentReads.get(vault) ?? [];
+    const byTime = (a: { readAt: string }, b: { readAt: string }) => Date.parse(a.readAt) - Date.parse(b.readAt);
+    // What the flows are valued against (its mints and price): the read now, else the latest this run (a meeting's
+    // snapshot has no mints).
+    const basis = last ?? [...reads].sort(byTime).at(-1) ?? null;
+    if (!deposits || !basis) return { meetings, last, flows: null };
     void deposits.refresh(vault);
     const flows = deposits.flows(vault);
     const through = deposits.through(vault);
     if (!flows || !through) return { meetings, last, flows: null };
     const throughMs = Date.parse(through);
     const seen = (s: { readAt: string }) => Date.parse(s.readAt) <= throughMs;
-    const reads = this.#recentReads.get(vault) ?? [];
-    const valued = flowValuesOf(last, flows, (mint) => deposits.decimals(mint) ?? null, [
+    const valued = flowValuesOf(basis, flows, (mint) => deposits.decimals(mint) ?? null, [
       ...meetings.map((m) => m.state),
       ...reads,
-      last,
+      ...(last ? [last] : []),
     ]);
-    const end = seen(last)
-      ? last
-      : (reads
-          .filter(seen)
-          .sort((a, b) => Date.parse(a.readAt) - Date.parse(b.readAt))
-          .at(-1) ?? null);
+    const end = last && seen(last) ? last : (reads.filter(seen).sort(byTime).at(-1) ?? null);
     return { meetings: meetings.filter((m) => seen(m.state)), last: end, flows: valued };
   }
 

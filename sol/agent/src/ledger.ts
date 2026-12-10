@@ -209,16 +209,17 @@ function stretchGrowth(
 }
 
 /**
- * Each point's value with the owner's deposits and withdrawals taken out (DES-1029): the start value grown by the
- * vault's own return, chained as in `vsHoldOf` over the points no flow lands near. A point a flow lands near takes the
- * value in between its clear neighbours (by time), or the last clear one's after the last; points before the first
- * clear one take the start value. Null when a flow cannot be valued or placed, or no point is clear.
+ * Each point's value with the owner's deposits and withdrawals taken out (DES-1029): the first clear point's value
+ * grown by the vault's own return, chained as in `vsHoldOf` over the points no flow lands near. A point a flow lands
+ * near between two clear ones takes the value in between them (by time). Points before the first clear one or after
+ * the last are left out (null), as `vsHoldOf` leaves them out, so the record starts and ends where the card does. Null
+ * when a flow cannot be valued or placed, or no point is clear.
  */
-function flowFreeValues(points: readonly Point[], flows: readonly ValuedFlow[]): number[] | null {
+function flowFreeValues(points: readonly Point[], flows: readonly ValuedFlow[]): (number | null)[] | null {
   const flowAt = flows.map((f) => Date.parse(f.at));
   const clear = points.flatMap((p, i) => (clearOfFlows(p, flowAt) ? [i] : []));
   if (clear.length === 0) return null;
-  const start = (points[0] as Point).valueUsd;
+  const start = (points[clear[0] as number] as Point).valueUsd;
   const index = new Map<number, number>([[clear[0] as number, 1]]);
   for (let k = 1; k < clear.length; k++) {
     const a = clear[k - 1] as number;
@@ -232,9 +233,8 @@ function flowFreeValues(points: readonly Point[], flows: readonly ValuedFlow[]):
     if (own !== undefined) return start * own;
     const before = clear.filter((c) => c < i).at(-1);
     const after = clear.find((c) => c > i);
-    if (before === undefined) return start;
+    if (before === undefined || after === undefined) return null;
     const from = index.get(before) as number;
-    if (after === undefined) return start * from;
     const a = (points[before] as Point).at;
     const b = (points[after] as Point).at;
     return start * (from + ((index.get(after) as number) - from) * ((p.at - a) / (b - a)));
@@ -295,9 +295,9 @@ function withoutFlows(points: Point[], flows: readonly ValuedFlow[] | null): Poi
   if (!flows || flows.length === 0) return points;
   const values = flowFreeValues(points, flows);
   if (!values) return points;
-  return points.map((p, i) => {
-    const valueUsd = values[i] as number;
-    return { ...p, valueUsd, scale: valueUsd / p.valueUsd };
+  return points.flatMap((p, i) => {
+    const valueUsd = values[i];
+    return valueUsd == null ? [] : [{ ...p, valueUsd, scale: valueUsd / p.valueUsd }];
   });
 }
 
