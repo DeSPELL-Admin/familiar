@@ -9,6 +9,7 @@ import {
   rejectRequest,
   requestText,
   requestTransaction,
+  signedNote,
   signRequest,
 } from "./sign-request.ts";
 
@@ -255,3 +256,21 @@ describe("requestText", () => {
     assert.equal(requestText(request({ status: "expired" })), "expired unsigned");
   });
 });
+
+describe("signedNote (DES-1037)", () => {
+  const SIG = "3J9qFd4ebZJ8pQKrcNAxiwBHBa2w6iTmHGjTLM2H8EWXd6k1K4H6vtEZJNxGELEAS4qp1Ybz7xH2c9mV3nKdW8rT";
+
+  it("says it was sent and links the transaction by a short label, not its URL in the text", () => {
+    const note = signedNote(SIG, "https://api.devnet.solana.com");
+    assert.equal(note.text, "Signed and sent on devnet.");
+    assert.doesNotMatch(note.text, /https?:|explorer/i, "a URL has no spaces, so it ran out of the card");
+    assert.equal(note.link?.url, `https://explorer.solana.com/tx/${SIG}?cluster=devnet`);
+    assert.equal(note.link?.label, "3J9q…W8rT on Solana Explorer");
+  });
+
+  it("links a local validator's transaction to the explorer's custom cluster", () => {
+    const note = signedNote(SIG, "http://127.0.0.1:8899");
+    assert.match(note.link?.url ?? "", /cluster=custom&customUrl=http%3A%2F%2F127\.0\.0\.1%3A8899$/);
+  });
+});
+
