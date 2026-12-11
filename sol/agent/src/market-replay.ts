@@ -15,6 +15,10 @@
  * Everything else stays live: the vault and its tokens (devnet), the reference price and the token checks, JitoSOL's
  * market ratio and yield, the outside signals, the paper hedge, the tiers and their limits, and every transaction (the agent key on devnet). Each meeting
  * of such a vault records the replayed hour (`MeetingRecord.marketReplay`), and the prompts and the screens say so.
+ *
+ * The window's candles are hourly (the keyless OHLCV serves 15-minute candles only 61 days back), so its volatility
+ * reads a few percent lower in σ² than the live 15-minute candles would (3–8% in two 30-day spans of the earlier
+ * window, mid-October to late November 2026, where both exist), and its LVR a little lower with it.
  */
 import { MOVE_NETWORK_FEE_SOL, type ScoringContext } from "@familiar/sol-data";
 import { pairOf } from "./pairs.ts";
@@ -49,9 +53,14 @@ export function replayPromptLine(r: MarketReplayStamp, meeting: "this meeting" |
     `Market replay: in ${meeting}, the fees, LVR, volatility and idle-day figures of the move, rebalance and LST`,
     `economics are a replay of a past hour of ${r.pool}${ended}, scaled to the devnet pool's price. The vault, its tokens,`,
     "the pool price, the reference price, JitoSOL's ratio and yield, and every transaction are live devnet. When you",
-    "describe the market behind those figures, say it is the replayed mainnet hour, not today's market. The replay is",
-    "how this demo vault reads its market by design: weigh its figures as this meeting's market, and do not",
-    "count their being replayed as a risk of an action.",
+    "describe the market behind those figures, say it is the replayed mainnet hour, not today's market.",
+    // Only the meeting weighs actions: a chat answer explains the last meeting and decides nothing.
+    ...(meeting === "this meeting"
+      ? [
+          "The replay is how this demo vault reads its market by design: weigh its figures as this meeting's market,",
+          "and do not count their being replayed as a risk of an action.",
+        ]
+      : []),
   ].join(" ");
 }
 

@@ -219,6 +219,8 @@ describe("the council on the market replay", () => {
     assert.equal(m1?.marketReplay?.pool, "SOL / USDC (mainnet)");
     const lines = prompts.filter((p) => p.includes("Market replay:"));
     assert.ok(lines.length > 0);
+    // The meeting weighs the replayed figures as its market, not as a risk of acting.
+    assert.ok(lines.some((p) => p.includes("not count their being replayed as a risk")));
     // No date or hour for a statement to copy: the card shows it.
     for (const p of lines) assert.ok(!p.includes(iso(replay.fromSec).slice(0, 10)));
     const summary = agent.meetings(m1?.vault ?? "").find((s) => s.id === m1?.id);
@@ -247,6 +249,8 @@ describe("the council on the market replay", () => {
     prompts.length = 0;
     await agent.chat.ask(m.vault, "Why did you hold?").catch(() => null);
     assert.ok(prompts.some((p) => p.includes("Market replay: in the last meeting")));
+    // The chat decides nothing, so it is not told how to weigh an action.
+    assert.ok(!prompts.some((p) => p.includes("risk of an action")));
   });
 
   it("does not record a replay for a vault on today's market", async () => {
