@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { balanceText, fineUsd, gainText } from "./format.ts";
+import { balanceText, feeAmountsText, fineUsd, gainText } from "./format.ts";
 
 describe("fineUsd (DES-1034, the DES-1032 rule on the web)", () => {
   it("keeps two significant digits under $1, so small amounts don't collapse to $0 or $1", () => {
@@ -63,5 +63,22 @@ describe("gainText (DES-1034)", () => {
     assert.deepEqual(gainText(-0.0036, -0.000_018), { text: "$0.00 (0.00%)", tone: "zero" });
     // Over half a cent shows even when the percent rounds to 0.00%.
     assert.deepEqual(gainText(-0.006, -0.000_02), { text: "−$0.006 (0.00%)", tone: "neg" });
+  });
+});
+
+describe("Fees earned on a small vault (DES-1039)", () => {
+  it("shows a fee under a cent as an amount, and a real zero as $0.00", () => {
+    assert.equal(fineUsd(0.0042), "$0.0042");
+    assert.equal(fineUsd(0.000_31), "$0.00031");
+    assert.equal(fineUsd(0.16), "$0.16");
+    assert.equal(fineUsd(0), "$0.00");
+    assert.equal(fineUsd(1234.5), "$1,234.50");
+  });
+
+  it("keeps a non-zero token fee visible, and big ones at their usual places", () => {
+    assert.equal(feeAmountsText([0.000_012, 0.0031], "SOL", "USDC"), "0.000012 SOL · 0.0031 USDC");
+    assert.equal(feeAmountsText([0.0612, 9.7], "SOL", "USDC"), "0.0612 SOL · 9.70 USDC");
+    assert.equal(feeAmountsText([5.62, 5.11], "JUP", "USDC"), "5.62 JUP · 5.11 USDC");
+    assert.equal(feeAmountsText([0, 0], "SOL", "USDC"), "0.0000 SOL · 0.00 USDC");
   });
 });

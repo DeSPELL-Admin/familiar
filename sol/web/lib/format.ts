@@ -66,6 +66,14 @@ export function gainText(gainUsd: number, fraction: number): { text: string; ton
   return { text: `${text} (${pctText})`, tone: gainUsd < 0 ? "neg" : "pos" };
 }
 
+/**
+ * The fees line under "Fees earned": each token at its usual places (SOL 4, the rest 2), but a non-zero fee never reads
+ * as nothing ("0.000012 SOL · 0.0031 USDC", not "0.0000 SOL · 0.00 USDC") on a small vault (DES-1039).
+ */
+export function feeAmountsText(amounts: [number, number], token0: string, token1: string): string {
+  return `${amount(amounts[0], token0 === "SOL" ? 4 : 2)} ${token0} · ${amount(amounts[1], 2)} ${token1}`;
+}
+
 /** A large dollar figure as the pool cards show it: $38.6M, $2.9M, $940.5K. */
 export function compactUsd(n: number): string {
   if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
