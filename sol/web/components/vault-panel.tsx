@@ -2,7 +2,7 @@
 
 import type { Job as JobKey, SignalsView, Tier, VaultView } from "../lib/api-types.ts";
 import { gainBasis, gainOf } from "../lib/deposit.ts";
-import { fmt, pct, signedPct, usd } from "../lib/format.ts";
+import { fineUsd, fmt, pct, signedPct, usd } from "../lib/format.ts";
 import { goalSourceNote, VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, pairOf, shortKey, type TokenSymbol } from "../lib/pools.ts";
@@ -46,7 +46,7 @@ export function tierLine(job: JobKey, tier: Tier, view: VaultView, pool?: PoolOp
     const share = (def?.pctOfDelta?.[tier] ?? 0) / 100;
     return `Paper short up to ${pct(share)} of LP delta · ${fmt(view.hedge.deltaSol * share)} ${pairOf(view, pool).base}`;
   }
-  const alone = usd(view.valueUsd * (def?.share?.[tier] ?? 0), 0);
+  const alone = fineUsd(view.valueUsd * (def?.share?.[tier] ?? 0), 0);
   if (job === "lp") return `Alone up to ${alone} · shift ${LP_SHIFT[tier]} · ${LP_WAIT[tier]}`;
   if (job === "rebalance") return `Swap alone up to ${alone}`;
   return `Stake idle SOL alone up to ${alone}`;
@@ -137,8 +137,9 @@ export function VaultPanel(p: PanelProps) {
   const basis = gainBasis(view);
   const { usd: gain, pct: gainPct } = gainOf(view) ?? { usd: 0, pct: 0 };
   const vsHold = vsHoldView(view.goal.vsHold);
-  // Under a cent shows as $0.00: no sign and no colour, like every zero on these screens.
-  const gainZero = Math.abs(gain) < 0.005;
+  // A small vault's gain keeps two significant digits (−$0.0036), so the amount and its % agree on the sign (DES-1034).
+  // Only one too small to write shows as $0.00 (0.00%): no sign and no colour, like every zero on these screens.
+  const gainZero = Math.abs(gain) < 0.000_001;
   const hedgeOn = view.hedge.on && p.tiers.hedge > 0;
   const fundingDay = p.signals?.fundingHourly == null ? null : p.signals.fundingHourly * 24;
   const dp = pool.priceDecimals;
@@ -194,7 +195,7 @@ export function VaultPanel(p: PanelProps) {
               data-testid="gain-line"
             >
               {gainZero ? "" : gain < 0 ? "−" : "+"}
-              {usd(Math.abs(gain))} ({signedPct(gainPct, 2)}) {basis.label}
+              {gainZero ? "$0.00 (0.00%)" : `${fineUsd(Math.abs(gain))} (${signedPct(gainPct, 2)})`} {basis.label}
               {pool.token0 !== "SOL" && " · test tokens"}
               {basis.devnet && <SourceTag source="devnet" />}
             </div>

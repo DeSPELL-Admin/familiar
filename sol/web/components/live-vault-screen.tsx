@@ -15,7 +15,7 @@ import type {
 } from "../lib/api-types.ts";
 import { DEMO_STAMP } from "../lib/demo.ts";
 import { explorerTx, sendVaultTransaction } from "../lib/devnet-vault-client.ts";
-import { usd } from "../lib/format.ts";
+import { fineUsd } from "../lib/format.ts";
 import { requestLimitNote, requestReasonText, wakeLabel } from "../lib/goal.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
 import { type PoolOption, poolForVault, withPrice } from "../lib/pools.ts";
@@ -560,7 +560,7 @@ function RequestCard({
           ? ` · ${request.detail}`
           : ""}
       </span>
-      <span className="note">{requestLimitNote(request, (n) => usd(n, 0), paper)}</span>
+      <span className="note">{requestLimitNote(request, (n) => fineUsd(n, 0), paper)}</span>
       <span className="note" data-testid="tx-note">
         {paper
           ? "A paper hedge: approving records it, nothing is sent on chain."

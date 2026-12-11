@@ -17,6 +17,38 @@ export function usd(n: number, decimals = 2): string {
   return `$${fmt(n, decimals)}`;
 }
 
+/**
+ * A dollar amount that keeps small values apart, by the rule the agent writes its facts with (DES-1032): under $1 two
+ * significant digits ($0.21, $0.019, never $0), under $10 cents ($3.90), anything larger at `decimals` ($255). So a
+ * $2 vault's tiers read $0.21 / $0.54 / $1.07 instead of $0 / $1 / $1 (DES-1034).
+ */
+export function fineUsd(n: number, decimals = 2): string {
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "−" : "";
+  if (abs !== 0 && abs < 0.000_001) return `${sign}under $0.000001`;
+  if (abs !== 0 && abs < 1) {
+    const digits = Math.max(2, 1 - Math.floor(Math.log10(abs)));
+    const text = fmt(abs, digits);
+    // 0.996 rounds up to "1.00": past $1 it takes the cents below.
+    if (Number(text) < 1) return `${sign}$${text.replace(/(\.\d\d\d*?)0+$/, "$1")}`;
+  }
+  // Zero stays plain ("$0" for an empty vault's tiers); a non-zero amount under $10 keeps its cents.
+  const cents = abs !== 0 && Number(fmt(abs, 2).replace(/,/g, "")) < 10;
+  return `${sign}$${fmt(abs, cents ? Math.max(2, decimals) : decimals)}`;
+}
+
+/**
+ * A wallet balance at `decimals`, rounded down: what the shown figure promises is there, so typing it back fits
+ * ("3.90", not "4" for 3.90 USDC; 3.899 shows "3.89"). A non-zero balance below the smallest step keeps three
+ * significant digits, like `amount`.
+ */
+export function balanceText(n: number, decimals: number): string {
+  if (n !== 0 && Math.abs(n) < 10 ** -decimals) return amount(n, decimals);
+  const step = 10 ** decimals;
+  // The small nudge keeps a float like 0.29 * 100 = 28.999… from flooring a whole step away.
+  return fmt(Math.floor(n * step + 1e-6) / step, decimals);
+}
+
 /** A large dollar figure as the pool cards show it: $38.6M, $2.9M, $940.5K. */
 export function compactUsd(n: number): string {
   if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;

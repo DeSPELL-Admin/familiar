@@ -4,7 +4,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { DEMO_STAMP } from "../lib/demo.ts";
 import { type Amounts, balanceFrom, depositValue, exceedsBalance, isAmount, token0Share } from "../lib/deposit.ts";
 import type { ExistingVaults } from "../lib/existing-vaults.ts";
-import { amount, amountInputText, compactCount, compactUsd, fmt, pct, usd } from "../lib/format.ts";
+import { amount, amountInputText, balanceText, compactCount, compactUsd, fmt, pct, usd } from "../lib/format.ts";
 import { endChoices, type Goal, LOSS_LIMITS, MOVE_STYLES } from "../lib/goal.ts";
 import {
   type Ceilings,
@@ -354,7 +354,7 @@ export function AmountInput({
         <span className="num">{note ?? usd(usdValue)}</span>
         {balance !== null && (
           <span className="num bal">
-            Balance {fmt(balance, symbol === "USDC" ? 0 : Math.min(decimals, 4))}
+            Balance {balanceText(balance, symbol === "USDC" ? 2 : Math.min(decimals, 4))}
             <button
               type="button"
               className="max dim-when-locked"
