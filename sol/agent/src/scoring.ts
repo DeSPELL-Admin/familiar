@@ -22,6 +22,7 @@ import {
   type ScoringContext,
   tickToPrice,
 } from "@familiar/sol-data";
+import { recentRatios } from "./depeg.ts";
 import { LP_SHIFT_WIDTHS, POLICIES } from "./jobs.ts";
 import { pairOf, tickDecimals } from "./pairs.ts";
 import {
@@ -415,11 +416,8 @@ export async function rebalanceEconomics(
  */
 export async function lstEconomics(contexts: ScoringContexts, vault: VaultState): Promise<Sourced<LstEconomics>> {
   const position = positionOf(vault);
-  const lst = lstEconomicsOf(
-    await contexts.get(vault.pool),
-    { ...position, jitoSolHeld: vault.holdings.jitoSol, needSol: 0 },
-    null,
-  );
+  const ctx = await contexts.get(vault.pool);
+  const lst = lstEconomicsOf(ctx, { ...position, jitoSolHeld: vault.holdings.jitoSol, needSol: 0 }, null);
   const d = lst.data;
   return envelope(lst, {
     idleSol: d.idleSol,
@@ -428,7 +426,7 @@ export async function lstEconomics(contexts: ScoringContexts, vault: VaultState)
     apy: d.apy,
     unstakeCost: d.unstakeCost,
     expectedIdleDays: d.expectedIdleDays,
-    marketRatio: d.marketRatio,
+    marketRatios: recentRatios(ctx.lst.data.points),
   });
 }
 

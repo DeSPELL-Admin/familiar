@@ -21,6 +21,7 @@ import {
   getSimplePrice,
   type VaultSafetyOptions,
 } from "@familiar/sol-data";
+import { recentRatios } from "./depeg.ts";
 import { pairOf } from "./pairs.ts";
 import type {
   HedgeInput,
@@ -109,7 +110,7 @@ export class CoinGeckoData implements MarketData {
       expectedIdleDays: rest.data.expectedIdleDays,
       unstakeCost: UNSTAKE_COST,
       apy: answer.data.apy,
-      marketRatio: answer.data.last.ratio,
+      marketRatios: recentRatios(answer.data.points),
     });
   }
 

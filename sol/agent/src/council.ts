@@ -9,6 +9,7 @@
  * Numbers come only from tools. The agents interpret and choose among the options the formula and the binding checks
  * leave; a failed or invalid model answer falls back to the cautious rule (Nyx opposes, Kit holds), never to an action.
  */
+import { DEPEG_OFF, DEPEG_ON, DEPEG_WINDOW_HOURS, depegReading } from "./depeg.ts";
 import type { Executor } from "./executor.ts";
 import { FactTable, fillStatement } from "./facts.ts";
 import { formatLimit, type GoalReading, goalDetail } from "./goal.ts";
@@ -72,8 +73,6 @@ export const REFERENCE_RETRY_GAP = 0.005;
 export const HEDGE_DRIFT = 0.1;
 /** Funding against the short above this per day halves the hedge. */
 export const FUNDING_AGAINST_DAILY = 0.0005;
-/** JitoSOL's market ratio this far under the pool's: no new staking; the owner decides about unstaking. */
-export const DEPEG = 0.005;
 /** Hedge changes and stakes smaller than this are not worth an action. */
 export const MIN_SOL = 0.01;
 
@@ -979,8 +978,9 @@ export class Council {
     // The APY compounds; the daily rate that earns it is ln(1 + apy) / 365.
     const daily = lst.apy > 0 ? Math.log1p(lst.apy) / 365 : 0;
     const breakeven = daily > 0 ? lst.unstakeCost / daily : Number.POSITIVE_INFINITY;
-    // Market ratio under the pool's; null without a pool ratio (then nothing new is staked, see below).
-    const depeg = poolRatio > 0 ? (poolRatio - lst.marketRatio) / poolRatio : null;
+    // The market ratio's 6-hour median under the pool's, with its on and off gaps (DES-1068); null without a pool ratio
+    // or market points (then nothing new is staked, see below).
+    const depeg = depegReading(lst.marketRatios, pool);
     const ids = [
       facts.add("Idle SOL", lst.idleSol, "sol", "vault_state", "devnet"),
       facts.add("JitoSOL held", lst.jitoSolHeld, "sol", "vault_state", "devnet"),
@@ -997,7 +997,15 @@ export class Council {
       // demo until then), even when the yield beside it is CoinGecko's.
       facts.add("Expected idle days", lst.expectedIdleDays, "days", "move_economics", "mainnet-data"),
       ...(depeg !== null
-        ? [facts.add("JitoSOL/SOL market vs pool", -depeg, "ratio", "lst_economics", "mainnet-data")]
+        ? [
+            facts.add(
+              `JitoSOL/SOL market vs pool, ${DEPEG_WINDOW_HOURS}-hour median`,
+              -depeg.gap,
+              "ratio",
+              "lst_economics",
+              "mainnet-data",
+            ),
+          ]
         : []),
     ];
     const plan = (
@@ -1018,7 +1026,7 @@ export class Council {
       // Unstaking pays the pool's exit cost (a share of the SOL); staking in is free.
       costOf: (c, price) => (c.kind === "unstake" ? c.sol * lst.unstakeCost * price : 0),
     });
-    const heldSol = lst.jitoSolHeld * (poolRatio > 0 ? poolRatio : lst.marketRatio);
+    const heldSol = lst.jitoSolHeld * (poolRatio > 0 ? poolRatio : (lst.marketRatios.at(-1)?.ratio ?? 0));
     // What the LP needs back, rounded down; under 0.0001 SOL there is nothing to unstake.
     const needSol = lst.needSol > 0 ? floor4(Math.min(lst.needSol, heldSol)) : 0;
     const unstakeNeed = () => plan(["unstake"], { unstake: { kind: "unstake", sol: needSol } }, "", true);
@@ -1029,11 +1037,12 @@ export class Council {
       if (needSol > 0) return unstakeNeed();
       return plan(["hold"], {}, "No stake pool ratio to check JitoSOL against yet: no new staking");
     }
-    if (depeg > DEPEG) {
-      if (floor4(heldSol) <= 0) return plan(["hold"], {}, "JitoSOL trades under its pool ratio: no new staking");
+    if (depeg.on) {
+      const under = `JitoSOL's ${DEPEG_WINDOW_HOURS}-hour median trades under its pool ratio`;
+      if (floor4(heldSol) <= 0) return plan(["hold"], {}, `${under}: no new staking`);
       return plan(["unstake"], { unstake: { kind: "unstake", sol: floor4(heldSol) } }, "", true, {
         reason: "Depeg",
-        detail: "JitoSOL trades more than 0.5% under its pool ratio: the owner decides whether to unstake",
+        detail: `${under} (on from ${DEPEG_ON * 100}%, off under ${DEPEG_OFF * 100}%): the owner decides whether to unstake`,
       });
     }
     if (needSol > 0) return unstakeNeed();
@@ -1402,7 +1411,7 @@ function noLst(vault: VaultState): Sourced<LstEconomics> {
     apy: 0,
     unstakeCost: 0,
     expectedIdleDays: 0,
-    marketRatio: 0,
+    marketRatios: [],
   });
 }
 

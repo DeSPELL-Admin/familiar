@@ -103,7 +103,7 @@ work; Analyst adds full trade history (see [`data/README.md`](data/README.md)).
 | Simple price<br>`/simple/price`<br>`coingecko.simple_price` | The reference price: every agent instruction carries it, the program checks it, and the devnet bot keeps the pool on it. The "CoinGecko ref · 12s ago" chip |
 | Derivatives<br>`/derivatives`<br>`coingecko.derivatives` | SOL perpetuals on Hyperliquid, Drift, GMX Solana and more: funding and open interest: the paper hedge's funding cost, and signals that wake the council (once history builds up) and only make it more careful |
 | Token info<br>`/onchain/…/tokens/{address}/info`<br>`coingecko.token_info` | Token safety before a vault is made and before every meeting: mint and freeze authority (checked against the chain), honeypot flag, GT score |
-| Market chart<br>`/coins/jito-staked-sol/market_chart`<br>`coingecko.market_chart` | JitoSOL/SOL ratio for 30 days: the staking yield, and the market ratio for the depeg check against our stake pool's own ratio |
+| Market chart<br>`/coins/jito-staked-sol/market_chart`<br>`coingecko.market_chart` | JitoSOL/SOL ratio for 30 days: the staking yield, and the market ratio for the depeg check against our stake pool's own ratio (its 6-hour median: on at 0.5% under, off under 0.25%) |
 
 Data provided by CoinGecko.
 
