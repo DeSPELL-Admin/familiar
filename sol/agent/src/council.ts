@@ -927,6 +927,9 @@ export class Council {
     const toSol = floor4(ratio * hp.deltaSol);
     if (!trigger) return hold("The paper short is on its target");
     if (Math.abs(toSol - state.shortSol) < MIN_SOL) {
+      // A trigger with the short already at the trigger's target (out of range above with no short, funding with the
+      // short already halved, the risk cap already held, a range move that leaves the target where it was) is on target.
+      if (!offTarget(ratio)) return hold("The paper short is on its target");
       // Off its target, but by less than the smallest re-size (DES-1035: a $2 vault's 0.0047 SOL target with no short
       // was said to be "on its target"). The target and the smallest re-size go in as facts, so the meeting record and a
       // chat answer about it can cite both.
