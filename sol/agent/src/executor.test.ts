@@ -711,5 +711,60 @@ describe("executor", () => {
       // When the agent saw it confirmed: still before the next meeting, and with its transaction.
       assert.deepEqual([change?.at, change?.tx?.signature], ["2026-12-08T13:03:00.000Z", "Raise"]);
     });
+
+    it("records a raise a meeting's end read took in while the answer waited", async () => {
+      const t = setup();
+      const request = await signRaise(t);
+      t.vault().tiers.lp.tier = 3;
+      // The answer came during a meeting (no record then); that meeting's end read took Tier 3 in.
+      await t.agent.executor.resolve(request.id, { status: "signed", signature: "Raise" });
+      await t.agent.scorer.apply(await t.program.read(DEMO_VAULT), [], { phase: "end" });
+      t.clock.set("2026-12-08T13:10:00.000Z");
+      await t.agent.scorer.syncOwnerChanges(await t.program.read(DEMO_VAULT));
+      const change = t.agent.store.tierChanges.find((c) => c.job === "lp");
+      assert.deepEqual(
+        [change?.from, change?.to, change?.at, change?.tx?.signature],
+        [0, 3, "2026-12-08T13:01:00.000Z", "Raise"],
+      );
+      assert.ok(change?.memo);
+    });
+
+    it("counts a raise landing in the same second as the job's last change", async () => {
+      const t = setup();
+      const request = await signRaise(t);
+      // The owner lowered LP to 0 from the chat at 13:01:00.400; their raise's block says 13:01:00.
+      t.clock.set("2026-12-08T13:01:00.400Z");
+      t.vault().tiers.lp.tier = 1;
+      await t.agent.scorer.syncOwnerChanges(await t.program.read(DEMO_VAULT));
+      await t.agent.scorer.lowerForOwner(await t.program.read(DEMO_VAULT), "lp", 0);
+      t.vault().tiers.lp.tier = 3;
+      t.clock.set("2026-12-08T13:03:00.000Z");
+      await t.agent.answerSignature(request.id, { status: "signed", signature: "Raise" });
+      assert.equal(t.agent.store.tierChanges.filter((c) => c.job === "lp").at(-1)?.tx?.signature, "Raise");
+    });
+
+    it("never pins a later change on an answer without a block time when the job changed since the ask", async () => {
+      const t = setup();
+      const request = await signRaise(t);
+      t.program.blockTime = async () => null;
+      // A meeting at 13:02 sees Tier 3 before the answer; the owner's wallet sets 3 → 1 at 13:03.
+      t.vault().tiers.lp.tier = 3;
+      t.clock.set("2026-12-08T13:02:00.000Z");
+      await t.agent.scorer.syncOwnerChanges(await t.program.read(DEMO_VAULT));
+      t.vault().tiers.lp.tier = 1;
+      t.clock.set("2026-12-08T13:03:00.000Z");
+      await t.agent.scorer.syncOwnerChanges(await t.program.read(DEMO_VAULT));
+      // The answer arrives late, and a later wallet change 1 → 3 is not this transaction.
+      t.clock.set("2026-12-08T13:05:00.000Z");
+      await t.agent.answerSignature(request.id, { status: "signed", signature: "Raise" });
+      t.vault().tiers.lp.tier = 3;
+      t.clock.set("2026-12-08T13:20:00.000Z");
+      await t.agent.scorer.syncOwnerChanges(await t.program.read(DEMO_VAULT));
+      const last = t.agent.store.tierChanges.filter((c) => c.job === "lp").at(-1);
+      assert.deepEqual(
+        [last?.to, last?.reason, last?.at, last?.tx],
+        [3, "Set by the owner", "2026-12-08T13:20:00.000Z", undefined],
+      );
+    });
   });
 });

@@ -16,6 +16,7 @@ import {
   type Job,
   type JobTier,
   type JobTiers,
+  type OwnerTierChoice,
   type ScoredResult,
   type SignatureRequest,
   type Tier,
@@ -33,6 +34,12 @@ export const OWNER_SIGNED_REASON = "The owner raised it with their signature";
  * that finds the old tier keeps waiting for it; after, it is given up.
  */
 export const PENDING_TIER_MS = 120_000;
+
+/**
+ * A block's time is whole seconds on the chain's clock and a recorded change's is this machine's to the millisecond:
+ * a raise that lands within this of the job's last change still counts as after it.
+ */
+export const BLOCK_CLOCK_SLACK_MS = 2_000;
 
 /** How long after a lost chat lower landed "one step" still means that one (said went through, not sent again). */
 export const LANDED_TELL_MS = 15 * 60_000;
@@ -145,17 +152,19 @@ export class Scorer {
         changes.push(change);
       } else if (known && known[job] !== now) {
         const signed = this.#signedRaise(vault.address, job, now);
+        changes.push(
+          signed
+            ? await this.#recordSigned(vault, job, known[job], now, signed)
+            : this.#record(vault.address, job, known[job], now, "owner", "Set by the owner", [], null),
+        );
+      } else {
+        // The chain shows a tier the history does not, though the agent already knew it: a signed raise that landed
+        // during a meeting, whose end read took the new tier in without a record. Recorded now, as it would have been.
+        const lastTo = this.#store.tierChangesOf(vault.address, job).at(-1)?.to;
+        const signed = lastTo === now ? null : this.#signedRaise(vault.address, job, now);
         if (signed) {
-          // The owner's raise from the sign screen: at its block's time, with its transaction and a Memo (DES-1038).
-          const change = this.#record(vault.address, job, known[job], now, "owner", OWNER_SIGNED_REASON, [], null, {
-            at: signed.at,
-            tx: { signature: signed.signature, explorer: this.#explorer(signed.signature) },
-          });
-          signed.request.tierChange = change.id;
-          await this.#log(vault, change, signed.signature);
-          changes.push(change);
-        } else {
-          changes.push(this.#record(vault.address, job, known[job], now, "owner", "Set by the owner", [], null));
+          const from = lastTo ?? (signed.request.choice as OwnerTierChoice).from;
+          changes.push(await this.#recordSigned(vault, job, from, now, signed));
         }
       }
     }
@@ -306,10 +315,29 @@ export class Scorer {
     return { ok: true, from, to: tier, signature: sent.signature };
   }
 
+  /** The owner's raise from the sign screen: at its block's time, with its transaction and a Memo (DES-1038). */
+  async #recordSigned(
+    vault: VaultState,
+    job: Job,
+    from: Tier,
+    to: Tier,
+    signed: { request: SignatureRequest; signature: string; at: string },
+  ): Promise<TierChange> {
+    const change = this.#record(vault.address, job, from, to, "owner", OWNER_SIGNED_REASON, [], null, {
+      at: signed.at,
+      tx: { signature: signed.signature, explorer: this.#explorer(signed.signature) },
+    });
+    signed.request.tierChange = change.id;
+    await this.#log(vault, change, signed.signature);
+    return change;
+  }
+
   /**
    * The owner's signed raise to `tier` that made this change: a confirmed set_tier from the sign screen not yet in the
    * tier history, landed after the job's last recorded change (an older one answered a change recorded before). The
-   * latest such one; its time is the block's, or when the agent saw it confirmed.
+   * latest such one; its time is the block's, or when the agent saw it confirmed. Without the block's time it landed
+   * somewhere between the ask and the answer, so it counts only when the job had no change since the ask: a late answer
+   * must not claim a later change of the job.
    */
   #signedRaise(
     vault: string,
@@ -325,7 +353,11 @@ export class Scorer {
       const signature = request.signature;
       if (choice.kind !== "set_tier" || choice.tier !== tier || !signature || request.tierChange) continue;
       const at = request.landedAt ?? request.signedAt;
-      if (!at || Date.parse(at) <= after) continue;
+      // Without the block's time it landed somewhere after the ask; the ask is the agent's own clock, so no slack.
+      const since = request.landedAt
+        ? Date.parse(request.landedAt) + BLOCK_CLOCK_SLACK_MS
+        : Date.parse(request.createdAt);
+      if (!at || since <= after) continue;
       if (!found || Date.parse(at) > Date.parse(found.at)) found = { request, signature, at };
     }
     return found;
