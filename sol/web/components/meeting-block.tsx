@@ -58,7 +58,10 @@ export function MeetingBlock({
   play: boolean;
   requests: SignatureRequest[];
 }) {
-  const [open, setOpen] = useState(latest || play);
+  // Open: the newest meeting until the owner folds or opens it themselves. A meeting that is no longer the newest folds
+  // back unless the owner opened it.
+  const [toggled, setToggled] = useState<boolean | null>(null);
+  const open = toggled ?? latest;
   // While playing: how many lines are back and who is typing the next one (Lumen opens, while the lines are read).
   const [replay, setReplay] = useState<{ shown: number; typing: AgentKey | null } | null>(
     play ? { shown: 0, typing: "lumen" } : null,
@@ -117,7 +120,7 @@ export function MeetingBlock({
     })();
   }, [wantPlay, ready, record.state]);
   const replayMeeting = () => {
-    setOpen(true);
+    setToggled(true);
     setReplay({ shown: 0, typing: "lumen" });
     setWantPlay(true);
   };
@@ -131,7 +134,7 @@ export function MeetingBlock({
         text={`Council #${meeting.number} · ${when(meeting.endedAt)}`}
         extra={
           <>
-            {chip ? <Wake kind={chip.kind} text={chip.text} /> : <span className="mdetail">{meeting.wake.detail}</span>}
+            <Wake kind={chip.kind} text={chip.text} />
             {meeting.marketReplay && (
               <span className="pill lilac" data-replay="true">
                 Mainnet replay
@@ -152,7 +155,7 @@ export function MeetingBlock({
               className="mtoggle"
               aria-expanded={open}
               disabled={busy}
-              onClick={() => setOpen((o) => !o)}
+              onClick={() => setToggled(!open)}
             >
               {open ? "Hide meeting" : "Show meeting"}
               <span className={`chev${open ? " up" : ""}`}>

@@ -28,11 +28,24 @@ describe("meetingSteps (DES-1045)", () => {
     );
   });
 
-  it("puts the card under Kit's last line when Kit speaks twice", () => {
+  it("puts the card under Kit's line when Kit speaks twice and last", () => {
     const steps = meetingSteps([turn("kit", "first"), turn("nyx", "objects"), turn("kit", "settled")]);
     assert.deepEqual(
       steps.map((s) => s.card),
       [false, false, true],
+    );
+  });
+
+  it("keeps the card after the last line when Nyx answers Kit last", () => {
+    const steps = meetingSteps([turn("lumen", "range-bound"), turn("kit", "we swap"), turn("nyx", "I object")]);
+    assert.deepEqual(
+      steps.map((s) => [s.agent, s.text, s.card]),
+      [
+        ["lumen", "range-bound", false],
+        ["kit", "we swap", false],
+        ["nyx", "I object", false],
+        ["kit", null, true],
+      ],
     );
   });
 
@@ -84,11 +97,21 @@ describe("wakeChip", () => {
       kind: "chat",
       text: "You asked in the chat",
     });
-    assert.deepEqual(wakeChip({ reason: "goal", detail: "goal off track" }), { kind: "goal", text: "Goal check" });
+    assert.deepEqual(wakeChip({ reason: "goal", detail: "goal: 0.62% behind holding, 62% of the −1% limit" }), {
+      kind: "goal",
+      text: "Goal check: 0.62% behind holding, 62% of the −1% limit",
+    });
+    assert.deepEqual(wakeChip({ reason: "goal", detail: "" }), { kind: "goal", text: "Goal check" });
   });
-  it("gives a regular meeting and the vault's first no chip", () => {
-    assert.equal(wakeChip({ reason: "scheduled", detail: "Regular meeting, every 60 min" }), null);
-    assert.equal(wakeChip({ reason: "new-vault", detail: "First meeting" }), null);
+  it("gives a regular meeting and the vault's first a grey chip with the agent's words", () => {
+    assert.deepEqual(wakeChip({ reason: "scheduled", detail: "Regular meeting, every 60 min" }), {
+      kind: "plain",
+      text: "Regular meeting, every 60 min",
+    });
+    assert.deepEqual(wakeChip({ reason: "new-vault", detail: "First meeting for this vault" }), {
+      kind: "plain",
+      text: "First meeting for this vault",
+    });
   });
 });
 

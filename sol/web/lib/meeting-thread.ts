@@ -15,19 +15,20 @@ export interface MeetingStep {
 }
 
 /**
- * The meeting's lines in the order they were said, Kit's last line carrying the decision card. A meeting with no line
- * from Kit (a record kept before Kit spoke, or none read yet) ends with Kit and the card alone.
+ * The meeting's lines in the order they were said, the decision card last: under Kit's line when Kit spoke last, or
+ * after the last line under Kit's name alone (a record kept without Kit's line, or one where Nyx answered Kit last).
  */
 export function meetingSteps(turns: readonly AgentTurn[]): MeetingStep[] {
-  const lastKit = turns.map((t) => t.agent).lastIndexOf("kit");
+  const last = turns.length - 1;
+  const kitLast = last >= 0 && turns[last]?.agent === "kit";
   const steps: MeetingStep[] = turns.map((t, i) => ({
     key: `t${i}`,
     agent: t.agent,
     job: t.job,
     text: t.text,
-    card: i === lastKit,
+    card: kitLast && i === last,
   }));
-  if (lastKit < 0) steps.push({ key: "kit-card", agent: "kit", job: null, text: null, card: true });
+  if (!kitLast) steps.push({ key: "kit-card", agent: "kit", job: null, text: null, card: true });
   return steps;
 }
 
@@ -40,15 +41,15 @@ export function turnsOf(record: MeetingRecord | null, id: string): readonly Agen
 export const typingMs = (text: string | null) => Math.min(1500, 520 + (text?.length ?? 0) * 4);
 export const STEP_GAP_MS = 260;
 
+export type WakeKind = "price" | "out" | "chat" | "goal" | "plain";
+
 /**
- * Why the meeting woke, as the chip on its title line: a price near or out of the range amber, an outside signal sky,
- * the owner's "Move it now" lilac (its detail is the agent's own sentence about the owner, so the chip says it plainly), a
- * goal check coral. A regular meeting (and the vault's first) has no chip: its
- * detail ("Regular meeting, every 60 min") is plain text after the time.
+ * Why the meeting woke, as the chip on its title line (as on Ethereum, every meeting has one): a price near or out of
+ * the range amber, an outside signal sky, the owner's "Move it now" lilac (its detail is the agent's own sentence about
+ * the owner, so the chip says it plainly), a goal check coral with how far behind holding the vault is and how much of
+ * the limit that uses, a regular meeting or the vault's first grey with the agent's words.
  */
-export function wakeChip(
-  wake: MeetingSummary["wake"],
-): { kind: "price" | "out" | "chat" | "goal"; text: string } | null {
+export function wakeChip(wake: MeetingSummary["wake"]): { kind: WakeKind; text: string } {
   switch (wake.reason) {
     case "near-edge":
     case "out-of-range":
@@ -57,10 +58,12 @@ export function wakeChip(
       return { kind: "out", text: `Woke on: ${wake.detail}` };
     case "owner":
       return { kind: "chat", text: "You asked in the chat" };
-    case "goal":
-      return { kind: "goal", text: "Goal check" };
+    case "goal": {
+      const detail = wake.detail.replace(/^goal:\s*/i, "").trim();
+      return { kind: "goal", text: detail ? `Goal check: ${detail}` : "Goal check" };
+    }
     default:
-      return null;
+      return { kind: "plain", text: wake.detail };
   }
 }
 
