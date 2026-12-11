@@ -1286,6 +1286,19 @@ export class SolanaVaultProgram {
 
   // ---------------------------------------------------------------------------------------------------- owner tx
 
+  /** A confirmed transaction's block time (ISO), or null when it is not found or its block has no time. */
+  async blockTime(signature: string): Promise<string | null> {
+    const tx = await this.#rpc
+      .getTransaction(signature as Signature, {
+        commitment: COMMITMENT,
+        encoding: "json",
+        maxSupportedTransactionVersion: 0,
+      })
+      .send();
+    if (!tx || tx.blockTime === null) return null;
+    return new Date(Number(tx.blockTime) * 1000).toISOString();
+  }
+
   /**
    * Checks an owner's transaction for a signature request. It must be confirmed and carry a vault instruction of the
    * asked kind on this vault, signed by `owner` as its authority, and match what was asked:

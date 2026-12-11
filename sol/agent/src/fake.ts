@@ -323,6 +323,11 @@ export class FakeProgram implements VaultProgram {
     if (after !== undefined && at !== undefined && Date.parse(at) < Date.parse(after) - 60_000) return "mismatch";
     return JSON.stringify(did) === JSON.stringify(want) ? "confirmed" : "mismatch";
   }
+
+  /** An owner transaction's time as it landed (`ownerTxs` `at`), or null. */
+  async blockTime(signature: string): Promise<string | null> {
+    return this.ownerTxs.get(signature)?.at ?? null;
+  }
 }
 
 // ------------------------------------------------------------------------------------------------------ data

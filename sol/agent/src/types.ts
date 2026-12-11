@@ -138,8 +138,11 @@ export interface TierChange {
   reason: string;
   /** Scored results that caused it (meeting id + job), oldest first. */
   results: string[];
+  /** When it changed: the owner's signed transaction's block time when there is one (DES-1038), else when seen. */
   at: string;
   memo: MemoRef | null;
+  /** The owner's own set_tier transaction that made this change, signed on the sign screen (DES-1038). */
+  tx?: { signature: string; explorer: string | null };
 }
 
 // ------------------------------------------------------------------------------------------------------ facts
@@ -453,6 +456,10 @@ export interface SignatureRequest {
   signature: string | null;
   /** When the agent saw the owner's answer confirmed; the move landed between `createdAt` and this. */
   signedAt?: string | null;
+  /** The owner's transaction's block time (the chain's clock), when the chain gave one. */
+  landedAt?: string | null;
+  /** A tier raise's change in the tier history (`TierChange.id`), once recorded: never recorded twice. */
+  tierChange?: string;
   /** A rehearsal's forced choice (`SOL_AGENT_FORCE_ACTION`), not the formula's: the sign screen says "forced (rehearsal)". */
   forced?: true;
 }

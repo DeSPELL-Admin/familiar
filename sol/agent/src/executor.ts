@@ -432,6 +432,11 @@ export class Executor {
       // An owner's older transaction with the same instruction cannot answer a newer request.
       after: request.createdAt,
     });
+    // A tier raise is recorded at the time it landed on chain, not when a meeting next reads it (DES-1038).
+    const landedAt =
+      status === "confirmed" && request.choice.kind === "set_tier"
+        ? await this.#program.blockTime(signature).catch(() => null)
+        : null;
     // Re-checked after the awaits: another answer may have landed meanwhile (expiring meanwhile is no answer).
     if (request.status !== "pending" && request.status !== "expired") {
       throw new ResolveError(409, `request ${id} is already ${request.status}`);
@@ -443,6 +448,7 @@ export class Executor {
     request.status = "signed";
     request.signature = signature;
     request.signedAt = this.#clock.now();
+    if (landedAt) request.landedAt = landedAt;
     if (request.choice.kind === "move_range" || request.choice.kind === "close_range") {
       this.#store.lastMoveAt.set(request.vault, this.#clock.now());
     }

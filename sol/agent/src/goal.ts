@@ -107,4 +107,8 @@ export class OwnerGoals implements VaultProgram {
   confirmOwnerTx(...args: Parameters<VaultProgram["confirmOwnerTx"]>): ReturnType<VaultProgram["confirmOwnerTx"]> {
     return this.#inner.confirmOwnerTx(...args);
   }
+
+  blockTime(signature: string): Promise<string | null> {
+    return this.#inner.blockTime(signature);
+  }
 }

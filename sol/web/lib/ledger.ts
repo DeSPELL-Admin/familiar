@@ -355,8 +355,9 @@ export function ledgerFromRecord(
         score: null,
         unscored: null,
         source: null,
-        explorer: null,
-        tx: false,
+        // The owner's own signed set_tier (DES-1038): its transaction beside our Memo.
+        explorer: c.tx?.explorer ?? null,
+        tx: Boolean(c.tx?.explorer),
         memo: c.memo ? (memoOf.get(c.memo.seq) ?? c.memo) : null,
       }),
     ),

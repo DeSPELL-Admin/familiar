@@ -93,6 +93,10 @@ export class FeeTotals implements VaultProgram {
   confirmOwnerTx(...args: Parameters<VaultProgram["confirmOwnerTx"]>): ReturnType<VaultProgram["confirmOwnerTx"]> {
     return this.#inner.confirmOwnerTx(...args);
   }
+
+  blockTime(signature: string): Promise<string | null> {
+    return this.#inner.blockTime(signature);
+  }
 }
 
 /** The most vaults one agent runs; the rest wait (each costs RPC reads, agent fees and model calls per meeting). */
