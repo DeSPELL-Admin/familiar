@@ -4,32 +4,15 @@ import { PublicKey } from "@solana/web3.js";
 import { useEffect, useRef, useState } from "react";
 import { useAgent } from "../lib/agent-api.ts";
 import { SOON_MS, vaultRefreshMs } from "../lib/agent-refresh.ts";
-import type {
-  Job,
-  MarketReplayStamp,
-  MeetingRecord,
-  MeetingSummary,
-  SignalsView,
-  SignatureRequest,
-  Tier,
-  VaultView,
-} from "../lib/api-types.ts";
+import type { Job, MeetingSummary, SignalsView, SignatureRequest, Tier, VaultView } from "../lib/api-types.ts";
 import { DEMO_STAMP } from "../lib/demo.ts";
 import { explorerTx, sendVaultTransaction } from "../lib/devnet-vault-client.ts";
 import { fineUsd } from "../lib/format.ts";
-import { requestLimitNote, requestReasonText, wakeLabel } from "../lib/goal.ts";
+import { requestLimitNote, requestReasonText } from "../lib/goal.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
+import { newMeetingIds } from "../lib/meeting-thread.ts";
 import { type PoolOption, poolForVault, withPrice } from "../lib/pools.ts";
-import { choiceWords } from "../lib/position.ts";
-import {
-  type AnswerNote,
-  approvePaper,
-  rejectRequest,
-  requestText,
-  signedNote,
-  signRequest,
-  when,
-} from "../lib/sign-request.ts";
+import { type AnswerNote, approvePaper, rejectRequest, signedNote, signRequest } from "../lib/sign-request.ts";
 import { requestStates, vaultGoalOf } from "../lib/vault-chat.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import {
@@ -45,10 +28,11 @@ import {
   shownPaused,
 } from "../lib/vault-pause.ts";
 import { ENDPOINT, shortAddress, usePhantom } from "../lib/wallet.tsx";
+import { MeetingBlock } from "./meeting-block.tsx";
 import { PendingGoalCard } from "./pending-goal-card.tsx";
 import { Side } from "./side.tsx";
 import { SourceTag } from "./sources.tsx";
-import { ExplorerLink, Links, MemoLink, OutsideCard } from "./vault-cards.tsx";
+import { ExplorerLink, Links, OutsideCard } from "./vault-cards.tsx";
 import { requestAnchor, useVaultChat } from "./vault-chat.tsx";
 import { type FundsMode, VaultFundsSheet } from "./vault-funds-sheet.tsx";
 import { TierSheet, VaultPanel } from "./vault-panel.tsx";
@@ -85,6 +69,12 @@ export function LiveVaultScreen({ id }: { id: string }) {
   const signals = useAgent<SignalsView>(known ? `${base}/signals` : null, every);
   const requests = useAgent<SignatureRequest[]>(known ? `${base}/signatures` : null, every);
   const meetings = useAgent<MeetingSummary[]>(known ? `${base}/meetings` : null, every);
+  // The meetings of the first read are history; one that comes after, while the screen is open, plays its lines in.
+  const firstMeetings = useRef<ReadonlySet<string> | null>(null);
+  if (firstMeetings.current === null && meetings.state === "ok") {
+    firstMeetings.current = new Set(meetings.data.map((m) => m.id));
+  }
+  const newMeetings = new Set(newMeetingIds(firstMeetings.current, meetings.state === "ok" ? meetings.data : []));
   // A card the owner is signing stays up until Phantom answers, even if a read again no longer lists it as pending, and
   // after that while it shows why the signature didn't go through.
   const [signing, setSigning] = useState<ReadonlySet<string>>(new Set());
@@ -273,11 +263,12 @@ export function LiveVaultScreen({ id }: { id: string }) {
           {signals.state === "ok" && <OutsideCard signals={signals.data} view={v} pool={pool} extras={NO_EXTRAS} />}
           {meetings.state === "ok" && meetings.data.length > 0 ? (
             meetings.data.map((m, i) => (
-              <MeetingRow
+              <MeetingBlock
                 key={m.id}
                 base={base}
                 meeting={m}
                 latest={i === 0}
+                play={newMeetings.has(m.id)}
                 requests={requests.state === "ok" ? requests.data : []}
               />
             ))
@@ -342,133 +333,6 @@ export function LiveVaultScreen({ id }: { id: string }) {
         />
       )}
     </div>
-  );
-}
-
-/** Outcomes whose reason the owner needs to see on any meeting (a check stopped the job, or a send failed). */
-const EXPLAINED = new Set(["blocked", "failed"]);
-/** On the newest meeting, why each job held too: "why didn't it move?" is the first question there. */
-const EXPLAINED_LATEST = new Set(["blocked", "failed", "held"]);
-
-/** The reason behind each job's outcome, from the meeting's full record. */
-export function outcomeReasons(record: MeetingRecord | null): Partial<Record<Job, string>> {
-  const out: Partial<Record<Job, string>> = {};
-  for (const d of record?.decisions ?? []) {
-    const o = d.outcome;
-    if ((o.status === "blocked" || o.status === "failed" || o.status === "held") && o.reason) out[d.job] = o.reason;
-  }
-  return out;
-}
-
-function MeetingRow({
-  base,
-  meeting,
-  latest,
-  requests,
-}: {
-  base: string;
-  meeting: MeetingSummary;
-  latest: boolean;
-  requests: SignatureRequest[];
-}) {
-  // The summary carries each line's status only: the reasons come from the full meeting, read only when shown.
-  const shown = latest ? EXPLAINED_LATEST : EXPLAINED;
-  const explain = meeting.lines.some((l) => shown.has(l.status));
-  const record = useAgent<MeetingRecord>(explain ? `${base}/meetings/${encodeURIComponent(meeting.id)}` : null);
-  // The summaries are read again on a timer: when a line's status changes, read its reasons again too.
-  const statuses = meeting.lines.map((l) => l.status).join(",");
-  const reload = record.reload;
-  const firstStatuses = useRef(statuses);
-  useEffect(() => {
-    if (statuses !== firstStatuses.current) reload();
-  }, [statuses, reload]);
-  const reasons = outcomeReasons(record.state === "ok" ? record.data : null);
-  return (
-    <div className="card cardpad" data-card="meeting">
-      <div style={{ display: "flex", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
-        <b>Council #{meeting.number}</b>
-        {wakeLabel(meeting.wake) && (
-          <span className="pill amber" data-wake={meeting.wake.reason}>
-            {wakeLabel(meeting.wake)}
-          </span>
-        )}
-        <span className="note">
-          {meeting.wake.detail} · {when(meeting.endedAt)}
-        </span>
-        {meeting.marketReplay && <ReplayPill />}
-      </div>
-      {meeting.marketReplay && <ReplayNote replay={meeting.marketReplay} />}
-      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-        {meeting.lines.map((l) => (
-          <span key={l.job}>
-            {JOB_LABEL[l.job]} · {choiceWords(l.choice)} · <b>{l.status.replace(/-/g, " ")}</b>
-            {l.status === "needs-signature" &&
-              (() => {
-                const r = requests.find((q) => q.meeting === meeting.id && q.job === l.job);
-                const text = requestText(r);
-                return text ? (
-                  <span className="note" data-request={r?.status}>
-                    {" "}
-                    · {text}
-                    {r?.signature && (
-                      <>
-                        {" "}
-                        <a href={explorerTx(r.signature, ENDPOINT)} target="_blank" rel="noreferrer">
-                          tx ↗
-                        </a>
-                      </>
-                    )}
-                  </span>
-                ) : null;
-              })()}
-            {l.status === "executed" && l.explorer && (
-              <span className="note">
-                {" "}
-                ·{" "}
-                <a href={l.explorer} target="_blank" rel="noreferrer" data-tx={l.job}>
-                  tx ↗
-                </a>
-              </span>
-            )}
-            {l.forced && <ForcedPill />}
-            {shown.has(l.status) && reasons[l.job] && (
-              <span className="note" data-reason={l.job}>
-                {" "}
-                · {reasons[l.job]}
-              </span>
-            )}
-          </span>
-        ))}
-      </div>
-      {meeting.memo && (
-        <Links>
-          <MemoLink memo={meeting.memo} />
-        </Links>
-      )}
-    </div>
-  );
-}
-
-/** A meeting whose scoring read a replayed mainnet hour (`SOL_AGENT_REPLAY_VAULTS`, DES-1042). */
-function ReplayPill() {
-  return (
-    <span className="pill lilac" data-replay="true">
-      Mainnet replay
-    </span>
-  );
-}
-
-/** What was replayed and what stayed live, in one line under the meeting's title. */
-export function replayText(replay: MarketReplayStamp): string {
-  const hour = `${replay.at.slice(0, 10)} ${replay.at.slice(11, 16)} UTC`;
-  return `Market inputs: ${replay.pool} at ${hour} (replay hour ${replay.hour}${replay.ended ? ", the window's last" : ""}), scaled to the devnet pool's price. The vault, its tokens and every transaction are live devnet.`;
-}
-
-function ReplayNote({ replay }: { replay: MarketReplayStamp }) {
-  return (
-    <span className="note" data-replay-note="true">
-      {replayText(replay)}
-    </span>
   );
 }
 

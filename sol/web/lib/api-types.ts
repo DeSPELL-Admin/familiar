@@ -5,6 +5,7 @@
 export type {
   AgentName,
   AgentScores,
+  AgentTurn,
   Breakdown,
   DepositBasis,
   HedgeDay,

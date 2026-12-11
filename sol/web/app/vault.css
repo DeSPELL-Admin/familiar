@@ -182,6 +182,10 @@
   background: var(--lilac-soft);
   color: var(--lilac);
 }
+.wake.k-goal {
+  background: var(--coral-soft);
+  color: var(--coral);
+}
 .replay {
   border: 0;
   background: transparent;
@@ -200,6 +204,72 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+/* A council meeting on the live vault screen (DES-1045): the title line, then the agents' lines, as on Ethereum. */
+.meeting {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.meeting .council {
+  margin: 6px 0 0;
+}
+.meeting .council b {
+  flex: none;
+  white-space: nowrap;
+}
+.meeting .council .extra {
+  gap: 8px;
+  padding-top: 0;
+  min-width: 0;
+}
+.meeting .mdetail {
+  color: var(--dim);
+  white-space: nowrap;
+}
+.meeting .mtx {
+  font-size: 12px;
+  color: var(--muted);
+}
+.meeting .mtx:hover {
+  color: var(--text);
+}
+.meeting .mreplay {
+  text-align: center;
+}
+.mtoggle {
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--raised);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+  cursor: pointer;
+}
+.mtoggle:hover {
+  border-color: var(--ember);
+}
+.mtoggle .chev svg {
+  width: 13px;
+  height: 13px;
+}
+.mtoggle .chev {
+  display: inline-flex;
+  transition: transform 0.15s;
+}
+.mtoggle .chev.up {
+  transform: rotate(180deg);
+}
+.mtoggle:disabled,
+.replay:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 /* Cards in the thread */
