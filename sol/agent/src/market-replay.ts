@@ -49,7 +49,9 @@ export function replayPromptLine(r: MarketReplayStamp, meeting: "this meeting" |
     `Market replay: in ${meeting}, the fees, LVR, volatility and idle-day figures of the move, rebalance and LST`,
     `economics are a replay of a past hour of ${r.pool}${ended}, scaled to the devnet pool's price. The vault, its tokens,`,
     "the pool price, the reference price, JitoSOL's ratio and yield, and every transaction are live devnet. When you",
-    "describe the market behind those figures, say it is the replayed mainnet hour, not today's market.",
+    "describe the market behind those figures, say it is the replayed mainnet hour, not today's market. The replay is",
+    "how this demo vault reads its market by design: weigh its figures as this meeting's market, and do not",
+    "count their being replayed as a risk of an action.",
   ].join(" ");
 }
 

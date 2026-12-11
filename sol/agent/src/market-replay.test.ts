@@ -256,8 +256,10 @@ describe("the council on the market replay", () => {
     assert.ok(!prompts.some((p) => p.includes("Market replay:")));
   });
 
-  // The window committed for the demo (DES-1042): mid-November 2026, when the pool's fees beat its LVR. The small vault
-  // as it stands holds; with 0.1 SOL more sitting idle, the first meeting swaps part of it to USDC on its own.
+  // The window committed for the demo (DES-1042): October 2026 in hourly candles, when the pool's fees beat its LVR by
+  // the most of the last half year. The small vault as it stands holds; with 0.1 SOL more sitting idle, the first
+  // meeting swaps part of it to USDC on its own, its gain over twice its bar (mid-November's was under 1.5 times, which
+  // a council weighing Nyx's objection held on).
   it("the committed window: holds the vault as it is, and rebalances it once 0.1 SOL more sits idle", async () => {
     const asIs = await windowAgent(smallVault(0));
     for (let h = 0; h < 3; h++) {
@@ -272,6 +274,8 @@ describe("the council on the market replay", () => {
     assert.equal(rebalance?.choice.kind, "swap");
     assert.equal(rebalance?.outcome.status, "executed");
     assert.equal(rebalance?.choice.kind === "swap" ? rebalance.choice.side : null, "sell_sol");
+    const fact = (label: string) => m?.facts.find((f) => f.label === label)?.value ?? Number.NaN;
+    assert.ok(fact("Rebalance: gain over not swapping") > 2 * fact("Rebalance: bar to clear"));
   });
 });
 
