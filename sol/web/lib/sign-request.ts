@@ -1,7 +1,7 @@
 import { errorFromLogs } from "@familiar/sol-program";
 import { type Connection, type PublicKey, VersionedTransaction } from "@solana/web3.js";
 import type { SignatureRequest } from "./api-types.ts";
-import { VaultTxError } from "./devnet-vault-client.ts";
+import { explorerTx, VaultTxError } from "./devnet-vault-client.ts";
 import { ownerPost } from "./owner-sign.ts";
 
 /**
@@ -205,4 +205,22 @@ export function requestText(r: SignatureRequest | undefined): string | null {
   if (r.status === "rejected") return `turned down${at}`;
   if (r.status === "expired") return "expired unsigned";
   return "waiting for your signature";
+}
+
+/** A line the vault screen shows once the owner's answer went through. */
+export interface AnswerNote {
+  text: string;
+  /** The sent transaction, as a short link (DES-1037: its URL in the text has no spaces, so it ran out of the card). */
+  link?: { url: string; label: string };
+}
+
+/** The line for a signed request: sent, with its transaction on Solana Explorer. */
+export function signedNote(signature: string, endpoint: string): AnswerNote {
+  return {
+    text: "Signed and sent on devnet.",
+    link: {
+      url: explorerTx(signature, endpoint),
+      label: `${signature.slice(0, 4)}…${signature.slice(-4)} on Solana Explorer`,
+    },
+  };
 }

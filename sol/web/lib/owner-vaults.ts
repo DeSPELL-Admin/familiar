@@ -30,6 +30,27 @@ export interface ChainVault {
   known: boolean;
 }
 
+/** `vault` as the agent's view of it says: name, value, tiers and caps, requests to sign. */
+function viewed(vault: StoredVault, v: VaultView): StoredVault {
+  const tiers = { ...NO_TIERS };
+  const caps = { ...NO_TIERS };
+  for (const job of JOBS) {
+    const t = v.tiers?.[job];
+    if (t) {
+      tiers[job] = tierOf(t.tier);
+      caps[job] = tierOf(t.cap);
+    }
+  }
+  return {
+    ...vault,
+    name: v.name ?? vault.name,
+    valueUsd: v.valueUsd ?? vault.valueUsd,
+    tiers,
+    caps,
+    pendingSignatures: v.pendingSignatures ?? 0,
+  };
+}
+
 /** One vault the chain shows, as the left column lists it; the agent's view fills in what it can. */
 export function listedVault(
   owner: string,
@@ -37,30 +58,37 @@ export function listedVault(
   address: string,
   view: AgentAnswer<VaultView>,
 ): ChainVault {
-  const v = view.state === "ok" ? view.data : null;
-  const tiers = { ...NO_TIERS };
-  const caps = { ...NO_TIERS };
-  for (const job of JOBS) {
-    const t = v?.tiers?.[job];
-    if (t) {
-      tiers[job] = tierOf(t.tier);
-      caps[job] = tierOf(t.cap);
-    }
-  }
-  const vault: StoredVault = {
+  const placeholder: StoredVault = {
     id: address,
-    name: v?.name ?? `${pool.token0}/${pool.token1}`,
-    valueUsd: v?.valueUsd ?? 0,
-    tiers,
-    pendingSignatures: v?.pendingSignatures ?? 0,
+    name: `${pool.token0}/${pool.token1}`,
+    valueUsd: 0,
+    tiers: { ...NO_TIERS },
+    pendingSignatures: 0,
     lastMeetingAt: null,
     owner,
     poolId: pool.id,
-    caps,
+    caps: { ...NO_TIERS },
     simulated: false,
     createdAt: "",
   };
-  return { vault, known: v !== null };
+  return view.state === "ok"
+    ? { vault: viewed(placeholder, view.data), known: true }
+    : { vault: placeholder, known: false };
+}
+
+/**
+ * The list with the open vault as its screen last read it from the agent (DES-1036). The left column read each vault
+ * once, so after a tier change the vault panel showed the new tier and the left column the old one until a reload.
+ * Both now show the same read.
+ */
+export function withLatestView(list: readonly StoredVault[], latest: VaultView | null | undefined): StoredVault[] {
+  if (!latest) return [...list];
+  return list.map((v) => (v.id === latest.id ? viewed(v, latest) : v));
+}
+
+/** The chain's vaults with the open vault's latest read, kept for the next page (a page change shows the cache). */
+export function chainWithLatest(chain: readonly ChainVault[], latest: VaultView): ChainVault[] {
+  return chain.map((c) => (c.vault.id === latest.id ? { vault: viewed(c.vault, latest), known: true } : c));
 }
 
 /** The vaults `found` on chain for `owner`, each with its agent view, in the pools' order. */
@@ -148,8 +176,14 @@ export interface OwnerVaults {
 export function useOwnerVaults(
   owner: string | null,
   connection: Pick<Connection, "getMultipleAccountsInfo">,
+  /** The open vault's latest read on its own screen, shown over the left column's older one (DES-1036). */
+  latest?: VaultView | null,
 ): OwnerVaults {
   const stored = useVaults(owner);
+  useEffect(() => {
+    const cached = owner && latest ? cache.get(owner) : undefined;
+    if (owner && latest && cached) cache.set(owner, { ...cached, vaults: chainWithLatest(cached.vaults, latest) });
+  }, [owner, latest]);
   const [read, setRead] = useState<{ owner: string; vaults: ChainVault[] | null } | null>(null);
   useEffect(() => {
     if (!owner) return;
@@ -195,5 +229,5 @@ export function useOwnerVaults(
   if (!owner) return { vaults: stored, settled: true };
   const fresh = read?.owner === owner ? read : null;
   const chain = fresh?.vaults ?? cache.get(owner)?.vaults ?? [];
-  return { vaults: mergeVaults(chain, stored), settled: fresh !== null };
+  return { vaults: withLatestView(mergeVaults(chain, stored), latest), settled: fresh !== null };
 }

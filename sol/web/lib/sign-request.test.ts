@@ -273,4 +273,3 @@ describe("signedNote (DES-1037)", () => {
     assert.match(note.link?.url ?? "", /cluster=custom&customUrl=http%3A%2F%2F127\.0\.0\.1%3A8899$/);
   });
 });
-

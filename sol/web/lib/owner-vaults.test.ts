@@ -191,4 +191,3 @@ describe("the open vault's latest read in the left column (DES-1036)", () => {
     assert.equal(unknownBefore[0]?.known, true, "the screen's read counts as the agent's answer");
   });
 });
-
