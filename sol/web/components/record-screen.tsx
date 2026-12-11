@@ -1226,6 +1226,7 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
               </rect>
               <text x={x0 + w + 1.5} y={H - 6} fill="var(--dim)" fontSize="11" textAnchor="middle">
                 {d.day}
+                {d.replayed ? " †" : ""}
               </text>
             </g>
           );
@@ -1246,6 +1247,13 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
         )}{" "}
         {daysText(days.length)}: expected {plainUsd(exp)}, realized {plainUsd(real)}
         {usdTone(exp) === "pos" ? ` (${signedPct(real / exp - 1, 0)})` : ""}.
+        {days.some((d) => d.replayed) && (
+          <span data-replay-note="true">
+            {" "}
+            † Expected on these days is from meetings scored on a mainnet market replay (a demo vault), not today’s
+            market; realized is the vault’s own.
+          </span>
+        )}
       </div>
     </div>
   );

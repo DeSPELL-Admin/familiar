@@ -38,6 +38,21 @@ import * as scoring from "./scoring.ts";
 import { ScoringContexts } from "./scoring.ts";
 import type { MarketReplayStamp, MeetingRecord } from "./types.ts";
 
+/**
+ * The prompt line for a meeting on the replay (the council's, and the chat's about the last meeting): which inputs are
+ * replayed, so no agent calls them today's market. It names no date or hour: a statement writes no digits of its own
+ * (facts.ts), so the hour is the screen's to show (the meeting card), not the agents'.
+ */
+export function replayPromptLine(r: MarketReplayStamp, meeting: "this meeting" | "the last meeting"): string {
+  const ended = r.ended ? " (the replay window had ended, so its last hour again)" : "";
+  return [
+    `Market replay: in ${meeting}, the fees, LVR, volatility and idle-day figures of the move, rebalance and LST`,
+    `economics are a replay of a past hour of ${r.pool}${ended}, scaled to the devnet pool's price. The vault, its tokens,`,
+    "the pool price, the reference price, JitoSOL's ratio and yield, and every transaction are live devnet. When you",
+    "describe the market behind those figures, say it is the replayed mainnet hour, not today's market.",
+  ].join(" ");
+}
+
 /** One replayed hour per meeting. */
 export const REPLAY_STEP_SEC = 3_600;
 
@@ -178,9 +193,9 @@ export class ReplayMarketData implements MarketData {
     return scoring.rebalanceEconomics(this.#contexts(vault), vault);
   }
   /**
-   * The replay's expected idle days (how long the replayed market keeps the price in the range), with today's JitoSOL
-   * market ratio and yield: those are the token's, not the market's, and a July ratio against today's devnet stake
-   * pool would read as a depeg.
+   * Today's JitoSOL figures (the live envelope: its market ratio and yield are the token's, not the market's, and a
+   * ratio from the replayed window against today's devnet stake pool would read as a depeg), with the replay's expected
+   * idle days (how long the replayed market keeps the price in the range; the council tags it move_economics).
    */
   async lstEconomics(vault: VaultState): Promise<Sourced<LstEconomics>> {
     if (!this.#replay.covers(vault)) return this.#live.lstEconomics(vault);
@@ -188,7 +203,7 @@ export class ReplayMarketData implements MarketData {
       scoring.lstEconomics(this.#contexts(vault), vault),
       this.#live.lstEconomics(vault),
     ]);
-    return { ...replayed, data: { ...replayed.data, apy: live.data.apy, marketRatio: live.data.marketRatio } };
+    return { ...live, data: { ...live.data, expectedIdleDays: replayed.data.expectedIdleDays } };
   }
   hedgePaper(vault: VaultState, hedge: HedgeInput): Promise<Sourced<HedgePaper>> {
     // The paper hedge moves no tokens: it stays on today's market and funding.

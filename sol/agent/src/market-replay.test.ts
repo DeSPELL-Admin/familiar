@@ -205,7 +205,7 @@ async function windowAgent(vault: VaultState, replayOn = true) {
     clock.advance(60);
     return m;
   };
-  return { agent, replay, meet, prompts };
+  return { agent, live, replay, meet, prompts };
 }
 
 describe("the council on the market replay", () => {
@@ -217,9 +217,36 @@ describe("the council on the market replay", () => {
     assert.equal(m1?.marketReplay?.hour, 1);
     assert.equal(m2?.marketReplay?.at, iso(replay.fromSec + REPLAY_STEP_SEC));
     assert.equal(m1?.marketReplay?.pool, "SOL / USDC (mainnet)");
-    assert.ok(prompts.some((p) => p.includes(`Market replay:`) && p.includes(iso(replay.fromSec))));
+    const lines = prompts.filter((p) => p.includes("Market replay:"));
+    assert.ok(lines.length > 0);
+    // No date or hour for a statement to copy: the card shows it.
+    for (const p of lines) assert.ok(!p.includes(iso(replay.fromSec).slice(0, 10)));
     const summary = agent.meetings(m1?.vault ?? "").find((s) => s.id === m1?.id);
     assert.equal(summary?.marketReplay?.at, iso(replay.fromSec));
+  });
+
+  it("does not count a meeting the checks stopped before the tools: the next one reads that hour", async () => {
+    const vault = smallVault(0);
+    const { live, replay, meet } = await windowAgent(vault);
+    const usdc = vault.mints.usdc;
+    const token = live.tokens[usdc];
+    assert.ok(token);
+    live.tokens[usdc] = { ...token, blocks: ["freeze authority set"] };
+    const stopped = await meet();
+    assert.ok(stopped?.decisions.every((d) => d.outcome.status === "blocked"));
+    assert.equal(stopped?.marketReplay, undefined);
+    live.tokens[usdc] = token;
+    const next = await meet();
+    assert.equal(next?.marketReplay?.at, iso(replay.fromSec));
+  });
+
+  it("tells the chat that the last meeting's market figures were a replay", async () => {
+    const { agent, meet, prompts } = await windowAgent(smallVault(0));
+    const m = await meet();
+    assert.ok(m?.marketReplay);
+    prompts.length = 0;
+    await agent.chat.ask(m.vault, "Why did you hold?").catch(() => null);
+    assert.ok(prompts.some((p) => p.includes("Market replay: in the last meeting")));
   });
 
   it("does not record a replay for a vault on today's market", async () => {
@@ -248,6 +275,9 @@ describe("the council on the market replay", () => {
   });
 });
 
+const V7 = "7VF8LWo6AnybCaceSZZLJpVQmv6ErgUDZk7nb7FjYghP";
+const VF = "FJMUJt1gBkhyqz53MrP57TGAu7xzFKXtkjzHts39vLuQ";
+
 describe("loadConfig: the market replay", () => {
   const base = { SOL_AGENT_DATA: "coingecko" };
   it("is off by default", () => {
@@ -256,20 +286,28 @@ describe("loadConfig: the market replay", () => {
   it("reads the vaults, the window file and the first hour", () => {
     const c = loadConfig({
       ...base,
-      SOL_AGENT_REPLAY_VAULTS: " A1 , B2,A1,",
+      SOL_AGENT_REPLAY_VAULTS: ` ${V7} , ${VF},${V7},`,
       SOL_AGENT_REPLAY_FROM: "2026-11-12T03:00:00Z",
     });
     assert.deepEqual(c.replay, {
-      vaults: ["A1", "B2"],
+      vaults: [V7, VF],
       file: "replay-windows/sol-usdc.json",
       fromSec: Date.parse("2026-11-12T03:00:00Z") / 1000,
     });
   });
-  it("needs CoinGecko data and a start on the hour", () => {
-    assert.throws(() => loadConfig({ SOL_AGENT_REPLAY_VAULTS: "A1" }), /SOL_AGENT_DATA=coingecko/);
-    assert.throws(
-      () => loadConfig({ ...base, SOL_AGENT_REPLAY_VAULTS: "A1", SOL_AGENT_REPLAY_FROM: "2026-11-12T03:30:00Z" }),
-      /on the hour/,
+  it("needs CoinGecko data, vault addresses and a start on the hour with its zone", () => {
+    assert.throws(() => loadConfig({ SOL_AGENT_REPLAY_VAULTS: V7 }), /SOL_AGENT_DATA=coingecko/);
+    assert.throws(() => loadConfig({ ...base, SOL_AGENT_REPLAY_VAULTS: "7VF8-typo" }), /not a vault address/);
+    for (const from of ["2026-11-12T03:30:00Z", "2026-11-12T03:00:00"]) {
+      assert.throws(
+        () => loadConfig({ ...base, SOL_AGENT_REPLAY_VAULTS: V7, SOL_AGENT_REPLAY_FROM: from }),
+        /on the hour with its zone/,
+      );
+    }
+    assert.equal(
+      loadConfig({ ...base, SOL_AGENT_REPLAY_VAULTS: V7, SOL_AGENT_REPLAY_FROM: "2026-11-12T09:00:00+09:00" }).replay
+        ?.fromSec,
+      Date.parse("2026-11-12T00:00:00Z") / 1000,
     );
   });
 });

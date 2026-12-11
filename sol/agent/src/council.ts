@@ -14,6 +14,7 @@ import { FactTable, fillStatement } from "./facts.ts";
 import { formatLimit, type GoalReading, goalDetail } from "./goal.ts";
 import { POLICIES, shareAt } from "./jobs.ts";
 import { NOT_TWO_POINTS } from "./ledger.ts";
+import { replayPromptLine } from "./market-replay.ts";
 import type { MemoLog } from "./memo.ts";
 import { type AgentModel, DEFAULT_MODELS } from "./model.ts";
 import { canStake, pairOf } from "./pairs.ts";
@@ -225,6 +226,8 @@ export class Council {
   readonly #running = new Set<string>();
   /** The replayed hour of each running meeting's vault (DES-1042), for its prompts and its record. */
   readonly #replays = new Map<string, MarketReplayStamp>();
+  /** The vaults whose running meeting got its scoring tools' answers: only those meetings record the replayed hour. */
+  readonly #replayRead = new Set<string>();
   /** The owner's tier changes from the chat running now, by vault (see `hold`). */
   readonly #holds = new Map<string, Promise<void>>();
 
@@ -283,6 +286,7 @@ export class Council {
     const vault = await program.read(address);
     // Read before the tools: the replay's hour is the count of this vault's meetings that read it, this one not yet in.
     const replay = this.#o.marketReplay?.stamp(vault) ?? null;
+    this.#replayRead.delete(address);
     if (replay) this.#replays.set(address, replay);
     else this.#replays.delete(address);
 
@@ -422,6 +426,8 @@ export class Council {
         lvr24hUsd: null,
       });
     }
+    // The scoring tools answered: this meeting read its replayed hour (a blocked one did not, and the next reads it).
+    if (this.#replays.has(address)) this.#replayRead.add(address);
     const [signalsEnv, candidatesEnv, rebalanceEnv, hedgeEnv, lstEnv, poolEnv] = settled.map(
       (r) => (r as PromiseFulfilledResult<unknown>).value,
     ) as [
@@ -1214,10 +1220,7 @@ export class Council {
    */
   #replayLine(vault: VaultState): string[] {
     const r = this.#replays.get(vault.address);
-    if (!r) return [];
-    return [
-      `Market replay: the fees, LVR, volatility and idle-day figures in the move, rebalance and LST economics are a replay of ${r.pool} at ${r.at}${r.ended ? " (the replay window has ended; its last hour again)" : ""}, scaled to the devnet pool's price now. The vault, its tokens, the pool price, the reference price and every transaction are live devnet. When you describe the market, say it is the replayed mainnet hour, not today's.`,
-    ];
+    return r ? [replayPromptLine(r, "this meeting")] : [];
   }
 
   #lumenPrompt(vault: VaultState, wake: Wake, facts: FactTable): string {
@@ -1326,8 +1329,9 @@ export class Council {
         });
       }
     }
-    const replay = this.#replays.get(m.vault.address);
+    const replay = this.#replayRead.has(m.vault.address) ? this.#replays.get(m.vault.address) : undefined;
     this.#replays.delete(m.vault.address);
+    this.#replayRead.delete(m.vault.address);
     const record: MeetingRecord = {
       id: m.id,
       vault: m.vault.address,

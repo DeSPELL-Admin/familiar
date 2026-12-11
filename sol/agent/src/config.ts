@@ -124,10 +124,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
   let replay: AgentConfig["replay"] = null;
   if (replayVaults.length > 0) {
     if (data !== "coingecko") throw new Error("SOL_AGENT_REPLAY_VAULTS needs SOL_AGENT_DATA=coingecko");
+    const bad = replayVaults.filter((v) => !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v));
+    if (bad.length > 0) throw new Error(`SOL_AGENT_REPLAY_VAULTS: not a vault address: ${bad.join(", ")}`);
     const rawFrom = env.SOL_AGENT_REPLAY_FROM?.trim() || null;
+    // With its zone (Z or ±hh:mm): a bare time would be read in the machine's own zone.
+    const zoned = rawFrom === null || /(Z|[+-]\d\d:\d\d)$/.test(rawFrom);
     const fromMs = rawFrom === null ? null : Date.parse(rawFrom);
-    if (fromMs !== null && !(Number.isFinite(fromMs) && fromMs % 3_600_000 === 0))
-      throw new Error("SOL_AGENT_REPLAY_FROM must be an ISO time on the hour");
+    if (!zoned || (fromMs !== null && !(Number.isFinite(fromMs) && fromMs % 3_600_000 === 0)))
+      throw new Error("SOL_AGENT_REPLAY_FROM must be an ISO time on the hour with its zone (e.g. 2026-11-12T00:00Z)");
     replay = {
       vaults: [...new Set(replayVaults)],
       file: env.SOL_AGENT_REPLAY_FILE?.trim() || "replay-windows/sol-usdc.json",

@@ -407,10 +407,13 @@ export interface MeetingSummary {
   number: number;
   wake: { reason: WakeReason; detail: string };
   endedAt: string;
-  /** One line per job: "LP move · executed"; `forced` on a rehearsal's forced choice ("forced (rehearsal)"). */
-  /** `explorer`: the agent's own transaction (an executed line on devnet), for the card's link (DES-1042). */
+  /**
+   * One line per job: "LP move · executed"; `forced` on a rehearsal's forced choice ("forced (rehearsal)"); `explorer`
+   * the agent's own transaction on an executed devnet line, for the card's link (DES-1042).
+   */
   lines: { job: Job; choice: JobChoice["kind"]; status: Outcome["status"]; forced?: true; explorer?: string }[];
-  memo: MemoRef | null /** The replayed mainnet hour its scoring read (DES-1042); absent on a meeting of today's market. */;
+  memo: MemoRef | null;
+  /** The replayed mainnet hour its scoring read (DES-1042); absent on a meeting of today's market. */
   marketReplay?: MarketReplayStamp;
 }
 
@@ -710,6 +713,8 @@ export interface LvrDay {
   day: string;
   expected: number;
   realized: number;
+  /** Some of `expected` is from meetings on the mainnet market replay (DES-1042): not today's market. */
+  replayed?: true;
 }
 
 /** The paper short's P&L per day, USD: price move, funding and cost (none modelled), and its swing change. */
