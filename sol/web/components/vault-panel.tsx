@@ -2,7 +2,7 @@
 
 import type { Job as JobKey, SignalsView, Tier, VaultView } from "../lib/api-types.ts";
 import { gainBasis, gainOf } from "../lib/deposit.ts";
-import { fineUsd, fmt, gainText, pct, signedPct, usd } from "../lib/format.ts";
+import { feeAmountsText, fineUsd, fmt, gainText, pct, signedPct, usd } from "../lib/format.ts";
 import { goalSourceNote, VS_HOLD_UNKNOWN, vsHoldView } from "../lib/goal.ts";
 import { JOBS } from "../lib/jobs.ts";
 import { hasSol, type PoolOption, pairOf, shortKey, type TokenSymbol } from "../lib/pools.ts";
@@ -247,17 +247,10 @@ export function VaultPanel(p: PanelProps) {
           <div>
             <div style={{ fontSize: 12, color: "var(--muted)" }}>Fees earned</div>
             <div className="num" style={{ fontWeight: 750, fontSize: 18 }}>
-              {usd(view.feesUsd)}
+              {fineUsd(view.feesUsd)}
             </div>
             <div className="num" style={{ fontSize: 12, color: "var(--dim)" }}>
-              {extras.feeAmounts ? (
-                <>
-                  {fmt(extras.feeAmounts[0], pool.token0 === "SOL" ? 4 : 2)} {pool.token0} ·{" "}
-                  {fmt(extras.feeAmounts[1], 2)} {pool.token1}
-                </>
-              ) : (
-                DASH
-              )}
+              {extras.feeAmounts ? feeAmountsText(extras.feeAmounts, pool.token0, pool.token1) : DASH}
             </div>
           </div>
           <button type="button" className="btn sm" style={{ marginLeft: "auto" }} onClick={() => p.onFunds("collect")}>
