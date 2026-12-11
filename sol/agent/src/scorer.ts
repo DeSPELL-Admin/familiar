@@ -3,17 +3,30 @@
  *
  * A tier change by results is sent to the program with the agent key (lowering is always allowed; raising only up to
  * the owner's cap, which the program checks again) and logged as a Memo. A tier the owner changed in their wallet is
- * noticed on the next read and restarts that job's count, like any other change.
+ * noticed on the next read and restarts that job's count, like any other change. One the owner signed on the sign
+ * screen is recorded at its block's time with its transaction and a Memo of ours (DES-1038).
  */
 import { defaultReadyAt } from "./jobs.ts";
 import { ladderStep } from "./ladder.ts";
 import type { MemoLog } from "./memo.ts";
 import type { Clock, PreparedTx, VaultProgram, VaultState } from "./ports.ts";
 import type { AgentStore } from "./store.ts";
-import { JOBS, type Job, type JobTier, type JobTiers, type ScoredResult, type Tier, type TierChange } from "./types.ts";
+import {
+  JOBS,
+  type Job,
+  type JobTier,
+  type JobTiers,
+  type ScoredResult,
+  type SignatureRequest,
+  type Tier,
+  type TierChange,
+} from "./types.ts";
 
 /** The reason of a tier the owner lowered from the chat, in the tier history and its Memo. */
 export const OWNER_CHAT_REASON = "The owner lowered it in the chat";
+
+/** The reason of a tier the owner raised by signing on the sign screen (Change tier, DES-1014). */
+export const OWNER_SIGNED_REASON = "The owner raised it with their signature";
 
 /**
  * How long a set_tier whose answer was lost may still land: its blockhash's life (~60 s) and some. Until then a read
@@ -36,6 +49,7 @@ export class Scorer {
   readonly #store: AgentStore;
   readonly #memo: MemoLog;
   readonly #clock: Clock;
+  readonly #explorer: (signature: string) => string | null;
   #seq = 0;
   /** `<vault>:<job>` whose set_tier failed or lost its answer in this meeting: retried by the next one, not at its end. */
   readonly #retryNext = new Set<string>();
@@ -45,11 +59,19 @@ export class Scorer {
    */
   readonly #raiseWaited = new Set<string>();
 
-  constructor(options: { program: VaultProgram; store: AgentStore; memo: MemoLog; clock: Clock }) {
+  constructor(options: {
+    program: VaultProgram;
+    store: AgentStore;
+    memo: MemoLog;
+    clock: Clock;
+    /** A transaction's explorer link, for the owner's signed set_tier on its tier change. */
+    explorer?: (signature: string) => string;
+  }) {
     this.#program = options.program;
     this.#store = options.store;
     this.#memo = options.memo;
     this.#clock = options.clock;
+    this.#explorer = options.explorer ?? (() => null);
   }
 
   /** For the state file: the tier change counter and the raises and retries carried to the next meeting. */
@@ -122,7 +144,19 @@ export class Scorer {
         if (cur === undefined || pending.result.at < cur) this.#store.scoredUntil.set(vault.address, pending.result.at);
         changes.push(change);
       } else if (known && known[job] !== now) {
-        changes.push(this.#record(vault.address, job, known[job], now, "owner", "Set by the owner", [], null));
+        const signed = this.#signedRaise(vault.address, job, now);
+        if (signed) {
+          // The owner's raise from the sign screen: at its block's time, with its transaction and a Memo (DES-1038).
+          const change = this.#record(vault.address, job, known[job], now, "owner", OWNER_SIGNED_REASON, [], null, {
+            at: signed.at,
+            tx: { signature: signed.signature, explorer: this.#explorer(signed.signature) },
+          });
+          signed.request.tierChange = change.id;
+          await this.#log(vault, change, signed.signature);
+          changes.push(change);
+        } else {
+          changes.push(this.#record(vault.address, job, known[job], now, "owner", "Set by the owner", [], null));
+        }
       }
     }
     this.#remember(vault);
@@ -272,6 +306,31 @@ export class Scorer {
     return { ok: true, from, to: tier, signature: sent.signature };
   }
 
+  /**
+   * The owner's signed raise to `tier` that made this change: a confirmed set_tier from the sign screen not yet in the
+   * tier history, landed after the job's last recorded change (an older one answered a change recorded before). The
+   * latest such one; its time is the block's, or when the agent saw it confirmed.
+   */
+  #signedRaise(
+    vault: string,
+    job: Job,
+    tier: Tier,
+  ): { request: SignatureRequest; signature: string; at: string } | null {
+    const last = this.#store.tierChangesOf(vault, job).at(-1);
+    const after = last ? Date.parse(last.at) : Number.NEGATIVE_INFINITY;
+    let found: { request: SignatureRequest; signature: string; at: string } | null = null;
+    for (const request of this.#store.signatures) {
+      const choice = request.choice;
+      if (request.vault !== vault || request.job !== job || request.status !== "signed") continue;
+      const signature = request.signature;
+      if (choice.kind !== "set_tier" || choice.tier !== tier || !signature || request.tierChange) continue;
+      const at = request.landedAt ?? request.signedAt;
+      if (!at || Date.parse(at) <= after) continue;
+      if (!found || Date.parse(at) > Date.parse(found.at)) found = { request, signature, at };
+    }
+    return found;
+  }
+
   /** The job's wait at its current tier has passed (the program's check before an agent raise). */
   #ready(vault: VaultState, job: Job): boolean {
     const ready = vault.readyAt[job];
@@ -334,6 +393,7 @@ export class Scorer {
     reason: string,
     results: string[],
     memo: TierChange["memo"],
+    signed?: { at: string; tx: NonNullable<TierChange["tx"]> },
   ): TierChange {
     const change: TierChange = {
       id: `tier-${vault.slice(0, 6)}-${++this.#seq}`,
@@ -344,8 +404,9 @@ export class Scorer {
       by,
       reason,
       results,
-      at: this.#clock.now(),
+      at: signed?.at ?? this.#clock.now(),
       memo,
+      ...(signed ? { tx: signed.tx } : {}),
     };
     this.#store.tierChanges.push(change);
     this.#store.windowStart.set(`${vault}:${job}`, this.#store.results.length);

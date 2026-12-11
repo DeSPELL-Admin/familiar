@@ -36,6 +36,7 @@ import {
   type MeetingSummary,
   type PoolStats,
   type SignalsView,
+  type SignatureRequest,
   type Tier,
   type TrackRecord,
   type VaultSummary,
@@ -129,7 +130,13 @@ export class Agent {
       clock: options.clock,
       explorer: (signature) => explorerTx(signature, options.cluster),
     });
-    this.scorer = new Scorer({ program: options.program, store: this.store, memo: this.memo, clock: options.clock });
+    this.scorer = new Scorer({
+      program: options.program,
+      store: this.store,
+      memo: this.memo,
+      clock: options.clock,
+      explorer: (signature) => explorerTx(signature, options.cluster),
+    });
     this.chat = new VaultChat({
       model: options.model,
       models: options.models ?? DEFAULT_MODELS,
@@ -254,6 +261,28 @@ export class Agent {
         (best, r) => (best === null || Date.parse(r.readAt) > Date.parse(best.readAt) ? r : best),
         null,
       );
+  }
+
+  /**
+   * The owner's answer from the sign screen (`Executor.resolve`). A signed tier raise is put in the tier history at
+   * once, at its block's time with its transaction and a Memo (DES-1038), instead of at the next meeting's read. A
+   * meeting running then, or a read that does not show it yet, leaves it to the next meeting, which records it the same
+   * way.
+   */
+  async answerSignature(id: string, answer: Parameters<Executor["resolve"]>[1]): Promise<SignatureRequest> {
+    const request = await this.executor.resolve(id, answer);
+    if (request.status === "signed" && request.choice.kind === "set_tier" && !request.tierChange) {
+      try {
+        await this.council.hold(request.vault, async () =>
+          this.scorer.syncOwnerChanges(await this.#o.program.read(request.vault)),
+        );
+      } catch (error) {
+        console.warn(
+          `[tier] ${request.vault}: the signed raise waits for the next meeting: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    return request;
   }
 
   /**

@@ -182,6 +182,20 @@ describe("ledgerFromRecord", () => {
           at: "2026-12-08T03:00:00.000Z",
           memo: { seq: 7, signature: null, explorer: null, hash: "h", at: "2026-12-08T03:00:00.000Z" },
         },
+        // The owner's own signed raise (DES-1038): its transaction beside the Memo.
+        {
+          id: "t2",
+          vault: "V",
+          job: "hedge",
+          from: 0,
+          to: 2,
+          by: "owner",
+          reason: "The owner raised it with their signature",
+          results: [],
+          at: "2026-12-08T02:30:00.000Z",
+          memo: null,
+          tx: { signature: "OwnerSig", explorer: "https://explorer.solana.com/tx/OwnerSig?cluster=devnet" },
+        },
       ],
       memos: [
         {
@@ -211,11 +225,17 @@ describe("ledgerFromRecord", () => {
     assert.equal(l.startedAt, "2026-12-08T01:00:00.000Z");
     assert.deepEqual(
       l.log.map((r) => r.kind),
-      ["tier", "lp", "lp"],
+      ["tier", "tier", "lp", "lp"],
     );
     assert.equal(l.log[0]?.memo?.explorer, "https://explorer.solana.com/tx/S?cluster=devnet");
-    assert.equal(l.log[2]?.memo?.seq, 1, "the result's row carries its meeting's memo");
-    assert.equal(l.log[2]?.what, "LP range · scored from council #1");
+    assert.deepEqual([l.log[0]?.tx, l.log[0]?.explorer], [false, null], "a results change has only its Memo");
+    assert.deepEqual(
+      [l.log[1]?.tx, l.log[1]?.explorer],
+      [true, "https://explorer.solana.com/tx/OwnerSig?cluster=devnet"],
+      "the owner's signed raise links its transaction",
+    );
+    assert.equal(l.log[3]?.memo?.seq, 1, "the result's row carries its meeting's memo");
+    assert.equal(l.log[3]?.what, "LP range · scored from council #1");
     assert.equal(l.stamp.provider, "solana");
     for (const k of ["series", "breakdown", "hedge", "range", "lvr", "hedgePnl", "agents", "lst"] as const)
       assert.equal(l[k], null, k);

@@ -75,6 +75,7 @@ describe("vault program on chain", () => {
       simulate: (t) => fake.simulate(t),
       send: (t) => fake.send(t),
       confirmOwnerTx: (...a) => fake.confirmOwnerTx(...a),
+      blockTime: (sig) => fake.blockTime(sig),
     };
     const program = new FeeTotals(inner);
     assert.equal((await program.read(DEMO_VAULT)).feesUsd, 2);

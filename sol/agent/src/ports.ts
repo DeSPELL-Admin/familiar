@@ -377,6 +377,11 @@ export interface VaultProgram {
     signature: string,
     expected: { vault: string; owner: string; action: ProgramAction; after?: string },
   ): Promise<"confirmed" | "mismatch" | "failed" | "not-found">;
+  /**
+   * When a confirmed transaction landed: its block's time (whole seconds, the chain's clock), or null when the chain
+   * does not say (not found, no block time). The owner's signed tier change is recorded at this time (DES-1038).
+   */
+  blockTime(signature: string): Promise<string | null>;
 }
 
 // ------------------------------------------------------------------------------------------------------ memo

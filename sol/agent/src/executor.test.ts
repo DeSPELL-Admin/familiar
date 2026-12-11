@@ -623,4 +623,93 @@ describe("executor", () => {
       assert.equal(other.status, "pending");
     });
   });
+
+  describe("the owner's signed raise in the tier history (DES-1038)", () => {
+    /** LP at Tier 0, known to the agent; the owner asks for Tier 3 and signs it, landing at 13:01. */
+    async function signRaise(t: ReturnType<typeof setup>) {
+      t.vault().tiers.lp.tier = 0;
+      await t.agent.scorer.syncOwnerChanges(await t.program.read(DEMO_VAULT));
+      const request = await t.agent.executor.requestOwnerTier({ vault: DEMO_VAULT, job: "lp", tier: 3 });
+      const owner = t.vault().owner;
+      const action = { kind: "set_tier" as const, job: "lp" as const, tier: 3 as const };
+      t.program.ownerTxs.set("Raise", { vault: DEMO_VAULT, owner, action, at: "2026-12-08T13:01:00.000Z" });
+      // The agent hears of it two minutes later.
+      t.clock.set("2026-12-08T13:03:00.000Z");
+      return request;
+    }
+
+    it("records it at its block's time, with its transaction and a Memo, as soon as it is confirmed", async () => {
+      const t = setup();
+      const request = await signRaise(t);
+      t.vault().tiers.lp.tier = 3;
+      await t.agent.answerSignature(request.id, { status: "signed", signature: "Raise" });
+      const owner = t.agent.store.tierChanges.filter((c) => c.job === "lp" && c.by === "owner");
+      assert.equal(owner.length, 1);
+      const [change] = owner;
+      assert.ok(change);
+      assert.deepEqual([change.from, change.to, change.at], [0, 3, "2026-12-08T13:01:00.000Z"]);
+      assert.equal(change.reason, "The owner raised it with their signature");
+      assert.deepEqual(change.tx, {
+        signature: "Raise",
+        explorer: "https://explorer.solana.com/tx/Raise?cluster=devnet",
+      });
+      assert.ok(change.memo, "the agent's Memo for it, like every other tier change");
+      assert.equal(request.landedAt, "2026-12-08T13:01:00.000Z");
+      assert.equal(request.tierChange, change.id);
+      assert.equal(t.agent.scorer.tiers(t.vault()).lp.changedAt, "2026-12-08T13:01:00.000Z");
+      // The next meeting's read finds nothing new to record.
+      t.clock.set("2026-12-08T13:10:00.000Z");
+      await t.meet();
+      assert.equal(t.agent.store.tierChanges.filter((c) => c.job === "lp" && c.by === "owner").length, 1);
+    });
+
+    it("leaves one the chain does not show yet to the next meeting, which records it the same way", async () => {
+      const t = setup();
+      const request = await signRaise(t);
+      // Confirmed, but the vault read still has the old tier.
+      await t.agent.answerSignature(request.id, { status: "signed", signature: "Raise" });
+      assert.equal(t.agent.store.tierChanges.filter((c) => c.job === "lp").length, 0);
+      t.vault().tiers.lp.tier = 3;
+      t.clock.set("2026-12-08T13:10:00.000Z");
+      await t.meet();
+      const change = t.agent.store.tierChanges.find((c) => c.job === "lp" && c.by === "owner");
+      assert.deepEqual([change?.at, change?.tx?.signature], ["2026-12-08T13:01:00.000Z", "Raise"]);
+      assert.ok(change?.memo);
+    });
+
+    it("never pins a later wallet change on a raise already recorded", async () => {
+      const t = setup();
+      const request = await signRaise(t);
+      t.vault().tiers.lp.tier = 3;
+      await t.agent.answerSignature(request.id, { status: "signed", signature: "Raise" });
+      // The owner sets LP 3 → 1 → 3 from their wallet, without the sign screen.
+      for (const [tier, at] of [
+        [1, "2026-12-08T13:20:00.000Z"],
+        [3, "2026-12-08T13:30:00.000Z"],
+      ] as const) {
+        t.vault().tiers.lp.tier = tier;
+        t.clock.set(at);
+        await t.agent.scorer.syncOwnerChanges(await t.program.read(DEMO_VAULT));
+      }
+      const later = t.agent.store.tierChanges.filter((c) => c.job === "lp").slice(1);
+      assert.deepEqual(
+        later.map((c) => [c.to, c.reason, c.at, c.tx]),
+        [
+          [1, "Set by the owner", "2026-12-08T13:20:00.000Z", undefined],
+          [3, "Set by the owner", "2026-12-08T13:30:00.000Z", undefined],
+        ],
+      );
+    });
+
+    it("keeps the agent's clock when the chain gives no block time", async () => {
+      const t = setup();
+      const request = await signRaise(t);
+      t.program.blockTime = async () => null;
+      t.vault().tiers.lp.tier = 3;
+      await t.agent.answerSignature(request.id, { status: "signed", signature: "Raise" });
+      const change = t.agent.store.tierChanges.find((c) => c.job === "lp" && c.by === "owner");
+      // When the agent saw it confirmed: still before the next meeting, and with its transaction.
+      assert.deepEqual([change?.at, change?.tx?.signature], ["2026-12-08T13:03:00.000Z", "Raise"]);
+    });
+  });
 });

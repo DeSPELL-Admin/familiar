@@ -196,7 +196,7 @@ async function handle(o: HttpOptions, req: IncomingMessage, res: ServerResponse,
       if (status !== "signed" && status !== "rejected") return send(res, 400, { error: "status: signed or rejected" });
       try {
         const answer = status === "signed" ? { status: "signed" as const, signature } : { status: "rejected" as const };
-        const request = await agent.executor.resolve(b, answer);
+        const request = await agent.answerSignature(b, answer);
         agent.changed();
         return send(res, 200, request);
       } catch (error) {

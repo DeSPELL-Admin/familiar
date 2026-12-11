@@ -468,6 +468,10 @@ test("owner signature requests: built for the owner's wallet, checked against wh
   const at = (secs: number) => new Date((now + secs) * 1000).toISOString();
   assert.equal(await adapter.confirmOwnerTx(signature, { ...expected, after: at(-30) }), "confirmed");
   assert.equal(await adapter.confirmOwnerTx(signature, { ...expected, after: at(600) }), "mismatch");
+  // Its block's time, which the agent records an owner's tier change at (DES-1038).
+  const landed = await adapter.blockTime(signature);
+  assert.ok(landed && Math.abs(Date.parse(landed) / 1000 - now) < 60, `block time ${landed} near chain time ${now}`);
+  assert.equal(await adapter.blockTime(unknown), null);
 
   // A transaction that landed and failed (tier 4 does not exist).
   const bad: ProgramAction = { kind: "set_tier", job: "hedge", tier: 4 as Tier };
