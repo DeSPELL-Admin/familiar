@@ -10,6 +10,8 @@
  */
 
 import { homedir } from "node:os";
+import { isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   CoinGeckoClient,
   configFromEnv,
@@ -38,11 +40,14 @@ import {
 import { DEMO_VAULT, demoModel, demoResults, demoVault, FakeData, FakeProgram } from "./fake.ts";
 import { GoalWatch } from "./goal-watch.ts";
 import { createHttpServer } from "./http.ts";
+import { MarketReplay, ReplayMarketData } from "./market-replay.ts";
 import { ClaudeModel } from "./model.ts";
 import { PairedProgram, PoolProfiles, pairName } from "./pairs.ts";
 import { CoinGeckoPools, DemoPools, type PoolSource } from "./pools.ts";
 import type { MarketData, StakePool, VaultProgram } from "./ports.ts";
 import { systemClock } from "./ports.ts";
+import { readSnapshot } from "./replay/snapshot.ts";
+import { iso, ReplayWorld } from "./replay/world.ts";
 import { ResultBook } from "./results.ts";
 import { MeetingSchedule } from "./schedule.ts";
 import { ScoringContexts } from "./scoring.ts";
@@ -56,6 +61,8 @@ const demo = new FakeData(clock);
 const live = config.data === "coingecko";
 
 let data: MarketData = demo;
+// The mainnet replay of the demo vaults named in SOL_AGENT_REPLAY_VAULTS (DES-1042); none by default.
+let marketReplay: MarketReplay | null = null;
 let stakePool: StakePool = demo;
 let pools: PoolSource = new DemoPools(clock);
 let deposits: DepositReader | undefined;
@@ -175,6 +182,24 @@ if (live) {
     results,
     rest: demo,
   });
+  if (config.replay) {
+    // DES-1042: the named demo vaults' scoring reads a mainnet window, one hour per meeting; the rest stay on today's.
+    const file = isAbsolute(config.replay.file)
+      ? config.replay.file
+      : fileURLToPath(new URL(`../${config.replay.file}`, import.meta.url));
+    const world = new ReplayWorld(await readSnapshot(file));
+    marketReplay = new MarketReplay({
+      world,
+      vaults: new Set(config.replay.vaults),
+      ...(config.replay.fromSec === null ? {} : { fromSec: config.replay.fromSec }),
+      meetingsOf: (v) => meetingsOf(v),
+      poolParams: (address) => {
+        const profile = profiles.byPool(address);
+        return profile ? { ourFeeRate: profile.pool.feeRate, tickSpacing: profile.pool.tickSpacing } : null;
+      },
+    });
+    data = new ReplayMarketData(data, marketReplay);
+  }
   stakePool = devnetStakePool();
 } else {
   // The SPEC's track record, so the demo screens have one; real data starts with none.
@@ -201,6 +226,7 @@ const agent = new Agent({
   ...(listVaults ? { listVaults } : {}),
   forceAction: config.forceAction,
   forceVault: config.forceVault,
+  ...(marketReplay ? { marketReplay } : {}),
   onChange: () => state?.trySave(),
 });
 meetingsOf = (vault) => agent.store.meetingsOf(vault);
@@ -292,6 +318,11 @@ server.listen(config.port, config.host, () => {
   console.log("  goal: checked every minute; near the limit Nyx warns, at it every on-chain move waits for the owner");
   console.log(`  state: ${stateLine}`);
   console.log(`  writes: ${config.adminToken ? "on (SOL_AGENT_ADMIN_TOKEN)" : "off (no SOL_AGENT_ADMIN_TOKEN)"}`);
+  if (marketReplay && config.replay) {
+    console.log(
+      `  MARKET REPLAY (demo vaults only): ${config.replay.vaults.join(", ")} score on mainnet ${iso(marketReplay.fromSec)} to ${iso(marketReplay.lastSec)}, one hour per meeting; prices, tokens and transactions stay live devnet`,
+    );
+  }
   if (config.forceAction) {
     console.log(
       `  REHEARSAL: SOL_AGENT_FORCE_ACTION=${config.forceAction}: the next meeting of ${config.forceVault ?? "the vault"} that can makes this choice instead of the formula, once (tagged "forced (rehearsal)", never scored)`,

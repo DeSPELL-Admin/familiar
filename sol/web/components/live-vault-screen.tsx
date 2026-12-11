@@ -6,6 +6,7 @@ import { useAgent } from "../lib/agent-api.ts";
 import { SOON_MS, vaultRefreshMs } from "../lib/agent-refresh.ts";
 import type {
   Job,
+  MarketReplayStamp,
   MeetingRecord,
   MeetingSummary,
   SignalsView,
@@ -394,7 +395,9 @@ function MeetingRow({
         <span className="note">
           {meeting.wake.detail} · {when(meeting.endedAt)}
         </span>
+        {meeting.marketReplay && <ReplayPill />}
       </div>
+      {meeting.marketReplay && <ReplayNote replay={meeting.marketReplay} />}
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         {meeting.lines.map((l) => (
           <span key={l.job}>
@@ -418,6 +421,15 @@ function MeetingRow({
                   </span>
                 ) : null;
               })()}
+            {l.status === "executed" && l.explorer && (
+              <span className="note">
+                {" "}
+                ·{" "}
+                <a href={l.explorer} target="_blank" rel="noreferrer" data-tx={l.job}>
+                  tx ↗
+                </a>
+              </span>
+            )}
             {l.forced && <ForcedPill />}
             {shown.has(l.status) && reasons[l.job] && (
               <span className="note" data-reason={l.job}>
@@ -434,6 +446,29 @@ function MeetingRow({
         </Links>
       )}
     </div>
+  );
+}
+
+/** A meeting whose scoring read a replayed mainnet hour (`SOL_AGENT_REPLAY_VAULTS`, DES-1042). */
+function ReplayPill() {
+  return (
+    <span className="pill lilac" data-replay="true">
+      Mainnet replay
+    </span>
+  );
+}
+
+/** What was replayed and what stayed live, in one line under the meeting's title. */
+export function replayText(replay: MarketReplayStamp): string {
+  const hour = `${replay.at.slice(0, 10)} ${replay.at.slice(11, 16)} UTC`;
+  return `Market inputs: ${replay.pool} at ${hour} (replay hour ${replay.hour}${replay.ended ? ", the window's last" : ""}), scaled to the devnet pool's price. The vault, its tokens and every transaction are live devnet.`;
+}
+
+function ReplayNote({ replay }: { replay: MarketReplayStamp }) {
+  return (
+    <span className="note" data-replay-note="true">
+      {replayText(replay)}
+    </span>
   );
 }
 

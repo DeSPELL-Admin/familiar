@@ -48,6 +48,7 @@ import {
   type Job,
   type JobChoice,
   type JobDecision,
+  type MarketReplayStamp,
   type MeetingRecord,
   type Outcome,
   type OwnerOnlyReason,
@@ -106,6 +107,8 @@ export interface CouncilOptions {
   goalOf?: (vault: VaultState) => GoalReading;
   /** After each meeting, held or failed: the state file writes the records. */
   afterMeeting?: () => void;
+  /** The mainnet replay some demo vaults' scoring reads (DES-1042): what their meetings record and say about it. */
+  marketReplay?: { stamp(vault: VaultState): MarketReplayStamp | null };
 }
 
 /**
@@ -220,6 +223,8 @@ export class Council {
   readonly #o: CouncilOptions;
   readonly #models: Record<AgentName, string>;
   readonly #running = new Set<string>();
+  /** The replayed hour of each running meeting's vault (DES-1042), for its prompts and its record. */
+  readonly #replays = new Map<string, MarketReplayStamp>();
   /** The owner's tier changes from the chat running now, by vault (see `hold`). */
   readonly #holds = new Map<string, Promise<void>>();
 
@@ -276,6 +281,10 @@ export class Council {
     const { data, program, store, clock } = this.#o;
     const startedAt = clock.now();
     const vault = await program.read(address);
+    // Read before the tools: the replay's hour is the count of this vault's meetings that read it, this one not yet in.
+    const replay = this.#o.marketReplay?.stamp(vault) ?? null;
+    if (replay) this.#replays.set(address, replay);
+    else this.#replays.delete(address);
 
     // Scored results first: the tiers this meeting uses already include them.
     const tierChanges: TierChange[] = await this.#o.scorer.syncOwnerChanges(vault);
@@ -573,7 +582,7 @@ export class Council {
         address,
         "kit",
         SYSTEM.kit,
-        this.#kitPrompt(plans, verdicts, lumen?.turn.text ?? null, facts),
+        this.#kitPrompt(vault, plans, verdicts, lumen?.turn.text ?? null, facts),
         kitSchema(options),
         facts,
       );
@@ -1199,12 +1208,25 @@ export class Council {
     return { ok: true, value: { answer, turn: { agent, job: null, text: filled.text, template, model } } };
   }
 
+  /**
+   * For a vault on the mainnet replay (DES-1042): which inputs are replayed, so no agent calls them today's market.
+   * The statements still cite facts and write no digits, so the replayed hour is the screen's to show, not theirs.
+   */
+  #replayLine(vault: VaultState): string[] {
+    const r = this.#replays.get(vault.address);
+    if (!r) return [];
+    return [
+      `Market replay: the fees, LVR, volatility and idle-day figures in the move, rebalance and LST economics are a replay of ${r.pool} at ${r.at}${r.ended ? " (the replay window has ended; its last hour again)" : ""}, scaled to the devnet pool's price now. The vault, its tokens, the pool price, the reference price and every transaction are live devnet. When you describe the market, say it is the replayed mainnet hour, not today's.`,
+    ];
+  }
+
   #lumenPrompt(vault: VaultState, wake: Wake, facts: FactTable): string {
     return [
       `Vault ${vault.name}, ${pairOf(vault).base}/${pairOf(vault).quote}. Woke on: ${(wake.details?.length ? wake.details : [wake.detail]).join("; ")}.`,
       positionClosed(vault)
         ? `Out of the pool, every token idle; the last range was ${vault.range.lower} to ${vault.range.upper}.`
         : `Range now ${vault.range.lower} to ${vault.range.upper}.`,
+      ...this.#replayLine(vault),
       facts.render(),
       "What do you read, and is the LP option on the table (if any) worth taking now?",
     ].join("\n\n");
@@ -1221,14 +1243,22 @@ export class Council {
       ...lines,
       risk.length > 0 ? `An outside risk signal is on: ${risk.join("; ")}.` : "No outside risk signal.",
       ...failed,
+      ...this.#replayLine(vault),
       facts.render(),
       "Give a verdict for each job.",
     ].join("\n");
   }
 
-  #kitPrompt(plans: JobPlan[], verdicts: Map<Job, "pass" | "oppose">, lumen: string | null, facts: FactTable): string {
+  #kitPrompt(
+    vault: VaultState,
+    plans: JobPlan[],
+    verdicts: Map<Job, "pass" | "oppose">,
+    lumen: string | null,
+    facts: FactTable,
+  ): string {
     return [
       lumen ? `Lumen said: ${lumen}` : "Lumen did not answer.",
+      ...this.#replayLine(vault),
       ...plans.map(
         (p) => `- ${p.job}: options ${p.options.join(", ")}; Nyx ${verdicts.get(p.job) ?? "had nothing to check"}`,
       ),
@@ -1296,6 +1326,8 @@ export class Council {
         });
       }
     }
+    const replay = this.#replays.get(m.vault.address);
+    this.#replays.delete(m.vault.address);
     const record: MeetingRecord = {
       id: m.id,
       vault: m.vault.address,
@@ -1321,6 +1353,7 @@ export class Council {
         provider: m.vault.provider,
       },
       memo: null,
+      ...(replay ? { marketReplay: replay } : {}),
     };
     const line = `${m.vault.name} meeting ${m.number} (${m.wake.reason}): ${m.decisions
       .map((d) => {

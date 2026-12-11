@@ -32,6 +32,7 @@ import {
   type ForceAction,
   JOBS,
   type Job,
+  type MarketReplayStamp,
   type MeetingRecord,
   type MeetingSummary,
   type PoolStats,
@@ -69,6 +70,8 @@ export interface AgentOptions {
   pools?: PoolSource;
   /** The chain's deposit and withdrawal events per vault (chain mode); none = first meeting's value. */
   deposits?: DepositReader;
+  /** The mainnet replay some demo vaults' scoring reads (DES-1042, market-replay.ts); none = every vault on today's. */
+  marketReplay?: { stamp(vault: VaultState): MarketReplayStamp | null };
 }
 
 /** The shortest gap between two reads of the vault list. */
@@ -167,6 +170,7 @@ export class Agent {
       force: this.force,
       goalOf: (vault) => this.goalOf(vault),
       afterMeeting: () => this.changed(),
+      ...(options.marketReplay ? { marketReplay: options.marketReplay } : {}),
     });
   }
 
@@ -590,8 +594,10 @@ export function summary(m: MeetingRecord): MeetingSummary {
       choice: d.choice.kind,
       status: d.outcome.status,
       ...(d.forced ? { forced: true as const } : {}),
+      ...(d.outcome.status === "executed" && d.outcome.explorer ? { explorer: d.outcome.explorer } : {}),
     })),
     memo: m.memo,
+    ...(m.marketReplay ? { marketReplay: m.marketReplay } : {}),
   };
 }
 

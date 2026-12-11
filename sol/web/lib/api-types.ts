@@ -16,6 +16,7 @@ export type {
   JobTier,
   JobTiers,
   LvrDay,
+  MarketReplayStamp,
   MeetingRecord,
   MeetingSummary,
   MemoEntry,
