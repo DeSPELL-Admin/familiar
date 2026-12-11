@@ -13,6 +13,56 @@ describe("facts", () => {
     const r = fillStatement("Open interest rose {F2}; moving gains {F1}. Tier 2 allows it.", table);
     assert.deepEqual(r, { ok: true, text: "Open interest rose 24%; moving gains $1.24. Tier 2 allows it." });
   });
+  it("writes a unit once when the statement repeats the one its value carries (DES-1050)", () => {
+    const units = new FactTable();
+    units.stamp("hedge_paper", { provider: "coingecko", fetchedAt: "2026-12-11T08:07:53.211Z" });
+    units.stamp("move_economics", { provider: "coingecko", fetchedAt: "2026-12-11T08:07:53.211Z" });
+    units.add("Paper short after re-sizing", 0.0569, "sol", "hedge_paper", "paper");
+    units.add("Funding against the short, per day", 0.000129, "ratio", "hedge_paper", "paper");
+    units.add("Hold: fees, 24 h", 0.14, "usd", "move_economics", "mainnet-data");
+    units.add("Idle days", 0.1, "days", "move_economics", "mainnet-data");
+    units.add("Volatility vs the day", 0.91, "multiple", "move_economics", "mainnet-data");
+    const cases: [string, string][] = [
+      // FJMU council 68 (12-11 08:07 UTC): Nyx wrote "{F29} SOL" and the card read "0.0569 SOL SOL".
+      ["the paper short rises to {F1} SOL.", "the paper short rises to 0.0569 SOL."],
+      ["funding of {F2}% per day", "funding of 0.0129% per day"],
+      ["fees of ${F3} over a day", "fees of $0.14 over a day"],
+      ["fees of {F3} USD", "fees of $0.14"],
+      ["idle for {F4} days", "idle for 0.1 days"],
+      ["at {F5}× the day's pace", "at 0.91× the day's pace"],
+      // Without a repeat nothing moves, and a word that only starts like the unit stays.
+      ["a short of {F1}, small", "a short of 0.0569 SOL, small"],
+      ["{F1} SOLana", "0.0569 SOL SOLana"],
+    ];
+    for (const [said, shown] of cases) assert.deepEqual(fillStatement(said, units), { ok: true, text: shown }, said);
+    const jup = new FactTable("JUP");
+    jup.stamp("move_economics", { provider: "coingecko", fetchedAt: "2026-12-11T08:07:53.211Z" });
+    jup.add("Idle JUP", 12.5, "sol", "move_economics", "mainnet-data");
+    assert.deepEqual(fillStatement("idle {F1} JUP", jup), { ok: true, text: "idle 12.5 JUP" });
+    assert.deepEqual(fillStatement("idle {F1} SOL", jup), { ok: true, text: "idle 12.5 JUP SOL" });
+  });
+  it("gives the size of a cut said in words, not a second minus, and leaves other negatives signed (DES-1050)", () => {
+    const signs = new FactTable();
+    signs.stamp("hedge_paper", { provider: "coingecko", fetchedAt: "2026-12-11T08:07:53.211Z" });
+    signs.stamp("rebalance_economics", { provider: "coingecko", fetchedAt: "2026-12-11T08:07:53.211Z" });
+    signs.add("Swing change with the hedge, 24 h", -0.4554154841739093, "ratio", "hedge_paper", "paper");
+    signs.add("Rebalance: gain over not swapping", -0.007, "usd", "rebalance_economics", "mainnet-data");
+    signs.add("Swing change, up", 0.12, "ratio", "hedge_paper", "paper");
+    const cases: [string, string][] = [
+      // FJMU council 68: Kit's "which lowers the 24 h swing by {F28}" read "by −45.54%".
+      ["which lowers the 24 h swing by {F1}.", "which lowers the 24 h swing by 45.54%."],
+      ["the swing cut of {F1} may overstate it", "the swing cut of 45.54% may overstate it"],
+      ["the hedge reduced it by {F1}", "the hedge reduced it by 45.54%"],
+      ["the swing drops by {F1}", "the swing drops by 45.54%"],
+      // A gain or a change stays signed: a negative gain is a loss, and "changes by" names no direction.
+      ["a rebalance swap would gain {F2}", "a rebalance swap would gain −$0.007"],
+      ["the swing changes by {F1}", "the swing changes by −45.54%"],
+      ["it lowers the swing. The gain moves by {F2}", "it lowers the swing. The gain moves by −$0.007"],
+      // A positive value after a cut word is left as it is.
+      ["it lowers the swing by {F3}", "it lowers the swing by 12%"],
+    ];
+    for (const [said, shown] of cases) assert.deepEqual(fillStatement(said, signs), { ok: true, text: shown }, said);
+  });
   it("rejects digits, unknown ids and empty text", () => {
     assert.equal(fillStatement("Up 5%", table).ok, false);
     assert.equal(fillStatement("Gains {F9}", table).ok, false);

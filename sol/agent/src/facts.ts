@@ -172,15 +172,46 @@ export function fillStatement(template: string, table: FactTable): StatementChec
   }
   const bare = withoutWindows(plain.replace(/Tier \d/g, ""), cited);
   if (/\p{Nd}/u.test(bare)) return { ok: false, error: "statement writes a digit itself" };
-  let missing: string | null = null;
-  const text = template.replace(CITATION, (_, id: string) => {
-    const fact = table.facts.find((f) => f.id === id);
-    if (!fact) {
-      missing = id;
-      return id;
-    }
-    return format(fact.value, fact.unit, fact.token);
-  });
-  if (missing) return { ok: false, error: `statement cites ${missing}, which is not in the facts table` };
-  return { ok: true, text };
+  let text = "";
+  let at = 0;
+  for (const m of template.matchAll(CITATION)) {
+    const fact = table.facts.find((f) => f.id === m[1]);
+    if (!fact) return { ok: false, error: `statement cites ${m[1]}, which is not in the facts table` };
+    // A cut said in words takes the size, not a second minus: "lowers the swing by {F28}" with −45.54% reads "by 45.54%".
+    const cut = fact.value < 0 && saysCut(template.slice(0, m.index));
+    const value = format(cut ? -fact.value : fact.value, fact.unit, fact.token);
+    text += template.slice(at, m.index);
+    // A "$" written in front of a dollar value is already in it ("${F1}" would read "$$1.24").
+    if (/^−?\$/.test(value) && text.endsWith("$")) text = text.slice(0, -1);
+    text += value;
+    at = m.index + m[0].length;
+    // A unit written after a value that carries it is dropped ("{F29} SOL" would read "0.0569 SOL SOL").
+    const repeated = template.slice(at).match(repeatedUnit(fact));
+    if (repeated) at += repeated[0].length;
+  }
+  return { ok: true, text: text + template.slice(at) };
+}
+
+/** Verbs that say a number goes down, followed by "by" ("lowers the 24 h swing by"), or such a noun with "of" ("a cut of"). */
+const CUT_BY =
+  /\b(?:lower(?:s|ed|ing)?|cut(?:s|ting)?|reduc(?:e|es|ed|ing)|drop(?:s|ped|ping)?|fall(?:s|ing)?|fell|shrink(?:s|ing)?|shrank|decreas(?:e|es|ed|ing)|trim(?:s|med|ming)?|declin(?:e|es|ed|ing))\b[^.{}!?;:]{0,40}\bby\s+$/i;
+const CUT_OF = /\b(?:cut|drop|fall|reduction|decrease|decline)\s+of\s+$/i;
+
+function saysCut(before: string): boolean {
+  return CUT_BY.test(before) || CUT_OF.test(before);
+}
+
+/** What a statement may write after a value that already ends in that unit: the unit again, or its other spellings. */
+function repeatedUnit(fact: Fact): RegExp {
+  const words: Record<FactUnit, string> = {
+    usd: "\\s+(?:USD|dollars?)\\b",
+    price: "(?!)",
+    ratio: "\\s*(?:%|percent\\b)",
+    sol: `\\s+${fact.token ?? "SOL"}\\b`,
+    count: "(?!)",
+    minutes: "\\s+(?:min|mins|minutes?)\\b",
+    days: "\\s+days?\\b",
+    multiple: "\\s*(?:×|times\\b)",
+  };
+  return new RegExp(`^${words[fact.unit]}`, "i");
 }
