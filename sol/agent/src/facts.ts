@@ -72,19 +72,19 @@ export function format(value: number, unit: FactUnit, token = "SOL"): string {
       return usdText(value);
     case "price":
       // Under $1 (JUP) two places would hide a 2% gap: 0.2008 and 0.2045 both read 0.20.
-      return value.toFixed(Math.abs(value) < 1 ? 4 : 2);
+      return signed(value.toFixed(Math.abs(value) < 1 ? 4 : 2));
     case "ratio":
-      return `${trim((value * 100).toFixed(Math.abs(value) < 0.001 ? 4 : 2))}%`;
+      return `${signed(trim((value * 100).toFixed(Math.abs(value) < 0.001 ? 4 : 2)))}%`;
     case "sol":
-      return `${trim(value.toFixed(4))} ${token}`;
+      return `${signed(trim(value.toFixed(4)))} ${token}`;
     case "count":
-      return String(Math.round(value));
+      return signed(String(Math.round(value)));
     case "minutes":
-      return `${trim(value.toFixed(1))} min`;
+      return `${signed(trim(value.toFixed(1)))} min`;
     case "days":
-      return `${trim(value.toFixed(1))} days`;
+      return `${signed(trim(value.toFixed(1)))} days`;
     case "multiple":
-      return `${trim(value.toFixed(2))}×`;
+      return `${signed(trim(value.toFixed(2)))}×`;
   }
 }
 
@@ -105,6 +105,14 @@ function usdText(value: number): string {
     if (Number(text) < 1) return `${sign}$${text.replace(/(\.\d\d\d*?)0+$/, "$1")}`;
   }
   return `${sign}$${abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+/**
+ * A real minus sign, as the dollars and the screen write it ("−0.0006%", not "-0.0006%"); a value that rounds to zero
+ * at its shown places has no sign at all ("0%", not "-0%").
+ */
+function signed(text: string): string {
+  return text.startsWith("-") ? (Number(text) === 0 ? text.slice(1) : `−${text.slice(1)}`) : text;
 }
 
 function trim(text: string): string {
