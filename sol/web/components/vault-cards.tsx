@@ -17,7 +17,7 @@ import { LstIcon, TokenIcon } from "./tokens.tsx";
 const DASH = "—";
 
 /** Why the council met, next to the divider. */
-export function Wake({ kind, text }: { kind: "price" | "out" | "chat"; text: string }) {
+export function Wake({ kind, text }: { kind: "price" | "out" | "chat" | "goal" | "plain"; text: string }) {
   return (
     <span className={`pill wake k-${kind}`}>
       <Icon.eye />
