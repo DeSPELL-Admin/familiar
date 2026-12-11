@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { balanceText, fineUsd } from "./format.ts";
+import { balanceText, fineUsd, gainText } from "./format.ts";
 
 describe("fineUsd (DES-1034, the DES-1032 rule on the web)", () => {
   it("keeps two significant digits under $1, so small amounts don't collapse to $0 or $1", () => {
@@ -25,6 +25,7 @@ describe("fineUsd (DES-1034, the DES-1032 rule on the web)", () => {
     assert.equal(fineUsd(0, 0), "$0");
     assert.equal(fineUsd(0), "$0.00");
     assert.equal(fineUsd(0.000_000_4), "under $0.000001");
+    assert.equal(fineUsd(-0.000_000_4), "a loss under $0.000001");
   });
 });
 
@@ -39,6 +40,28 @@ describe("balanceText (DES-1034)", () => {
 
   it("keeps a non-zero balance under the smallest step visible", () => {
     assert.equal(balanceText(0.004, 2), "0.004");
+    assert.equal(balanceText(0.009999, 2), "0.00999");
     assert.equal(balanceText(0.123456789, 4), "0.1234");
+  });
+});
+
+describe("gainText (DES-1034)", () => {
+  it("writes a small vault's sub-cent loss so the amount and the percent agree on the sign", () => {
+    assert.deepEqual(gainText(-0.0036, -0.0017), { text: "−$0.0036 (−0.17%)", tone: "neg" });
+    assert.deepEqual(gainText(-0.000395, -0.00017), { text: "−$0.0004 (−0.02%)", tone: "neg" });
+    assert.deepEqual(gainText(0.0123, 0.0058), { text: "+$0.012 (+0.58%)", tone: "pos" });
+  });
+
+  it("keeps dollars as before past $1", () => {
+    assert.deepEqual(gainText(12.345, 0.0123), { text: "+$12.35 (+1.23%)", tone: "pos" });
+    assert.deepEqual(gainText(-3.5, -0.02), { text: "−$3.50 (−2.00%)", tone: "neg" });
+  });
+
+  it("is zero only when both the amount and the percent round to zero", () => {
+    assert.deepEqual(gainText(0, 0), { text: "$0.00 (0.00%)", tone: "zero" });
+    // A $200 vault's dust: −$0.0036 is −0.0018%, so it reads zero, not "−$0.0036 (0.00%)".
+    assert.deepEqual(gainText(-0.0036, -0.000_018), { text: "$0.00 (0.00%)", tone: "zero" });
+    // Over half a cent shows even when the percent rounds to 0.00%.
+    assert.deepEqual(gainText(-0.006, -0.000_02), { text: "−$0.006 (0.00%)", tone: "neg" });
   });
 });
