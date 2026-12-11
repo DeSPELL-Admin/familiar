@@ -19,6 +19,7 @@ import type {
   VaultView,
 } from "./api-types.ts";
 import { DEMO_STAMP } from "./demo.ts";
+import { usdTone } from "./format.ts";
 import { LST_DEMO, type LstFigures } from "./lst.ts";
 import { choiceWords } from "./position.ts";
 
@@ -153,6 +154,25 @@ export function axisTicks(start: string, days: number): AxisTick[] {
   return ticks;
 }
 
+/**
+ * The LVR card's y axis: from $0 to `top`, a grid line every `step`. A day of a quarter dollar or more keeps the
+ * quarter-dollar grid up from $1; a small vault's days (under a quarter) get a round step to their size instead, so a
+ * $0.0004 day is a bar and not a line on the floor (DES-1041).
+ */
+export function lvrAxis(values: readonly number[]): { top: number; step: number; grid: number[] } {
+  const max = Math.max(0, ...values.filter(Number.isFinite));
+  let top = Math.max(1, Math.ceil(max * 4) / 4);
+  let step = 0.25;
+  if (max > 0 && max < 0.25) {
+    const raw = max / 4;
+    const mag = 10 ** Math.floor(Math.log10(raw));
+    step = ([1, 2, 5, 10].find((m) => m * mag >= raw) ?? 10) * mag;
+    top = Math.ceil(max / step - 1e-9) * step;
+  }
+  const grid = Array.from({ length: Math.round(top / step) + 1 }, (_, i) => Number((i * step).toPrecision(12)));
+  return { top: grid[grid.length - 1] ?? top, step, grid };
+}
+
 /** The gap to just holding that the breakdown explains: everything but the paper hedge. */
 /**
  * A price chart's y axis: a margin of 15% of the span on each side, grid lines at a round step (1, 2 or 5 × a power of
@@ -175,6 +195,26 @@ export function priceAxis(values: readonly number[]): { lo: number; hi: number; 
 
 export function breakdownTotal(b: Breakdown): number {
   return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs + (b.other ?? 0);
+}
+
+/**
+ * The breakdown's cells as Track record shows them: name, dollars, where the figure comes from. JitoSOL yield is
+ * always there on a SOL vault and on a JUP vault only when it has some; Other only when it isn't zero. "Some" means
+ * any amount `signedUsd` can write, so a part under a cent still shows and the cells add up to the total (DES-1041).
+ */
+export function breakdownCells(b: Breakdown, base: string): [string, number, Source][] {
+  const other = b.other ?? 0;
+  return [
+    ["Fees", b.fees, "devnet"],
+    ["LVR · price drift", b.lvr, "mainnet-data"],
+    ["Rebalance", b.rebalance, "devnet"],
+    ...(base === "SOL" || usdTone(b.lstYield) !== "zero"
+      ? [["JitoSOL yield", b.lstYield, "devnet"] as [string, number, Source]]
+      : []),
+    ["Swap and tx costs", b.costs, "devnet"],
+    // The left-over when it came out as a gain (short-stretch price noise, a deposit).
+    ...(usdTone(other) !== "zero" ? [["Other", other, "devnet"] as [string, number, Source]] : []),
+  ];
 }
 
 export function hedgeNet(d: HedgeDay): number {

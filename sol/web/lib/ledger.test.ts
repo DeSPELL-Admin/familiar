@@ -4,6 +4,7 @@ import type { MeetingSummary, TrackRecord, VaultView } from "./api-types.ts";
 import {
   axisTicks,
   baselineAt,
+  breakdownCells,
   breakdownTotal,
   demoLedger,
   filterLog,
@@ -14,6 +15,7 @@ import {
   ledgerFromRecord,
   logCsv,
   lstTotalSol,
+  lvrAxis,
   scoredCounts,
   scoreText,
   spanText,
@@ -412,4 +414,46 @@ it("axisTicks: dates for two days or more, clock times on round steps for a new 
     axisTicks("2026-12-08T10:01:00.000Z", 40 / 1440).map((t) => t.label),
     ["12-08", "10:10", "10:20", "10:30", "10:40 UTC"],
   );
+});
+
+describe("breakdown cells on a small vault (DES-1041)", () => {
+  const small = { fees: 0.0042, lvr: -0.0031, rebalance: 0, lstYield: 0.0004, costs: -0.0009, other: 0.0006 };
+
+  it("shows every part with an amount, so the cells add up to the total", () => {
+    const cells = breakdownCells(small, "JUP");
+    assert.deepEqual(
+      cells.map(([name]) => name),
+      ["Fees", "LVR · price drift", "Rebalance", "JitoSOL yield", "Swap and tx costs", "Other"],
+    );
+    const sum = cells.reduce((a, [, v]) => a + v, 0);
+    assert.ok(Math.abs(sum - breakdownTotal(small)) < 1e-12);
+  });
+
+  it("leaves out Other at zero, and JitoSOL yield on a JUP vault that has none", () => {
+    const names = breakdownCells({ ...small, lstYield: 0, other: 0 }, "JUP").map(([name]) => name);
+    assert.deepEqual(names, ["Fees", "LVR · price drift", "Rebalance", "Swap and tx costs"]);
+    assert.ok(breakdownCells({ ...small, lstYield: 0 }, "SOL").some(([name]) => name === "JitoSOL yield"));
+  });
+});
+
+describe("Track record cells and the LVR axis at the edges (DES-1041)", () => {
+  it("keeps a dust part as a cell only from $0.000001 up", () => {
+    const b = { fees: 0, lvr: 0, rebalance: 0, lstYield: 0.000_000_5, costs: 0, other: 0.000_001 };
+    const names = breakdownCells(b, "JUP").map(([name]) => name);
+    assert.ok(!names.includes("JitoSOL yield"));
+    assert.ok(names.includes("Other"));
+  });
+
+  it("keeps the quarter-dollar grid from $1 up on a vault with real LVR", () => {
+    assert.deepEqual(lvrAxis([0.3, 0.6]), { top: 1, step: 0.25, grid: [0, 0.25, 0.5, 0.75, 1] });
+    assert.deepEqual(lvrAxis([1.1]).grid, [0, 0.25, 0.5, 0.75, 1, 1.25]);
+    assert.deepEqual(lvrAxis([0, 0]).grid, [0, 0.25, 0.5, 0.75, 1]);
+  });
+
+  it("scales a small vault's days so the bars show", () => {
+    const axis = lvrAxis([0.0013, 0.0004]);
+    assert.equal(axis.step, 0.0005);
+    assert.deepEqual(axis.grid, [0, 0.0005, 0.001, 0.0015]);
+    assert.ok(axis.top >= 0.0013);
+  });
 });

@@ -17,6 +17,9 @@ export function usd(n: number, decimals = 2): string {
   return `$${fmt(n, decimals)}`;
 }
 
+/** Below this a dollar figure has nothing `fineUsd` can write: "under $0.000001", and the screen shows it as zero. */
+const DUST_USD = 0.000_001;
+
 /**
  * A dollar amount that keeps small values apart, by the rule the agent writes its facts with (DES-1032): under $1 two
  * significant digits ($0.21, $0.019, never $0), under $10 cents ($3.90), anything larger at `decimals` ($255). So a
@@ -25,7 +28,7 @@ export function usd(n: number, decimals = 2): string {
 export function fineUsd(n: number, decimals = 2): string {
   const abs = Math.abs(n);
   const sign = n < 0 ? "−" : "";
-  if (abs !== 0 && abs < 0.000_001) return n < 0 ? "a loss under $0.000001" : "under $0.000001";
+  if (abs !== 0 && abs < DUST_USD) return n < 0 ? "a loss under $0.000001" : "under $0.000001";
   if (abs !== 0 && abs < 1) {
     const digits = Math.max(2, 1 - Math.floor(Math.log10(abs)));
     const text = fmt(abs, digits);
@@ -72,6 +75,29 @@ export function gainText(gainUsd: number, fraction: number): { text: string; ton
  */
 export function feeAmountsText(amounts: [number, number], token0: string, token1: string): string {
   return `${amount(amounts[0], token0 === "SOL" ? 4 : 2)} ${token0} · ${amount(amounts[1], 2)} ${token1}`;
+}
+
+/**
+ * Which way a dollar figure leans on screen, decided on what `signedUsd` shows: a fee under a cent is still a gain
+ * (mint) and a loss under a cent still a loss (coral). Only a real zero is plain (DES-1041).
+ */
+export function usdTone(n: number | null): "zero" | "pos" | "neg" {
+  if (n === null || !(Math.abs(n) >= DUST_USD)) return "zero";
+  return n > 0 ? "pos" : "neg";
+}
+
+/** A dollar figure with its sign, at `fineUsd`: "+$0.0042", "−$0.18", "+$12.40"; a real zero is "$0.00" (DES-1041). */
+export function signedUsd(n: number): string {
+  const t = usdTone(n);
+  if (t === "zero") return "$0.00";
+  return `${t === "pos" ? "+" : "−"}${fineUsd(Math.abs(n))}`;
+}
+
+/** A dollar figure that may be negative, without a "+": "−$0.18", "$0.0042", "$0.00". */
+export function plainUsd(n: number): string {
+  const t = usdTone(n);
+  if (t === "zero") return "$0.00";
+  return t === "neg" ? `−${fineUsd(-n)}` : fineUsd(n);
 }
 
 /** A large dollar figure as the pool cards show it: $38.6M, $2.9M, $940.5K. */
