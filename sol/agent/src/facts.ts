@@ -172,15 +172,80 @@ export function fillStatement(template: string, table: FactTable): StatementChec
   }
   const bare = withoutWindows(plain.replace(/Tier \d/g, ""), cited);
   if (/\p{Nd}/u.test(bare)) return { ok: false, error: "statement writes a digit itself" };
-  let missing: string | null = null;
-  const text = template.replace(CITATION, (_, id: string) => {
-    const fact = table.facts.find((f) => f.id === id);
-    if (!fact) {
-      missing = id;
-      return id;
-    }
-    return format(fact.value, fact.unit, fact.token);
-  });
-  if (missing) return { ok: false, error: `statement cites ${missing}, which is not in the facts table` };
-  return { ok: true, text };
+  let text = "";
+  let at = 0;
+  for (const m of template.matchAll(CITATION)) {
+    const fact = table.facts.find((f) => f.id === m[1]);
+    if (!fact) return { ok: false, error: `statement cites ${m[1]}, which is not in the facts table` };
+    // A cut said in words takes the size, not a second minus: "lowers the swing by {F28}" with −45.54% reads "by 45.54%".
+    // Only for a change amount ("Swing change with the hedge, 24 h"): a gain, a gap to holding or a cost keeps its sign
+    // in any sentence, so a loss never reads as a gain (DES-1050 review).
+    const cut = fact.value < 0 && CHANGE_LABEL.test(fact.label) && saysCut(template.slice(0, m.index));
+    const value = format(cut ? -fact.value : fact.value, fact.unit, fact.token);
+    text += template.slice(at, m.index);
+    // A "$" written in front of a dollar value is already in it ("${F1}" would read "$$1.24", or "$under $0.000001").
+    if (fact.unit === "usd" && text.endsWith("$")) text = text.slice(0, -1);
+    text += value;
+    at = m.index + m[0].length;
+    // A unit written after a value that carries it is dropped ("{F29} SOL" would read "0.0569 SOL SOL").
+    const repeated = template.slice(at).match(repeatedUnit(fact));
+    if (repeated) at += repeated[0].length;
+  }
+  return { ok: true, text: text + template.slice(at) };
+}
+
+/** Facts that measure how much something moved ("Swing change with the hedge, 24 h", "Open interest change, 1 h"). */
+const CHANGE_LABEL = /\bchange\b/i;
+
+/** Words that say a number goes down ("lowers the 24 h swing by", "cut by"). */
+const CUT_WORD =
+  /\b(?:lower(?:s|ed|ing)?|cut(?:s|ting)?|reduc(?:e|es|ed|ing)|drop(?:s|ped|ping)?|fall(?:s|ing)?|fell|shrink(?:s|ing)?|shrank|decreas(?:e|es|ed|ing)|trim(?:s|med|ming)?|declin(?:e|es|ed|ing))\b/gi;
+const HEDGE = "(?:(?:about|around|roughly|nearly|almost|some|just|only)\\s+)?";
+const BY_END = new RegExp(`\\bby\\s+${HEDGE}$`, "i");
+/** Such a noun with "of" right before the value ("the swing cut of {F28}"). */
+const CUT_OF = new RegExp(`\\b(?:cut|drop|fall|reduction|decrease|decline)\\s+of\\s+${HEDGE}$`, "i");
+/**
+ * Words that end the cut's own phrase: another verb or a link to another clause, so "lowers risk and beats holding by"
+ * or "the lower bound moves by" measure something else, and a negative there stays a loss (DES-1050 review).
+ */
+const NOT_THE_CUT = new Set(
+  (
+    "and but so or then while yet because though although which that as than is are was were be been being has have had " +
+    "would will can could should may might stays stay remains moves move moved changes change changed rises rise rose " +
+    "grows grow grew raises raise raised gains gain gained beats beat leads lead ahead behind trails trail beyond above " +
+    "below over under more less increases increase increased wins win won exceeds exceed exceeded tops top topped " +
+    "outperforms outperform improves improve improved lifts lift lifted widens widen widened adds add added pays pay paid"
+  ).split(" "),
+);
+/** At most this many words between the cut word and "by": "lowers the 24 h swing by" has four. */
+const CUT_GAP_WORDS = 5;
+
+/** Whether the words before a value say it is the size of a cut, so it shows without its minus. */
+function saysCut(before: string): boolean {
+  if (CUT_OF.test(before)) return true;
+  const by = before.match(BY_END);
+  if (!by || by.index === undefined) return false;
+  const head = before.slice(0, by.index);
+  const cut = [...head.matchAll(CUT_WORD)].at(-1);
+  if (!cut || cut.index === undefined) return false;
+  const gap = head.slice(cut.index + cut[0].length);
+  // Punctuation ends the phrase ("After the tier cut, the vault is ahead of holding by").
+  if (/[^\p{L}\p{N}\s'’-]/u.test(gap)) return false;
+  const words = gap.trim().split(/\s+/).filter(Boolean);
+  return words.length <= CUT_GAP_WORDS && !words.some((w) => NOT_THE_CUT.has(w.toLowerCase()));
+}
+
+/** What a statement may write after a value that already ends in that unit: the unit again, or its other spellings. */
+function repeatedUnit(fact: Fact): RegExp {
+  const words: Record<FactUnit, string> = {
+    usd: "\\s+(?:USD|dollars?)\\b",
+    price: "(?!)",
+    ratio: "\\s*(?:%|percent\\b)",
+    sol: `\\s+${(fact.token ?? "SOL").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`,
+    count: "(?!)",
+    minutes: "\\s+(?:min|mins|minutes?)\\b",
+    days: "\\s+days?\\b",
+    multiple: "\\s*(?:×|times\\b)",
+  };
+  return new RegExp(`^${words[fact.unit]}`, "iu");
 }
