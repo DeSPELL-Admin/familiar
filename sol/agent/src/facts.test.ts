@@ -110,6 +110,21 @@ describe("facts", () => {
     assert.equal(format(0.51, "usd"), "$0.51");
     assert.equal(format(-1234.5, "usd"), "−$1,234.50");
   });
+  it("writes a negative with a real minus sign, as dollars and the screen do, and no sign on a rounded zero (DES-1035)", () => {
+    // 7VF8 on 12-11: Kit's "sits -0.0006% against just holding" came from this text.
+    assert.equal(format(-0.000006, "ratio"), "−0.0006%");
+    assert.equal(format(-0.0017, "ratio"), "−0.17%");
+    assert.equal(format(0.000006, "ratio"), "0.0006%");
+    assert.equal(format(-0.00000001, "ratio"), "0%");
+    assert.equal(format(-0.25, "sol"), "−0.25 SOL");
+    assert.equal(format(-0.00001, "sol"), "0 SOL");
+    assert.equal(format(-0.00001, "price"), "0.0000");
+    assert.equal(format(-2, "count"), "−2");
+    assert.equal(format(-1.5, "minutes"), "−1.5 min");
+    assert.equal(format(-3, "days"), "−3 days");
+    assert.equal(format(-1.2, "multiple"), "−1.2×");
+    assert.equal(format(0.24, "ratio"), "24%");
+  });
   it("refuses a non-finite number from a tool", () => {
     assert.throws(() => table.add("Bad", Number.NaN, "usd", "move_economics", "mainnet-data"), /not a finite number/);
   });

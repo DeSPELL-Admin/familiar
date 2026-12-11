@@ -925,7 +925,24 @@ export class Council {
       trigger = "drift";
     }
     const toSol = floor4(ratio * hp.deltaSol);
-    if (!trigger || Math.abs(toSol - state.shortSol) < MIN_SOL) return hold("The paper short is on its target");
+    if (!trigger) return hold("The paper short is on its target");
+    if (Math.abs(toSol - state.shortSol) < MIN_SOL) {
+      // A trigger with the short already at the trigger's target (out of range above with no short, funding with the
+      // short already halved, the risk cap already held, a range move that leaves the target where it was) is on target.
+      if (!offTarget(ratio)) return hold("The paper short is on its target");
+      // Off its target, but by less than the smallest re-size (DES-1035: a $2 vault's 0.0047 SOL target with no short
+      // was said to be "on its target"). The target and the smallest re-size go in as facts, so the meeting record and a
+      // chat answer about it can cite both.
+      ids.push(
+        facts.add("Paper short target", toSol, "sol", "hedge_paper", "paper"),
+        facts.add("Smallest paper short re-size", MIN_SOL, "sol", "hedge_paper", "paper"),
+      );
+      return hold(
+        state.shortSol === 0
+          ? "The target short is under the smallest re-size, so no short is opened"
+          : "The change to the target short is under the smallest re-size, so the paper short stays as it is",
+      );
+    }
     ids.push(facts.add("Paper short after re-sizing", toSol, "sol", "hedge_paper", "paper"));
     return {
       job: "hedge",

@@ -3,8 +3,9 @@ import { describe, it } from "node:test";
 import { DEMO_VAULT, demoModel, demoSignals, FakeData } from "./fake.ts";
 import { recordHash } from "./memo.ts";
 import { ScriptedModel } from "./model.ts";
+import type { HedgePaper } from "./ports.ts";
 import { setup } from "./test-helpers.ts";
-import type { Job, JobDecision, MeetingRecord, ScoredResult } from "./types.ts";
+import type { Job, JobDecision, MeetingRecord, ScoredResult, Tier } from "./types.ts";
 
 const decision = (m: MeetingRecord, job: Job): JobDecision => {
   const d = m.decisions.find((x) => x.job === job);
@@ -308,6 +309,77 @@ describe("council meeting #14 (SPEC numbers)", () => {
     assert.ok(hedge.choice.kind === "hedge_resize" && hedge.choice.toSol === 0.8817, JSON.stringify(hedge.choice));
     assert.equal(hedge.outcome.status, "executed");
     assert.deepEqual(decision(m, "lst").choice, { kind: "stake", sol: 0.5705 });
+  });
+
+  it("says a hedge target under the smallest re-size is too small, not on target (DES-1035)", async () => {
+    // The 7VF8 vault on 12-11: $2.14, Tier 3, LP delta 0.0188 SOL, target 25%, no short. The target 0.0047 SOL is
+    // off by more than the drift, but under the 0.01 SOL smallest re-size.
+    const t = setup();
+    t.vault().tiers.hedge.tier = 3;
+    t.data.outsideNow = demoSignals({ oi: null, fundingVs: null }); // no risk signal, as on 12-11
+    t.data.hedge = { ...t.data.hedge, deltaSol: 0.0188, justMoved: false, fundingAgainstDaily: 0 };
+    t.agent.store.hedge(DEMO_VAULT).shortSol = 0;
+    const m = await t.meet();
+    const hedge = decision(m, "hedge");
+    assert.deepEqual(hedge.outcome, {
+      status: "held",
+      reason: "The target short is under the smallest re-size, so no short is opened",
+    });
+    const fact = (label: string) => m.facts.find((f) => hedge.facts.includes(f.id) && f.label === label)?.value;
+    assert.equal(fact("Paper short target"), 0.0047);
+    assert.equal(fact("Smallest paper short re-size"), 0.01);
+
+    // A short already held, off its target by less than the smallest re-size: it stays, and says so.
+    const held = setup();
+    held.vault().tiers.hedge.tier = 3;
+    held.data.outsideNow = demoSignals({ oi: null, fundingVs: null });
+    held.data.hedge = { ...held.data.hedge, deltaSol: 0.1, justMoved: false, fundingAgainstDaily: 0 };
+    held.agent.store.hedge(DEMO_VAULT).shortSol = 0.03;
+    const kept = decision(await held.meet(), "hedge");
+    assert.deepEqual(kept.outcome, {
+      status: "held",
+      reason: "The change to the target short is under the smallest re-size, so the paper short stays as it is",
+    });
+
+    // On its target (inside the drift, no other trigger): the old sentence, with no extra facts.
+    const on = setup();
+    on.data.hedge = { ...on.data.hedge, deltaSol: 3.12, justMoved: false, fundingAgainstDaily: 0 };
+    const at = await on.meet();
+    const onTarget = decision(at, "hedge");
+    assert.deepEqual(onTarget.outcome, { status: "held", reason: "The paper short is on its target" });
+    assert.equal(at.facts.filter((f) => onTarget.facts.includes(f.id) && f.label === "Paper short target").length, 0);
+  });
+
+  it("a trigger whose target the short already holds is on its target, not under the smallest re-size (DES-1035)", async () => {
+    const cases: { name: string; tier: Tier; risk: boolean; shortSol: number; hedge: Partial<HedgePaper> }[] = [
+      { name: "out of range above, no short", tier: 1, risk: false, shortSol: 0, hedge: { outOfRange: "above" } },
+      {
+        name: "funding high, short already halved",
+        tier: 1,
+        risk: false,
+        shortSol: 0.39,
+        hedge: { fundingAgainstDaily: 0.01 },
+      },
+      { name: "risk signal, short already at the Tier 3 cap", tier: 3, risk: true, shortSol: 2.34, hedge: {} },
+      {
+        name: "range just moved, short already on target",
+        tier: 1,
+        risk: false,
+        shortSol: 0.78,
+        hedge: { justMoved: true },
+      },
+    ];
+    for (const c of cases) {
+      const t = setup();
+      t.vault().tiers.hedge.tier = c.tier;
+      if (!c.risk) t.data.outsideNow = demoSignals({ oi: null, fundingVs: null });
+      t.data.hedge = { ...t.data.hedge, deltaSol: 3.12, justMoved: false, fundingAgainstDaily: 0, ...c.hedge };
+      t.agent.store.hedge(DEMO_VAULT).shortSol = c.shortSol;
+      const m = await t.meet();
+      const hedge = decision(m, "hedge");
+      assert.deepEqual(hedge.outcome, { status: "held", reason: "The paper short is on its target" }, c.name);
+      assert.ok(!m.facts.some((f) => hedge.facts.includes(f.id) && f.label === "Paper short target"), c.name);
+    }
   });
 
   it("closes a held paper short when the hedge drops to Tier 0 or the owner turns it off", async () => {
