@@ -19,6 +19,7 @@ import type {
   VaultView,
 } from "./api-types.ts";
 import { DEMO_STAMP } from "./demo.ts";
+import { usdTone } from "./format.ts";
 import { LST_DEMO, type LstFigures } from "./lst.ts";
 import { choiceWords } from "./position.ts";
 
@@ -175,6 +176,26 @@ export function priceAxis(values: readonly number[]): { lo: number; hi: number; 
 
 export function breakdownTotal(b: Breakdown): number {
   return b.fees + b.lvr + b.rebalance + b.lstYield + b.costs + (b.other ?? 0);
+}
+
+/**
+ * The breakdown's cells as Track record shows them: name, dollars, where the figure comes from. JitoSOL yield is
+ * always there on a SOL vault and on a JUP vault only when it has some; Other only when it isn't zero. "Some" means
+ * any amount `signedUsd` can write, so a part under a cent still shows and the cells add up to the total (DES-1041).
+ */
+export function breakdownCells(b: Breakdown, base: string): [string, number, Source][] {
+  const other = b.other ?? 0;
+  return [
+    ["Fees", b.fees, "devnet"],
+    ["LVR · price drift", b.lvr, "mainnet-data"],
+    ["Rebalance", b.rebalance, "devnet"],
+    ...(base === "SOL" || usdTone(b.lstYield) !== "zero"
+      ? [["JitoSOL yield", b.lstYield, "devnet"] as [string, number, Source]]
+      : []),
+    ["Swap and tx costs", b.costs, "devnet"],
+    // The left-over when it came out as a gain (short-stretch price noise, a deposit).
+    ...(usdTone(other) !== "zero" ? [["Other", other, "devnet"] as [string, number, Source]] : []),
+  ];
 }
 
 export function hedgeNet(d: HedgeDay): number {

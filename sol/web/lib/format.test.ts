@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { balanceText, feeAmountsText, fineUsd, gainText } from "./format.ts";
+import { balanceText, feeAmountsText, fineUsd, gainText, plainUsd, signedUsd, usdTone } from "./format.ts";
 
 describe("fineUsd (DES-1034, the DES-1032 rule on the web)", () => {
   it("keeps two significant digits under $1, so small amounts don't collapse to $0 or $1", () => {
@@ -80,5 +80,33 @@ describe("Fees earned on a small vault (DES-1039)", () => {
     assert.equal(feeAmountsText([0.0612, 9.7], "SOL", "USDC"), "0.0612 SOL · 9.70 USDC");
     assert.equal(feeAmountsText([5.62, 5.11], "JUP", "USDC"), "5.62 JUP · 5.11 USDC");
     assert.equal(feeAmountsText([0, 0], "SOL", "USDC"), "0.0000 SOL · 0.00 USDC");
+  });
+});
+
+describe("Track record dollars on a small vault (DES-1041)", () => {
+  it("writes a part under a cent with its amount and sign, and keeps dollars as before", () => {
+    assert.equal(signedUsd(0.0042), "+$0.0042");
+    assert.equal(signedUsd(-0.00072), "−$0.00072");
+    assert.equal(signedUsd(-0.18), "−$0.18");
+    assert.equal(signedUsd(12.4), "+$12.40");
+    assert.equal(signedUsd(-1234.5), "−$1,234.50");
+    assert.equal(signedUsd(0), "$0.00");
+    assert.equal(signedUsd(0.000_000_4), "$0.00");
+  });
+
+  it("colours what it shows: a sub-cent gain is a gain, only a real zero is plain", () => {
+    assert.equal(usdTone(0.0042), "pos");
+    assert.equal(usdTone(-0.00072), "neg");
+    assert.equal(usdTone(0), "zero");
+    assert.equal(usdTone(-0.000_000_4), "zero");
+    assert.equal(usdTone(null), "zero");
+    assert.equal(usdTone(Number.NaN), "zero");
+  });
+
+  it("writes a plain figure with a minus only", () => {
+    assert.equal(plainUsd(0.0042), "$0.0042");
+    assert.equal(plainUsd(-0.18), "−$0.18");
+    assert.equal(plainUsd(3.5), "$3.50");
+    assert.equal(plainUsd(0), "$0.00");
   });
 });

@@ -5,11 +5,12 @@ import { useAgent } from "../lib/agent-api.ts";
 import type { Job, MeetingSummary, Source, Stamp, TrackRecord, VaultView } from "../lib/api-types.ts";
 import { csvText, downloadCsv } from "../lib/csv.ts";
 import { DEMO_STAMP } from "../lib/demo.ts";
-import { usd } from "../lib/format.ts";
+import { plainUsd, signedUsd, usdTone } from "../lib/format.ts";
 import { JOBS as JOB_TABLE } from "../lib/jobs.ts";
 import {
   axisTicks,
   baselineAt,
+  breakdownCells,
   breakdownTotal,
   demoLedger,
   filterLog,
@@ -70,18 +71,14 @@ const signed = (n: number, digits: number) => {
   return `${r > 0 ? "+" : r < 0 ? "−" : ""}${Math.abs(n).toFixed(digits)}`;
 };
 const signedPct = (share: number, digits = 1) => `${signed(share * 100, digits)}%`;
-const signedUsd = (n: number) => {
-  const r = Math.round(n * 100);
-  return `${r > 0 ? "+" : r < 0 ? "−" : ""}${usd(Math.abs(n))}`;
-};
-/** A dollar figure that may be negative: "−$0.18". */
-const plainUsd = (n: number) => (Math.round(n * 100) < 0 ? `−${usd(-n)}` : usd(Math.abs(n)));
 const daysText = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
 /** Mint up, coral down, plain when the shown figure rounds to zero (`step` is its last shown digit: 0.01 for cents). */
 const tone = (n: number | null, step: number) => {
   const r = n === null ? 0 : Math.round(n / step);
   return r === 0 ? "var(--text)" : r > 0 ? "var(--mint)" : "var(--coral)";
 };
+/** Mint up, coral down, plain at zero, for a dollar figure: decided on what `signedUsd` shows (DES-1041). */
+const usdColor = (n: number | null) => ({ zero: "var(--text)", pos: "var(--mint)", neg: "var(--coral)" })[usdTone(n)];
 /** "12-08" from an ISO time (UTC, as the agent writes times). */
 const md = (iso: string) => iso.slice(5, 10);
 const mdhm = (iso: string) => `${iso.slice(5, 10)} ${iso.slice(11, 16)}`;
@@ -355,19 +352,7 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
   const gap = total / ledger.startUsd;
   const solMove = (s.price[last] ?? 0) / (s.price[0] ?? 1) - 1;
   const hedge = ledger.hedgePnl ? hedgeTotal(ledger.hedgePnl) : null;
-  const cells: [string, number, Source][] = [
-    ["Fees", b.fees, "devnet"],
-    ["LVR · price drift", b.lvr, "mainnet-data"],
-    ["Rebalance", b.rebalance, "devnet"],
-    // Only a SOL vault stakes into JitoSOL; a JUP vault's breakdown has no LST part.
-    // Shown on a JUP vault only if the agent counted some, so the parts still add up to the total.
-    ...(ledger.base === "SOL" || Math.round(b.lstYield * 100) !== 0
-      ? [["JitoSOL yield", b.lstYield, "devnet"] as [string, number, Source]]
-      : []),
-    ["Swap and tx costs", b.costs, "devnet"],
-    // The left-over when it came out as a gain (short-stretch price noise, a deposit): shown only when it isn't zero.
-    ...(Math.round((b.other ?? 0) * 100) !== 0 ? [["Other", b.other ?? 0, "devnet"] as [string, number, Source]] : []),
-  ];
+  const cells = breakdownCells(b, ledger.base);
   return (
     <div className="card sec" data-card="baseline">
       <h3 className="baseh">
@@ -418,7 +403,7 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
       <div className="brk" data-testid="breakdown" style={{ "--cells": cells.length + 2 } as CSSProperties}>
         <div>
           <small>vs. just holding</small>
-          <b style={{ color: tone(total, 0.01) }} data-testid="breakdown-total">
+          <b style={{ color: usdColor(total) }} data-testid="breakdown-total">
             {signedPct(gap)} · {signedUsd(total)}
           </b>
         </div>
@@ -428,7 +413,7 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
               {name}
               <SectionTag ledger={ledger} section="breakdown" source={source} />
             </small>
-            <b style={{ color: tone(value, 0.01) }}>{signedUsd(value)}</b>
+            <b style={{ color: usdColor(value) }}>{signedUsd(value)}</b>
           </div>
         ))}
         <div className="paper">
@@ -447,7 +432,7 @@ function BaselineCard({ ledger }: { ledger: LedgerView }) {
         grown by the vault’s own return, the same measure as the position card’s vs. just holding. The breakdown adds up
         to the {signedUsd(total)} gap to just holding. The paper hedge is shown but not added: it never traded.{" "}
         {ledger.tags.breakdown?.source === "devnet" ? (
-          `Fees are what the vault’s LP earned on devnet; LVR is what is left once the other parts are counted, when it is a loss${Math.round((b.other ?? 0) * 100) !== 0 ? ", and Other when it came out as a gain (price noise over a short stretch, the devnet pool against mainnet prices, a deposit)" : ""}.`
+          `Fees are what the vault’s LP earned on devnet; LVR is what is left once the other parts are counted, when it is a loss${usdTone(b.other ?? 0) !== "zero" ? ", and Other when it came out as a gain (price noise over a short stretch, the devnet pool against mainnet prices, a deposit)" : ""}.`
         ) : (
           <>
             Fees and LVR are scored on mainnet Orca prices
@@ -1377,7 +1362,7 @@ function Agents({ ledger }: { ledger: LedgerView }) {
             {a ? (
               <>
                 Right on {a.nyx.right} of {a.nyx.of} objections or shrunk moves. Against doing the original plan on the
-                same mainnet prices: <b style={{ color: tone(a.nyx.savedUsd, 0.01) }}>{signedUsd(a.nyx.savedUsd)}</b>.
+                same mainnet prices: <b style={{ color: usdColor(a.nyx.savedUsd) }}>{signedUsd(a.nyx.savedUsd)}</b>.
               </>
             ) : (
               "Objection results come once the agent scores Nyx’s calls."

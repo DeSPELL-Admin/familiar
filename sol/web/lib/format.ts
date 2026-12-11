@@ -74,6 +74,32 @@ export function feeAmountsText(amounts: [number, number], token0: string, token1
   return `${amount(amounts[0], token0 === "SOL" ? 4 : 2)} ${token0} · ${amount(amounts[1], 2)} ${token1}`;
 }
 
+/** Below this a dollar figure has nothing `fineUsd` can write, so the screen shows it as zero. */
+const DUST_USD = 0.000_001;
+
+/**
+ * Which way a dollar figure leans on screen, decided on what `signedUsd` shows: a fee under a cent is still a gain
+ * (mint) and a loss under a cent still a loss (coral). Only a real zero is plain (DES-1041).
+ */
+export function usdTone(n: number | null): "zero" | "pos" | "neg" {
+  if (n === null || !(Math.abs(n) >= DUST_USD)) return "zero";
+  return n > 0 ? "pos" : "neg";
+}
+
+/** A dollar figure with its sign, at `fineUsd`: "+$0.0042", "−$0.18", "+$12.40"; a real zero is "$0.00" (DES-1041). */
+export function signedUsd(n: number): string {
+  const t = usdTone(n);
+  if (t === "zero") return "$0.00";
+  return `${t === "pos" ? "+" : "−"}${fineUsd(Math.abs(n))}`;
+}
+
+/** A dollar figure that may be negative, without a "+": "−$0.18", "$0.0042", "$0.00". */
+export function plainUsd(n: number): string {
+  const t = usdTone(n);
+  if (t === "zero") return "$0.00";
+  return t === "neg" ? `−${fineUsd(-n)}` : fineUsd(n);
+}
+
 /** A large dollar figure as the pool cards show it: $38.6M, $2.9M, $940.5K. */
 export function compactUsd(n: number): string {
   if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
