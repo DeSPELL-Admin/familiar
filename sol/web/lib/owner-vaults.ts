@@ -28,6 +28,11 @@ const AGENT_WAIT_MS = 4000;
 export interface ChainVault {
   vault: StoredVault;
   known: boolean;
+  /**
+   * When the read that gave its agent values began (absent while `known` is false). An entry kept from an earlier read
+   * keeps its own time, so a vault screen's newer read still wins over it (DES-1036).
+   */
+  at?: number;
 }
 
 /** `vault` as the agent's view of it says: name, value, tiers and caps, requests to sign. */
@@ -93,17 +98,16 @@ export interface ScreenRead {
 }
 
 /**
- * The chain's vaults with each one's latest screen read that came in after this chain read began (`readAt`): a page
- * change shows the cached read, which would otherwise bring the old tier back. A chain read begun later is newer.
+ * The chain's vaults with each one's latest screen read, where that came in after the read that gave the entry its
+ * agent values began: a page change shows the cached entry, or one kept from it, which would otherwise bring the old
+ * tier back. An agent answer to a read begun later is newer and wins.
  */
-export function chainWithReads(
-  chain: readonly ChainVault[],
-  reads: ReadonlyMap<string, ScreenRead>,
-  readAt: number,
-): ChainVault[] {
+export function chainWithReads(chain: readonly ChainVault[], reads: ReadonlyMap<string, ScreenRead>): ChainVault[] {
   return chain.map((c) => {
     const r = reads.get(c.vault.id);
-    return r && r.at >= readAt ? { vault: viewed(c.vault, r.view), known: true } : c;
+    return r && !(c.known && c.at !== undefined && c.at > r.at)
+      ? { vault: viewed(c.vault, r.view), known: true, at: r.at }
+      : c;
   });
 }
 
@@ -142,8 +146,8 @@ export function mergeVaults(chain: readonly ChainVault[], stored: readonly Store
 
 /** A chain read this recent is shown again as it is on a page change, not read again. */
 const RECENT_MS = 30_000;
-/** What was read for each owner, when it ended (`at`) and began (`startedAt`), so a page change shows it at once. */
-const cache = new Map<string, { vaults: ChainVault[]; at: number; startedAt: number }>();
+/** What was read for each owner and when, so a page change shows it at once. */
+const cache = new Map<string, { vaults: ChainVault[]; at: number }>();
 /** Each vault's latest read on its own screen, for the left column on every page (DES-1036). */
 const screenReads = new Map<string, ScreenRead>();
 
@@ -151,7 +155,6 @@ const screenReads = new Map<string, ScreenRead>();
 interface Reading {
   found: Promise<ChainVault[]>;
   full: Promise<ChainVault[]>;
-  startedAt: number;
 }
 /** A read still going, per owner: the left column and the start screen share it instead of reading twice. */
 const reading = new Map<string, Reading>();
@@ -169,11 +172,13 @@ const NOT_ASKED = async (): Promise<AgentAnswer<VaultView>> => ({ state: "offlin
 function readOwner(owner: string, key: PublicKey, connection: Pick<Connection, "getMultipleAccountsInfo">): Reading {
   const going = reading.get(owner);
   if (going) return going;
+  const startedAt = Date.now();
   const listing = existingVaults(connection, key, POOLS);
   const read: Reading = {
     found: listing.then((found) => chainVaults(owner, found, POOLS, NOT_ASKED)),
-    full: listing.then((found) => chainVaults(owner, found, POOLS, agentView)),
-    startedAt: Date.now(),
+    full: listing
+      .then((found) => chainVaults(owner, found, POOLS, agentView))
+      .then((list) => list.map((c) => (c.known ? { ...c, at: startedAt } : c))),
   };
   const done = () => reading.delete(owner);
   read.full.then(done, done);
@@ -212,12 +217,12 @@ export function useOwnerVaults(
   useEffect(() => {
     if (latest) screenReads.set(latest.id, { view: latest, at: Date.now() });
   }, [latest]);
-  const [read, setRead] = useState<{ owner: string; vaults: ChainVault[] | null; startedAt: number } | null>(null);
+  const [read, setRead] = useState<{ owner: string; vaults: ChainVault[] | null } | null>(null);
   useEffect(() => {
     if (!owner) return;
     const cached = cache.get(owner);
     if (cached && Date.now() - cached.at < RECENT_MS) {
-      setRead({ owner, vaults: cached.vaults, startedAt: cached.startedAt });
+      setRead({ owner, vaults: cached.vaults });
       return;
     }
     let live = true;
@@ -225,7 +230,7 @@ export function useOwnerVaults(
     try {
       key = new PublicKey(owner);
     } catch {
-      setRead({ owner, vaults: null, startedAt: 0 });
+      setRead({ owner, vaults: null });
       return;
     }
     const r = readOwner(owner, key, connection);
@@ -233,8 +238,7 @@ export function useOwnerVaults(
     // The chain's answer counts the vaults at once (the start screen's greeting); the agent's values follow.
     r.found.then(
       (vaults) => {
-        if (live && !full)
-          setRead({ owner, vaults: keepKnown(vaults, cache.get(owner)?.vaults), startedAt: r.startedAt });
+        if (live && !full) setRead({ owner, vaults: keepKnown(vaults, cache.get(owner)?.vaults) });
       },
       () => {},
     );
@@ -242,13 +246,13 @@ export function useOwnerVaults(
       (vaults) => {
         full = true;
         const kept = keepKnown(vaults, cache.get(owner)?.vaults);
-        cache.set(owner, { vaults: kept, at: Date.now(), startedAt: r.startedAt });
-        if (live) setRead({ owner, vaults: kept, startedAt: r.startedAt });
+        cache.set(owner, { vaults: kept, at: Date.now() });
+        if (live) setRead({ owner, vaults: kept });
       },
       (error: unknown) => {
         full = true;
         console.warn("Couldn't read the wallet's vaults", error);
-        if (live) setRead({ owner, vaults: null, startedAt: r.startedAt });
+        if (live) setRead({ owner, vaults: null });
       },
     );
     return () => {
@@ -257,8 +261,7 @@ export function useOwnerVaults(
   }, [owner, connection]);
   if (!owner) return { vaults: stored, settled: true };
   const fresh = read?.owner === owner ? read : null;
-  const chainRead = fresh?.vaults ? fresh : cache.get(owner);
-  const chain = chainWithReads(chainRead?.vaults ?? [], screenReads, chainRead?.startedAt ?? 0);
+  const chain = chainWithReads(fresh?.vaults ?? cache.get(owner)?.vaults ?? [], screenReads);
   const vaults = mergeVaults(chain, storedWithReads(stored, screenReads));
   return { vaults: withLatestView(vaults, latest), settled: fresh !== null };
 }

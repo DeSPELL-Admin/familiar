@@ -183,23 +183,35 @@ describe("the open vault's latest read in the left column (DES-1036)", () => {
     assert.equal(withLatestView(list, raised({ id: JUP_VAULT }))[0], list[0]);
   });
 
-  it("keeps a screen read for the next page over a chain read begun before it, not over one begun after", () => {
-    const chain = [
-      listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, view()),
-      listedVault(OWNER, poolById("jup-usdc"), JUP_VAULT, { state: "offline" }),
-    ];
+  it("keeps a screen read for the next page over an agent answer to a read begun before it, not to one begun after", () => {
+    const answered = (address: string, at: number, answer = view()) => ({
+      ...listedVault(OWNER, poolById(address === SOL_VAULT ? "sol-usdc" : "jup-usdc"), address, answer),
+      at,
+    });
+    const chain = [answered(SOL_VAULT, 100), listedVault(OWNER, poolById("jup-usdc"), JUP_VAULT, { state: "offline" })];
     const reads = new Map([[SOL_VAULT, { view: raised(), at: 200 }]]);
-    const kept = chainWithReads(chain, reads, 100);
+    const kept = chainWithReads(chain, reads);
     assert.equal(kept[0]?.known, true);
     assert.deepEqual(kept[0]?.vault.tiers, { lp: 3, rebalance: 3, hedge: 3, lst: 3 });
     assert.equal(kept[1], chain[1], "another vault is left as it was");
-    assert.equal(chainWithReads(chain, reads, 300)[0], chain[0], "a chain read begun later is newer");
-    const unknownBefore = chainWithReads(
-      [listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, { state: "offline" })],
-      reads,
-      100,
+    const later = answered(
+      SOL_VAULT,
+      300,
+      view({ tiers: { ...raised().tiers, lp: tier("lp", 1, 3) } } as unknown as Partial<VaultView>),
     );
-    assert.equal(unknownBefore[0]?.known, true, "the screen's read counts as the agent's answer");
+    assert.equal(chainWithReads([later], reads)[0], later, "the agent's answer to a read begun later is newer");
+    const unknown = chainWithReads([listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, { state: "offline" })], reads);
+    assert.equal(unknown[0]?.known, true, "the screen's read counts as the agent's answer");
+  });
+
+  it("doesn't let an entry kept from an earlier read bring the old tier back (Codex review)", () => {
+    // The cached read (begun at 100) had Tier 0; the vault screen read Tier 3 at 200; the next chain read begins at
+    // 300 and its agent answer doesn't come (or isn't in yet), so keepKnown keeps the cached entry.
+    const cached = [{ ...listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, view()), at: 100 }];
+    const reads = new Map([[SOL_VAULT, { view: raised(), at: 200 }]]);
+    const pending = [listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, { state: "offline" })];
+    const shown = mergeVaults(chainWithReads(keepKnown(pending, cached), reads), []);
+    assert.deepEqual(shown[0]?.tiers, { lp: 3, rebalance: 3, hedge: 3, lst: 3 });
   });
 
   it("shows a screen read over what this browser saved when it made the vault (a vault the chain doesn't list yet)", () => {
