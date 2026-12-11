@@ -48,6 +48,7 @@ describe("facts", () => {
     signs.add("Swing change with the hedge, 24 h", -0.4554154841739093, "ratio", "hedge_paper", "paper");
     signs.add("Rebalance: gain over not swapping", -0.007, "usd", "rebalance_economics", "mainnet-data");
     signs.add("Swing change, up", 0.12, "ratio", "hedge_paper", "paper");
+    signs.add("Vault vs. just holding", -0.012, "ratio", "rebalance_economics", "mainnet-data");
     const cases: [string, string][] = [
       // FJMU council 68: Kit's "which lowers the 24 h swing by {F28}" read "by −45.54%".
       ["which lowers the 24 h swing by {F1}.", "which lowers the 24 h swing by 45.54%."],
@@ -75,6 +76,12 @@ describe("facts", () => {
       ["Fees dropped, so the swap beats holding by {F2}.", "Fees dropped, so the swap beats holding by −$0.007."],
       ["The lower bound of the range moves by {F1}.", "The lower bound of the range moves by −45.54%."],
       ["At a lower tier the gain changes by {F2}.", "At a lower tier the gain changes by −$0.007."],
+      // Review of f03b4e6: only a change amount (a label with "change") loses its minus; a gain or a gap to holding
+      // keeps it after any cut word, since no list of verbs ("wins", "exceeds", …) can be complete.
+      ["At a lower tier the swap wins by {F2}.", "At a lower tier the swap wins by −$0.007."],
+      ["After the drop the vault exceeds holding by {F4}.", "After the drop the vault exceeds holding by −1.2%."],
+      ["the swap lowers the gain by {F2}", "the swap lowers the gain by −$0.007"],
+      ["a cut of {F4} against holding", "a cut of −1.2% against holding"],
     ];
     for (const [said, shown] of cases) assert.deepEqual(fillStatement(said, signs), { ok: true, text: shown }, said);
   });

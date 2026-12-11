@@ -178,7 +178,9 @@ export function fillStatement(template: string, table: FactTable): StatementChec
     const fact = table.facts.find((f) => f.id === m[1]);
     if (!fact) return { ok: false, error: `statement cites ${m[1]}, which is not in the facts table` };
     // A cut said in words takes the size, not a second minus: "lowers the swing by {F28}" with −45.54% reads "by 45.54%".
-    const cut = fact.value < 0 && saysCut(template.slice(0, m.index));
+    // Only for a change amount ("Swing change with the hedge, 24 h"): a gain, a gap to holding or a cost keeps its sign
+    // in any sentence, so a loss never reads as a gain (DES-1050 review).
+    const cut = fact.value < 0 && CHANGE_LABEL.test(fact.label) && saysCut(template.slice(0, m.index));
     const value = format(cut ? -fact.value : fact.value, fact.unit, fact.token);
     text += template.slice(at, m.index);
     // A "$" written in front of a dollar value is already in it ("${F1}" would read "$$1.24", or "$under $0.000001").
@@ -191,6 +193,9 @@ export function fillStatement(template: string, table: FactTable): StatementChec
   }
   return { ok: true, text: text + template.slice(at) };
 }
+
+/** Facts that measure how much something moved ("Swing change with the hedge, 24 h", "Open interest change, 1 h"). */
+const CHANGE_LABEL = /\bchange\b/i;
 
 /** Words that say a number goes down ("lowers the 24 h swing by", "cut by"). */
 const CUT_WORD =
@@ -208,7 +213,8 @@ const NOT_THE_CUT = new Set(
     "and but so or then while yet because though although which that as than is are was were be been being has have had " +
     "would will can could should may might stays stay remains moves move moved changes change changed rises rise rose " +
     "grows grow grew raises raise raised gains gain gained beats beat leads lead ahead behind trails trail beyond above " +
-    "below over under more less"
+    "below over under more less increases increase increased wins win won exceeds exceed exceeded tops top topped " +
+    "outperforms outperform improves improve improved lifts lift lifted widens widen widened adds add added pays pay paid"
   ).split(" "),
 );
 /** At most this many words between the cut word and "by": "lowers the 24 h swing by" has four. */
