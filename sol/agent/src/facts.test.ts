@@ -60,8 +60,29 @@ describe("facts", () => {
       ["it lowers the swing. The gain moves by {F2}", "it lowers the swing. The gain moves by −$0.007"],
       // A positive value after a cut word is left as it is.
       ["it lowers the swing by {F3}", "it lowers the swing by 12%"],
+      ["it lowers the swing by about {F1}", "it lowers the swing by about 45.54%"],
+      // Review of 5e644d3: when another verb, a clause or an adjective/noun "lower"/"cut" stands between, the value
+      // measures something else, and unsigning it would show a loss as a gain.
+      [
+        "The swap lowers risk and beats not swapping by {F2}.",
+        "The swap lowers risk and beats not swapping by −$0.007.",
+      ],
+      ["Swapping cuts idle SOL and raises the gain by {F2}.", "Swapping cuts idle SOL and raises the gain by −$0.007."],
+      [
+        "After the tier cut, the vault is ahead of holding by {F1}.",
+        "After the tier cut, the vault is ahead of holding by −45.54%.",
+      ],
+      ["Fees dropped, so the swap beats holding by {F2}.", "Fees dropped, so the swap beats holding by −$0.007."],
+      ["The lower bound of the range moves by {F1}.", "The lower bound of the range moves by −45.54%."],
+      ["At a lower tier the gain changes by {F2}.", "At a lower tier the gain changes by −$0.007."],
     ];
     for (const [said, shown] of cases) assert.deepEqual(fillStatement(said, signs), { ok: true, text: shown }, said);
+  });
+  it('drops the "$" in front of a dollar value even when it is too small to start with one (DES-1050)', () => {
+    const tiny = new FactTable();
+    tiny.stamp("move_economics", { provider: "coingecko", fetchedAt: "2026-12-11T08:07:53.211Z" });
+    tiny.add("Tiny loss", -0.0000001, "usd", "move_economics", "mainnet-data");
+    assert.deepEqual(fillStatement("a gain of ${F1}", tiny), { ok: true, text: "a gain of a loss under $0.000001" });
   });
   it("rejects digits, unknown ids and empty text", () => {
     assert.equal(fillStatement("Up 5%", table).ok, false);
