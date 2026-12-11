@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useAgent } from "../lib/agent-api.ts";
+import { getAgent, useAgent } from "../lib/agent-api.ts";
 import type { Job, MarketReplayStamp, MeetingRecord, MeetingSummary, SignatureRequest } from "../lib/api-types.ts";
 import { explorerTx } from "../lib/devnet-vault-client.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
@@ -70,9 +70,10 @@ export function MeetingBlock({
   const explain = meeting.lines.some((l) => shown.has(l.status));
   // The summary carries each line's status only: the lines said and the reasons come from the full meeting, read only
   // when they show.
-  const record = useAgent<MeetingRecord>(
-    open || replay || explain ? `${base}/meetings/${encodeURIComponent(meeting.id)}` : null,
-  );
+  const path = `${base}/meetings/${encodeURIComponent(meeting.id)}`;
+  const record = useAgent<MeetingRecord>(open || replay || explain ? path : null);
+  // A record Replay read itself, when the hook's last read had failed (the hook keeps a failed answer until a read works).
+  const [fetched, setFetched] = useState<MeetingRecord | null>(null);
   // The summaries are read again on a timer: when a line's status changes, read its reasons again too.
   const statuses = meeting.lines.map((l) => l.status).join(",");
   const reload = record.reload;
@@ -80,7 +81,7 @@ export function MeetingBlock({
   useEffect(() => {
     if (statuses !== firstStatuses.current) reload();
   }, [statuses, reload]);
-  const full = record.state === "ok" ? record.data : null;
+  const full = record.state === "ok" ? record.data : fetched;
   const steps = meetingSteps(turnsOf(full, meeting.id));
   const ready = full !== null && full.id === meeting.id;
 
@@ -97,13 +98,14 @@ export function MeetingBlock({
   stepsRef.current = steps;
   useEffect(() => {
     if (!wantPlay) return;
-    if (record.state === "missing" || record.state === "offline") {
-      // The lines can't be read: show the meeting as it is, folded or not, with the card.
-      setWantPlay(false);
-      setReplay(null);
+    if (!ready) {
+      if (record.state === "missing" || record.state === "offline") {
+        // The lines can't be read: show the meeting as it is, folded or not, with the card.
+        setWantPlay(false);
+        setReplay(null);
+      }
       return;
     }
-    if (!ready) return;
     setWantPlay(false);
     const me = ++run.current;
     void (async () => {
@@ -119,17 +121,31 @@ export function MeetingBlock({
       setReplay(null);
     })();
   }, [wantPlay, ready, record.state]);
-  const replayMeeting = () => {
+  const replayMeeting = async () => {
     setToggled(true);
     setReplay({ shown: 0, typing: "lumen" });
+    if (!ready) {
+      // The last read failed (or none came yet): read the meeting again now, and play what comes back.
+      const me = ++run.current;
+      const again = await getAgent<MeetingRecord>(path);
+      if (run.current !== me) return;
+      if (again.state !== "ok") {
+        setReplay(null);
+        return;
+      }
+      setFetched(again.data);
+      record.reload();
+    }
     setWantPlay(true);
   };
 
   const chip = wakeChip(meeting.wake);
   const card = <DecisionCard meeting={meeting} requests={requests} reasons={outcomeReasons(full)} explain={shown} />;
   const busy = replay !== null;
+  // What the owner sees: a meeting playing its lines is open, whatever it goes back to after.
+  const shownOpen = open || busy;
   return (
-    <div className="meeting" data-card="meeting" data-meeting={meeting.id} data-open={open ? "true" : "false"}>
+    <div className="meeting" data-card="meeting" data-meeting={meeting.id} data-open={shownOpen ? "true" : "false"}>
       <CouncilDivider
         text={`Council #${meeting.number} · ${when(meeting.endedAt)}`}
         extra={
@@ -145,7 +161,7 @@ export function MeetingBlock({
               className="replay"
               disabled={busy}
               aria-label={`Replay council #${meeting.number}`}
-              onClick={replayMeeting}
+              onClick={() => void replayMeeting()}
             >
               <Icon.replay />
               Replay
@@ -153,12 +169,12 @@ export function MeetingBlock({
             <button
               type="button"
               className="mtoggle"
-              aria-expanded={open}
+              aria-expanded={shownOpen}
               disabled={busy}
               onClick={() => setToggled(!open)}
             >
-              {open ? "Hide meeting" : "Show meeting"}
-              <span className={`chev${open ? " up" : ""}`}>
+              {shownOpen ? "Hide meeting" : "Show meeting"}
+              <span className={`chev${shownOpen ? " up" : ""}`}>
                 <Icon.chev />
               </span>
             </button>

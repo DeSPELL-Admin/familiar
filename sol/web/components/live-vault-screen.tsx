@@ -69,7 +69,8 @@ export function LiveVaultScreen({ id }: { id: string }) {
   const signals = useAgent<SignalsView>(known ? `${base}/signals` : null, every);
   const requests = useAgent<SignatureRequest[]>(known ? `${base}/signatures` : null, every);
   const meetings = useAgent<MeetingSummary[]>(known ? `${base}/meetings` : null, every);
-  // The meetings of the first read are history; one that comes after, while the screen is open, plays its lines in.
+  // The meetings of the first read are history; the newest one that comes after, while the screen is open, plays its
+  // lines in (two that come together: the older shows folded).
   const firstMeetings = useRef<ReadonlySet<string> | null>(null);
   if (firstMeetings.current === null && meetings.state === "ok") {
     firstMeetings.current = new Set(meetings.data.map((m) => m.id));
@@ -268,7 +269,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
                 base={base}
                 meeting={m}
                 latest={i === 0}
-                play={newMeetings.has(m.id)}
+                play={i === 0 && newMeetings.has(m.id)}
                 requests={requests.state === "ok" ? requests.data : []}
               />
             ))
