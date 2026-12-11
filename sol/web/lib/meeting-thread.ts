@@ -37,6 +37,16 @@ export function turnsOf(record: MeetingRecord | null, id: string): readonly Agen
   return record && record.id === id && Array.isArray(record.turns) ? record.turns : [];
 }
 
+/**
+ * What Replay does to get the meeting's lines (DES-1046: one read per press at most). `play`: they are read. `wait`:
+ * the screen's own first read is on its way (a folded meeting starts it as Replay opens it), so wait for it. `read`:
+ * the screen's last read failed and it keeps that answer until a read works, so read once now and play what comes.
+ */
+export function replayRead(ready: boolean, state: "loading" | "ok" | "missing" | "offline"): "play" | "wait" | "read" {
+  if (ready) return "play";
+  return state === "loading" ? "wait" : "read";
+}
+
 /** How long a line "types" before it shows (a longer line a little longer), and the pause after it, as on Ethereum. */
 export const typingMs = (text: string | null) => Math.min(1500, 520 + (text?.length ?? 0) * 4);
 export const STEP_GAP_MS = 260;

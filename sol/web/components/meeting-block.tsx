@@ -5,7 +5,7 @@ import { getAgent, useAgent } from "../lib/agent-api.ts";
 import type { Job, MarketReplayStamp, MeetingRecord, MeetingSummary, SignatureRequest } from "../lib/api-types.ts";
 import { explorerTx } from "../lib/devnet-vault-client.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
-import { meetingSteps, STEP_GAP_MS, turnsOf, typingMs, wakeChip } from "../lib/meeting-thread.ts";
+import { meetingSteps, replayRead, STEP_GAP_MS, turnsOf, typingMs, wakeChip } from "../lib/meeting-thread.ts";
 import { choiceWords } from "../lib/position.ts";
 import { requestText, when } from "../lib/sign-request.ts";
 import { ENDPOINT } from "../lib/wallet.tsx";
@@ -124,8 +124,7 @@ export function MeetingBlock({
   const replayMeeting = async () => {
     setToggled(true);
     setReplay({ shown: 0, typing: "lumen" });
-    if (!ready) {
-      // The last read failed (or none came yet): read the meeting again now, and play what comes back.
+    if (replayRead(ready, record.state) === "read") {
       const me = ++run.current;
       const again = await getAgent<MeetingRecord>(path);
       if (run.current !== me) return;
@@ -134,7 +133,6 @@ export function MeetingBlock({
         return;
       }
       setFetched(again.data);
-      record.reload();
     }
     setWantPlay(true);
   };

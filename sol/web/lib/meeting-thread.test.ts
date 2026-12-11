@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AgentTurn, MeetingRecord } from "./api-types.ts";
-import { meetingSteps, newMeetingIds, turnsOf, typingMs, wakeChip } from "./meeting-thread.ts";
+import { meetingSteps, newMeetingIds, replayRead, turnsOf, typingMs, wakeChip } from "./meeting-thread.ts";
 
 const turn = (agent: AgentTurn["agent"], text: string, job: AgentTurn["job"] = null): AgentTurn => ({
   agent,
@@ -123,5 +123,21 @@ describe("newMeetingIds", () => {
     const known = new Set(["a", "b"]);
     assert.deepEqual(newMeetingIds(known, [{ id: "c" }, { id: "a" }, { id: "b" }]), ["c"]);
     assert.deepEqual(newMeetingIds(known, [{ id: "a" }, { id: "b" }]), []);
+  });
+});
+
+describe("replayRead (DES-1046)", () => {
+  it("plays the lines already read", () => {
+    assert.equal(replayRead(true, "ok"), "play");
+  });
+  it("waits for the screen's own first read instead of reading the meeting a second time", () => {
+    assert.equal(replayRead(false, "loading"), "wait");
+  });
+  it("reads once itself after the screen's read failed", () => {
+    assert.equal(replayRead(false, "offline"), "read");
+    assert.equal(replayRead(false, "missing"), "read");
+  });
+  it("reads once itself when what was read is not this meeting", () => {
+    assert.equal(replayRead(false, "ok"), "read");
   });
 });
