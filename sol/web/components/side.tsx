@@ -23,7 +23,7 @@ export function Side({
 }: {
   active: "new" | string | null;
   demo?: boolean;
-  latest?: VaultView;
+  latest?: VaultView | null;
 }) {
   const wallet = usePhantom();
   const connected = wallet.status === "connected";

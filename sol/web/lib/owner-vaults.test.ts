@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AgentAnswer } from "./agent-api.ts";
 import type { VaultView } from "./api-types.ts";
-import { chainVaults, chainWithLatest, keepKnown, listedVault, mergeVaults, withLatestView } from "./owner-vaults.ts";
+import {
+  chainVaults,
+  chainWithReads,
+  keepKnown,
+  listedVault,
+  mergeVaults,
+  storedWithReads,
+  withLatestView,
+} from "./owner-vaults.ts";
 import { POOLS, poolById } from "./pools.ts";
 import type { StoredVault } from "./vault-store.ts";
 
@@ -175,19 +183,31 @@ describe("the open vault's latest read in the left column (DES-1036)", () => {
     assert.equal(withLatestView(list, raised({ id: JUP_VAULT }))[0], list[0]);
   });
 
-  it("keeps the latest read for the next page, so going back to the list doesn't show the old tier", () => {
+  it("keeps a screen read for the next page over a chain read begun before it, not over one begun after", () => {
     const chain = [
       listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, view()),
       listedVault(OWNER, poolById("jup-usdc"), JUP_VAULT, { state: "offline" }),
     ];
-    const kept = chainWithLatest(chain, raised());
+    const reads = new Map([[SOL_VAULT, { view: raised(), at: 200 }]]);
+    const kept = chainWithReads(chain, reads, 100);
     assert.equal(kept[0]?.known, true);
     assert.deepEqual(kept[0]?.vault.tiers, { lp: 3, rebalance: 3, hedge: 3, lst: 3 });
-    assert.equal(kept[1], chain[1]);
-    const unknownBefore = chainWithLatest(
+    assert.equal(kept[1], chain[1], "another vault is left as it was");
+    assert.equal(chainWithReads(chain, reads, 300)[0], chain[0], "a chain read begun later is newer");
+    const unknownBefore = chainWithReads(
       [listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, { state: "offline" })],
-      raised(),
+      reads,
+      100,
     );
     assert.equal(unknownBefore[0]?.known, true, "the screen's read counts as the agent's answer");
+  });
+
+  it("shows a screen read over what this browser saved when it made the vault (a vault the chain doesn't list yet)", () => {
+    const saved = [stored(SOL_VAULT, { pendingSignatures: 1 }), stored("sim-1", { simulated: true })];
+    const shown = storedWithReads(saved, new Map([[SOL_VAULT, { view: raised(), at: 0 }]]));
+    assert.deepEqual(shown[0]?.tiers, { lp: 3, rebalance: 3, hedge: 3, lst: 3 });
+    assert.equal(shown[0]?.pendingSignatures, 0);
+    assert.equal(shown[1], saved[1]);
+    assert.deepEqual(mergeVaults([], shown)[0]?.tiers, shown[0]?.tiers, "listed so when the chain read shows nothing");
   });
 });
