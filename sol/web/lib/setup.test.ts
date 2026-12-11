@@ -178,6 +178,18 @@ describe("jobs", () => {
     assert.equal(tierAmount(lst, 3, 1000), "$200");
   });
 
+  it("keeps a small vault's tiers apart: a $2.14 vault reads $0.21 / $0.54 / $1.07, not $0 / $1 / $1 (DES-1034)", () => {
+    const [lp, , , lst] = jobsFor(sol);
+    assert.ok(lp && lst);
+    assert.deepEqual(
+      [1, 2, 3].map((t) => tierAmount(lp, t as 1 | 2 | 3, 2.14)),
+      ["$0.21", "$0.54", "$1.07"],
+    );
+    assert.equal(tierAmount(lst, 1, 2.14), "$0.11");
+    assert.equal(tierAmount(lp, 3, 18), "$9.00");
+    assert.equal(tierAmount(lp, 3, 40), "$20");
+  });
+
   it("allows the stake pool program only when idle SOL is staked", () => {
     assert.equal(allowedPrograms(sol, DEFAULT_SWITCHES), "Orca Whirlpool · SPL Stake Pool");
     assert.equal(allowedPrograms(sol, { hedge: true, lst: false }), "Orca Whirlpool");

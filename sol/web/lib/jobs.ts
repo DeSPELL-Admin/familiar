@@ -1,5 +1,5 @@
 import type { Job as JobKey, Tier } from "./api-types.ts";
-import { fmt, usd } from "./format.ts";
+import { fineUsd, fmt } from "./format.ts";
 import { type LstFigures, lstLine } from "./lst.ts";
 import { hasSol, type PoolOption } from "./pools.ts";
 
@@ -114,7 +114,8 @@ export function jobOn(job: Job, switches: JobSwitches): boolean {
 export function tierAmount(job: Job, tier: Tier, vaultValue: number): string {
   if (job.pctOfDelta) return `${job.pctOfDelta[tier]}%`;
   const share = job.share?.[tier] ?? 0;
-  return usd(vaultValue * share, 0);
+  // A small vault keeps its cents, so its tiers don't read $0 / $1 / $1 (DES-1034).
+  return fineUsd(vaultValue * share, 0);
 }
 
 /** "LP ≤ T2 · LP hedge (paper) ≤ T1 · Rebalance ≤ T1 · LST ≤ T2", or "… · LP hedge off". */

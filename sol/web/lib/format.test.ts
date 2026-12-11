@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { balanceText, fineUsd, gainText } from "./format.ts";
+
+describe("fineUsd (DES-1034, the DES-1032 rule on the web)", () => {
+  it("keeps two significant digits under $1, so small amounts don't collapse to $0 or $1", () => {
+    assert.equal(fineUsd(0.214, 0), "$0.21");
+    assert.equal(fineUsd(0.535, 0), "$0.54");
+    assert.equal(fineUsd(0.01896), "$0.019");
+    assert.equal(fineUsd(0.0036), "$0.0036");
+    assert.equal(fineUsd(0.1), "$0.10");
+    assert.equal(fineUsd(-0.0505), "−$0.051");
+  });
+
+  it("takes cents from $1 up to $10, and `decimals` past that", () => {
+    assert.equal(fineUsd(0.996, 0), "$1.00");
+    assert.equal(fineUsd(1.07, 0), "$1.07");
+    assert.equal(fineUsd(9.994, 0), "$9.99");
+    assert.equal(fineUsd(9.996, 0), "$10");
+    assert.equal(fineUsd(255.4, 0), "$255");
+    assert.equal(fineUsd(1234.5), "$1,234.50");
+  });
+
+  it("writes zero plainly and an amount too small to write as under $0.000001", () => {
+    assert.equal(fineUsd(0, 0), "$0");
+    assert.equal(fineUsd(0), "$0.00");
+    assert.equal(fineUsd(0.000_000_4), "under $0.000001");
+    assert.equal(fineUsd(-0.000_000_4), "a loss under $0.000001");
+  });
+});
+
+describe("balanceText (DES-1034)", () => {
+  it("shows a USDC balance to the cent, rounded down so the figure shown always fits", () => {
+    assert.equal(balanceText(3.9, 2), "3.90");
+    assert.equal(balanceText(3.899, 2), "3.89");
+    assert.equal(balanceText(0.29, 2), "0.29");
+    assert.equal(balanceText(1250, 2), "1,250.00");
+    assert.equal(balanceText(0, 2), "0.00");
+  });
+
+  it("keeps a non-zero balance under the smallest step visible", () => {
+    assert.equal(balanceText(0.004, 2), "0.004");
+    assert.equal(balanceText(0.009999, 2), "0.00999");
+    assert.equal(balanceText(0.123456789, 4), "0.1234");
+  });
+});
+
+describe("gainText (DES-1034)", () => {
+  it("writes a small vault's sub-cent loss so the amount and the percent agree on the sign", () => {
+    assert.deepEqual(gainText(-0.0036, -0.0017), { text: "−$0.0036 (−0.17%)", tone: "neg" });
+    assert.deepEqual(gainText(-0.000395, -0.00017), { text: "−$0.0004 (−0.02%)", tone: "neg" });
+    assert.deepEqual(gainText(0.0123, 0.0058), { text: "+$0.012 (+0.58%)", tone: "pos" });
+  });
+
+  it("keeps dollars as before past $1", () => {
+    assert.deepEqual(gainText(12.345, 0.0123), { text: "+$12.35 (+1.23%)", tone: "pos" });
+    assert.deepEqual(gainText(-3.5, -0.02), { text: "−$3.50 (−2.00%)", tone: "neg" });
+  });
+
+  it("is zero only when both the amount and the percent round to zero", () => {
+    assert.deepEqual(gainText(0, 0), { text: "$0.00 (0.00%)", tone: "zero" });
+    // A $200 vault's dust: −$0.0036 is −0.0018%, so it reads zero, not "−$0.0036 (0.00%)".
+    assert.deepEqual(gainText(-0.0036, -0.000_018), { text: "$0.00 (0.00%)", tone: "zero" });
+    // Over half a cent shows even when the percent rounds to 0.00%.
+    assert.deepEqual(gainText(-0.006, -0.000_02), { text: "−$0.006 (0.00%)", tone: "neg" });
+  });
+});
