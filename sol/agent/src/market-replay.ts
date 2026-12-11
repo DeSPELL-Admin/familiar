@@ -17,8 +17,8 @@
  * of such a vault records the replayed hour (`MeetingRecord.marketReplay`), and the prompts and the screens say so.
  *
  * The window's candles are hourly (the keyless OHLCV serves 15-minute candles only 61 days back), so its volatility
- * reads a few percent lower in σ² than the live 15-minute candles would (3–8% in two 30-day spans of November 2026,
- * where both exist), and its LVR a little lower with it.
+ * reads a few percent lower in σ² than the live 15-minute candles would (3–8% in two 30-day spans of the earlier
+ * window, mid-October to late November 2026, where both exist), and its LVR a little lower with it.
  */
 import { MOVE_NETWORK_FEE_SOL, type ScoringContext } from "@familiar/sol-data";
 import { pairOf } from "./pairs.ts";
