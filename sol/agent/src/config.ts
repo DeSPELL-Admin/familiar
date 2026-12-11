@@ -35,6 +35,14 @@
  *                                    still apply. Unset (default) for none
  *   SOL_AGENT_FORCE_VAULT            the vault the forced choice is for; needed with SOL_AGENT_PROGRAM=chain (the agent
  *                                    may run vaults other people made), optional with the one demo vault
+ *   SOL_AGENT_REPLAY_VAULTS          demo vaults only (DES-1042): comma-separated vault addresses whose move, rebalance
+ *                                    and LST economics read a recorded mainnet window, one hour on per meeting, instead
+ *                                    of today's market (market-replay.ts). Their meetings say so; prices, tokens and
+ *                                    transactions stay live devnet. Needs SOL_AGENT_DATA=coingecko. Unset (default) for none
+ *   SOL_AGENT_REPLAY_FILE            the window: a replay snapshot (scripts/replay.ts format), relative to sol/agent
+ *                                    (default replay-windows/sol-usdc.json)
+ *   SOL_AGENT_REPLAY_FROM            the window's first replayed hour (ISO, on the hour); default the first hour with
+ *                                    a full lookback
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -61,6 +69,8 @@ export interface AgentConfig {
   forceAction: ForceAction | null;
   /** The vault it is for; null = any (only with the demo vault). */
   forceVault: string | null;
+  /** Demo vaults whose scoring reads a mainnet replay (DES-1042); null = none. */
+  replay: { vaults: string[]; file: string; fromSec: number | null } | null;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
@@ -107,6 +117,27 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
       "SOL_AGENT_FORCE_ACTION with SOL_AGENT_PROGRAM=chain needs SOL_AGENT_FORCE_VAULT (the rehearsal vault)",
     );
   }
+  const replayVaults = (env.SOL_AGENT_REPLAY_VAULTS ?? "")
+    .split(",")
+    .map((v) => v.trim())
+    .filter((v) => v.length > 0);
+  let replay: AgentConfig["replay"] = null;
+  if (replayVaults.length > 0) {
+    if (data !== "coingecko") throw new Error("SOL_AGENT_REPLAY_VAULTS needs SOL_AGENT_DATA=coingecko");
+    const bad = replayVaults.filter((v) => !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v));
+    if (bad.length > 0) throw new Error(`SOL_AGENT_REPLAY_VAULTS: not a vault address: ${bad.join(", ")}`);
+    const rawFrom = env.SOL_AGENT_REPLAY_FROM?.trim() || null;
+    // With its zone (Z or ±hh:mm): a bare time would be read in the machine's own zone.
+    const zoned = rawFrom === null || /(Z|[+-]\d\d:\d\d)$/.test(rawFrom);
+    const fromMs = rawFrom === null ? null : Date.parse(rawFrom);
+    if (!zoned || (fromMs !== null && !(Number.isFinite(fromMs) && fromMs % 3_600_000 === 0)))
+      throw new Error("SOL_AGENT_REPLAY_FROM must be an ISO time on the hour with its zone (e.g. 2026-11-12T00:00Z)");
+    replay = {
+      vaults: [...new Set(replayVaults)],
+      file: env.SOL_AGENT_REPLAY_FILE?.trim() || "replay-windows/sol-usdc.json",
+      fromSec: fromMs === null ? null : fromMs / 1000,
+    };
+  }
   const samplesFile =
     env.SOL_SIGNALS_SAMPLES?.trim() || join(homedir(), ".familiar", "sol-data", "derivatives-samples.jsonl");
   let solana: AgentConfig["solana"] = null;
@@ -138,6 +169,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     memoOff,
     forceAction,
     forceVault,
+    replay,
   };
 }
 

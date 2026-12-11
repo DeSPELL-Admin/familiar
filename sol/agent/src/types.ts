@@ -358,6 +358,30 @@ export interface MeetingRecord {
   /** The vault as the meeting found it, before acting: what each action is scored from once its window has passed. */
   state: VaultSnapshot;
   memo: MemoRef | null;
+  /**
+   * Set when the scoring tools read a replayed mainnet hour instead of today's market (DES-1042, market-replay.ts):
+   * the vault, its prices and every transaction are still live devnet.
+   */
+  marketReplay?: MarketReplayStamp;
+}
+
+/** The replayed mainnet hour a meeting's move, rebalance and LST economics read (DES-1042). */
+export interface MarketReplayStamp {
+  /** The mainnet pool replayed, e.g. "SOL / USDC (mainnet)". */
+  pool: string;
+  poolAddress: string;
+  /** The replayed hour this meeting read (ISO). */
+  at: string;
+  /** The window: its first and last replayable hours (ISO). */
+  from: string;
+  to: string;
+  /** 1 for the window's first hour: one hour on per meeting. */
+  hour: number;
+  /** The mainnet price at `at`, and the devnet pool price the path was scaled to. */
+  replayPrice: number;
+  scaledTo: number;
+  /** The window ran out: the meeting read its last hour again. */
+  ended: boolean;
 }
 
 export interface VaultSnapshot {
@@ -383,9 +407,14 @@ export interface MeetingSummary {
   number: number;
   wake: { reason: WakeReason; detail: string };
   endedAt: string;
-  /** One line per job: "LP move · executed"; `forced` on a rehearsal's forced choice ("forced (rehearsal)"). */
-  lines: { job: Job; choice: JobChoice["kind"]; status: Outcome["status"]; forced?: true }[];
+  /**
+   * One line per job: "LP move · executed"; `forced` on a rehearsal's forced choice ("forced (rehearsal)"); `explorer`
+   * the agent's own transaction on an executed devnet line, for the card's link (DES-1042).
+   */
+  lines: { job: Job; choice: JobChoice["kind"]; status: Outcome["status"]; forced?: true; explorer?: string }[];
   memo: MemoRef | null;
+  /** The replayed mainnet hour its scoring read (DES-1042); absent on a meeting of today's market. */
+  marketReplay?: MarketReplayStamp;
 }
 
 export interface SafetyCheck {
@@ -684,6 +713,8 @@ export interface LvrDay {
   day: string;
   expected: number;
   realized: number;
+  /** Some of `expected` is from meetings on the mainnet market replay (DES-1042): not today's market. */
+  replayed?: true;
 }
 
 /** The paper short's P&L per day, USD: price move, funding and cost (none modelled), and its swing change. */

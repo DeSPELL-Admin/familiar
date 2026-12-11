@@ -18,6 +18,7 @@ import { randomUUID } from "node:crypto";
 import { MeetingBusyError } from "./council.ts";
 import { ResolveError } from "./executor.ts";
 import { FactTable, fillStatement } from "./facts.ts";
+import { replayPromptLine } from "./market-replay.ts";
 import type { AgentModel } from "./model.ts";
 import { pairOf } from "./pairs.ts";
 import { type Clock, positionClosed, type VaultProgram, type VaultState } from "./ports.ts";
@@ -592,6 +593,8 @@ export class VaultChat {
           (d) => `- ${d.job} (Tier ${d.tier}): chose ${d.choice.kind}, ${statusLine(d.outcome)}; Nyx ${d.nyx}`,
         ),
         said ? `Kit told the owner then: ${said}` : "Kit did not explain that meeting.",
+        // A demo vault on the mainnet replay (DES-1042): its market figures are a past hour's, not today's.
+        ...(meeting.marketReplay ? [replayPromptLine(meeting.marketReplay, "the last meeting")] : []),
       );
       if (agent !== "kit") {
         // What the asked agent said itself, as it wrote it ({ID}s are this table's), and Nyx's checks.

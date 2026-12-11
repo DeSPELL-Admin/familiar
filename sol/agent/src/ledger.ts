@@ -79,6 +79,8 @@ interface Stretch {
   lvr: number;
   /** The kept range's expected LVR over 24 h, USD. */
   lvr24hUsd: number;
+  /** That expectation came from a meeting on the mainnet market replay (DES-1042), not today's market. */
+  replay: boolean;
   /** The paper short over the stretch and its P&L. */
   shortSol: number;
   hedgePrice: number;
@@ -337,7 +339,7 @@ function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p
       if (d.job === "lp" || d.job === "lst") costs -= (d.costUsd ?? 0) * from.scale;
     }
     const swaps = rebalance[i] ?? 0;
-    const { shortSol, fundingDaily, lvr24hUsd } = carried[i] as Carried;
+    const { shortSol, fundingDaily, lvr24hUsd, replay } = carried[i] as Carried;
     stretches.push({
       from,
       to,
@@ -349,6 +351,7 @@ function stretchesOf(points: Point[], results: readonly ScoredResult[], hold: (p
       rebalance: swaps,
       lvr: gap - fees - lstYield - costs - swaps,
       lvr24hUsd: lvr24hUsd * from.scale,
+      replay,
       shortSol,
       // The short's P&L at the flow-free size, as the rest of the stretch (the short itself is shown as it was).
       hedgePrice: -shortSol * (to.price - from.price) * from.scale,
@@ -362,6 +365,7 @@ interface Carried {
   shortSol: number;
   fundingDaily: number;
   lvr24hUsd: number;
+  replay: boolean;
 }
 
 /**
@@ -369,7 +373,7 @@ interface Carried {
  * blocked (a tool outage, a failed token check) read none of them and changed nothing, so the last known ones carry on.
  */
 function carriedOf(points: Point[]): Carried[] {
-  let last: Carried = { shortSol: 0, fundingDaily: 0, lvr24hUsd: 0 };
+  let last: Carried = { shortSol: 0, fundingDaily: 0, lvr24hUsd: 0, replay: false };
   return points.map((p) => {
     const m = p.meeting;
     if (m && !wasBlocked(m)) {
@@ -377,6 +381,7 @@ function carriedOf(points: Point[]): Carried[] {
         shortSol: shortAfter(m),
         fundingDaily: factOf(m, "Funding against the short, per day") ?? last.fundingDaily,
         lvr24hUsd: m.state.lvr24hUsd ?? 0,
+        replay: m.marketReplay !== undefined,
       };
     }
     return last;
@@ -563,6 +568,7 @@ function lvrDays(stretches: Stretch[]): LvrDay[] {
     for (const { key, share } of daysOf(s)) {
       const day = days.get(key) ?? { day: key, expected: 0, realized: 0 };
       day.expected += s.lvr24hUsd * s.days * share;
+      if (s.replay && s.lvr24hUsd > 0) day.replayed = true;
       // The breakdown's lvr is a loss when negative; the chart shows a loss as a positive amount.
       day.realized -= s.lvr * share;
       days.set(key, day);

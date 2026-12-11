@@ -318,6 +318,25 @@ describe("track record ledger", () => {
     assert.deepEqual(l.range?.data.events, []);
   });
 
+  it("marks the days whose expected LVR came from a meeting on the mainnet market replay (DES-1042)", () => {
+    const replayed = {
+      ...meeting(0, { h: 0, price: 140, sol: 10, usdc: 1400 }),
+      marketReplay: { at: "2026-11-12T00:00:00.000Z" },
+    } as MeetingRecord;
+    const l = trackLedger(
+      [
+        replayed,
+        meeting(1, { h: 30, price: 140, sol: 10, usdc: 1400 }),
+        meeting(2, { h: 60, price: 140, sol: 10, usdc: 1400 }),
+      ],
+      [],
+      null,
+    );
+    const days = l.lvr?.data ?? [];
+    assert.equal(days[0]?.replayed, true);
+    assert.equal(days.at(-1)?.replayed, undefined, "the last day's expectation is from a meeting on today's market");
+  });
+
   it("spreads a scored swap's result over its window instead of the stretch right after it", () => {
     const swap = executed("rebalance", { kind: "swap", side: "sell_sol", amountUsd: 100 }, 0);
     // Flat price and holdings: no gap to holding, so each day's realized LVR is only the swap's offset.
