@@ -28,6 +28,32 @@ const AGENT_WAIT_MS = 4000;
 export interface ChainVault {
   vault: StoredVault;
   known: boolean;
+  /**
+   * When the read that gave its agent values began (absent while `known` is false). An entry kept from an earlier read
+   * keeps its own time, so a vault screen's newer read still wins over it (DES-1036).
+   */
+  at?: number;
+}
+
+/** `vault` as the agent's view of it says: name, value, tiers and caps, requests to sign. */
+function viewed(vault: StoredVault, v: VaultView): StoredVault {
+  const tiers = { ...NO_TIERS };
+  const caps = { ...NO_TIERS };
+  for (const job of JOBS) {
+    const t = v.tiers?.[job];
+    if (t) {
+      tiers[job] = tierOf(t.tier);
+      caps[job] = tierOf(t.cap);
+    }
+  }
+  return {
+    ...vault,
+    name: v.name ?? vault.name,
+    valueUsd: v.valueUsd ?? vault.valueUsd,
+    tiers,
+    caps,
+    pendingSignatures: v.pendingSignatures ?? 0,
+  };
 }
 
 /** One vault the chain shows, as the left column lists it; the agent's view fills in what it can. */
@@ -37,30 +63,60 @@ export function listedVault(
   address: string,
   view: AgentAnswer<VaultView>,
 ): ChainVault {
-  const v = view.state === "ok" ? view.data : null;
-  const tiers = { ...NO_TIERS };
-  const caps = { ...NO_TIERS };
-  for (const job of JOBS) {
-    const t = v?.tiers?.[job];
-    if (t) {
-      tiers[job] = tierOf(t.tier);
-      caps[job] = tierOf(t.cap);
-    }
-  }
-  const vault: StoredVault = {
+  const placeholder: StoredVault = {
     id: address,
-    name: v?.name ?? `${pool.token0}/${pool.token1}`,
-    valueUsd: v?.valueUsd ?? 0,
-    tiers,
-    pendingSignatures: v?.pendingSignatures ?? 0,
+    name: `${pool.token0}/${pool.token1}`,
+    valueUsd: 0,
+    tiers: { ...NO_TIERS },
+    pendingSignatures: 0,
     lastMeetingAt: null,
     owner,
     poolId: pool.id,
-    caps,
+    caps: { ...NO_TIERS },
     simulated: false,
     createdAt: "",
   };
-  return { vault, known: v !== null };
+  return view.state === "ok"
+    ? { vault: viewed(placeholder, view.data), known: true }
+    : { vault: placeholder, known: false };
+}
+
+/**
+ * The list with the open vault as its screen last read it from the agent (DES-1036). The left column read each vault
+ * once, so after a tier change the vault panel showed the new tier and the left column the old one until a reload.
+ * Both now show the same read.
+ */
+export function withLatestView(list: readonly StoredVault[], latest: VaultView | null | undefined): StoredVault[] {
+  if (!latest) return [...list];
+  return list.map((v) => (v.id === latest.id ? viewed(v, latest) : v));
+}
+
+/** A vault's latest read on its own screen, and when it came in. */
+export interface ScreenRead {
+  view: VaultView;
+  at: number;
+}
+
+/**
+ * The chain's vaults with each one's latest screen read, where that came in after the read that gave the entry its
+ * agent values began: a page change shows the cached entry, or one kept from it, which would otherwise bring the old
+ * tier back. An agent answer to a read begun later is newer and wins.
+ */
+export function chainWithReads(chain: readonly ChainVault[], reads: ReadonlyMap<string, ScreenRead>): ChainVault[] {
+  return chain.map((c) => {
+    const r = reads.get(c.vault.id);
+    return r && !(c.known && c.at !== undefined && c.at > r.at)
+      ? { vault: viewed(c.vault, r.view), known: true, at: r.at }
+      : c;
+  });
+}
+
+/** This browser's vaults with each one's latest screen read: what this browser saved when it made one is older. */
+export function storedWithReads(stored: readonly StoredVault[], reads: ReadonlyMap<string, ScreenRead>): StoredVault[] {
+  return stored.map((v) => {
+    const r = reads.get(v.id);
+    return r ? viewed(v, r.view) : v;
+  });
 }
 
 /** The vaults `found` on chain for `owner`, each with its agent view, in the pools' order. */
@@ -92,6 +148,8 @@ export function mergeVaults(chain: readonly ChainVault[], stored: readonly Store
 const RECENT_MS = 30_000;
 /** What was read for each owner and when, so a page change shows it at once. */
 const cache = new Map<string, { vaults: ChainVault[]; at: number }>();
+/** Each vault's latest read on its own screen, for the left column on every page (DES-1036). */
+const screenReads = new Map<string, ScreenRead>();
 
 /** One owner's read: `found` once the chain answers (agent views not in yet), `full` with them. */
 interface Reading {
@@ -114,10 +172,13 @@ const NOT_ASKED = async (): Promise<AgentAnswer<VaultView>> => ({ state: "offlin
 function readOwner(owner: string, key: PublicKey, connection: Pick<Connection, "getMultipleAccountsInfo">): Reading {
   const going = reading.get(owner);
   if (going) return going;
+  const startedAt = Date.now();
   const listing = existingVaults(connection, key, POOLS);
   const read: Reading = {
     found: listing.then((found) => chainVaults(owner, found, POOLS, NOT_ASKED)),
-    full: listing.then((found) => chainVaults(owner, found, POOLS, agentView)),
+    full: listing
+      .then((found) => chainVaults(owner, found, POOLS, agentView))
+      .then((list) => list.map((c) => (c.known ? { ...c, at: startedAt } : c))),
   };
   const done = () => reading.delete(owner);
   read.full.then(done, done);
@@ -143,13 +204,19 @@ export interface OwnerVaults {
 
 /**
  * The owner's vaults for the left column and the start screen: this browser's list at once, merged with the chain's
- * when that read answers. A read that fails keeps this browser's list (as before DES-1026).
+ * when that read answers. A read that fails keeps this browser's list (as before DES-1026). A vault's own screen reads
+ * it again on a timer and after each signature; that read, newer than the left column's, is shown over it (DES-1036).
  */
 export function useOwnerVaults(
   owner: string | null,
   connection: Pick<Connection, "getMultipleAccountsInfo">,
+  /** The open vault's latest read on its own screen, shown over the left column's older one (DES-1036). */
+  latest?: VaultView | null,
 ): OwnerVaults {
   const stored = useVaults(owner);
+  useEffect(() => {
+    if (latest) screenReads.set(latest.id, { view: latest, at: Date.now() });
+  }, [latest]);
   const [read, setRead] = useState<{ owner: string; vaults: ChainVault[] | null } | null>(null);
   useEffect(() => {
     if (!owner) return;
@@ -194,6 +261,7 @@ export function useOwnerVaults(
   }, [owner, connection]);
   if (!owner) return { vaults: stored, settled: true };
   const fresh = read?.owner === owner ? read : null;
-  const chain = fresh?.vaults ?? cache.get(owner)?.vaults ?? [];
-  return { vaults: mergeVaults(chain, stored), settled: fresh !== null };
+  const chain = chainWithReads(fresh?.vaults ?? cache.get(owner)?.vaults ?? [], screenReads);
+  const vaults = mergeVaults(chain, storedWithReads(stored, screenReads));
+  return { vaults: withLatestView(vaults, latest), settled: fresh !== null };
 }

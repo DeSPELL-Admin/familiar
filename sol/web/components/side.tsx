@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import type { VaultView } from "../lib/api-types.ts";
 import { useOwnerVaults } from "../lib/owner-vaults.ts";
 import { poolById } from "../lib/pools.ts";
 import { DEMO_VAULTS } from "../lib/vault-demo.ts";
@@ -12,13 +13,22 @@ import { PairIcon, SolanaLogo } from "./tokens.tsx";
 
 /**
  * Left column: brand, New vault, the owner's vaults, Phantom. On the vault screens (`demo`) the two demo vaults are
- * listed too, after any this browser set up on the same pool; `active` is the open vault's id or pool.
+ * listed too, after any this browser set up on the same pool; `active` is the open vault's id or pool. `latest` is the
+ * open vault's latest read on its own screen: its row shows the same tiers as the vault panel (DES-1036).
  */
-export function Side({ active, demo = false }: { active: "new" | string | null; demo?: boolean }) {
+export function Side({
+  active,
+  demo = false,
+  latest,
+}: {
+  active: "new" | string | null;
+  demo?: boolean;
+  latest?: VaultView | null;
+}) {
   const wallet = usePhantom();
   const connected = wallet.status === "connected";
   // This browser's vaults and the wallet's vaults on chain, wherever they were made (DES-1026).
-  const { vaults: stored } = useOwnerVaults(wallet.address, wallet.connection);
+  const { vaults: stored } = useOwnerVaults(wallet.address, wallet.connection, latest);
   const vaults: StoredVault[] = demo ? withDemo(stored, wallet.address ?? "") : stored;
 
   return (

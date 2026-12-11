@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AgentAnswer } from "./agent-api.ts";
 import type { VaultView } from "./api-types.ts";
-import { chainVaults, keepKnown, listedVault, mergeVaults } from "./owner-vaults.ts";
+import {
+  chainVaults,
+  chainWithReads,
+  keepKnown,
+  listedVault,
+  mergeVaults,
+  storedWithReads,
+  withLatestView,
+} from "./owner-vaults.ts";
 import { POOLS, poolById } from "./pools.ts";
 import type { StoredVault } from "./vault-store.ts";
 
@@ -138,5 +146,80 @@ describe("the owner's vaults from the chain (DES-1026)", () => {
     const { vault } = listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, odd);
     assert.deepEqual(vault.tiers, { lp: 0, rebalance: 2, hedge: 0, lst: 0 });
     assert.deepEqual(vault.caps, { lp: 0, rebalance: 3, hedge: 0, lst: 0 });
+  });
+});
+
+describe("the open vault's latest read in the left column (DES-1036)", () => {
+  const raised = (over: Partial<VaultView> = {}) =>
+    ({
+      ...(view() as { data: VaultView }).data,
+      id: SOL_VAULT,
+      pendingSignatures: 0,
+      tiers: {
+        lp: tier("lp", 3, 3),
+        rebalance: tier("rebalance", 3, 3),
+        hedge: tier("hedge", 3, 3),
+        lst: tier("lst", 3, 3),
+      },
+      ...over,
+    }) as unknown as VaultView;
+
+  it("shows the open vault as its screen last read it, the moment a tier change lands there", () => {
+    const list = [stored(SOL_VAULT, { pendingSignatures: 1 }), stored(JUP_VAULT, { poolId: "jup-usdc" })];
+    const shown = withLatestView(list, raised());
+    assert.deepEqual(shown[0]?.tiers, { lp: 3, rebalance: 3, hedge: 3, lst: 3 });
+    assert.deepEqual(shown[0]?.caps, { lp: 3, rebalance: 3, hedge: 3, lst: 3 });
+    assert.equal(shown[0]?.pendingSignatures, 0, "the signed request no longer waits");
+    assert.equal(shown[0]?.valueUsd, 187.6);
+    assert.equal(shown[0]?.poolId, "sol-usdc", "where it lives and how it opens stay as listed");
+    assert.equal(shown[0]?.simulated, false);
+    assert.equal(shown[1], list[1], "another vault is left as it was");
+  });
+
+  it("leaves the list as it is without a read, or for a vault the list doesn't hold", () => {
+    const list = [stored(SOL_VAULT)];
+    assert.equal(withLatestView(list, null)[0], list[0]);
+    assert.equal(withLatestView(list, undefined)[0], list[0]);
+    assert.equal(withLatestView(list, raised({ id: JUP_VAULT }))[0], list[0]);
+  });
+
+  it("keeps a screen read for the next page over an agent answer to a read begun before it, not to one begun after", () => {
+    const answered = (address: string, at: number, answer = view()) => ({
+      ...listedVault(OWNER, poolById(address === SOL_VAULT ? "sol-usdc" : "jup-usdc"), address, answer),
+      at,
+    });
+    const chain = [answered(SOL_VAULT, 100), listedVault(OWNER, poolById("jup-usdc"), JUP_VAULT, { state: "offline" })];
+    const reads = new Map([[SOL_VAULT, { view: raised(), at: 200 }]]);
+    const kept = chainWithReads(chain, reads);
+    assert.equal(kept[0]?.known, true);
+    assert.deepEqual(kept[0]?.vault.tiers, { lp: 3, rebalance: 3, hedge: 3, lst: 3 });
+    assert.equal(kept[1], chain[1], "another vault is left as it was");
+    const later = answered(
+      SOL_VAULT,
+      300,
+      view({ tiers: { ...raised().tiers, lp: tier("lp", 1, 3) } } as unknown as Partial<VaultView>),
+    );
+    assert.equal(chainWithReads([later], reads)[0], later, "the agent's answer to a read begun later is newer");
+    const unknown = chainWithReads([listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, { state: "offline" })], reads);
+    assert.equal(unknown[0]?.known, true, "the screen's read counts as the agent's answer");
+  });
+
+  it("doesn't let an entry kept from an earlier read bring the old tier back (Codex review)", () => {
+    // The cached read (begun at 100) had Tier 0; the vault screen read Tier 3 at 200; the next chain read begins at
+    // 300 and its agent answer doesn't come (or isn't in yet), so keepKnown keeps the cached entry.
+    const cached = [{ ...listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, view()), at: 100 }];
+    const reads = new Map([[SOL_VAULT, { view: raised(), at: 200 }]]);
+    const pending = [listedVault(OWNER, poolById("sol-usdc"), SOL_VAULT, { state: "offline" })];
+    const shown = mergeVaults(chainWithReads(keepKnown(pending, cached), reads), []);
+    assert.deepEqual(shown[0]?.tiers, { lp: 3, rebalance: 3, hedge: 3, lst: 3 });
+  });
+
+  it("shows a screen read over what this browser saved when it made the vault (a vault the chain doesn't list yet)", () => {
+    const saved = [stored(SOL_VAULT, { pendingSignatures: 1 }), stored("sim-1", { simulated: true })];
+    const shown = storedWithReads(saved, new Map([[SOL_VAULT, { view: raised(), at: 0 }]]));
+    assert.deepEqual(shown[0]?.tiers, { lp: 3, rebalance: 3, hedge: 3, lst: 3 });
+    assert.equal(shown[0]?.pendingSignatures, 0);
+    assert.equal(shown[1], saved[1]);
+    assert.deepEqual(mergeVaults([], shown)[0]?.tiers, shown[0]?.tiers, "listed so when the chain read shows nothing");
   });
 });

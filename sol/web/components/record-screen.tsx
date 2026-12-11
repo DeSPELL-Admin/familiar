@@ -155,7 +155,7 @@ function RecordLayout({
   const href = `/vaults/${encodeURIComponent(id)}`;
   return (
     <div className="app no-right">
-      <Side active={id} demo={demo} />
+      <Side active={id} demo={demo} latest={demo ? null : view} />
       <main className="main">
         <VaultTop view={view} pool={pool} tab="record" councilHref={href} recordHref={`${href}/record`} />
         <TrackRecordBody ledger={ledger} />

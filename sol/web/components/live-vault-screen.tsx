@@ -20,7 +20,15 @@ import { requestLimitNote, requestReasonText, wakeLabel } from "../lib/goal.ts";
 import { FORCED_TEXT } from "../lib/ledger.ts";
 import { type PoolOption, poolForVault, withPrice } from "../lib/pools.ts";
 import { choiceWords } from "../lib/position.ts";
-import { approvePaper, rejectRequest, requestText, signRequest, when } from "../lib/sign-request.ts";
+import {
+  type AnswerNote,
+  approvePaper,
+  rejectRequest,
+  requestText,
+  signedNote,
+  signRequest,
+  when,
+} from "../lib/sign-request.ts";
 import { requestStates, vaultGoalOf } from "../lib/vault-chat.ts";
 import { NO_EXTRAS } from "../lib/vault-demo.ts";
 import {
@@ -83,7 +91,7 @@ export function LiveVaultScreen({ id }: { id: string }) {
   const want = vaultRefreshMs(view, meetings);
   useEffect(() => setEvery(want), [want]);
   const [panelOpen, setPanelOpen] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
+  const [note, setNote] = useState<AnswerNote | null>(null);
   // The tier sheet (DES-1012): the job and tier picked; Apply sends it as the owner's chat line.
   const [sheet, setSheet] = useState<{ job: Job; pick: Tier; problem?: string } | null>(null);
   const chat = useVaultChat({
@@ -195,13 +203,18 @@ export function LiveVaultScreen({ id }: { id: string }) {
 
   return (
     <div className="app">
-      <Side active={id} />
+      <Side active={id} latest={v} />
       <main className="main">
         <VaultTop view={v} pool={pool} onOpenPanel={() => setPanelOpen(true)} recordHref={`${base}/record`} />
         <div className="thread">
           {note && (
-            <div className="card cardpad" role="status">
-              <span>{note}</span>
+            <div className="card cardpad" role="status" data-card="answer-note">
+              <span>{note.text}</span>
+              {note.link && (
+                <Links>
+                  <ExplorerLink url={note.link.url} label={note.link.label} />
+                </Links>
+              )}
             </div>
           )}
           {/* A landed pause shows on the Paused card below; every other line shows here. */}
@@ -248,8 +261,8 @@ export function LiveVaultScreen({ id }: { id: string }) {
                   return next;
                 })
               }
-              onDone={(text) => {
-                setNote(text);
+              onDone={(done) => {
+                setNote(done);
                 requests.reload();
                 view.reload();
               }}
@@ -466,7 +479,7 @@ function RequestCard({
   gone: boolean;
   /** True while the card must stay up: Phantom is open, or the card shows why it didn't go through. */
   onBusy(busy: boolean): void;
-  onDone(text: string): void;
+  onDone(note: AnswerNote): void;
   /** The answer didn't go through: the requests are read again (the agent may have answered or replaced this one). */
   onFailed(): void;
 }) {
@@ -496,7 +509,7 @@ function RequestCard({
     try {
       if (paper) {
         await approvePaper(request.id, owner, wallet.signMessage);
-        onDone("Approved. The paper hedge is recorded; nothing was sent on chain.");
+        onDone({ text: "Approved. The paper hedge is recorded; nothing was sent on chain." });
         return;
       }
       if (!wallet.signTransaction) return;
@@ -507,7 +520,7 @@ function RequestCard({
         signMessage: wallet.signMessage,
         onFresh: (r) => setExpiresAt(r.transactionExpiresAt ?? null),
       });
-      if (out.status === "signed") onDone(`Signed and sent on devnet: ${explorerTx(out.signature, ENDPOINT)}`);
+      if (out.status === "signed") onDone(signedNote(out.signature, ENDPOINT));
     } catch (e) {
       const text = e instanceof Error ? e.message : String(e);
       // A raise the agent no longer offers (the tier changed after it was asked): the owner asks again in the chat.
@@ -529,7 +542,7 @@ function RequestCard({
     setError(null);
     try {
       await rejectRequest(request.id, owner, wallet.signMessage);
-      onDone("Turned down. Nothing was sent on chain.");
+      onDone({ text: "Turned down. Nothing was sent on chain." });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       onFailed();
