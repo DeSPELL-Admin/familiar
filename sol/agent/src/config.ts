@@ -131,7 +131,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AgentConfig {
     const zoned = rawFrom === null || /(Z|[+-]\d\d:\d\d)$/.test(rawFrom);
     const fromMs = rawFrom === null ? null : Date.parse(rawFrom);
     if (!zoned || (fromMs !== null && !(Number.isFinite(fromMs) && fromMs % 3_600_000 === 0)))
-      throw new Error("SOL_AGENT_REPLAY_FROM must be an ISO time on the hour with its zone (e.g. 2026-11-12T00:00Z)");
+      throw new Error("SOL_AGENT_REPLAY_FROM must be an ISO time on the hour with its zone (e.g. 2026-10-07T00:00Z)");
     replay = {
       vaults: [...new Set(replayVaults)],
       file: env.SOL_AGENT_REPLAY_FILE?.trim() || "replay-windows/sol-usdc.json",
