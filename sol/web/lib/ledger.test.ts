@@ -15,6 +15,7 @@ import {
   ledgerFromRecord,
   logCsv,
   lstTotalSol,
+  lvrAxis,
   scoredCounts,
   scoreText,
   spanText,
@@ -432,5 +433,27 @@ describe("breakdown cells on a small vault (DES-1041)", () => {
     const names = breakdownCells({ ...small, lstYield: 0, other: 0 }, "JUP").map(([name]) => name);
     assert.deepEqual(names, ["Fees", "LVR · price drift", "Rebalance", "Swap and tx costs"]);
     assert.ok(breakdownCells({ ...small, lstYield: 0 }, "SOL").some(([name]) => name === "JitoSOL yield"));
+  });
+});
+
+describe("Track record cells and the LVR axis at the edges (DES-1041)", () => {
+  it("keeps a dust part as a cell only from $0.000001 up", () => {
+    const b = { fees: 0, lvr: 0, rebalance: 0, lstYield: 0.000_000_5, costs: 0, other: 0.000_001 };
+    const names = breakdownCells(b, "JUP").map(([name]) => name);
+    assert.ok(!names.includes("JitoSOL yield"));
+    assert.ok(names.includes("Other"));
+  });
+
+  it("keeps the quarter-dollar grid from $1 up on a vault with real LVR", () => {
+    assert.deepEqual(lvrAxis([0.3, 0.6]), { top: 1, step: 0.25, grid: [0, 0.25, 0.5, 0.75, 1] });
+    assert.deepEqual(lvrAxis([1.1]).grid, [0, 0.25, 0.5, 0.75, 1, 1.25]);
+    assert.deepEqual(lvrAxis([0, 0]).grid, [0, 0.25, 0.5, 0.75, 1]);
+  });
+
+  it("scales a small vault's days so the bars show", () => {
+    const axis = lvrAxis([0.0013, 0.0004]);
+    assert.equal(axis.step, 0.0005);
+    assert.deepEqual(axis.grid, [0, 0.0005, 0.001, 0.0015]);
+    assert.ok(axis.top >= 0.0013);
   });
 });

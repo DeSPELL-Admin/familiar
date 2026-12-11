@@ -154,6 +154,25 @@ export function axisTicks(start: string, days: number): AxisTick[] {
   return ticks;
 }
 
+/**
+ * The LVR card's y axis: from $0 to `top`, a grid line every `step`. A day of a quarter dollar or more keeps the
+ * quarter-dollar grid up from $1; a small vault's days (under a quarter) get a round step to their size instead, so a
+ * $0.0004 day is a bar and not a line on the floor (DES-1041).
+ */
+export function lvrAxis(values: readonly number[]): { top: number; step: number; grid: number[] } {
+  const max = Math.max(0, ...values.filter(Number.isFinite));
+  let top = Math.max(1, Math.ceil(max * 4) / 4);
+  let step = 0.25;
+  if (max > 0 && max < 0.25) {
+    const raw = max / 4;
+    const mag = 10 ** Math.floor(Math.log10(raw));
+    step = ([1, 2, 5, 10].find((m) => m * mag >= raw) ?? 10) * mag;
+    top = Math.ceil(max / step - 1e-9) * step;
+  }
+  const grid = Array.from({ length: Math.round(top / step) + 1 }, (_, i) => Number((i * step).toPrecision(12)));
+  return { top: grid[grid.length - 1] ?? top, step, grid };
+}
+
 /** The gap to just holding that the breakdown explains: everything but the paper hedge. */
 /**
  * A price chart's y axis: a margin of 15% of the span on each side, grid lines at a round step (1, 2 or 5 × a power of

@@ -110,3 +110,23 @@ describe("Track record dollars on a small vault (DES-1041)", () => {
     assert.equal(plainUsd(0), "$0.00");
   });
 });
+
+describe("Track record dollars at the edges (DES-1041)", () => {
+  it("draws the line at $0.000001: from there it is an amount with a sign, below it a plain zero", () => {
+    assert.equal(signedUsd(0.000_001), "+$0.000001");
+    assert.equal(usdTone(0.000_001), "pos");
+    assert.equal(signedUsd(-0.000_000_999), "$0.00");
+    assert.equal(usdTone(-0.000_000_999), "zero");
+  });
+
+  it("follows the amount rule under ten cents on any vault, and keeps cents from ten cents up", () => {
+    // Under $1 the rule keeps two significant digits, so a large vault's hedge row reads "−$0.054", not "−$0.05".
+    assert.equal(signedUsd(-0.054), "−$0.054");
+    assert.equal(signedUsd(-0.005), "−$0.005");
+    assert.equal(signedUsd(0.0995), "+$0.10");
+    assert.equal(signedUsd(0.996), "+$1.00");
+    assert.equal(signedUsd(0.1), "+$0.10");
+    assert.equal(signedUsd(-0.18), "−$0.18");
+    assert.equal(signedUsd(40.126), "+$40.13");
+  });
+});

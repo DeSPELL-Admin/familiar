@@ -26,6 +26,7 @@ import {
   ledgerFromRecord,
   logCsv,
   lstTotalSol,
+  lvrAxis,
   priceAxis,
   type RangeHistory,
   type RowKind,
@@ -1156,13 +1157,15 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
     return <NotYet title={title}>Expected and realized LVR come once the agent scores markouts.</NotYet>;
   const W = 560;
   const H = 200;
-  const P = { l: 36, r: 10, t: 12, b: 24 };
-  const M = Math.max(1, Math.ceil(Math.max(...days.flatMap((d) => [d.expected, d.realized])) * 4) / 4);
+  const axis = lvrAxis(days.flatMap((d) => [d.expected, d.realized]));
+  // Room for the longest grid label: "$1.00" fits the usual 36, a small vault's "$0.0015" needs more.
+  const P = { l: Math.max(36, 6 + 6 * Math.max(...axis.grid.map((v) => plainUsd(v).length))), r: 10, t: 12, b: 24 };
+  const M = axis.top;
   const bw = (W - P.l - P.r) / days.length;
   const y = (v: number) => P.t + (1 - v / M) * (H - P.t - P.b);
   const exp = days.reduce((a, d) => a + d.expected, 0);
   const real = days.reduce((a, d) => a + d.realized, 0);
-  const ticks = Array.from({ length: Math.round(M / 0.25) + 1 }, (_, i) => i * 0.25);
+  const ticks = axis.grid;
   return (
     <div className="card sec" data-card="lvr">
       <h3>
@@ -1190,7 +1193,7 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
               strokeDasharray={v ? "2 4" : undefined}
             />
             <text x={P.l - 8} y={y(v) + 4} fill="var(--dim)" fontSize="10.5" textAnchor="end">
-              ${v.toFixed(2)}
+              {plainUsd(v)}
             </text>
           </g>
         ))}
@@ -1208,7 +1211,7 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
                 fill="var(--lilac)"
                 fillOpacity=".85"
               >
-                <title>{`${d.day} expected $${d.expected.toFixed(2)}`}</title>
+                <title>{`${d.day} expected ${plainUsd(d.expected)}`}</title>
               </rect>
               <rect
                 x={x0 + w + 3}
@@ -1219,7 +1222,7 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
                 fill="var(--coral)"
                 fillOpacity=".8"
               >
-                <title>{`${d.day} realized (markout) $${d.realized.toFixed(2)}`}</title>
+                <title>{`${d.day} realized (markout) ${plainUsd(d.realized)}`}</title>
               </rect>
               <text x={x0 + w + 1.5} y={H - 6} fill="var(--dim)" fontSize="11" textAnchor="middle">
                 {d.day}
@@ -1242,7 +1245,7 @@ function LvrCard({ ledger }: { ledger: LedgerView }) {
           </>
         )}{" "}
         {daysText(days.length)}: expected {plainUsd(exp)}, realized {plainUsd(real)}
-        {exp >= 0.01 ? ` (${signedPct(real / exp - 1, 0)})` : ""}.
+        {usdTone(exp) === "pos" ? ` (${signedPct(real / exp - 1, 0)})` : ""}.
       </div>
     </div>
   );
