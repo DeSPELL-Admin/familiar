@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DEMO_VAULT } from "./fake.ts";
+import { recordHash } from "./memo.ts";
 import { setup } from "./test-helpers.ts";
 import { shortCause, shortenMeeting, shortenToolText, unreadReason } from "./tool-errors.ts";
 import type { MeetingRecord } from "./types.ts";
@@ -80,7 +81,7 @@ describe("short tool errors (DES-1073)", () => {
     assert.ok(!JSON.stringify(m).includes("coingecko.com"), "no CoinGecko link in the record");
   });
 
-  it("shows a meeting stored before in the short form, without rewriting the record", async () => {
+  it("shortens a meeting stored before for the page, while the API serves it as stored and hashed", async () => {
     const t = setup();
     t.data.hedgePaper = async () => {
       throw new Error("timeout");
@@ -107,16 +108,28 @@ describe("short tool errors (DES-1073)", () => {
         { name: "reference-fresh", subject: "CoinGecko SOL/USD", ok: false, detail: `could not read it (${SPENT})` },
       ],
     };
-    t.agent.store.meetings.push(old);
-    const shown = t.agent.meeting(DEMO_VAULT, old.id);
+    const memo = {
+      seq: 1,
+      hash: recordHash({ ...old, memo: undefined }),
+      signature: null,
+      explorer: null,
+      at: old.endedAt,
+    };
+    t.agent.store.meetings.push({ ...old, memo });
+    // GET /vaults/:vault/meetings/:id: the record as stored, so its hash still matches its Memo.
+    const served = t.agent.meeting(DEMO_VAULT, old.id);
+    assert.ok(served);
+    assert.equal(recordHash({ ...served, memo: undefined }), memo.hash);
+    assert.ok(JSON.stringify(served).includes("coingecko.com/en/api/pricing"));
+    // The page's view of it (sol/web's meeting block).
+    const shown = shortenMeeting(served);
     const reason = `Could not read outside_signals and hedge_paper: ${SHORT}`;
     assert.equal(shown?.turns.at(-1)?.text, `${reason}. Nothing moves until the tools answer.`);
     assert.equal(shown?.turns.at(-1)?.template, `${reason}. Nothing moves until the tools answer.`);
     assert.ok(shown?.decisions.every((d) => d.outcome.status === "blocked" && d.outcome.reason === reason));
     assert.equal(shown?.checks.at(-1)?.detail, `could not read it (${SHORT})`);
-    // The stored record keeps its words.
-    assert.equal(t.agent.store.meeting(old.id)?.decisions[0]?.outcome.status, "blocked");
-    assert.ok(JSON.stringify(t.agent.store.meeting(old.id)).includes("coingecko.com/en/api/pricing"));
+    // Shortening leaves the stored record as it was.
+    assert.equal(recordHash({ ...t.agent.store.meeting(old.id), memo: undefined }), memo.hash);
     // A meeting with nothing to shorten comes back as it is.
     assert.equal(shortenMeeting(fresh), fresh);
   });
