@@ -29,7 +29,6 @@ import {
 import { Scorer } from "./scorer.ts";
 import type { StatePart } from "./state.ts";
 import { AgentStore } from "./store.ts";
-import { shortenMeeting } from "./tool-errors.ts";
 import {
   type AgentName,
   type ForceAction,
@@ -533,10 +532,13 @@ export class Agent {
     return this.store.meetingsOf(vault).map(summary).reverse();
   }
 
-  /** A meeting as shown: a stored one's tool errors in today's short words (DES-1073); the record is not rewritten. */
+  /**
+   * A meeting exactly as stored and hashed: its Memo's hash is of this record, so anyone can check one against the
+   * other. The page shortens a stored meeting's tool errors when it shows them (sol/web, DES-1073).
+   */
   meeting(vault: string, id: string): MeetingRecord | undefined {
     const m = this.store.meeting(id);
-    return m?.vault === vault ? shortenMeeting(m) : undefined;
+    return m?.vault === vault ? m : undefined;
   }
 
   async record(vault: string): Promise<TrackRecord> {

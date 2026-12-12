@@ -1,8 +1,9 @@
 /**
  * Short words for a tool that could not be read (DES-1073). CoinGecko's own error is a long sentence with a link, and a
  * meeting whose tools failed for the same reason used to repeat it once per tool, in Nyx's line and again in every job's
- * card. A meeting now says each cause once, in a few words; a meeting stored before says it the same way when shown
- * (`shortenMeeting`), its record left as it was.
+ * card. A meeting now says each cause once, in a few words; a meeting stored before says it the same way when the page
+ * shows it (`shortenMeeting`, sol/web). The API serves the record as stored, since its Memo carries the record's hash.
+ * No Node imports: the web bundles this file.
  */
 import type { MeetingRecord } from "./types.ts";
 

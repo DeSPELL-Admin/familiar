@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./types": "./src/types.ts"
+    "./types": "./src/types.ts",
+    "./tool-errors": "./src/tool-errors.ts"
   },
   "scripts": {
     "dev": "node --env-file-if-exists=../../.env.local --watch src/main.ts",

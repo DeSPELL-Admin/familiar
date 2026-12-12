@@ -10,7 +10,7 @@ WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 
 # The root package is included for TypeScript, which `next build` uses to type-check.
-# Workspace packages the web uses: sol/program (familiar_vault IDL, PDAs, error names), sol/agent (API types only)
+# Workspace packages the web uses: sol/program (familiar_vault IDL, PDAs, error names), sol/agent (API types, and the short tool-error words)
 # and sol/data (a dependency of sol/agent, so its manifest is needed for the install).
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY sol/data/package.json sol/data/
@@ -24,6 +24,8 @@ COPY sol/program/client/ sol/program/client/
 # scripts/local-vault.ts (type-checked with the app) reuses the program tests' Orca helpers.
 COPY sol/program/tests/support.ts sol/program/tests/
 COPY sol/agent/src/types.ts sol/agent/src/
+# The short words for a meeting's tool errors (DES-1073): the page shortens a stored meeting's when it shows it.
+COPY sol/agent/src/tool-errors.ts sol/agent/src/
 COPY sol/web/ sol/web/
 RUN pnpm --filter @familiar/sol-web build
 

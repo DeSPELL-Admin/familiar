@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { shortenMeeting } from "@familiar/sol-agent/tool-errors";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getAgent, useAgent } from "../lib/agent-api.ts";
 import type { Job, MarketReplayStamp, MeetingRecord, MeetingSummary, SignatureRequest } from "../lib/api-types.ts";
 import { explorerTx } from "../lib/devnet-vault-client.ts";
@@ -81,7 +82,10 @@ export function MeetingBlock({
   useEffect(() => {
     if (statuses !== firstStatuses.current) reload();
   }, [statuses, reload]);
-  const full = record.state === "ok" ? record.data : fetched;
+  const raw = record.state === "ok" ? record.data : fetched;
+  // A meeting stored before DES-1073 carries CoinGecko's full error once per failed tool: shown in the short words.
+  // The agent serves the record as stored (its Memo hashes it), so the page does the shortening.
+  const full = useMemo(() => (raw ? shortenMeeting(raw) : null), [raw]);
   const steps = meetingSteps(turnsOf(full, meeting.id));
   const ready = full !== null && full.id === meeting.id;
 
