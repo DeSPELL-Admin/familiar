@@ -134,7 +134,7 @@ describe("ReplayMarketData", () => {
     for (const c of mine.data) assert.ok(c.lower < 70 && c.upper > 50, JSON.stringify(c));
 
     const [lst, liveLst] = await Promise.all([data.lstEconomics(v), live.lstEconomics(v)]);
-    assert.equal(lst.data.marketRatio, liveLst.data.marketRatio);
+    assert.deepEqual(lst.data.marketRatios, liveLst.data.marketRatios);
     assert.equal(lst.data.apy, liveLst.data.apy);
     assert.notEqual(lst.data.expectedIdleDays, liveLst.data.expectedIdleDays);
 

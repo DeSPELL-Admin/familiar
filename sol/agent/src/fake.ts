@@ -3,6 +3,7 @@
  * CoinGecko data layer (DES-963/964). They start from the SPEC's demo vault (SOL/USDC, meeting #14) so the API serves
  * the same numbers as the screens. The fake program checks the same tier limits the real one will.
  */
+import type { RatioPoint } from "./depeg.ts";
 import { checkLimits, defaultReadyAt } from "./jobs.ts";
 import type { ModelRequest } from "./model.ts";
 import { ScriptedModel } from "./model.ts";
@@ -386,6 +387,11 @@ export function demoSignals(
 }
 
 /** CoinGecko data and scoring tools with the SPEC's meeting #14 numbers. Tests change fields directly. */
+/** A day of hourly JitoSOL/SOL points at one ratio, the last at `end` (unix seconds): the LST numbers' market ratios. */
+export function flatRatios(ratio: number, end = 1_796_000_000): RatioPoint[] {
+  return Array.from({ length: 24 }, (_, i) => ({ t: end - (23 - i) * 3600, ratio }));
+}
+
 export class FakeData implements MarketData, StakePool, SignalFeed {
   /** sol/data's verdict per mint; a test blocks a token by setting `ok: false` and a sentence in `blocks`. */
   tokens: Record<string, TokenCheck> = {
@@ -470,7 +476,7 @@ export class FakeData implements MarketData, StakePool, SignalFeed {
     apy: 0.072,
     unstakeCost: 0.001,
     expectedIdleDays: 7,
-    marketRatio: 1.0698,
+    marketRatios: flatRatios(1.0698),
   };
   /** The stake pool account's ratio (the `StakePool` port, here for convenience). */
   poolRatioNow: number | null = 1.07;

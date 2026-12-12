@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEMO_VAULT, demoModel, demoSignals, FakeData } from "./fake.ts";
+import { DEMO_VAULT, demoModel, demoSignals, FakeData, flatRatios } from "./fake.ts";
 import { recordHash } from "./memo.ts";
 import { ScriptedModel } from "./model.ts";
 import type { HedgePaper } from "./ports.ts";
@@ -246,11 +246,26 @@ describe("council meeting #14 (SPEC numbers)", () => {
 
   it("on a JitoSOL depeg, stakes nothing new and asks the owner about unstaking", async () => {
     const t = setup();
-    t.data.lst = { ...t.data.lst, marketRatio: 1.0614, jitoSolHeld: 0.5333 };
-    const lst = decision(await t.meet(), "lst");
+    // 0.8% under the 1.07 pool ratio for the whole day.
+    t.data.lst = { ...t.data.lst, marketRatios: flatRatios(1.0614), jitoSolHeld: 0.5333 };
+    const m = await t.meet();
+    const lst = decision(m, "lst");
     assert.equal(lst.choice.kind, "unstake");
     assert.ok(lst.outcome.status === "needs-signature" && lst.outcome.reason === "Depeg");
     assert.ok(!t.program.sent.some((s) => s.tx.action.kind === "stake" || s.tx.action.kind === "unstake"));
+    const gap = m.facts.find((f) => f.label === "JitoSOL/SOL market vs pool, 6-hour median");
+    assert.ok(gap && Math.abs(gap.value + (1.07 - 1.0614) / 1.07) < 1e-12, JSON.stringify(gap));
+  });
+
+  it("one hour's dip in the market ratio does not stop staking (DES-1068)", async () => {
+    const t = setup();
+    // 7VF8's 12-11 meeting 19: the last hourly point 1.39% under the pool ratio, the hours before at the pool ratio.
+    const ratios = flatRatios(1.07);
+    ratios[ratios.length - 1] = { t: ratios.at(-1)?.t ?? 0, ratio: 1.07 * (1 - 0.0139) };
+    t.data.lst = { ...t.data.lst, marketRatios: ratios };
+    const lst = decision(await t.meet(), "lst");
+    assert.equal(lst.choice.kind, "stake");
+    assert.ok(lst.outcome.status !== "needs-signature" || lst.outcome.reason !== "Depeg");
   });
 
   it("asks for a signature when the hedge target is above the Hedge tier cap (paper, no transaction)", async () => {

@@ -12,6 +12,7 @@
  * Data comes in a `Sourced<T>` envelope, the shape sol/data returns: every number in a meeting record keeps where it
  * came from and when, so the web can tag it ("Mainnet data", "CoinGecko ref · 12s ago").
  */
+import type { RatioPoint } from "./depeg.ts";
 import type { Holdings, Job, Pair, ProgramErrorName, Provider, ScoredResult, Source, Tier } from "./types.ts";
 
 export interface Sourced<T> {
@@ -198,8 +199,11 @@ export interface LstEconomics {
   unstakeCost: number;
   /** Days of idle SOL the council expects (from the range position). */
   expectedIdleDays: number;
-  /** JitoSOL/SOL on the market: sol/data getLstRatio's last ratio. The pool's own ratio comes from `StakePool`. */
-  marketRatio: number;
+  /**
+   * JitoSOL/SOL on the market: sol/data getLstRatio's hourly points of the last day, oldest first (`recentRatios`).
+   * The depeg check takes their 6-hour median (DES-1068). The pool's own ratio comes from `StakePool`.
+   */
+  marketRatios: RatioPoint[];
 }
 
 export interface MarketData {
