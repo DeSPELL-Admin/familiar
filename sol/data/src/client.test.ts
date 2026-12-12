@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { CoinGeckoClient, CoinGeckoError } from "./client.ts";
+import { CoinGeckoClient, CoinGeckoError, QUOTA_PAUSE_MS } from "./client.ts";
 import { analystConfig, configFromEnv, demoConfig, keylessConfig } from "./config.ts";
 import { getSimplePrice } from "./price.ts";
 import { ageSec, formatAge, referenceChip } from "./sourced.ts";
@@ -230,5 +230,88 @@ describe("host lane", () => {
     } finally {
       globalThis.fetch = original;
     }
+  });
+});
+
+describe("monthly call limit (DES-1072)", () => {
+  const spent = {
+    status: 429,
+    body: { status: { error_code: 10006, error_message: "You've reached 10,000 calls limit." } },
+  };
+  const ids = (t: { calls: { url: string }[] }) => t.calls.map((c) => new URL(c.url).searchParams.get("ids"));
+
+  it("does not retry a 10006 and fails every call at once for the pause, then asks again", async () => {
+    let limited = true;
+    const t = testClient(
+      [
+        { match: () => limited, ...spent },
+        { match: () => true, body: { a: { usd: 1 } } },
+      ],
+      NOW,
+    );
+    await assert.rejects(t.client.get("core", "/simple/price", { ids: "a" }, 0), (error: unknown) => {
+      assert.ok(error instanceof CoinGeckoError);
+      assert.equal(error.status, 429);
+      assert.equal(error.code, 10006);
+      assert.match(error.message, /10,000 calls limit/);
+      return true;
+    });
+    assert.equal(t.calls.length, 1, "a used-up key is not retried");
+    assert.deepEqual(t.sleeps, [], "and nothing waits");
+
+    t.clock.ms += QUOTA_PAUSE_MS - 1;
+    await assert.rejects(t.client.get("core", "/simple/price", { ids: "b" }, 0), (error: unknown) => {
+      assert.ok(error instanceof CoinGeckoError);
+      assert.equal(error.code, 10006);
+      assert.match(error.message, /10,000 calls limit\. \(not asked again until /);
+      assert.match(error.url, /ids=b/);
+      return true;
+    });
+    assert.equal(t.calls.length, 1, "inside the pause no call goes out");
+
+    limited = false;
+    t.clock.ms += 1;
+    await t.client.get("core", "/simple/price", { ids: "a" }, 0);
+    assert.deepEqual(ids(t), ["a", "a"], "after the pause it asks again");
+  });
+
+  it("fails the requests waiting in the host's lane behind the 10006 without sending them", async () => {
+    // A Demo key's core and onchain calls go to one host, as on the VM.
+    const t = testClient([{ match: () => true, ...spent }], NOW, demoConfig(FAKE_KEY));
+    const results = await Promise.allSettled([
+      t.client.get("core", "/simple/price", { ids: "a" }, 0),
+      t.client.get("core", "/simple/price", { ids: "b" }, 0),
+      t.client.get("onchain", "/networks/solana/pools/x", {}, 0),
+    ]);
+    assert.deepEqual(
+      results.map((r) => r.status),
+      ["rejected", "rejected", "rejected"],
+    );
+    assert.equal(t.calls.length, 1);
+  });
+
+  it("still answers from the cache while the key is spent", async () => {
+    let limited = false;
+    const t = testClient([{ match: () => limited, ...spent }, routeFor(price)], NOW);
+    const first = await getSimplePrice(t.client);
+    limited = true;
+    await assert.rejects(t.client.get("core", "/simple/price", { ids: "other" }, 0), /10006/);
+    const again = await getSimplePrice(t.client);
+    assert.equal(again.cached, true);
+    assert.equal(again.data.price, first.data.price);
+  });
+
+  it("keeps retrying a per-minute 429 and a 5xx as before", async () => {
+    let n = 0;
+    const t = testClient(
+      [
+        { match: () => n++ === 0, status: 429, body: { status: { error_code: 429 } } },
+        { match: () => n++ === 2, status: 502, body: "bad gateway" },
+        routeFor(price),
+      ],
+      NOW,
+    );
+    await getSimplePrice(t.client);
+    assert.deepEqual(t.sleeps, [10_000, 2_000]);
   });
 });

@@ -20,6 +20,8 @@ import {
   type MarketData,
   type MemoWriter,
   positionClosed,
+  type ReferenceQuote,
+  type Sourced,
   type StakePool,
   type VaultProgram,
   type VaultState,
@@ -72,7 +74,16 @@ export interface AgentOptions {
   deposits?: DepositReader;
   /** The mainnet replay some demo vaults' scoring reads (DES-1042, market-replay.ts); none = every vault on today's. */
   marketReplay?: { stamp(vault: VaultState): MarketReplayStamp | null };
+  /** How long the vault page waits for CoinGecko's reference price; default REFERENCE_VIEW_WAIT_MS. */
+  referenceWaitMs?: number;
 }
+
+/**
+ * How long the vault page waits for CoinGecko's reference price (DES-1072). The page answers inside the web's 8 s wait
+ * even when CoinGecko is slow or its requests queue behind a rate limit: it then shows the last price it read, aged on
+ * the chip, or "could not read".
+ */
+export const REFERENCE_VIEW_WAIT_MS = 1_500;
 
 /** The shortest gap between two reads of the vault list. */
 export const LIST_MIN_GAP_MS = 15_000;
@@ -110,6 +121,8 @@ export class Agent {
    * older than `GAIN_READ_MAX_AGE_MS`: `#recentReads` keeps only one the record covers, often too near its listing.
    */
   readonly #gainReads = new Map<string, { readAt: string; valueUsd: number }[]>();
+  /** The last reference price the vault page read per vault, for a page whose read does not answer in time. */
+  readonly #lastReference = new Map<string, Sourced<ReferenceQuote>>();
   #vaults: string[];
   #listedAtMs = Number.NEGATIVE_INFINITY;
   #listing: Promise<void> | null = null;
@@ -388,7 +401,7 @@ export class Agent {
   async vaultView(address: string): Promise<VaultView> {
     const vault = await this.#o.program.read(address, { view: true });
     // A CoinGecko outage must not take the vault page down: the chip says the reference could not be read.
-    const envelope = await this.#o.data.reference(vault).catch(() => null);
+    const envelope = await this.#viewReference(vault);
     const reference = envelope?.data ?? null;
     const chip = reference
       ? referenceChip(reference.at, Date.parse(this.#o.clock.now()))
@@ -447,6 +460,29 @@ export class Agent {
       lastMoveAt: this.store.lastMoveAt.get(address) ?? null,
       pendingSignatures: this.store.signaturesOf(address).filter((s) => s.status === "pending").length,
     };
+  }
+
+  /**
+   * The reference price for the vault page, waiting at most `referenceWaitMs` (DES-1072): a read that fails or is late
+   * gives the last one this page read for the vault, else null. A late read still lands and is kept for the next page.
+   */
+  async #viewReference(vault: VaultState): Promise<Sourced<ReferenceQuote> | null> {
+    const read = this.#o.data.reference(vault).then(
+      (envelope) => {
+        this.#lastReference.set(vault.address, envelope);
+        return envelope;
+      },
+      () => null,
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), this.#o.referenceWaitMs ?? REFERENCE_VIEW_WAIT_MS);
+    });
+    try {
+      return (await Promise.race([read, late])) ?? this.#lastReference.get(vault.address) ?? null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**

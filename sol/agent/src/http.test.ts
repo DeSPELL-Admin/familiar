@@ -46,7 +46,18 @@ describe("http api", () => {
     assert.equal(vault.reference.provider, "demo");
   });
 
-  it("still serves the vault when CoinGecko is down, with a chip that says so", async () => {
+  it("still serves the vault when CoinGecko is down, with its last price or a chip that says so", async () => {
+    const fresh = setup();
+    fresh.data.reference = async () => {
+      throw new Error("CoinGecko 429");
+    };
+    const none = await fresh.agent.vaultView(DEMO_VAULT);
+    assert.equal(none.reference.price, null);
+    assert.equal(none.reference.stale, true);
+    assert.equal(none.reference.label, "CoinGecko ref · could not read");
+
+    // This agent's page read a price in the first test: an outage now shows that one, aged on the chip.
+    const before = ((await get(`/vaults/${DEMO_VAULT}`)).body as VaultView).reference;
     const reference = t.data.reference;
     t.data.reference = async () => {
       throw new Error("CoinGecko 429");
@@ -55,9 +66,8 @@ describe("http api", () => {
       const res = await get(`/vaults/${DEMO_VAULT}`);
       assert.equal(res.status, 200);
       const view = res.body as VaultView;
-      assert.equal(view.reference.price, null);
-      assert.equal(view.reference.stale, true);
-      assert.equal(view.reference.label, "CoinGecko ref · could not read");
+      assert.equal(view.reference.price, before.price);
+      assert.equal(view.reference.at, before.at);
     } finally {
       t.data.reference = reference;
     }
@@ -222,5 +232,32 @@ describe("http api", () => {
   it("answers unknown paths and vaults with 404", async () => {
     assert.equal((await get("/vaults/unknown")).status, 404);
     assert.equal((await get("/nothing")).status, 404);
+  });
+});
+
+describe("the vault page's reference read (DES-1072)", () => {
+  it("answers within its wait when CoinGecko does not answer at all", async () => {
+    const t = setup({ referenceWaitMs: 30 });
+    t.data.reference = () => new Promise(() => {});
+    const started = Date.now();
+    const view = await t.agent.vaultView(DEMO_VAULT);
+    assert.ok(Date.now() - started < 1_000, "the page does not wait for CoinGecko");
+    assert.equal(view.reference.price, null);
+    assert.equal(view.reference.label, "CoinGecko ref · could not read");
+    assert.equal(view.id, DEMO_VAULT);
+  });
+
+  it("keeps a read that lands after the wait for the next page", async () => {
+    const t = setup({ referenceWaitMs: 10 });
+    const reference = t.data.reference.bind(t.data);
+    t.data.reference = () =>
+      new Promise<Awaited<ReturnType<typeof reference>>>((resolve) => setTimeout(() => resolve(reference()), 60));
+    const late = await t.agent.vaultView(DEMO_VAULT);
+    assert.equal(late.reference.price, null);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    t.data.reference = () => new Promise(() => {});
+    const next = await t.agent.vaultView(DEMO_VAULT);
+    assert.ok(next.reference.price !== null && next.reference.price > 0);
+    assert.equal(next.reference.label, "CoinGecko ref · 12s ago");
   });
 });

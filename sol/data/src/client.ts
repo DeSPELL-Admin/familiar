@@ -4,7 +4,8 @@ import { MAINNET_DATA } from "./sourced.ts";
 
 /**
  * The one HTTP client every CoinGecko call goes through: base URL and key header by plan, a TTL cache so repeated
- * meetings do not spend calls, one request at a time per host with a minimum gap, and retries on 429 and 5xx.
+ * meetings do not spend calls, one request at a time per host with a minimum gap, and retries on 429 and 5xx. A key out
+ * of calls for the month (429 code 10006) is not retried: every call fails at once for `quotaPauseMs` (DES-1072).
  */
 
 export type ApiKind = "core" | "onchain";
@@ -33,7 +34,14 @@ export interface ClientOptions {
   timeoutMs?: number;
   /** Most entries the cache keeps before dropping the oldest. Default 500. */
   maxCacheEntries?: number;
+  /** After CoinGecko says the key's calls are used up (code 10006), how long every call fails without asking. */
+  quotaPauseMs?: number;
 }
+
+/** CoinGecko's code when the key has used up its calls (the Demo plan's monthly 10,000): waiting minutes won't help. */
+export const QUOTA_SPENT_CODE = 10006;
+/** The default `quotaPauseMs`: about six calls an hour to find out whether the limit was lifted (new month, new key). */
+export const QUOTA_PAUSE_MS = 600_000;
 
 /** A failed CoinGecko request. `code` is CoinGecko's own error code (e.g. 10005 plan restricted) when it sent one. */
 export class CoinGeckoError extends Error {
@@ -85,6 +93,9 @@ export class CoinGeckoClient {
   private readonly maxRetries: number;
   private readonly timeoutMs: number;
   private readonly maxCacheEntries: number;
+  private readonly quotaPauseMs: number;
+  /** Set by a 10006 answer: until `untilMs`, every call that is not in the cache fails at once with its message. */
+  private quotaSpent: { untilMs: number; message: string } | null = null;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, Promise<Fetched>>();
   /** Per host: when the last request was sent, and the tail of the queue of requests waiting for the host. */
@@ -101,6 +112,22 @@ export class CoinGeckoClient {
     this.maxRetries = options.maxRetries ?? 3;
     this.timeoutMs = options.timeoutMs ?? 20_000;
     this.maxCacheEntries = options.maxCacheEntries ?? 500;
+    this.quotaPauseMs = options.quotaPauseMs ?? QUOTA_PAUSE_MS;
+  }
+
+  /**
+   * Fails at once while the key's calls are used up (DES-1072): requests waiting in the host's lane behind the one that
+   * learned it fail too, instead of each spending a call and its retries.
+   */
+  private checkQuota(url: string): void {
+    if (this.quotaSpent === null) return;
+    const { untilMs, message } = this.quotaSpent;
+    if (this.now() >= untilMs) {
+      this.quotaSpent = null;
+      return;
+    }
+    const until = new Date(untilMs).toISOString();
+    throw new CoinGeckoError(`${message} (not asked again until ${until})`, 429, QUOTA_SPENT_CODE, url);
   }
 
   /** The full URL for a path on one of the two APIs. Query keys are sorted so equal requests share a cache entry. */
@@ -128,6 +155,7 @@ export class CoinGeckoClient {
       const shared = await pending;
       return { ...shared, cached: true };
     }
+    this.checkQuota(url);
     this.stats.misses += 1;
     const request = this.inLane(url, () => this.fetchWithRetry(url)).then((body) => {
       const fetchedAtMs = this.now();
@@ -174,6 +202,7 @@ export class CoinGeckoClient {
   private async fetchWithRetry(url: string): Promise<unknown> {
     const lane = this.lanes.get(new URL(url).host);
     for (let attempt = 0; ; attempt += 1) {
+      this.checkQuota(url);
       if (lane !== undefined) {
         const wait = lane.lastAtMs + this.minIntervalMs - this.now();
         if (wait > 0) await this.sleep(wait);
@@ -206,18 +235,23 @@ export class CoinGeckoClient {
           throw new CoinGeckoError("CoinGecko returned a body that is not JSON", status, null, url);
         }
       }
-      const retryable = status === 429 || status >= 500;
-      if (retryable && attempt < this.maxRetries) {
-        await this.sleep(backoffMs(attempt, retryAfter, status));
-        continue;
-      }
       const { code, message } = readError(text);
-      throw new CoinGeckoError(
+      const error = new CoinGeckoError(
         `CoinGecko ${status}${code === null ? "" : ` (code ${code})`}: ${message ?? "request failed"}`,
         status,
         code,
         url,
       );
+      if (code === QUOTA_SPENT_CODE) {
+        this.quotaSpent = { untilMs: this.now() + this.quotaPauseMs, message: error.message };
+        throw error;
+      }
+      const retryable = status === 429 || status >= 500;
+      if (retryable && attempt < this.maxRetries) {
+        await this.sleep(backoffMs(attempt, retryAfter, status));
+        continue;
+      }
+      throw error;
     }
   }
 
