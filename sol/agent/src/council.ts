@@ -40,6 +40,7 @@ import { hasRange, positionClosed } from "./ports.ts";
 import { kitSchema, LUMEN_SCHEMA, nyxSchema, SYSTEM } from "./prompts.ts";
 import type { Scorer } from "./scorer.ts";
 import type { AgentStore } from "./store.ts";
+import { shortCause, TOOL_NAMES, unreadReason } from "./tool-errors.ts";
 import {
   type AgentName,
   type AgentTurn,
@@ -320,7 +321,7 @@ export class Council {
       ok: !stale,
       detail: reference
         ? `${Math.round(ageSec)} s old (limit ${REFERENCE_MAX_AGE_SEC} s)`
-        : `could not read it (${message(referenceEnvelope)})`,
+        : `could not read it (${shortCause(message(referenceEnvelope))})`,
     });
     facts.add("Pool price", vault.price, "price", "vault_state", "devnet");
     let drift: string | null = null;
@@ -396,18 +397,13 @@ export class Council {
       stakeable ? data.lstEconomics(vault) : Promise.resolve(noLst(vault)),
       stakeable ? this.#o.stakePool.poolRatio() : Promise.resolve(vaultStamped(vault, null)),
     ] as const);
-    const names = [
-      "outside_signals",
-      "move_economics",
-      "rebalance_economics",
-      "hedge_paper",
-      "lst_economics",
-      "stake_pool",
-    ];
-    const unread = settled.flatMap((r, i) => (r.status === "rejected" ? [`${names[i]}: ${message(r.reason)}`] : []));
+    const unread = settled.flatMap((r, i) =>
+      r.status === "rejected" ? [{ tool: TOOL_NAMES[i] ?? `tool ${i}`, message: message(r.reason) }] : [],
+    );
     if (unread.length > 0) {
       // Deciding on part of the picture is not safe: nothing moves, and the meeting (with its tier changes) is kept.
-      const reason = `Could not read ${unread.join("; ")}`;
+      // Each cause once, in a few words (DES-1073): CoinGecko's own error is a long sentence with a link.
+      const reason = unreadReason(unread);
       say("nyx", null, `${reason}. Nothing moves until the tools answer.`);
       const decisions = JOBS.map((job) => blocked(job, vault, reason));
       return this.#finish({
