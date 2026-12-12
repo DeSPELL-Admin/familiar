@@ -26,6 +26,7 @@ import { CHAT_SCHEMA, chatSystem } from "./prompts.ts";
 import { type BaseSymbol, type ChatRoute, DEFAULT_GOAL, proposeGoal, routeMessage } from "./route.ts";
 import type { OwnerLower } from "./scorer.ts";
 import type { AgentStore } from "./store.ts";
+import { shortenMeeting } from "./tool-errors.ts";
 import {
   type AgentName,
   CHAT_KEEP_TURNS,
@@ -436,7 +437,9 @@ export class VaultChat {
     const budget = this.#o.deadlineMs ?? ANSWER_DEADLINE_MS;
     const deadline = Date.now() + budget;
     const askedAt = this.#o.clock.now();
-    const meeting = this.#o.store.meetingsOf(address).at(-1) ?? null;
+    // The latest meeting as the page shows it: a stored one's tool errors in the short words (DES-1073).
+    const last = this.#o.store.meetingsOf(address).at(-1);
+    const meeting = last ? shortenMeeting(last) : null;
     let vault: VaultState | null = null;
     try {
       vault = await within(
