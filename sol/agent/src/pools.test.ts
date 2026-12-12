@@ -103,7 +103,7 @@ describe("pool cards (GET /pools)", () => {
     assert.ok(Math.abs((card?.feeAprEstimate ?? 0) - 0.6816) < 0.001);
   });
 
-  it("answers at once and refreshes in the background, at most once in five minutes", async () => {
+  it("answers at once and refreshes in the background, at most once in half an hour", async () => {
     const { clock, urls, pools } = setup(() => ({ status: 200, body: POOL_BODY }));
     // Before the first read: nulls at once, and one read started.
     const [first] = await pools.pools();
@@ -112,7 +112,7 @@ describe("pool cards (GET /pools)", () => {
     await pools.refresh();
     assert.equal(urls.length, 1);
 
-    clock.advance(4);
+    clock.advance(29);
     for (let i = 0; i < 5; i += 1) await pools.pools();
     await pools.refresh();
     assert.equal(urls.length, 1);
@@ -123,10 +123,10 @@ describe("pool cards (GET /pools)", () => {
     await pools.refresh();
     assert.equal(urls.length, 2);
     const [fresh] = await pools.pools();
-    assert.equal(fresh?.fetchedAt, "2026-12-09T03:06:00.000Z");
+    assert.equal(fresh?.fetchedAt, "2026-12-09T03:31:00.000Z");
   });
 
-  it("keeps the last good numbers through a failed read, and tries again only after five minutes", async () => {
+  it("keeps the last good numbers through a failed read, and tries again only after half an hour", async () => {
     let status = 500;
     const { clock, urls, warnings, pools } = setup(() => ({
       status,
@@ -142,18 +142,18 @@ describe("pool cards (GET /pools)", () => {
     assert.equal(none?.poolFee, 0.0004);
     assert.equal(warnings.length, 1);
 
-    // The outage costs one read per five minutes, however many pages load.
+    // The outage costs one read per half hour, however many pages load.
     status = 200;
     for (let i = 0; i < 5; i += 1) await pools.pools();
     await pools.refresh();
     assert.equal(urls.length, 1);
 
-    clock.advance(6);
+    clock.advance(31);
     await pools.refresh();
     const [good] = await pools.pools();
-    assert.equal(good?.fetchedAt, "2026-12-09T03:06:00.000Z");
+    assert.equal(good?.fetchedAt, "2026-12-09T03:31:00.000Z");
 
-    clock.advance(6);
+    clock.advance(31);
     status = 429;
     await pools.refresh();
     const [kept] = await pools.pools();
@@ -167,7 +167,7 @@ describe("pool cards (GET /pools)", () => {
     const { clock, warnings, pools } = setup(() => ({ status: 200, body }));
     await pools.refresh();
     const [good] = await pools.pools();
-    clock.advance(6);
+    clock.advance(31);
     body = { data: { attributes: { reserve_in_usd: "14000000" } } };
     await pools.refresh();
     const [kept] = await pools.pools();
@@ -238,7 +238,7 @@ describe("pool cards (GET /pools)", () => {
     assert.equal(card?.volume24hUsd, 65915583.0587504);
   });
 
-  it("reads again five minutes after a read started, even when the answer came late", async () => {
+  it("reads again half an hour after a read started, even when the answer came late", async () => {
     const clock = fixedClock("2026-12-09T03:00:00.000Z");
     let calls = 0;
     const client = new CoinGeckoClient({
@@ -259,12 +259,12 @@ describe("pool cards (GET /pools)", () => {
     });
     await pools.refresh();
     assert.equal(calls, 1);
-    // Five minutes after the first read started, four after its answer: due, and not answered from a cache.
-    clock.advance(4);
+    // Half an hour after the first read started, 29 min after its answer: due, and not answered from a cache.
+    clock.advance(29);
     await pools.refresh();
     assert.equal(calls, 2);
     const [card] = await pools.pools();
-    assert.equal(card?.fetchedAt, "2026-12-09T03:06:00.000Z");
+    assert.equal(card?.fetchedAt, "2026-12-09T03:31:00.000Z");
   });
 
   it("serves the cards over HTTP, the demo's marked demo", async () => {

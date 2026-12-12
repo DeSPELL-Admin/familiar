@@ -50,7 +50,7 @@ import { readSnapshot } from "./replay/snapshot.ts";
 import { iso, ReplayWorld } from "./replay/world.ts";
 import { ResultBook } from "./results.ts";
 import { MeetingSchedule } from "./schedule.ts";
-import { ScoringContexts } from "./scoring.ts";
+import { SCORING_CONTEXT_TTL_MS, ScoringContexts } from "./scoring.ts";
 import { SIGNALS_FRESH_SEC, SignalWatch, WatcherSignals } from "./signals.ts";
 import { agentSigner, assertNotMainnet, kitMemoWriter } from "./solana.ts";
 import { StateFile, type StatePart } from "./state.ts";
@@ -136,16 +136,19 @@ if (live) {
     program = paired;
   }
   // Each vault's pool scores with its own mainnet pool (DES-991); our pool's fee and spacing price its own moves.
-  const contexts = new ScoringContexts((address) => {
-    // Only a pool we know: another pool's candles and price would score the vault as the wrong coin.
-    const profile = profiles.byPool(address);
-    if (!profile) return Promise.reject(new Error(`no pool profile for ${address || "a vault not read yet"}`));
-    return loadScoringContext(client, {
-      pool: profile.scoringPool,
-      ourFeeRate: profile.pool.feeRate,
-      tickSpacing: profile.pool.tickSpacing,
-    });
-  });
+  const contexts = new ScoringContexts(
+    (address) => {
+      // Only a pool we know: another pool's candles and price would score the vault as the wrong coin.
+      const profile = profiles.byPool(address);
+      if (!profile) return Promise.reject(new Error(`no pool profile for ${address || "a vault not read yet"}`));
+      return loadScoringContext(client, {
+        pool: profile.scoringPool,
+        ourFeeRate: profile.pool.feeRate,
+        tickSpacing: profile.pool.tickSpacing,
+      });
+    },
+    { ttlMs: SCORING_CONTEXT_TTL_MS },
+  );
   // One watcher per base token: a vault wakes on its own coin's signals. The collector (sol/data `pnpm sample`) owns
   // each coin's file; the agent only reads it and judges with the newest sample.
   for (const profile of profiles.list) {

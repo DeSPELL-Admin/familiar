@@ -13,6 +13,8 @@ export function setup(
     memoWriter?: MemoWriter | null;
     forceAction?: ForceAction | null;
     forceVault?: string;
+    referenceWaitMs?: number;
+    referenceReuseMs?: number;
   } = {},
 ) {
   const clock = fixedClock(START);
@@ -30,6 +32,8 @@ export function setup(
     vaults: [DEMO_VAULT],
     forceAction: options.forceAction ?? null,
     ...(options.forceVault ? { forceVault: options.forceVault } : {}),
+    ...(options.referenceWaitMs === undefined ? {} : { referenceWaitMs: options.referenceWaitMs }),
+    ...(options.referenceReuseMs === undefined ? {} : { referenceReuseMs: options.referenceReuseMs }),
   });
   // The SPEC's paper short before meeting #14.
   agent.store.hedge(DEMO_VAULT).shortSol = 0.78;

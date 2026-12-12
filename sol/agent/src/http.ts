@@ -3,7 +3,7 @@
  *
  *   GET  /health
  *   GET  /vaults                                 VaultSummary[]
- *   GET  /pools                                  PoolStats[] (mainnet pool cards, CoinGecko, 5 min cache)
+ *   GET  /pools                                  PoolStats[] (mainnet pool cards, CoinGecko, 30 min cache)
  *   GET  /vaults/:vault                          VaultView
  *   GET  /vaults/:vault/meetings                 MeetingSummary[] (newest first)
  *   GET  /vaults/:vault/meetings/:id             MeetingRecord

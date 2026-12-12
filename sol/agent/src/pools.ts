@@ -20,8 +20,11 @@ export const CARD_POOLS: readonly { id: string; ref: PoolRef }[] = [
   { id: "jup-usdc", ref: ORCA_JUP_USDC },
 ];
 
-/** Five minutes: the card shows a day's totals, and the public API allows few calls. */
-export const POOL_STATS_TTL_MS = 300_000;
+/**
+ * Thirty minutes: the card shows a day's totals (24h volume, TVL, trades per day), which half an hour hardly moves, and
+ * a Demo key's 10,000 calls a month must last (DES-1072). The card shows no read time, only its source.
+ */
+export const POOL_STATS_TTL_MS = 1_800_000;
 
 export interface CoinGeckoPoolsOptions {
   pools?: readonly { id: string; ref: PoolRef }[];
@@ -32,7 +35,7 @@ export interface CoinGeckoPoolsOptions {
 /**
  * Answers at once with the last good numbers (nulls before the first) and refreshes in the background, at most once in
  * POOL_STATS_TTL_MS whether the read worked or not. A page load never waits on the CoinGecko lane the meetings use,
- * and an outage costs one read per five minutes, not one per page load.
+ * and an outage costs one read per half hour, not one per page load.
  */
 export class CoinGeckoPools implements PoolSource {
   readonly #client: CoinGeckoClient;
