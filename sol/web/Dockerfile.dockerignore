@@ -9,6 +9,7 @@
 !sol/data/package.json
 !sol/agent/package.json
 !sol/agent/src/types.ts
+!sol/agent/src/tool-errors.ts
 !sol/program/package.json
 !sol/program/client
 !sol/program/tests/support.ts
