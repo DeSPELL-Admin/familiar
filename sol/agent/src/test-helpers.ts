@@ -14,6 +14,7 @@ export function setup(
     forceAction?: ForceAction | null;
     forceVault?: string;
     referenceWaitMs?: number;
+    referenceReuseMs?: number;
   } = {},
 ) {
   const clock = fixedClock(START);
@@ -32,6 +33,7 @@ export function setup(
     forceAction: options.forceAction ?? null,
     ...(options.forceVault ? { forceVault: options.forceVault } : {}),
     ...(options.referenceWaitMs === undefined ? {} : { referenceWaitMs: options.referenceWaitMs }),
+    ...(options.referenceReuseMs === undefined ? {} : { referenceReuseMs: options.referenceReuseMs }),
   });
   // The SPEC's paper short before meeting #14.
   agent.store.hedge(DEMO_VAULT).shortSol = 0.78;

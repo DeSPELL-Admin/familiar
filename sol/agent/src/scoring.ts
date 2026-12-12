@@ -97,6 +97,15 @@ export function candidatesFrom(table: RangeTable): RangeCandidate[] {
 }
 
 /**
+ * The live agent's scoring context age (DES-1072): an hour. A load is 3 pages of 15-minute candles over 30 days plus
+ * prices and the JitoSOL ratio (about 5 CoinGecko calls), asked by every meeting, the track record and the vault page,
+ * and a Demo key's 10,000 calls a month must last. 30 days of candles barely move in an hour. The meeting's own
+ * reference check and pool drift read a fresh price (sol/data's 15 s cache), not this one; a track record result whose
+ * window ended since the last load waits for the next one, up to an hour.
+ */
+export const SCORING_CONTEXT_TTL_MS = 3_600_000;
+
+/**
  * Loads a pool's scoring context at most once per `ttlMs`; calls that arrive while it loads share the same load. Keyed
  * by our devnet pool's address (each vault's pool has its own mainnet pool to score with, DES-991); the key "" is the
  * one context of a caller with a single pool (the replay).

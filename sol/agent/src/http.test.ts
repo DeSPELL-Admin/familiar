@@ -260,4 +260,45 @@ describe("the vault page's reference read (DES-1072)", () => {
     assert.ok(next.reference.price !== null && next.reference.price > 0);
     assert.equal(next.reference.label, "CoinGecko ref · 12s ago");
   });
+
+  it("reuses its price for a minute, the chip showing the price's real age, then asks again", async () => {
+    const t = setup();
+    let calls = 0;
+    const reference = t.data.reference.bind(t.data);
+    t.data.reference = () => {
+      calls += 1;
+      return reference();
+    };
+    const at = (sec: number) =>
+      t.clock.set(new Date(Date.parse("2026-12-08T14:00:00.000Z") + sec * 1000).toISOString());
+    at(0);
+    const first = await t.agent.vaultView(DEMO_VAULT);
+    assert.equal(calls, 1);
+    assert.equal(first.reference.label, "CoinGecko ref · 12s ago");
+    // The page reads again 30 s later: the same price, 30 s older, and no call.
+    at(30);
+    const reused = await t.agent.vaultView(DEMO_VAULT);
+    assert.equal(calls, 1);
+    assert.equal(reused.reference.price, first.reference.price);
+    assert.equal(reused.reference.label, "CoinGecko ref · 42s ago");
+    assert.equal(reused.reference.stale, false);
+    at(60);
+    const again = await t.agent.vaultView(DEMO_VAULT);
+    assert.equal(calls, 2);
+    assert.equal(again.reference.label, "CoinGecko ref · 12s ago");
+  });
+
+  it("does not reuse a page's price for a meeting, which reads its own", async () => {
+    const t = setup();
+    let calls = 0;
+    const reference = t.data.reference.bind(t.data);
+    t.data.reference = () => {
+      calls += 1;
+      return reference();
+    };
+    await t.agent.vaultView(DEMO_VAULT);
+    assert.equal(calls, 1);
+    await t.meet();
+    assert.ok(calls >= 2, `${calls}`);
+  });
 });

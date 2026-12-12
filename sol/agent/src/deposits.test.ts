@@ -578,6 +578,9 @@ describe("deposits (since deposit)", () => {
     at(3670);
     const reopened = await agent.vaultView(VAULT);
     assert.equal(reopened.gainValueUsd, null);
+    // The listing that page load started in the background ends long before the next minute; here, wait for it (a
+    // refresh while one runs joins it and starts none).
+    await deposits.refresh(VAULT);
     // The page reads every 30 s; once the record lists past a read, that read is paired.
     at(3700);
     await agent.vaultView(VAULT);
